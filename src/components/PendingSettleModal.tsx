@@ -358,7 +358,12 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
     setIsSubmitting(true);
     setErrorMsg(null);
 
-    const targetComplexId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+    const targetComplexId = String(complexId || '').trim();
+    if (!targetComplexId) {
+      setErrorMsg('No se identificó el complejo activo.');
+      setIsSubmitting(false);
+      return;
+    }
 
     try {
       const displayClientName = assignedClient?.name || operation.userName || 'NN';

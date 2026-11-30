@@ -12,8 +12,7 @@ import { auth, googleProvider, testConnection, db } from '../lib/firebase';
 import {
   parseTrialExpiration,
   isComplexCommerciallyAuthorized,
-  isPreviewOrLocalOrigin,
-  saveCachedPublicAppOrigin
+  isAiStudioOrLocalOrigin
 } from '../lib/invitations';
 import type { ComplexMembership, CollaboratorProfile, ComplexClientStatus, ComplexUserRole } from '../types';
 import type { BillingConfig } from '../lib/weeklyBilling';
@@ -132,12 +131,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, []);
 
-  // Test Firestore connection on boot and cache real public origin (e.g. Vercel)
+  // Test Firestore connection on boot
   useEffect(() => {
     testConnection();
-    if (typeof window !== 'undefined' && !isPreviewOrLocalOrigin(window.location.origin)) {
-      saveCachedPublicAppOrigin(window.location.origin);
-    }
   }, []);
 
   // Automatically persist the real public Vercel origin on complejos/{activeComplexId} when opened by owner
@@ -145,9 +141,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (typeof window === 'undefined') return;
     if (!isOwner || !activeComplexId || !activeComplex) return;
     const currentOrigin = window.location.origin;
-    if (isPreviewOrLocalOrigin(currentOrigin)) return;
+    if (isAiStudioOrLocalOrigin(window.location.hostname)) return;
 
-    saveCachedPublicAppOrigin(currentOrigin);
     if (activeComplex.publicAppUrl === currentOrigin) return;
 
     const syncKey = `${activeComplexId}:${currentOrigin}`;

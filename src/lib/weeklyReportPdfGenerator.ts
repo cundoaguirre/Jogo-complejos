@@ -8,11 +8,11 @@
 import jsPDF from 'jspdf';
 import { collection, getDocs, query, where, doc as firestoreDoc, getDoc } from 'firebase/firestore';
 import { db } from './firebase';
-import {
-  computeComplexFinancialSummary,
-  UnifiedFinancialOperationInput,
-  UnifiedFinancialMovementInput
-} from './financialMath';
+import { computeComplexFinancialSummary } from './financialMath';
+import { computeTrend } from '../modules/finance/domain/period';
+import { resolveFinanceDateFromCandidates } from '../modules/finance/domain/dateParsing';
+import { unifyOperations } from '../modules/finance/domain/operations';
+import { unifyMovements } from '../modules/finance/domain/movements';
 
 export interface UnifiedReportOptions {
   complexId: string;
@@ -24,6 +24,7 @@ export interface UnifiedReportOptions {
   bookings?: any[];
   operations?: any[];
   financialMovements?: any[];
+  transactions?: any[];
   venueProfile?: any;
   courts?: any[];
 }
@@ -81,31 +82,6 @@ async function loadLogoBase64(): Promise<LogoInfo | null> {
   });
 }
 
-/**
- * Parsea cualquier formato de fecha (Date, Firestore Timestamp, ISO string, YYYY-MM-DD) a objeto Date válido.
- */
-function parseToDate(val: any): Date | null {
-  if (!val) return null;
-  if (val instanceof Date) return isNaN(val.getTime()) ? null : val;
-  if (typeof val.toDate === 'function') return val.toDate();
-  if (typeof val?.seconds === 'number') {
-    const d = new Date(val.seconds * 1000);
-    return isNaN(d.getTime()) ? null : d;
-  }
-  if (typeof val === 'string') {
-    if (val.length === 10 && /^\d{4}-\d{2}-\d{2}$/.test(val)) {
-      const [y, m, d] = val.split('-').map(Number);
-      return new Date(y, m - 1, d, 12, 0, 0);
-    }
-    const d = new Date(val);
-    return isNaN(d.getTime()) ? null : d;
-  }
-  if (typeof val === 'number') {
-    const d = new Date(val);
-    return isNaN(d.getTime()) ? null : d;
-  }
-  return null;
-}
 
 /**
  * Extrae la fecha normalizada YYYY-MM-DD para agrupaciones y gráficos.
@@ -253,19 +229,6 @@ function getAverageCourtPrice(courts: any[] = [], activeBookings: any[] = [], de
 }
 
 /**
- * Función oficial de cálculo de tendencia porcentual (idéntica a computeTrend de FinanceView).
- */
-export function computeTrend(current: number, previous: number): { pct: string; isUp: boolean; rawPct: number } {
-  if (previous === 0) {
-    if (current > 0) return { pct: '+100%', isUp: true, rawPct: 100 };
-    return { pct: '+0%', isUp: true, rawPct: 0 };
-  }
-  const pctNum = Math.round(((current - previous) / previous) * 100);
-  if (pctNum >= 0) return { pct: `+${pctNum}%`, isUp: true, rawPct: pctNum };
-  return { pct: `${pctNum}%`, isUp: false, rawPct: pctNum };
-}
-
-/**
  * Dibuja una pastilla (pill badge) comparativa de variación porcentual.
  * REGLA ESTRICTA WinAnsi: NUNCA usar flechas Unicode (↑, ↓, ▲, ▼) para evitar caracteres corruptos.
  * Si trendPct >= 0: Fondo #DCFCE7, texto "+X% Sem ant" (o Mes ant) en #15803D.
@@ -302,183 +265,9 @@ function drawPillBadge(
   return pillW;
 }
 
-interface UnifiedOpItem extends UnifiedFinancialOperationInput {
-  date: Date;
-}
-
-interface UnifiedMovItem extends UnifiedFinancialMovementInput {
-  date: Date;
-}
-
-/**
- * Unifica las operaciones registradas y las reservas en operaciones comerciales estandarizadas,
- * replicando con total exactitud la lógica de combinedOperations de FinanceView en src/App.tsx.
- */
-function buildUnifiedOperations(
-  operations: any[],
-  bookings: any[],
-  targetId: string,
-  targetIds: string[]
-): UnifiedOpItem[] {
-  const list: UnifiedOpItem[] = [];
-  const processedOpIds = new Set<string>();
-
-  const CANCELLED_STATUSES = new Set([
-    'cancelled_unpaid',
-    'cancelled_retained',
-    'partial_refunded',
-    'fully_refunded',
-    'cancelled',
-    'cancelado'
-  ]);
-
-  // 1. Operaciones directas de la colección /operations
-  operations.forEach(op => {
-    const c = op.complexId || op.complejoId;
-    if (c && !targetIds.includes(String(c))) return;
-
-    processedOpIds.add(op.id);
-
-    const isBooking = op.operationType === 'court_booking' || op.operationType === 'booking' || Boolean(op.bookingId) || op.id.endsWith('-booking');
-    const matchedB = isBooking && op.bookingId ? bookings.find(b => String(b.id) === String(op.bookingId)) : null;
-    const bookingDateRaw = isBooking
-      ? (matchedB?.date ||
-         (matchedB?.startTime ? String(matchedB.startTime).split('T')[0] : null) ||
-         (op.bookingDate ? String(op.bookingDate).split('T')[0] : null) ||
-         (typeof op.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(op.date) ? op.date : null))
-      : null;
-
-    const d =
-      parseToDate(op.createdAt) ||
-      parseToDate(op.effectiveDate) ||
-      parseToDate(op.paidAt) ||
-      parseToDate(op.updatedAt) ||
-      (bookingDateRaw
-        ? (parseToDate(bookingDateRaw + 'T12:00:00') || parseToDate(bookingDateRaw))
-        : null) ||
-      parseToDate(op.date) ||
-      new Date();
-
-    const isExp = Boolean(op.isExpense || op.operationType === 'expense' || op.operationType === 'purchase' || op.metadata?.isExpense);
-    const isCancelledOp = CANCELLED_STATUSES.has(String(op.paymentStatus)) ||
-                          (op as any).status === 'cancelado' ||
-                          (op as any).status === 'cancelled';
-
-    let contractual = Number(op.contractualAmount ?? op.total ?? op.amount ?? op.price ?? 0);
-    const collected = Number(op.totalCollected ?? op.amount_paid ?? op.collected ?? op.paid ?? 0);
-    let pending = Number(op.amountPending ?? op.pending ?? op.debt ?? Math.max(0, contractual - collected));
-
-    if (isCancelledOp) {
-      contractual = collected;
-      pending = 0;
-    }
-
-    list.push({
-      id: op.id,
-      complexId: targetId,
-      complejoId: targetId,
-      contractualAmount: contractual,
-      totalCollected: collected,
-      amountPending: pending,
-      paymentStatus: String(op.paymentStatus || (isCancelledOp ? 'cancelled' : 'paid')),
-      isExpense: isExp,
-      operationType: op.operationType || (isExp ? 'expense' : 'pos_sale'),
-      bookingId: op.bookingId || null,
-      date: d
-    });
-  });
-
-  // 2. Operaciones virtuales para reservas de /bookings que aún no tengan un documento en /operations
-  const existingBookingIds = new Set(
-    operations
-      .filter(o => o.bookingId || o.id.endsWith('-booking'))
-      .map(o => String(o.bookingId || o.id.replace('-booking', '')))
-  );
-
-  bookings.forEach(b => {
-    if (!b) return;
-    const c = b.complexId || b.complejoId;
-    if (c && !targetIds.includes(String(c))) return;
-
-    if (existingBookingIds.has(String(b.id))) return;
-
-    const bStatus = String(b.status || '').toLowerCase();
-    const bPayStatus = String(b.payment_status || b.paymentStatus || '').toLowerCase();
-    const isCancelled = bStatus === 'cancelado' || bStatus === 'cancelled' || bPayStatus.includes('cancel');
-
-    const d =
-      parseToDate(b.createdAt) ||
-      parseToDate(b.created_at) ||
-      parseToDate(b.updatedAt) ||
-      parseToDate(b.date) ||
-      parseToDate(b.startTime) ||
-      parseToDate(b.start_time) ||
-      new Date();
-    const rawPrice = Number(b.price || b.price_total || 0);
-    const isPaid = b.payment_status === 'paid' || b.paymentStatus === 'paid' || b.payment_status === 'pagado';
-    const rawPaid = Number(b.amount_paid ?? b.deposit ?? 0);
-    const paid = isPaid ? (rawPaid > 0 ? Math.max(rawPaid, rawPrice) : rawPrice) : rawPaid;
-
-    const contractual = isCancelled ? paid : rawPrice;
-    const pending = isCancelled ? 0 : Math.max(0, rawPrice - paid);
-    const paymentStatus = isCancelled
-      ? 'cancelled'
-      : (paid >= rawPrice && rawPrice > 0 ? 'paid' : (paid > 0 ? 'partial' : 'unpaid'));
-
-    list.push({
-      id: `${b.id}-booking`,
-      complexId: targetId,
-      complejoId: targetId,
-      operationType: 'court_booking',
-      bookingId: b.id,
-      contractualAmount: contractual,
-      totalCollected: paid,
-      amountPending: pending,
-      paymentStatus,
-      isExpense: false,
-      date: d
-    });
-  });
-
-  return list;
-}
-
-/**
- * Mapea los movimientos financieros de Firestore a la estructura tipada para el motor contable.
- */
-function buildUnifiedMovements(
-  movements: any[],
-  targetId: string,
-  targetIds: string[]
-): UnifiedMovItem[] {
-  return movements
-    .filter(m => {
-      const c = m.complexId || m.complejoId;
-      if (c && !targetIds.includes(String(c))) return false;
-      return true;
-    })
-    .map(m => {
-      const d = parseToDate(m.date || m.createdAt) || new Date();
-      const rawFlow = String(m.flow || 'income').toLowerCase();
-      const flow: 'income' | 'expense' = rawFlow === 'expense' ? 'expense' : 'income';
-      return {
-        id: m.id,
-        complexId: targetId,
-        complejoId: targetId,
-        flow,
-        category: String(m.category || ''),
-        amount: Math.max(0, Number(m.amount) || 0),
-        operationId: m.operationId || null,
-        bookingId: m.bookingId || null,
-        status: m.status || 'completed',
-        date: d
-      };
-    });
-}
-
 /**
  * Función principal unificada de generación y descarga del reporte ejecutivo en PDF (Semanal o Mensual).
- * Consume directamente computeComplexFinancialSummary de financialMath.ts.
+ * Consume directamente la capa centralizada de dominio y computeComplexFinancialSummary de financialMath.ts.
  */
 export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOptions): Promise<void> {
   const {
@@ -491,6 +280,7 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
     bookings: propBookings,
     operations: propOperations,
     financialMovements: propMovements,
+    transactions: propTransactions,
     venueProfile: propVenue,
     courts: propCourts
   } = params;
@@ -506,6 +296,7 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   let bookings = propBookings || [];
   let operations = propOperations || [];
   let movements = propMovements || [];
+  let legacyTransactions = propTransactions || [];
   let venueProfile = propVenue || null;
   let courts = propCourts || [];
 
@@ -591,11 +382,43 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
     console.warn('[ReportPDF] Error fetching financial_movements:', e);
   }
 
+  try {
+    if (legacyTransactions.length === 0) {
+      const allT: any[] = [];
+      for (const tId of targetIds) {
+        const qT1 = query(collection(db, 'transactions'), where('complexId', '==', tId));
+        const snapT1 = await getDocs(qT1);
+        snapT1.docs.forEach(d => allT.push({ id: d.id, ...d.data() }));
+        const qT2 = query(collection(db, 'transactions'), where('complejoId', '==', tId));
+        const snapT2 = await getDocs(qT2);
+        snapT2.docs.forEach(d => allT.push({ id: d.id, ...d.data() }));
+      }
+      const tMap = new Map<string, any>();
+      allT.forEach(t => tMap.set(t.id, t));
+      legacyTransactions = Array.from(tMap.values());
+    }
+  } catch (e) {
+    console.warn('[ReportPDF] Error fetching transactions:', e);
+  }
+
   // ---------------------------------------------------------------------------
-  // 2. Unificación Integral de Operaciones y Movimientos (Identico a FinanceView)
+  // 2. Unificación Integral de Operaciones y Movimientos (Capa Centralizada de Dominio)
   // ---------------------------------------------------------------------------
-  const unifiedOperations = buildUnifiedOperations(operations, bookings, targetId, targetIds);
-  const unifiedMovements = buildUnifiedMovements(movements, targetId, targetIds);
+  const unifiedOperations = unifyOperations({
+    targetId,
+    targetIds,
+    operations,
+    bookings,
+    legacyTransactions
+  });
+  const unifiedMovements = unifyMovements({
+    targetId,
+    targetIds,
+    financialMovements: movements,
+    operations,
+    legacyTransactions,
+    bookings
+  });
 
   // ---------------------------------------------------------------------------
   // 3. Delimitación Estricta de Períodos: Actual vs. Previo
@@ -631,21 +454,25 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   const prevStartMs = prevStart.getTime();
   const prevEndMs = prevEnd.getTime();
 
-  // Filtrado de operaciones y movimientos por ventana temporal exacta
+  // Filtrado de operaciones y movimientos por ventana temporal exacta (registros sin fecha válida quedan excluidos)
   const currentOps = unifiedOperations.filter(op => {
+    if (!op.date) return false;
     const t = op.date.getTime();
     return t >= curStartMs && t <= curEndMs;
   });
   const currentMovs = unifiedMovements.filter(m => {
+    if (!m.date) return false;
     const t = m.date.getTime();
     return t >= curStartMs && t <= curEndMs;
   });
 
   const prevOps = unifiedOperations.filter(op => {
+    if (!op.date) return false;
     const t = op.date.getTime();
     return t >= prevStartMs && t <= prevEndMs;
   });
   const prevMovs = unifiedMovements.filter(m => {
+    if (!m.date) return false;
     const t = m.date.getTime();
     return t >= prevStartMs && t <= prevEndMs;
   });
@@ -690,7 +517,7 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   // 5. Reservas, Horas y Ocupación Física del Período
   // ---------------------------------------------------------------------------
   const periodBookings = bookings.filter((b: any) => {
-    const d = parseToDate(b.date || b.startTime || b.start_time || b.createdAt);
+    const { date: d } = resolveFinanceDateFromCandidates([b.date, b.startTime, b.start_time, b.createdAt]);
     if (!d) return false;
     const t = d.getTime();
     return t >= curStartMs && t <= curEndMs;

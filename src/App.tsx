@@ -9,7 +9,7 @@ import {
   Coins, Receipt, CheckCircle2, Mail, Copy, Building2, CreditCard, Info, Pencil, Footprints, Share2,
   Landmark, CircleDollarSign, History, GripVertical, Loader2, FileDown
 } from 'lucide-react';
-import { format, differenceInDays, isSameDay, isSameWeek, isSameMonth, parseISO, startOfDay, endOfDay, startOfWeek, endOfWeek, startOfMonth, endOfMonth, startOfYear, endOfYear } from 'date-fns';
+import { format, differenceInDays, isSameDay, isSameWeek, isSameMonth, parseISO, startOfWeek, endOfWeek, startOfYear, endOfYear } from 'date-fns';
 import { es } from 'date-fns/locale';
 import { cn } from './lib/utils';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, LineChart, Line, PieChart, Pie, Cell, AreaChart, Area } from 'recharts';
@@ -37,6 +37,10 @@ import { createSaasInvitation } from './lib/invitations';
 import { calculateUserLifecycleMetrics, formatDDMMYY, parseYMD, differenceInCalendarDays, isBookingPlayed, type UserLifecycleMetrics } from './lib/userMetrics';
 import { buildCrmActivityIndex, normalizePhoneNumber, isGenericPlaceholderName, findMatchingLocalUser, isUserHiddenForComplex } from './lib/crmActivityIndex';
 import { computeComplexFinancialSummary, computeCajaPaymentBreakdown } from './lib/financialMath';
+import { FINANCE_PERIOD_OPTIONS, getPeriodRange, computeTrend } from './modules/finance/domain/period';
+import { unifyOperations } from './modules/finance/domain/operations';
+import { unifyMovements } from './modules/finance/domain/movements';
+import type { FinancePeriod } from './modules/finance/types/finance.types';
 import { doc, getDoc } from 'firebase/firestore';
 import { db, auth } from './lib/firebase';
 import { 
@@ -1026,7 +1030,7 @@ const UserDetailModal = ({
   onClose, 
   onDelete,
   onUserUpdated,
-  complexId = 'complejo_central',
+  complexId = '',
   existingUsers = [],
   bookings = [],
   onSelectBooking
@@ -1132,8 +1136,8 @@ const UserDetailModal = ({
 
   // Real-time subscriptions strictly scoped to active complex
   useEffect(() => {
-    if (!complexId) return;
-    const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+    const targetId = String(complexId || '').trim();
+    if (!targetId) return;
 
     const unsubOps = subscribeToOperations(targetId, (ops) => {
       setOperations(Array.isArray(ops) ? ops : []);
@@ -1262,7 +1266,7 @@ const UserDetailModal = ({
     const userCanonicalId = currentUser.canonicalId || (currentUser as any).personId || (currentUser as any).erpUserId;
     const userHistoricalIds = Array.isArray(currentUser.historicalIds) ? currentUser.historicalIds.map(String) : [];
     if (currentUser.historicalId) userHistoricalIds.push(String(currentUser.historicalId));
-    const targetComplexIds = (!complexId || complexId === 'complejo_central') ? ['B', 'complejo_central'] : [complexId];
+    const targetComplexIds = complexId ? [String(complexId).trim()] : [];
 
     const list: Array<{
       id: string;
@@ -1430,7 +1434,7 @@ const UserDetailModal = ({
 
       const virtualOp: OperationDocument = {
         id: t.id,
-        complexId: complexId || 'complejo_central',
+        complexId: complexId || '',
         ticketCode: t.ticketCode || t.id.slice(0, 8).toUpperCase(),
         operationType: isBooking ? 'court_booking' : 'pos_sale',
         responsibleType: 'user',
@@ -1510,7 +1514,7 @@ const UserDetailModal = ({
 
       const virtualBookingOp: OperationDocument = {
         id: `${b.id}-booking`,
-        complexId: complexId || 'complejo_central',
+        complexId: complexId || '',
         ticketCode: `B-${String(b.id).slice(0, 6).toUpperCase()}`,
         operationType: 'court_booking',
         bookingId: String(b.id),
@@ -2651,9 +2655,11 @@ const MatchDetailModal = ({
                     const remaining = Math.max(0, totalPrice - currentPaid);
                     try {
                       if (remaining > 0) {
+                        const resolvedComplexId = String((match as any).complexId || (match as any).complejoId || '').trim();
+                        if (!resolvedComplexId) throw new Error('Complejo no identificado en la reserva.');
                         await registerBookingPaymentInFirestore({
                           bookingId: match.id,
-                          complexId: (match as any).complexId || (match as any).complejoId || 'B',
+                          complexId: resolvedComplexId,
                           amount: remaining,
                           paymentMethod: 'cash',
                           operatorId: auth.currentUser?.uid || 'pos_operator',
@@ -2708,9 +2714,11 @@ const MatchDetailModal = ({
                       try {
                         const addAmount = Number(manualAmount);
                         if (addAmount > 0) {
+                          const resolvedComplexId = String((match as any).complexId || (match as any).complejoId || '').trim();
+                          if (!resolvedComplexId) throw new Error('Complejo no identificado en la reserva.');
                           await registerBookingPaymentInFirestore({
                             bookingId: match.id,
-                            complexId: (match as any).complexId || (match as any).complejoId || 'B',
+                            complexId: resolvedComplexId,
                             amount: addAmount,
                             paymentMethod: 'cash',
                             operatorId: auth.currentUser?.uid || 'pos_operator',
@@ -3144,7 +3152,7 @@ const CreateMatchModal = ({
   onCreate, 
   onQuickAddUser, 
   initialData,
-  complexId = 'complejo_central',
+  complexId = '',
   onNavigate,
   onCancelBooking,
   onDeleteBooking
@@ -5423,12 +5431,13 @@ const computeCohorts = (userList: User[], bookingList: Match[]) => {
   return result.sort((a, b) => b.month.localeCompare(a.month));
 };
 
-const RetentionStats = ({ onClose, complexId = 'complejo_central' }: { onClose: () => void, complexId?: string }) => {
+const RetentionStats = ({ onClose, complexId = '' }: { onClose: () => void, complexId?: string }) => {
   const [cohorts, setCohorts] = useState<any[]>([]);
   const [users, setUsers] = useState<User[]>([]);
   const [bookings, setBookings] = useState<Match[]>([]);
 
   useEffect(() => {
+    if (!complexId) return;
     const unsubU = subscribeToClients(complexId, (u) => setUsers(Array.isArray(u) ? u : []));
     const unsubB = subscribeToBookings(complexId, (b) => setBookings(Array.isArray(b) ? b : []));
     return () => {
@@ -5689,7 +5698,7 @@ const ScheduleView = ({
   onNewBooking, 
   onUpdateStatus, 
   refreshKey,
-  complexId = 'complejo_central',
+  complexId = '',
   onNavigate,
   users,
   onDayBookingsCountChange,
@@ -6482,7 +6491,7 @@ const UsersView = ({
   onUserClick, 
   refreshKey, 
   onDataChange, 
-  complexId = 'complejo_central',
+  complexId = '',
   unifiedUsers,
   userMetrics
 }: { 
@@ -6873,12 +6882,16 @@ const UsersView = ({
 
 export const ClientsView = UsersView;
 
-const AnalyticsView = ({ complexId = 'complejo_central' }: { complexId?: string }) => {
+const AnalyticsView = ({ complexId = '' }: { complexId?: string }) => {
   const [users, setUsers] = useState<User[]>([]);
   const [bookings, setBookings] = useState<Match[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    if (!complexId) {
+      setIsLoading(false);
+      return;
+    }
     const unsubU = subscribeToClients(complexId, (u) => {
       setUsers(Array.isArray(u) ? u : []);
       setIsLoading(false);
@@ -6930,13 +6943,13 @@ const AnalyticsView = ({ complexId = 'complejo_central' }: { complexId?: string 
   );
 };
 
-const FinanceChartModal = ({ isOpen, onClose, complexId = 'complejo_central' }: { isOpen: boolean, onClose: () => void, complexId?: string }) => {
+const FinanceChartModal = ({ isOpen, onClose, complexId = '' }: { isOpen: boolean, onClose: () => void, complexId?: string }) => {
   const [chartPeriod, setChartPeriod] = useState<'today' | 'week' | 'month' | 'year'>('month');
   const [chartData, setChartData] = useState<any[]>([]);
   const [bookings, setBookings] = useState<Match[]>([]);
   
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !complexId) return;
     const unsub = subscribeToBookings(complexId, (b) => setBookings(Array.isArray(b) ? b : []));
     return () => unsub();
   }, [isOpen, complexId]);
@@ -7130,84 +7143,6 @@ const FinanceChartModal = ({ isOpen, onClose, complexId = 'complejo_central' }: 
   );
 };
 
-export type FinancePeriod = 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
-
-export const FINANCE_PERIOD_OPTIONS: { id: FinancePeriod; label: string }[] = [
-  { id: 'today', label: 'Hoy' },
-  { id: 'this_week', label: 'Esta semana' },
-  { id: 'last_week', label: 'Semana anterior' },
-  { id: 'this_month', label: 'Este mes' },
-  { id: 'last_month', label: 'Mes anterior' }
-];
-
-export function getPeriodRange(period: FinancePeriod, now = new Date()) {
-  const tStart = startOfDay(now);
-  const tEnd = endOfDay(now);
-
-  if (period === 'today') {
-    const yDate = new Date(now.getTime() - 24 * 3600 * 1000);
-    return {
-      current: { start: tStart, end: tEnd },
-      previous: { start: startOfDay(yDate), end: endOfDay(yDate) },
-      compareLabel: 'ayer'
-    };
-  }
-  if (period === 'this_week') {
-    const cStart = startOfWeek(now, { weekStartsOn: 1 });
-    const cEnd = endOfWeek(now, { weekStartsOn: 1 });
-    const pRef = new Date(cStart.getTime() - 24 * 3600 * 1000);
-    return {
-      current: { start: cStart, end: cEnd },
-      previous: { start: startOfWeek(pRef, { weekStartsOn: 1 }), end: endOfWeek(pRef, { weekStartsOn: 1 }) },
-      compareLabel: 'sem. ant.'
-    };
-  }
-  if (period === 'last_week') {
-    const thisWStart = startOfWeek(now, { weekStartsOn: 1 });
-    const lRef = new Date(thisWStart.getTime() - 24 * 3600 * 1000);
-    const cStart = startOfWeek(lRef, { weekStartsOn: 1 });
-    const cEnd = endOfWeek(lRef, { weekStartsOn: 1 });
-    const pRef = new Date(cStart.getTime() - 24 * 3600 * 1000);
-    return {
-      current: { start: cStart, end: cEnd },
-      previous: { start: startOfWeek(pRef, { weekStartsOn: 1 }), end: endOfWeek(pRef, { weekStartsOn: 1 }) },
-      compareLabel: 'sem. ant.'
-    };
-  }
-  if (period === 'this_month') {
-    const cStart = startOfMonth(now);
-    const cEnd = endOfMonth(now);
-    const pRef = new Date(cStart.getTime() - 24 * 3600 * 1000);
-    return {
-      current: { start: cStart, end: cEnd },
-      previous: { start: startOfMonth(pRef), end: endOfMonth(pRef) },
-      compareLabel: 'mes ant.'
-    };
-  }
-  // 'last_month'
-  const thisMStart = startOfMonth(now);
-  const lRef = new Date(thisMStart.getTime() - 24 * 3600 * 1000);
-  const cStart = startOfMonth(lRef);
-  const cEnd = endOfMonth(lRef);
-  const pRef = new Date(cStart.getTime() - 24 * 3600 * 1000);
-  return {
-    current: { start: cStart, end: cEnd },
-    previous: { start: startOfMonth(pRef), end: endOfMonth(pRef) },
-    compareLabel: 'mes ant.'
-  };
-}
-
-function computeTrend(current: number, previous: number) {
-  if (previous === 0) {
-    if (current > 0) return { pct: '+100%', isUp: true };
-    return { pct: '+0%', isUp: true };
-  }
-  const pctNum = Math.round(((current - previous) / previous) * 100);
-  if (pctNum >= 0) {
-    return { pct: `+${pctNum}%`, isUp: true };
-  }
-  return { pct: `${pctNum}%`, isUp: false };
-}
 
 function resolveFinanceCourtName(
   item?: any,
@@ -7649,8 +7584,38 @@ function formatPaymentMethodName(method?: string): string {
   return method.charAt(0).toUpperCase() + method.slice(1);
 }
 
+function formatMovementCategoryLabel(category: string, operationType?: string): string {
+  if (category === 'sale_collection') return 'Cobro Venta Mostrador';
+  if (category === 'booking_deposit') return 'Seña Alquiler Cancha';
+  if (category === 'booking_settlement') return 'Liquidación Alquiler Cancha';
+  if (category === 'historical_debt_payment') return 'Abono Deuda Histórica';
+  if (category === 'refund') return 'Reintegro / Devolución';
+  if (category === 'expense_payment') return 'Pago Gasto';
+  if (category === 'booking_auto') {
+    return operationType === 'court_booking' || operationType === 'booking'
+      ? 'Cobro Alquiler Cancha'
+      : 'Cobro Venta Mostrador';
+  }
+  return category;
+}
+
+function formatMovementPaymentLabel(
+  paymentMethod: string,
+  paymentLines: Array<{ method: string; paymentMethod?: string; amount: number }>
+): string {
+  if (Array.isArray(paymentLines) && paymentLines.length > 0) {
+    const nonZero = paymentLines.filter(l => Number(l.amount || 0) > 0);
+    const active = nonZero.length > 0 ? nonZero : paymentLines;
+    const unique = Array.from(
+      new Set(active.map(l => formatPaymentMethodName(String(l.method || l.paymentMethod || ''))).filter(Boolean))
+    );
+    if (unique.length > 0) return unique.join(' + ');
+  }
+  return formatPaymentMethodName(paymentMethod) || 'Efectivo';
+}
+
 const FinanceView = ({ 
-  complexId = 'complejo_central',
+  complexId = '',
   bookings: parentBookings,
   courts: parentCourts,
   onNavigateToUserProfile,
@@ -7669,9 +7634,9 @@ const FinanceView = ({
   onEditBooking?: (booking: any) => void;
 }) => {
   const { isOwner } = useFirebase();
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
   const targetIds = useMemo(() => {
-    return (targetId === 'B' || targetId === 'complejo_central') ? ['B', 'complejo_central'] : [targetId];
+    return targetId ? [targetId] : [];
   }, [targetId]);
   
   const [activeSection, setActiveSection] = useState<'movements' | 'operations'>('movements');
@@ -7905,539 +7870,46 @@ const FinanceView = ({
     setCardModalOperation(op);
   };
 
-  // 1. SECCIÓN MOVIMIENTOS: Libro diario de dinero real
+  // 1. SECCIÓN MOVIMIENTOS: Libro diario de dinero real (unificación centralizada)
   const combinedMovements = useMemo(() => {
-    const list: Array<{
-      id: string;
-      date: Date;
-      flow: 'income' | 'expense';
-      category: string;
-      amount: number;
-      paymentMethod: string;
-      responsibleName: string;
-      operationId?: string | null;
-      bookingId?: string | null;
-      ticketCode?: string;
-      notes?: string;
-      isLegacy?: boolean;
-      originalDoc?: any;
-    }> = [];
-
-    const processedMovOperationIds = new Set<string>();
-
-    // 1.1 Movimientos reales de /financial_movements filtrados estrictamente por el complejo activo
-    // Agrupación visual por acto de pago (mismo operationId, mismo flow, diferencia temporal < 30s o mismo idempotencyKey base)
-    const filteredMovs = financialMovements.filter(m => {
-      const c = m.complexId || m.complejoId;
-      return !c || targetIds.includes(c);
-    });
-
-    const parsedMovs = filteredMovs.map(m => {
-      const d = safeParseDate(m.paidAt) || safeParseDate(m.effectiveDate) || safeParseDate(m.createdAt) || safeParseDate((m as any).updatedAt) || new Date();
-      return { ...m, _parsedDate: d };
-    });
-
-    const movGroups: Array<{
-      items: typeof parsedMovs;
-      operationId: string | null;
-      flow: 'income' | 'expense';
-      date: Date;
-    }> = [];
-
-    parsedMovs.forEach(m => {
-      const mOpId = m.operationId ? String(m.operationId) : null;
-      const mBaseIdem = m.idempotencyKey ? String(m.idempotencyKey).replace(/_pay_\d+$/, '') : null;
-      const mTime = m._parsedDate.getTime();
-
-      let matchedGroup = movGroups.find(g => {
-        if (g.flow !== m.flow) return false;
-        // Solo agrupar actos de cobro divididos que compartan exactamente el mismo idempotencyKey base no nulo
-        if (mBaseIdem && g.items.some(item => item.idempotencyKey && String(item.idempotencyKey).replace(/_pay_\d+$/, '') === mBaseIdem)) {
-          return true;
-        }
-        return false;
-      });
-
-      if (matchedGroup) {
-        matchedGroup.items.push(m);
-      } else {
-        movGroups.push({
-          items: [m],
-          operationId: mOpId,
-          flow: m.flow,
-          date: m._parsedDate
-        });
+    const unified = unifyMovements({
+      targetId,
+      targetIds,
+      financialMovements,
+      operations,
+      legacyTransactions,
+      bookings: effectiveBookings,
+      clientResolver: {
+        resolveName: (doc, linkedDoc) => resolveClientName(doc, users, linkedDoc)
       }
     });
 
-    movGroups.forEach(g => {
-      const firstM = g.items[0];
-      if (firstM.operationId) processedMovOperationIds.add(firstM.operationId);
-      if (firstM.ticketCode) processedMovOperationIds.add(firstM.ticketCode);
-
-      const totalAmount = g.items.reduce((sum, item) => sum + Number(item.amount || 0), 0);
-      const rawMethods = g.items.flatMap((item: any) => {
-        if (item.paymentMethod === 'mixed' && Array.isArray(item.paymentLines) && item.paymentLines.length > 0) {
-          const nonZero = item.paymentLines.filter((l: any) => Number(l?.amount || 0) > 0);
-          const lines = nonZero.length > 0 ? nonZero : item.paymentLines;
-          return lines.map((l: any) => formatPaymentMethodName(l.method || l.paymentMethod));
-        }
-        return [formatPaymentMethodName(item.paymentMethod)];
-      });
-      const uniqueMethods = Array.from(new Set(rawMethods.filter(Boolean)));
-      const combinedPaymentMethod = uniqueMethods.join(' + ') || 'Efectivo';
-
-      const linkedDoc = (firstM.operationId ? operationsMap.get(firstM.operationId) : null) ||
-                        ((firstM as any).bookingId ? bookingsMap.get((firstM as any).bookingId) : null) ||
-                        (firstM.operationId ? bookingsMap.get(firstM.operationId) : null);
-      const resolvedName = resolveClientName(firstM, users, linkedDoc);
-
-      list.push({
-        id: firstM.id,
-        date: g.date,
-        flow: firstM.flow,
-        category: firstM.category === 'sale_collection' ? 'Cobro Venta Mostrador' :
-                  firstM.category === 'booking_deposit' ? 'Seña Alquiler Cancha' :
-                  firstM.category === 'booking_settlement' ? 'Liquidación Alquiler Cancha' :
-                  firstM.category === 'historical_debt_payment' ? 'Abono Deuda Histórica' :
-                  firstM.category === 'refund' ? 'Reintegro / Devolución' :
-                  firstM.category === 'expense_payment' ? 'Pago Gasto' : firstM.category,
-        amount: totalAmount,
-        paymentMethod: combinedPaymentMethod,
-        responsibleName: resolvedName,
-        operationId: firstM.operationId,
-        bookingId: (firstM as any).bookingId,
-        ticketCode: firstM.ticketCode,
-        notes: firstM.notes,
-        originalDoc: firstM
-      });
+    return unified.map(m => {
+      const origOpType =
+        m.originalDoc && 'operationType' in m.originalDoc ? m.originalDoc.operationType : undefined;
+      return {
+        ...m,
+        rawCategory: m.category,
+        category: formatMovementCategoryLabel(m.category, origOpType ? String(origOpType) : undefined),
+        paymentMethodLabel: formatMovementPaymentLabel(m.paymentMethod, m.paymentLines)
+      };
     });
+  }, [targetId, targetIds, financialMovements, operations, legacyTransactions, effectiveBookings, users]);
 
-    // 1.2 Movimientos de cobro real provenientes de /operations que no tengan movimiento financiero duplicado
-    operations.forEach(op => {
-      const c = op.complexId || op.complejoId;
-      if (c && !targetIds.includes(c)) return;
-
-      const collected = Number(op.totalCollected ?? (op as any).amount_paid ?? (op as any).collected ?? (op as any).paid ?? 0);
-      if (collected <= 0) return;
-      if (processedMovOperationIds.has(op.id) || (op.ticketCode && processedMovOperationIds.has(op.ticketCode))) {
-        return;
-      }
-      processedMovOperationIds.add(op.id);
-      if (op.ticketCode) processedMovOperationIds.add(op.ticketCode);
-
-      const isExp = Boolean((op as any).isExpense || op.operationType === 'expense' || op.operationType === 'purchase' || op.metadata?.isExpense);
-      const d = safeParseDate((op as any).paidAt) || safeParseDate((op as any).effectiveDate) || safeParseDate(op.createdAt) || safeParseDate(op.updatedAt) || new Date();
-      const linkedDoc = (op.bookingId ? bookingsMap.get(String(op.bookingId)) : null) || bookingsMap.get(op.id.replace('-booking', ''));
-      const resolvedName = resolveClientName(op, users, linkedDoc);
-      const opPaymentMethod = (op as any).paymentMethod === 'mixed' && Array.isArray((op as any).paymentLines) && (op as any).paymentLines.length > 0
-        ? Array.from(new Set((op as any).paymentLines.map((l: any) => formatPaymentMethodName(l.method || l.paymentMethod)).filter(Boolean))).join(' + ') || 'Efectivo'
-        : formatPaymentMethodName((op as any).paymentMethod);
-
-      list.push({
-        id: `${op.id}_mov_auto`,
-        date: d,
-        flow: isExp ? 'expense' : 'income',
-        category: isExp ? 'Pago Gasto' : (op.operationType === 'court_booking' || op.operationType === 'booking' ? 'Cobro Alquiler Cancha' : 'Cobro Venta Mostrador'),
-        amount: collected,
-        paymentMethod: opPaymentMethod,
-        responsibleName: resolvedName,
-        operationId: op.id,
-        ticketCode: op.ticketCode || op.id.slice(0, 8).toUpperCase(),
-        notes: op.notes || 'Cobro registrado',
-        originalDoc: op
-      });
-    });
-
-    // 1.3 Movimientos históricos de /transactions que no tengan movimiento financiero duplicado
-    const modernOpIds = new Set(operations.map(o => o.id));
-    const modernLegacyIds = new Set(operations.filter(o => o.legacySaleId).map(o => o.legacySaleId));
-
-    legacyTransactions.forEach(t => {
-      const c = t.complexId || t.complejoId;
-      if (c && !targetIds.includes(c)) return;
-
-      if (t.id && (modernOpIds.has(t.id) || modernLegacyIds.has(t.id) || processedMovOperationIds.has(t.id))) {
-        return;
-      }
-      if (t.id && financialMovements.some(m => m.id === t.id || m.operationId === t.id)) {
-        return;
-      }
-
-      const d = safeParseDate(t.paidAt) || safeParseDate(t.createdAt) || safeParseDate(t.date) || new Date();
-      const isVenta = t.type === 'venta' || t.type === 'income';
-      const isGasto = t.type === 'expense' || t.type === 'gasto' || t.type === 'egreso' || t.type === 'purchase' || t.type === 'compra';
-      const flow: 'income' | 'expense' = isGasto ? 'expense' : 'income';
-      const resolvedName = resolveClientName(t, users);
-
-      if (Array.isArray(t.payments) && t.payments.length > 0) {
-        t.payments.forEach((p: any, pIdx: number) => {
-          const pAmt = Number(p.amount || 0);
-          if (pAmt > 0 && p.method !== 'fiado' && p.method !== 'pending') {
-            list.push({
-              id: `${t.id}_pay_${pIdx}`,
-              date: d,
-              flow,
-              category: t.category || (isVenta ? 'Venta Mostrador' : 'Gasto'),
-              amount: pAmt,
-              paymentMethod: p.method || 'Efectivo',
-              responsibleName: resolvedName,
-              operationId: t.id,
-              ticketCode: t.ticketCode || t.id?.slice(0, 8),
-              notes: t.description,
-              isLegacy: true
-            });
-          }
-        });
-      } else {
-        const tot = Number(t.total ?? t.amount ?? 0);
-        let collected = tot;
-        if (t.paymentStatus === 'fiado' || t.paymentStatus === 'partial' || t.paymentStatus === 'pending' || t.paymentStatus === 'unpaid') {
-          const fiadoAmt = Number(t.pendingAmount ?? t.debtAmount ?? (t.paymentStatus === 'unpaid' ? tot : 0));
-          collected = Math.max(0, tot - fiadoAmt);
-        }
-        if (collected > 0) {
-          list.push({
-            id: t.id,
-            date: d,
-            flow,
-            category: t.category || (isVenta ? 'Venta Mostrador' : 'Gasto'),
-            amount: collected,
-            paymentMethod: t.paymentMethod || 'Efectivo',
-            responsibleName: resolvedName,
-            operationId: t.id,
-            ticketCode: t.ticketCode || t.id?.slice(0, 8),
-            notes: t.description,
-            isLegacy: true
-          });
-        }
-      }
-    });
-
-    // 1.4 Cobros reales de reservas en /bookings
-    const seenBookingMovs = new Set([
-      ...financialMovements
-        .filter(m => m.bookingId || m.operationId?.endsWith('-booking'))
-        .map(m => String(m.bookingId || m.operationId?.replace('-booking', ''))),
-      ...operations
-        .filter(o => o.bookingId || o.id.endsWith('-booking'))
-        .map(o => String(o.bookingId || o.id.replace('-booking', '')))
-    ]);
-
-    effectiveBookings.forEach(b => {
-      if (!b) return;
-      const c = b.complexId || b.complejoId;
-      if (c && !targetIds.includes(c)) return;
-
-      const bStatus = String(b.status || '').toLowerCase();
-      if (bStatus === 'cancelado' || bStatus === 'cancelled') return;
-      if (seenBookingMovs.has(String(b.id))) return;
-
-      const tot = Number(b.price || b.price_total || 0);
-      const isPaid = b.payment_status === 'paid' || b.paymentStatus === 'paid' || b.payment_status === 'pagado';
-      const rawPaid = Number(b.amount_paid ?? b.deposit ?? 0);
-      const effectivePaid = isPaid ? (rawPaid > 0 ? Math.max(rawPaid, tot) : tot) : rawPaid;
-
-      if (effectivePaid > 0) {
-        const d =
-          safeParseDate((b as any).paidAt) ||
-          safeParseDate(b.createdAt) ||
-          safeParseDate((b as any).created_at) ||
-          safeParseDate(b.updatedAt) ||
-          (b.date ? safeParseDate(b.date) : null) ||
-          (b.start_time ? safeParseDate(b.start_time) : null) ||
-          (b.startTime ? safeParseDate(b.startTime) : null) ||
-          new Date();
-        const resolvedName = resolveClientName(b, users);
-        list.push({
-          id: `${b.id}_deposit_legacy`,
-          date: d,
-          flow: 'income',
-          category: effectivePaid >= tot && tot > 0 ? 'Liquidación Alquiler Cancha' : 'Seña Alquiler Cancha',
-          amount: effectivePaid,
-          paymentMethod: 'Efectivo',
-          responsibleName: resolvedName,
-          operationId: `${b.id}-booking`,
-          ticketCode: `B-${String(b.id).slice(0, 6).toUpperCase()}`,
-          notes: `Cobro reserva ${b.courtName || b.court_name || 'Cancha'}`,
-          isLegacy: true
-        });
-      }
-    });
-
-    const uniqueMap = new Map<string, (typeof list)[number]>();
-    list.forEach(item => {
-      if (!uniqueMap.has(item.id)) uniqueMap.set(item.id, item);
-    });
-    return Array.from(uniqueMap.values()).sort((a, b) => b.date.getTime() - a.date.getTime());
-  }, [financialMovements, operations, legacyTransactions, effectiveBookings, users, operationsMap, bookingsMap, targetIds]);
-
-  // 2. SECCIÓN OPERACIONES: Vista comercial unificada
+  // 2. SECCIÓN OPERACIONES: Vista comercial unificada (unificación centralizada)
   const combinedOperations = useMemo(() => {
-    const list: Array<{
-      id: string;
-      ticketCode: string;
-      date: Date;
-      bookingDate?: string;
-      concept: string;
-      clientName: string;
-      contractualAmount: number;
-      totalCollected: number;
-      amountPending: number;
-      paymentStatus: string;
-      isExpense?: boolean;
-      originalDoc?: OperationDocument;
-      isLegacy?: boolean;
-    }> = [];
-
-    const processedOpIds = new Set<string>();
-    const processedLegacyIds = new Set<string>();
-
-    operations.forEach(op => {
-      const c = op.complexId || op.complejoId;
-      if (c && !targetIds.includes(c)) return;
-
-      processedOpIds.add(op.id);
-      if (op.legacySaleId) processedLegacyIds.add(op.legacySaleId);
-
-      const linkedDoc = (op.bookingId ? bookingsMap.get(String(op.bookingId)) : null) ||
-                        bookingsMap.get(op.id.replace('-booking', ''));
-      const isBooking = op.operationType === 'court_booking' || op.operationType === 'booking' || Boolean(op.bookingId) || op.id.endsWith('-booking') || Boolean(linkedDoc);
-      const bookingDateRaw = isBooking
-        ? (linkedDoc?.date || 
-           (linkedDoc?.startTime ? String(linkedDoc.startTime).split('T')[0] : null) || 
-           ((op as any).bookingDate ? String((op as any).bookingDate).split('T')[0] : null) ||
-           (typeof (op as any).date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test((op as any).date) ? (op as any).date : null))
-        : null;
-
-      const d =
-        safeParseDate(op.createdAt) ||
-        safeParseDate((op as any).effectiveDate) ||
-        safeParseDate((op as any).paidAt) ||
-        safeParseDate(op.updatedAt) ||
-        (bookingDateRaw
-          ? (safeParseDate(bookingDateRaw + 'T12:00:00') || safeParseDate(bookingDateRaw))
-          : null) ||
-        new Date();
-
-      let concept = 'Venta Mostrador';
-      if (op.operationType === 'court_booking' || op.operationType === 'booking') concept = op.notes || 'Alquiler de Cancha';
-      else if (op.operationType === 'expense') concept = op.notes || 'Gasto Operativo';
-      else if (op.operationType === 'purchase') concept = op.notes || 'Compra de Mercadería';
-      else if (op.operationType === 'historical_debt_settlement') concept = 'Abono Deuda Histórica';
-      else if (Array.isArray(op.items) && op.items.length > 0) {
-        concept = op.items.map(it => `${it.quantity}x ${it.name}`).join(', ');
+    return unifyOperations({
+      targetId,
+      targetIds,
+      operations,
+      bookings: effectiveBookings,
+      legacyTransactions,
+      clientResolver: {
+        resolveName: (doc, linkedDoc) => resolveClientName(doc, users, linkedDoc),
+        resolvePhone: (doc, linkedDoc) => resolveClientPhone(doc, users, linkedDoc)
       }
-
-      const resolvedName = resolveClientName(op, users, linkedDoc);
-      const isExp = Boolean((op as any).isExpense || op.operationType === 'expense' || op.operationType === 'purchase' || op.metadata?.isExpense);
-
-      const CANCELLED_STATUSES = new Set(['cancelled_unpaid', 'cancelled_retained', 'partial_refunded', 'fully_refunded', 'cancelled', 'cancelado']);
-      const isCancelledOp = CANCELLED_STATUSES.has(String(op.paymentStatus)) || 
-                            (op as any).status === 'cancelado' || 
-                            (op as any).status === 'cancelled' ||
-                            linkedDoc?.status === 'cancelado' ||
-                            linkedDoc?.status === 'cancelled';
-
-      let contractual = Number(op.contractualAmount ?? (op as any).total ?? (op as any).amount ?? (op as any).price ?? 0);
-      const collected = Number(op.totalCollected ?? (op as any).amount_paid ?? (op as any).collected ?? (op as any).paid ?? 0);
-      let pending = Number(op.amountPending ?? (op as any).pending ?? (op as any).debt ?? Math.max(0, contractual - collected));
-
-      if (isCancelledOp) {
-        contractual = collected;
-        pending = 0;
-      }
-
-      list.push({
-        id: op.id,
-        ticketCode: op.ticketCode || op.id.slice(0, 8).toUpperCase(),
-        date: d,
-        bookingDate: bookingDateRaw || undefined,
-        concept,
-        clientName: resolvedName,
-        contractualAmount: contractual,
-        totalCollected: collected,
-        amountPending: pending,
-        paymentStatus: op.paymentStatus,
-        isExpense: isExp,
-        originalDoc: {
-          ...op,
-          contractualAmount: contractual,
-          totalCollected: collected,
-          amountPending: pending,
-          userName: resolvedName,
-          clientName: resolvedName
-        }
-      });
     });
-
-    legacyTransactions.forEach(t => {
-      const c = t.complexId || t.complejoId;
-      if (c && !targetIds.includes(c)) return;
-
-      if (processedOpIds.has(t.id) || processedLegacyIds.has(t.id)) return;
-
-      const d = safeParseDate(t.paidAt) || safeParseDate(t.createdAt) || safeParseDate(t.date) || new Date();
-      const isGasto = t.type === 'expense' || t.type === 'gasto' || t.type === 'egreso' || t.type === 'purchase' || t.type === 'compra';
-      const tot = Number(t.total ?? t.amount ?? 0);
-      
-      let collected = tot;
-      let pending = 0;
-      let status = 'paid';
-
-      if (t.paymentStatus === 'fiado' || t.paymentStatus === 'partial' || t.paymentStatus === 'pending' || t.paymentStatus === 'unpaid') {
-        const fiadoAmt = Array.isArray(t.payments)
-          ? t.payments.filter((p: any) => p.method === 'fiado' || p.method === 'pending').reduce((s: number, p: any) => s + Number(p.amount || 0), 0)
-          : Number(t.pendingAmount ?? t.debtAmount ?? (t.paymentStatus === 'unpaid' ? tot : 0));
-        pending = fiadoAmt;
-        collected = Math.max(0, tot - pending);
-        status = collected >= tot && tot > 0 ? 'paid' : (collected > 0 ? 'partial' : 'unpaid');
-      }
-
-      let concept = t.category || (isGasto ? 'Gasto' : 'Venta Mostrador');
-      if (Array.isArray(t.items) && t.items.length > 0) {
-        concept = t.items.map((it: any) => `${it.quantity}x ${it.name}`).join(', ');
-      }
-
-      const resolvedName = resolveClientName(t, users);
-      const resolvedPhone = resolveClientPhone(t, users);
-
-      const virtualOp: OperationDocument = {
-        id: t.id,
-        complexId: targetId,
-        ticketCode: t.ticketCode || t.id.slice(0, 8).toUpperCase(),
-        operationType: isGasto ? 'expense' : 'pos_sale',
-        responsibleType: t.userId ? 'user' : 'anonymous',
-        userId: t.userId || null,
-        clientId: t.userId || null,
-        userName: resolvedName,
-        clientName: resolvedName,
-        userPhone: resolvedPhone,
-        clientPhone: resolvedPhone,
-        contractualAmount: tot,
-        totalCollected: collected,
-        totalRefunded: 0,
-        netCollected: collected,
-        retainedAmount: 0,
-        amountPending: pending,
-        paymentStatus: status as any,
-        currentAccountAssigned: pending > 0,
-        currentAccountDebtAmount: pending,
-        items: Array.isArray(t.items) ? t.items : undefined,
-        notes: t.description || '',
-        createdAt: d,
-        updatedAt: d,
-        createdBy: 'histórico'
-      };
-
-      list.push({
-        id: t.id,
-        ticketCode: virtualOp.ticketCode,
-        date: d,
-        concept,
-        clientName: resolvedName,
-        contractualAmount: tot,
-        totalCollected: collected,
-        amountPending: pending,
-        paymentStatus: status,
-        isExpense: isGasto,
-        originalDoc: virtualOp,
-        isLegacy: true
-      });
-    });
-
-    const existingBookingIds = new Set([
-      ...operations
-        .filter(o => o.bookingId || o.id.endsWith('-booking'))
-        .map(o => String(o.bookingId || o.id.replace('-booking', ''))),
-      ...legacyTransactions
-        .filter(t => t.bookingId || String(t.id || '').endsWith('-booking'))
-        .map(t => String(t.bookingId || String(t.id).replace('-booking', '')))
-    ]);
-
-    effectiveBookings.forEach(b => {
-      if (!b) return;
-      const c = b.complexId || b.complejoId;
-      if (c && !targetIds.includes(c)) return;
-
-      if (existingBookingIds.has(String(b.id))) return;
-      const bStatus = String(b.status || '').toLowerCase();
-      const bPayStatus = String(b.payment_status || (b as any).paymentStatus || '').toLowerCase();
-      const isCancelledBooking = bStatus === 'cancelado' || bStatus === 'cancelled' || bPayStatus.includes('cancel');
-
-      const d =
-        safeParseDate(b.createdAt) ||
-        safeParseDate((b as any).created_at) ||
-        safeParseDate(b.updatedAt) ||
-        (b.date ? safeParseDate(b.date) : null) ||
-        (b.start_time ? safeParseDate(b.start_time) : null) ||
-        (b.startTime ? safeParseDate(b.startTime) : null) ||
-        new Date();
-      const rawTot = Number(b.price || b.price_total || 0);
-      const isPaid = b.payment_status === 'paid' || b.paymentStatus === 'paid' || b.payment_status === 'pagado';
-      const rawPaid = Number(b.amount_paid ?? b.deposit ?? 0);
-      const paid = isPaid ? (rawPaid > 0 ? Math.max(rawPaid, rawTot) : rawTot) : rawPaid;
-      
-      const tot = isCancelledBooking ? paid : rawTot;
-      const pending = isCancelledBooking ? 0 : Math.max(0, tot - paid);
-      const status = isCancelledBooking 
-        ? 'cancelled' 
-        : (paid >= tot && tot > 0 ? 'paid' : (paid > 0 ? 'partial' : 'unpaid'));
-
-      const resolvedName = resolveClientName(b, users);
-      const resolvedPhone = resolveClientPhone(b, users);
-
-      const virtualBookingOp: OperationDocument = {
-        id: `${b.id}-booking`,
-        complexId: targetId,
-        ticketCode: `B-${String(b.id).slice(0, 6).toUpperCase()}`,
-        operationType: 'court_booking',
-        bookingId: b.id,
-        responsibleType: b.userId ? 'user' : 'anonymous',
-        userId: b.userId || null,
-        clientId: b.userId || null,
-        userName: resolvedName,
-        clientName: resolvedName,
-        userPhone: resolvedPhone,
-        clientPhone: resolvedPhone,
-        contractualAmount: tot,
-        totalCollected: paid,
-        totalRefunded: 0,
-        netCollected: paid,
-        retainedAmount: 0,
-        amountPending: pending,
-        paymentStatus: status as any,
-        currentAccountAssigned: false,
-        currentAccountDebtAmount: 0,
-        notes: `Reserva Cancha: ${b.courtName || 'Cancha'}`,
-        createdAt: d,
-        updatedAt: d,
-        createdBy: 'sistema'
-      };
-
-      const bDateStr = b.date || (b.start_time ? String(b.start_time).split('T')[0] : (b.startTime ? String(b.startTime).split('T')[0] : undefined));
-
-      list.push({
-        id: `${b.id}-booking`,
-        ticketCode: virtualBookingOp.ticketCode,
-        date: d,
-        bookingDate: bDateStr,
-        concept: `Alquiler Cancha (${b.courtName || 'Cancha'})`,
-        clientName: resolvedName,
-        contractualAmount: tot,
-        totalCollected: paid,
-        amountPending: pending,
-        paymentStatus: status,
-        originalDoc: virtualBookingOp
-      });
-    });
-
-    const uniqueOpsMap = new Map<string, (typeof list)[number]>();
-    list.forEach(item => {
-      if (!uniqueOpsMap.has(item.id)) uniqueOpsMap.set(item.id, item);
-    });
-    return Array.from(uniqueOpsMap.values()).sort((a, b) => b.date.getTime() - a.date.getTime());
-  }, [operations, legacyTransactions, effectiveBookings, targetId, users, bookingsMap, targetIds]);
+  }, [targetId, targetIds, operations, effectiveBookings, legacyTransactions, users]);
 
   const handleOpenTicketFromMovement = (opId?: string | null) => {
     if (!opId) return;
@@ -8502,6 +7974,7 @@ const FinanceView = ({
 
   const periodOperations = useMemo(() => {
     return combinedOperations.filter(op => {
+      if (!op.date) return false;
       const t = op.date.getTime();
       return t >= currentRange.start.getTime() && t <= currentRange.end.getTime();
     });
@@ -8509,6 +7982,7 @@ const FinanceView = ({
 
   const periodMovements = useMemo(() => {
     return combinedMovements.filter(m => {
+      if (!m.date) return false;
       const t = m.date.getTime();
       return t >= currentRange.start.getTime() && t <= currentRange.end.getTime();
     });
@@ -8516,6 +7990,7 @@ const FinanceView = ({
 
   const previousOperations = useMemo(() => {
     return combinedOperations.filter(op => {
+      if (!op.date) return false;
       const t = op.date.getTime();
       return t >= previousRange.start.getTime() && t <= previousRange.end.getTime();
     });
@@ -8523,6 +7998,7 @@ const FinanceView = ({
 
   const previousMovements = useMemo(() => {
     return combinedMovements.filter(m => {
+      if (!m.date) return false;
       const t = m.date.getTime();
       return t >= previousRange.start.getTime() && t <= previousRange.end.getTime();
     });
@@ -8542,21 +8018,23 @@ const FinanceView = ({
         amountPending: op.amountPending,
         paymentStatus: op.paymentStatus,
         isExpense: op.isExpense,
-        operationType: op.originalDoc?.operationType,
-        bookingId: op.originalDoc?.bookingId,
-        retainedAmount: op.originalDoc?.retainedAmount,
-        netCollected: op.originalDoc?.netCollected
+        operationType: op.operationType,
+        bookingId: op.bookingId,
+        retainedAmount: op.retainedAmount,
+        netCollected: op.netCollected
       })),
       movements: periodMovements.map(m => ({
         id: m.id,
         complexId: targetId,
         complejoId: targetId,
         flow: m.flow,
-        category: m.category,
+        category: m.rawCategory || m.category,
         amount: m.amount,
-        paymentMethod: m.originalDoc?.paymentMethod || m.paymentMethod,
-        paymentLines: m.originalDoc?.paymentLines,
-        operationId: m.operationId
+        paymentMethod: m.paymentMethod,
+        paymentLines: m.paymentLines,
+        operationId: m.operationId,
+        bookingId: m.bookingId,
+        status: m.status
       }))
     });
   }, [periodOperations, periodMovements, targetIds, targetId]);
@@ -8573,21 +8051,23 @@ const FinanceView = ({
         amountPending: op.amountPending,
         paymentStatus: op.paymentStatus,
         isExpense: op.isExpense,
-        operationType: op.originalDoc?.operationType,
-        bookingId: op.originalDoc?.bookingId,
-        retainedAmount: op.originalDoc?.retainedAmount,
-        netCollected: op.originalDoc?.netCollected
+        operationType: op.operationType,
+        bookingId: op.bookingId,
+        retainedAmount: op.retainedAmount,
+        netCollected: op.netCollected
       })),
       movements: previousMovements.map(m => ({
         id: m.id,
         complexId: targetId,
         complejoId: targetId,
         flow: m.flow,
-        category: m.category,
+        category: m.rawCategory || m.category,
         amount: m.amount,
-        paymentMethod: m.originalDoc?.paymentMethod || m.paymentMethod,
-        paymentLines: m.originalDoc?.paymentLines,
-        operationId: m.operationId
+        paymentMethod: m.paymentMethod,
+        paymentLines: m.paymentLines,
+        operationId: m.operationId,
+        bookingId: m.bookingId,
+        status: m.status
       }))
     });
   }, [previousOperations, previousMovements, targetIds, targetId]);
@@ -8638,6 +8118,7 @@ const FinanceView = ({
     return combinedMovements.filter(m => {
       // Si no es propietario (Encargado o Staff), filtrar estrictamente por la fecha de Hoy
       if (!isOwner) {
+        if (!m.date) return false;
         const t = m.date.getTime();
         if (t < currentRange.start.getTime() || t > currentRange.end.getTime()) {
           return false;
@@ -8662,7 +8143,7 @@ const FinanceView = ({
         const matchName = m.responsibleName?.toLowerCase().includes(q);
         const matchCat = m.category?.toLowerCase().includes(q);
         const matchNotes = m.notes?.toLowerCase().includes(q);
-        const matchMethod = m.paymentMethod?.toLowerCase().includes(q);
+        const matchMethod = m.paymentMethodLabel?.toLowerCase().includes(q) || m.paymentMethod?.toLowerCase().includes(q);
         if (!matchTicket && !matchName && !matchCat && !matchNotes && !matchMethod) {
           return false;
         }
@@ -8675,6 +8156,7 @@ const FinanceView = ({
     return combinedOperations.filter(op => {
       // Si no es propietario (Encargado o Staff), filtrar estrictamente por la fecha de Hoy
       if (!isOwner) {
+        if (!op.date) return false;
         const opTime = op.date.getTime();
         if (opTime < currentRange.start.getTime() || opTime > currentRange.end.getTime()) {
           return false;
@@ -8718,8 +8200,8 @@ const FinanceView = ({
 
     if (activeSection === 'movements') {
       filteredCombinedMovements.forEach(m => {
-        const d = safeParseDate(m.date) || new Date();
-        const { key, label } = formatTimelineGroupDate(d);
+        const d = m.date;
+        const { key, label } = d ? formatTimelineGroupDate(d) : { key: 'sin-fecha', label: 'Sin fecha' };
         if (!groupMap.has(key)) {
           const groupObj = { key, label, items: [] };
           groupMap.set(key, groupObj);
@@ -8731,7 +8213,7 @@ const FinanceView = ({
           (m.ticketCode ? operationsMap.get(String(m.ticketCode)) : undefined);
 
         const linkedBooking =
-          ((m as any).bookingId ? bookingsMap.get(String((m as any).bookingId)) : undefined) ||
+          (m.bookingId ? bookingsMap.get(String(m.bookingId)) : undefined) ||
           (linkedOp?.bookingId ? bookingsMap.get(String(linkedOp.bookingId)) : undefined) ||
           (m.operationId ? bookingsMap.get(String(m.operationId)) : undefined) ||
           (m.operationId?.endsWith('-booking') ? bookingsMap.get(m.operationId.replace('-booking', '')) : undefined);
@@ -8758,7 +8240,7 @@ const FinanceView = ({
           flow: m.flow,
           isExpense: m.flow === 'expense',
           isCancelled: Boolean(display.isCancelled),
-          time: format(d, 'HH:mm'),
+          time: d && m.hasExplicitTime ? format(d, 'HH:mm') : '—',
           onClick: () => {
             if (m.operationId) handleOpenTicketFromMovement(m.operationId);
           }
@@ -8766,8 +8248,8 @@ const FinanceView = ({
       });
     } else {
       filteredCombinedOperations.forEach(op => {
-        const d = safeParseDate(op.date) || new Date();
-        const { key, label } = formatTimelineGroupDate(d);
+        const d = op.date;
+        const { key, label } = d ? formatTimelineGroupDate(d) : { key: 'sin-fecha', label: 'Sin fecha' };
         if (!groupMap.has(key)) {
           const groupObj = { key, label, items: [] };
           groupMap.set(key, groupObj);
@@ -8801,7 +8283,7 @@ const FinanceView = ({
           flow: op.isExpense ? 'expense' : 'income',
           isExpense: Boolean(op.isExpense),
           isCancelled: Boolean(display.isCancelled),
-          time: format(d, 'HH:mm'),
+          time: d && op.hasExplicitTime ? format(d, 'HH:mm') : '—',
           onClick: () => {
             if (op.originalDoc) handleOpenOperationCard(op.originalDoc);
           }
@@ -9621,9 +9103,9 @@ const FinanceView = ({
 };
 
 
-const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = 'complejo_central' }: { onDataChange?: () => void, isDarkMode?: boolean, onToggleDarkMode?: () => void, complexId?: string }) => {
+const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '' }: { onDataChange?: () => void, isDarkMode?: boolean, onToggleDarkMode?: () => void, complexId?: string }) => {
   const { user, activeComplex, collaboratorData, logout, isStaff, isOwner } = useFirebase();
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
   const [isLoading, setIsLoading] = useState(false);
   const [loading, setLoading] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
@@ -9755,11 +9237,16 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
   };
 
   useEffect(() => {
+    if (!targetId) {
+      setIsLoading(false);
+      setLoading(false);
+      return;
+    }
     let isMounted = true;
     setIsLoading(true);
     setLoading(true);
 
-    const unsubVenue = subscribeToVenueProfile(complexId, (vData) => {
+    const unsubVenue = subscribeToVenueProfile(targetId, (vData) => {
       if (!isMounted) return;
       if (vData) {
         setProfile((prev: any) => ({
@@ -9783,7 +9270,7 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
       setLoading(false);
     });
 
-    const unsubCourts = subscribeToCourts(complexId, (cList) => {
+    const unsubCourts = subscribeToCourts(targetId, (cList) => {
       if (Array.isArray(cList) && isMounted) {
         setCourts(cList);
       }
@@ -9903,12 +9390,12 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
         )}
 
         <h3 className="text-xl sm:text-2xl font-bold text-slate-700 dark:text-slate-100 tracking-tight leading-tight pr-10">
-          {profile.name || activeComplex?.name || 'El colo loco'}
+          {profile.name || activeComplex?.name || 'Mi Complejo'}
         </h3>
 
         <div className="flex items-center gap-1.5 text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
           <MapPin size={16} className="text-slate-400 shrink-0" />
-          <span className="truncate">{profile.address || 'Av. Julián Álvarez 2023'}</span>
+          <span className="truncate">{profile.address || 'Sin dirección'}</span>
         </div>
 
         <div className="grid grid-cols-3 gap-2 mt-6 pt-1 text-left">
@@ -9919,21 +9406,21 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
               className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 truncate mt-0.5 cursor-pointer hover:text-[#129D44] transition-colors"
               title="Tocar para copiar alias"
             >
-              {aliasCopied ? '¡Copiado!' : (profile.alias || 'Cololocoo')}
+              {aliasCopied ? '¡Copiado!' : (profile.alias || 'Sin alias')}
             </div>
           </div>
 
           <div>
             <span className="text-[11px] font-medium text-slate-400 block">Teléfono</span>
             <div className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 truncate mt-0.5">
-              {profile.phone || '+54 113849598'}
+              {profile.phone || 'Sin teléfono'}
             </div>
           </div>
 
           <div>
             <span className="text-[11px] font-medium text-slate-400 block">Instagram</span>
             <div className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 truncate mt-0.5">
-              {profile.instagram || '@elcololoco.ok'}
+              {profile.instagram || '—'}
             </div>
           </div>
         </div>
@@ -10390,7 +9877,7 @@ const BottomNav = ({ active, onNavigate }: { active: NavTabId | string, onNaviga
 const ReportsModal = ({ 
   isOpen, 
   onClose, 
-  complexId = 'complejo_central',
+  complexId = '',
   complexName = 'Mi Complejo'
 }: { 
   isOpen: boolean; 
@@ -10456,11 +9943,11 @@ const ReportsModal = ({
   }, []);
 
   const handleDownloadWeeklyReport = async (w: { startStr: string; endStr: string; key: string }) => {
-    if (downloadingWeek) return;
+    if (downloadingWeek || !complexId) return;
     try {
       setDownloadingWeek(w.key);
       await downloadUnifiedWeeklyReportPdf({
-        complexId: (!complexId || complexId === 'complejo_central') ? 'B' : complexId,
+        complexId,
         complexName: complexName || 'Mi Complejo',
         startDateStr: w.startStr,
         endDateStr: w.endStr
@@ -10473,10 +9960,10 @@ const ReportsModal = ({
   };
 
   const handleDownloadMonthly = async (monthId: string, monthLabel: string) => {
-    if (downloadingMonth) return;
+    if (downloadingMonth || !complexId) return;
     try {
       setDownloadingMonth(monthId);
-      const targetComplexId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+      const targetComplexId = String(complexId).trim();
       
       const [year, month] = monthId.split('-').map(Number);
       const startDateStr = `${monthId}-01`;
@@ -11088,7 +10575,7 @@ export default function App() {
 
     return {
       id: `${bId}-booking`,
-      complexId: (liveBooking as any).complexId || (liveBooking as any).complejoId || activeComplexId || 'B',
+      complexId: (liveBooking as any).complexId || (liveBooking as any).complejoId || activeComplexId || '',
       ticketCode: (liveBooking as any).ticketCode || `RES-${bId.slice(0, 6).toUpperCase()}`,
       operationType: 'court_booking',
       bookingId: bId,

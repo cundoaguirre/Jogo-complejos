@@ -255,20 +255,20 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
       canonicalId: 'canon_erp_555',
       canonicalUserId: 'canon_erp_555',
       historicalIds: ['old_user_1', 'old_user_2'],
-      originComplejoId: 'complejo_central'
+      originComplejoId: 'complejo_historico'
     };
 
     // Coincidencia por canonicalId
-    const matchByCanon = findMatchingLocalUser([historicalUser], { canonicalId: 'canon_erp_555' }, 'complejo_central');
+    const matchByCanon = findMatchingLocalUser([historicalUser], { canonicalId: 'canon_erp_555' }, 'complejo_historico');
     assert.equal(matchByCanon?.id, 'legacy_doc_101', 'Debe reconocer al usuario histórico por su canonicalId');
 
     // Coincidencia por historicalId
-    const matchByHist = findMatchingLocalUser([historicalUser], { historicalId: 'old_user_2' }, 'complejo_central');
+    const matchByHist = findMatchingLocalUser([historicalUser], { historicalId: 'old_user_2' }, 'complejo_historico');
     assert.equal(matchByHist?.id, 'legacy_doc_101', 'Debe resolver la ficha histórica a través de historicalIds');
 
     // Si viene de otro complejo con el mismo canonicalId, el filtro por complexId evita la apropiación
     const matchOtherComplex = findMatchingLocalUser([historicalUser], { canonicalId: 'canon_erp_555' }, 'complejo_otro');
-    assert.equal(matchOtherComplex, null, 'No debe devolver la ficha de complejo_central si se consulta para complejo_otro');
+    assert.equal(matchOtherComplex, null, 'No debe devolver la ficha de complejo_historico si se consulta para complejo_otro');
   });
 
   await t.test('Escenario F: Sin trato especial entre B y complejo_central + supresión de jugadores eliminados', () => {

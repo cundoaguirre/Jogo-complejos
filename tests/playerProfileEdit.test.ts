@@ -29,14 +29,14 @@ test('Player Profile Editing - Form Fields and Validations', async (t) => {
         name: 'Carlos Tevez',
         phone: '+54 9 11 5555-0001',
         email: 'carlos@tevez.com',
-        originComplejoId: 'complejo_central'
+        originComplejoId: 'complejo_demo'
       },
       {
         id: 'user_2',
         name: 'Rodrigo De Paul',
         phone: '+54 9 11 5555-0002',
         email: 'rodrigo@depaul.com',
-        originComplejoId: 'complejo_central'
+        originComplejoId: 'complejo_demo'
       },
       {
         id: 'derived_phone_1155550003',
@@ -44,7 +44,7 @@ test('Player Profile Editing - Form Fields and Validations', async (t) => {
         phone: '+54 9 11 5555-0003',
         email: '',
         isDerived: true,
-        originComplejoId: 'complejo_central'
+        originComplejoId: 'complejo_demo'
       }
     ];
 
@@ -136,7 +136,7 @@ test('Player Profile Editing - Form Fields and Validations', async (t) => {
       acquisitionTime: '18:30',
       activationDate: '2024-01-16',
       activationTime: '10:00',
-      originComplejoId: 'complejo_central',
+      originComplejoId: 'complejo_demo',
       originComplejoName: 'Central Fútbol',
       totalBookings: 12,
       totalMatchesPlayed: 25,
@@ -207,7 +207,7 @@ test('Player Profile Editing - Form Fields and Validations', async (t) => {
     assert.equal(payload.totalMatchesPlayed, 25);
     assert.equal(payload.debt, 0);
     assert.equal(payload.notes, 'Jugador histórico');
-    assert.equal(payload.originComplejoId, 'complejo_central');
+    assert.equal(payload.originComplejoId, 'complejo_demo');
     assert.equal(payload.canonicalId, 'canon_fideo_7');
     assert.deepEqual(payload.historicalIds, ['hist_7']);
   });

@@ -37,13 +37,13 @@ console.log('====================================================\n');
 // ----------------------------------------------------
 console.log('--- TEST 1: CÁLCULO DE MÉTRICAS FINANCIERAS REALES EN TRIAL ---');
 
-const targetComplexIds = ['complejo_central', 'B'];
+const targetComplexIds = ['complejo_alfa', 'complejo_beta'];
 
 const sampleOperations: UnifiedFinancialOperationInput[] = [
   // Reserva de cancha de $20.000 cobrada $5.000 (seña)
   {
     id: 'op_booking_1',
-    complexId: 'complejo_central',
+    complexId: 'complejo_alfa',
     operationType: 'booking',
     contractualAmount: 20000,
     totalCollected: 5000,
@@ -54,7 +54,7 @@ const sampleOperations: UnifiedFinancialOperationInput[] = [
   // Venta POS de cantina $8.000 totalmente cobrada
   {
     id: 'op_pos_1',
-    complexId: 'B',
+    complexId: 'complejo_beta',
     operationType: 'pos_sale',
     contractualAmount: 8000,
     totalCollected: 8000,
@@ -65,7 +65,7 @@ const sampleOperations: UnifiedFinancialOperationInput[] = [
   // Gasto operativo $6.000 (factura proveedor luz), pagado $6.000
   {
     id: 'op_expense_1',
-    complexId: 'complejo_central',
+    complexId: 'complejo_alfa',
     operationType: 'expense',
     contractualAmount: 6000,
     totalCollected: 6000,
@@ -76,7 +76,7 @@ const sampleOperations: UnifiedFinancialOperationInput[] = [
   // Gasto pendiente de pago (proveedor pelotas) $4.000, pagado 0
   {
     id: 'op_expense_pending',
-    complexId: 'B',
+    complexId: 'complejo_beta',
     operationType: 'expense',
     contractualAmount: 4000,
     totalCollected: 0,
@@ -90,7 +90,7 @@ const sampleMovements: UnifiedFinancialMovementInput[] = [
   // Movimiento de caja seña reserva
   {
     id: 'mov_1',
-    complexId: 'complejo_central',
+    complexId: 'complejo_alfa',
     flow: 'income',
     amount: 5000,
     status: 'completed'
@@ -98,7 +98,7 @@ const sampleMovements: UnifiedFinancialMovementInput[] = [
   // Movimiento de caja cobro POS
   {
     id: 'mov_2',
-    complexId: 'B',
+    complexId: 'complejo_beta',
     flow: 'income',
     amount: 8000,
     status: 'completed'
@@ -106,7 +106,7 @@ const sampleMovements: UnifiedFinancialMovementInput[] = [
   // Movimiento egreso de caja pago factura luz
   {
     id: 'mov_3',
-    complexId: 'complejo_central',
+    complexId: 'complejo_alfa',
     flow: 'expense',
     amount: 6000,
     status: 'completed'
@@ -182,7 +182,7 @@ const mixedMovements: UnifiedFinancialMovementInput[] = [
 ];
 
 const summaryIsolated = computeComplexFinancialSummary({
-  targetComplexIds: ['complejo_central', 'B'],
+  targetComplexIds: ['complejo_alfa', 'complejo_beta'],
   operations: mixedOperations,
   movements: mixedMovements
 });
@@ -203,7 +203,7 @@ console.log('\n--- TEST 3: VENTAS PARCIALES Y SALDOS PENDIENTES ---');
 const partialSaleOps: UnifiedFinancialOperationInput[] = [
   {
     id: 'op_fiado_partial',
-    complexId: 'complejo_central',
+    complexId: 'complejo_alfa',
     operationType: 'pos_sale',
     contractualAmount: 12000,
     totalCollected: 4000,
@@ -216,7 +216,7 @@ const partialSaleOps: UnifiedFinancialOperationInput[] = [
 const partialSaleMovs: UnifiedFinancialMovementInput[] = [
   {
     id: 'mov_partial_cash',
-    complexId: 'complejo_central',
+    complexId: 'complejo_alfa',
     flow: 'income',
     amount: 4000,
     status: 'completed'
@@ -224,7 +224,7 @@ const partialSaleMovs: UnifiedFinancialMovementInput[] = [
 ];
 
 const summaryPartial = computeComplexFinancialSummary({
-  targetComplexIds: ['complejo_central'],
+  targetComplexIds: ['complejo_alfa'],
   operations: partialSaleOps,
   movements: partialSaleMovs
 });
@@ -242,7 +242,7 @@ console.log('\n--- TEST 4: RESERVAS COMPLETAMENTE PAGADAS (PAID) ---');
 const paidBookingOps: UnifiedFinancialOperationInput[] = [
   {
     id: 'op_booking_paid',
-    complexId: 'complejo_central',
+    complexId: 'complejo_alfa',
     operationType: 'booking',
     contractualAmount: 18000,
     totalCollected: 18000,
@@ -255,7 +255,7 @@ const paidBookingOps: UnifiedFinancialOperationInput[] = [
 const paidBookingMovs: UnifiedFinancialMovementInput[] = [
   {
     id: 'mov_booking_paid_cash',
-    complexId: 'complejo_central',
+    complexId: 'complejo_alfa',
     flow: 'income',
     amount: 18000,
     status: 'completed'
@@ -263,7 +263,7 @@ const paidBookingMovs: UnifiedFinancialMovementInput[] = [
 ];
 
 const summaryPaid = computeComplexFinancialSummary({
-  targetComplexIds: ['complejo_central'],
+  targetComplexIds: ['complejo_alfa'],
   operations: paidBookingOps,
   movements: paidBookingMovs
 });
@@ -281,7 +281,7 @@ console.log('\n--- TEST 5: OPERACIONES CANCELADAS ---');
 const cancelledOps: UnifiedFinancialOperationInput[] = [
   {
     id: 'op_cancelled_booking',
-    complexId: 'complejo_central',
+    complexId: 'complejo_alfa',
     operationType: 'booking',
     contractualAmount: 25000,
     totalCollected: 0,
@@ -292,7 +292,7 @@ const cancelledOps: UnifiedFinancialOperationInput[] = [
 ];
 
 const summaryCancelled = computeComplexFinancialSummary({
-  targetComplexIds: ['complejo_central'],
+  targetComplexIds: ['complejo_alfa'],
   operations: cancelledOps,
   movements: []
 });

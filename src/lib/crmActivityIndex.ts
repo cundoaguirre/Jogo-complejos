@@ -122,26 +122,21 @@ export function isGenericPlaceholderName(name?: string | null): boolean {
 }
 
 /**
- * Devuelve los IDs equivalentes de un complejo (incluyendo alias histórico B <-> complejo_central).
+ * Devuelve los IDs de filtro normalizados de un complejo.
  */
 export function getComplexAliasIds(complexId?: string | null): string[] {
   if (!complexId) return [];
   const clean = String(complexId).trim();
   if (!clean) return [];
-  if (clean === 'B' || clean === 'complejo_central') {
-    return ['B', 'complejo_central'];
-  }
   return [clean];
 }
 
 /**
- * Valida si dos IDs de complejo representan el mismo complejo (contemplando alias B <-> complejo_central).
+ * Valida si dos IDs de complejo representan el mismo complejo por igualdad estricta.
  */
 export function isSameComplex(idA?: string | null, idB?: string | null): boolean {
   if (!idA || !idB) return false;
-  const normA = String(idA).trim() === 'complejo_central' ? 'B' : String(idA).trim();
-  const normB = String(idB).trim() === 'complejo_central' ? 'B' : String(idB).trim();
-  return normA === normB;
+  return String(idA).trim() === String(idB).trim();
 }
 
 /**

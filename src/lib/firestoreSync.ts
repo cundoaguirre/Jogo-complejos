@@ -80,7 +80,7 @@ export const EXPENSE_ENTITIES_COLLECTION = 'categories';
  * Returns current complexId for scoping data to the active complex (no unauthorized fallbacks)
  */
 export function getActiveComplexId(user?: any, customComplexId?: string): string {
-  if (customComplexId && customComplexId !== 'complejo_central') {
+  if (customComplexId) {
     return customComplexId;
   }
   if (user && user.activeComplexId) {
@@ -174,21 +174,26 @@ export function createSharedSubscription<T>(
 
 const subscribeToComplejoDoc = createSharedSubscription<{ exists: boolean; id: string; data: any }>(
   (targetId, emit) => {
+    const cleanId = String(targetId || '').trim();
+    if (!cleanId) {
+      emit({ exists: false, id: '', data: null });
+      return () => {};
+    }
     try {
-      const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
+      const compRef = doc(db, COMPLEJOS_COLLECTION, cleanId);
       return onSnapshot(
         compRef,
         (snap) => {
           emit({ exists: snap.exists(), id: snap.id, data: snap.exists() ? snap.data() : null });
         },
         (err) => {
-          console.warn(`[Firestore] Error en snapshot compartido complejos/${targetId}:`, err);
-          emit({ exists: false, id: targetId, data: null });
+          console.warn(`[Firestore] Error en snapshot compartido complejos/${cleanId}:`, err);
+          emit({ exists: false, id: cleanId, data: null });
         }
       );
     } catch (e) {
-      console.warn(`[Firestore] Error al suscribir complejos/${targetId}:`, e);
-      emit({ exists: false, id: targetId, data: null });
+      console.warn(`[Firestore] Error al suscribir complejos/${cleanId}:`, e);
+      emit({ exists: false, id: cleanId, data: null });
       return () => {};
     }
   }
@@ -606,9 +611,9 @@ export function formatBookingToMatch(b: any, users?: User[]): Match {
     id: b.id,
     court_id: b.courtId || b.court_id || (b.courtName ? b.courtName : '1'),
     courtId: b.courtId || b.court_id || (b.courtName ? b.courtName : '1'),
-    complexId: b.complejoId || b.complexId || 'B',
-    complejoId: b.complejoId || b.complexId || 'B',
-    complejoName: b.complejoName || 'Colo loco',
+    complexId: b.complejoId || b.complexId || '',
+    complejoId: b.complejoId || b.complexId || '',
+    complejoName: b.complejoName || '',
     date: dateStr,
     startTime: startHour,
     endTime: endHour,
@@ -680,7 +685,11 @@ export function subscribeToCourts(
   complexId: string, 
   onUpdate: (courts: Court[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    onUpdate([]);
+    return () => {};
+  }
   return subscribeToComplejoDoc(targetId, ({ exists, data }) => {
     if (exists && data) {
       const courtsArray = Array.isArray(data.courts) ? data.courts : (Array.isArray(data.canchas) ? data.canchas : []);
@@ -699,7 +708,10 @@ export async function saveCourtInFirestore(
   complexId: string, 
   court: Partial<Court>
 ): Promise<string> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para guardar cancha.');
+  }
   const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
   const courtId = court.id ? String(court.id) : `c_${Date.now()}`;
 
@@ -793,7 +805,8 @@ export async function saveCourtInFirestore(
  * Elimina una Cancha del array courts en complejos/{activeComplejoId}
  */
 export async function deleteCourtInFirestore(courtId: string | number, complexId?: string): Promise<void> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) return;
   const strId = String(courtId);
   const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
 
@@ -822,7 +835,10 @@ export function subscribeToVenueProfile(
   complexId: string,
   onUpdate: (profile: any) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    return () => {};
+  }
   return subscribeToComplejoDoc(targetId, ({ exists, id, data }) => {
     if (exists && data) {
       const { hours, weeklySchedule, openTime, closeTime, crossesMidnight } = resolveUnifiedSchedule(data);
@@ -864,7 +880,10 @@ export async function saveVenueProfileInFirestore(
   complexId: string,
   profile: any
 ): Promise<void> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para guardar el perfil del complejo.');
+  }
   const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
   const rawHours = Array.isArray(profile.hours) ? profile.hours : defaultComplexHours;
   const weeklySchedule = hoursToWeeklySchedule(rawHours);
@@ -910,10 +929,14 @@ export async function saveVenueProfileInFirestore(
  */
 const sharedSubscribeBookings = createSharedSubscription<Match[]>((compositeKey, emit) => {
   const sepIdx = compositeKey.indexOf('::');
-  const targetId = sepIdx >= 0 ? compositeKey.slice(0, sepIdx) : compositeKey;
+  const targetId = String(sepIdx >= 0 ? compositeKey.slice(0, sepIdx) : compositeKey).trim();
   const rawDate = sepIdx >= 0 ? compositeKey.slice(sepIdx + 2) : '*';
   const selectedDate = rawDate && rawDate !== '*' ? rawDate : undefined;
-  const targetIds = (targetId === 'B' || targetId === 'complejo_central') ? ['B', 'complejo_central'] : [targetId];
+  if (!targetId) {
+    emit([]);
+    return () => {};
+  }
+  const targetIds = [targetId];
 
   try {
     const colRef = collection(db, BOOKINGS_COLLECTION);
@@ -986,7 +1009,11 @@ export function subscribeToBookings(
   onUpdate: (bookings: Match[]) => void,
   selectedDate?: string
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    onUpdate([]);
+    return () => {};
+  }
   return sharedSubscribeBookings(`${targetId}::${selectedDate || '*'}`, onUpdate);
 }
 
@@ -1005,7 +1032,7 @@ export async function syncUserMetricsWithBookings(
   try {
     const colRef = collection(db, BOOKINGS_COLLECTION);
     let bookings: any[] = [];
-    const normalizedComplexKey = complexId ? (complexId === 'complejo_central' ? 'B' : complexId) : undefined;
+    const normalizedComplexKey = complexId ? String(complexId).trim() : undefined;
 
     // Buscar doc de usuario primero en memoria (rawClientsByComplexMap) antes de ir a Firestore
     let targetDocRef = uId && uId !== '0' ? doc(db, USERS_COLLECTION, uId) : null;
@@ -1065,7 +1092,7 @@ export async function syncUserMetricsWithBookings(
     if (!targetDocRef || !uData) return;
 
     const effectiveComplexId = complexId || uData.originComplejoId || uData.originComplexId || uData.complejoId || uData.complexId;
-    const effectiveCacheKey = effectiveComplexId ? (effectiveComplexId === 'complejo_central' ? 'B' : effectiveComplexId) : undefined;
+    const effectiveCacheKey = effectiveComplexId ? String(effectiveComplexId).trim() : undefined;
     const cachedBookings = effectiveCacheKey ? sharedSubscribeBookings.getCached(`${effectiveCacheKey}::*`) : undefined;
 
     if (cachedBookings) {
@@ -1180,8 +1207,9 @@ export function getOverlappingCourtIdsFromList(data: any, targetCourtId: string)
 
 export async function getOverlappingCourtIds(complexId: string, targetCourtId: string): Promise<string[]> {
   try {
-    const cacheKey = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
-    const cachedComp = subscribeToComplejoDoc.getCached(cacheKey) || subscribeToComplejoDoc.getCached(complexId);
+    const cacheKey = String(complexId || '').trim();
+    if (!cacheKey) return [String(targetCourtId)];
+    const cachedComp = subscribeToComplejoDoc.getCached(cacheKey);
     if (cachedComp) {
       return cachedComp.exists && cachedComp.data
         ? getOverlappingCourtIdsFromList(cachedComp.data, targetCourtId)
@@ -1224,7 +1252,10 @@ export async function createBookingInFirestore(data: {
   adminId?: string;
   [key: string]: any;
 }): Promise<string> {
-  const targetComplexId = (!data.complejoId || data.complejoId === 'complejo_central') ? 'B' : data.complejoId;
+  const targetComplexId = String(data.complejoId || '').trim();
+  if (!targetComplexId) {
+    throw new Error('Identificador de complejo (complejoId) inválido o ausente.');
+  }
   const resolvedCourtId = String(data.courtId || data.court_id || '').trim();
   if (!resolvedCourtId) {
     throw new Error('Identificador de cancha (courtId) inválido o ausente.');
@@ -1370,7 +1401,7 @@ export async function createBookingInFirestore(data: {
     id: newBookingId,
     complejoId: targetComplexId,
     complexId: targetComplexId,
-    complejoName: data.complejoName || 'Colo loco',
+    complejoName: data.complejoName || '',
     courtId: resolvedCourtId,
     court_id: resolvedCourtId,
     courtName: resolvedCourtName,
@@ -1594,9 +1625,10 @@ export async function updateBookingInFirestore(
     }
 
     const curr = bSnap.data();
-    const targetComplexId = (!curr.complejoId && !curr.complexId)
-      ? (patch.complejoId || patch.complexId || 'B')
-      : ((curr.complejoId === 'complejo_central' ? 'B' : curr.complejoId) || (curr.complexId === 'complejo_central' ? 'B' : curr.complexId));
+    const targetComplexId = String(curr.complejoId || curr.complexId || patch.complejoId || patch.complexId || '').trim();
+    if (!targetComplexId) {
+      throw new Error('La reserva no tiene un complejoId válido.');
+    }
 
     const opSnap = await transaction.get(opRef);
     const opData = opSnap.exists() ? opSnap.data() : null;
@@ -2013,15 +2045,13 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
     throw new Error('Las reservas generadas por Jogo no pueden cancelarse ni eliminarse desde el complejo.');
   }
   const userId = bData.userId || bData.host_id || null;
-  const rawComplex = bData.complejoId || bData.complexId || 'B';
-  const targetComplexId = rawComplex === 'complejo_central' ? 'B' : rawComplex;
-  const complexCandidates = (targetComplexId === 'B' || rawComplex === 'complejo_central')
-    ? ['B', 'complejo_central']
-    : [targetComplexId];
+  const targetComplexId = String(bData.complejoId || bData.complexId || '').trim();
+  const complexCandidates = targetComplexId ? [targetComplexId] : [];
   const courtId = String(bData.courtId || bData.court_id || 'c_1');
   const date = bData.date;
 
   // 2. Liberar el bloqueo en booking_locks sin getDoc previo (0 lecturas; ignora 'not-found')
+  if (targetComplexId) {
   try {
     const affectedCourts = await getOverlappingCourtIds(targetComplexId, courtId);
     const lockRefs = affectedCourts.map(cid =>
@@ -2053,6 +2083,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
     );
   } catch (err) {
     console.warn('[Firestore] Error releasing booking lock during permanent delete:', err);
+  }
   }
 
   // 3. Recolectar documentos existentes priorizando caché en memoria (0 lecturas) y queries acotadas
@@ -2461,7 +2492,7 @@ export async function createSupportTicketInFirestore(data: {
   const ticketData: any = {
     id: ticketRef.id,
     ticket_code: ticketCode,
-    complejoId: data.complejoId || 'B',
+    complejoId: data.complejoId || '',
     complexName: data.complexName || 'Complejo Deportivo',
     type: data.type || 'bug',
     priority: data.priority || 'medium',
@@ -2496,7 +2527,11 @@ export function subscribeToSupportTickets(
   complexId: string,
   cb: (tickets: SupportTicket[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    cb([]);
+    return () => {};
+  }
   const colRef = collection(db, SUPPORT_TICKETS_COLLECTION);
   
   const q = query(colRef, where('complejoId', '==', targetId));
@@ -2550,8 +2585,8 @@ export async function updateSupportTicketStatusInFirestore(ticketId: string, sta
 const rawClientsByComplexMap = new Map<string, Map<string, User>>();
 
 export function getHiddenClientsForComplex(complexId?: string | null): User[] {
-  if (!complexId) return [];
-  const targetId = complexId === 'complejo_central' ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) return [];
   const rawMap = rawClientsByComplexMap.get(targetId);
   if (!rawMap) return [];
   const hidden: User[] = [];
@@ -2571,8 +2606,8 @@ export function findHiddenOrExistingClientInCache(
     canonicalId?: string | null;
   }
 ): User | null {
-  if (!complexId) return null;
-  const targetId = complexId === 'complejo_central' ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) return null;
   const rawMap = rawClientsByComplexMap.get(targetId);
   if (!rawMap || rawMap.size === 0) return null;
 
@@ -2739,7 +2774,11 @@ export function subscribeToClients(
   complexId: string, 
   onUpdate: (users: User[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    onUpdate([]);
+    return () => {};
+  }
   return sharedSubscribeClients(targetId, onUpdate);
 }
 
@@ -2750,7 +2789,10 @@ export async function saveClientInFirestore(
   complexId: string, 
   client: Partial<User>
 ): Promise<string> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para guardar cliente.');
+  }
   const aliases = getComplexAliasIds(targetId);
   const now = new Date();
   const dateStr = now.toISOString().split('T')[0];
@@ -2913,7 +2955,7 @@ export async function saveClientInFirestore(
     activationDate: client.activationDate !== undefined ? client.activationDate : (isOwnDocument ? (existingData?.activationDate || null) : null),
     activationTime: client.activationTime !== undefined ? client.activationTime : (isOwnDocument ? (existingData?.activationTime || null) : null),
     originComplejoId: preservedOriginComplejoId,
-    originComplejoName: (isOwnDocument && existingData?.originComplejoName) || client.originComplejoName || (targetId === 'B' ? 'Colo loco' : targetId),
+    originComplejoName: (isOwnDocument && existingData?.originComplejoName) || client.originComplejoName || targetId,
     complejoId: preservedComplejoId,
     complexId: preservedComplexId,
     associatedComplexIds: mergedAssociatedIds,
@@ -3102,7 +3144,8 @@ export async function deleteClientInFirestore(clientId: string | number, complex
   const strId = String(clientId || '').trim();
   if (!strId || strId === '0' || strId.startsWith('derived_')) return;
 
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) return;
   const aliases = getComplexAliasIds(targetId);
 
   try {
@@ -3179,7 +3222,11 @@ export function subscribeToInventoryCategories(
   complexId: string,
   cb: (categories: string[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    cb([]);
+    return () => {};
+  }
   return subscribeToComplejoDoc(targetId, ({ exists, data }) => {
     if (exists && data && Array.isArray(data.inventoryCategories)) {
       cb(data.inventoryCategories);
@@ -3196,7 +3243,10 @@ export async function saveInventoryCategories(
   complexId: string,
   categories: string[]
 ): Promise<void> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para guardar categorías de inventario.');
+  }
   const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
   await updateDoc(compRef, {
     inventoryCategories: categories
@@ -3225,7 +3275,8 @@ const seededComplexesTracker = new Set<string>();
  * como documentos reales para que tengan un ID válido y persistan en Firestore.
  */
 export async function seedDefaultExpenseCategoriesInFirestore(complexId: string): Promise<ProductCategory[]> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) return [];
   const batch = writeBatch(db);
   const defaults: ProductCategory[] = [];
 
@@ -3350,7 +3401,11 @@ export function subscribeToExpenseCategories(
   complexId: string,
   cb: (categories: ProductCategory[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    cb([]);
+    return () => {};
+  }
   return sharedSubscribeExpenseCategories(targetId, cb);
 }
 
@@ -3362,7 +3417,10 @@ export async function saveExpenseCategoryInFirestore(
   complexId: string,
   category: { id?: string; name: string; oldName?: string; status?: 'activo' | 'inactivo'; description?: string }
 ): Promise<string> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para guardar rubro de gastos.');
+  }
   const newName = category.name.trim();
   const catId = category.id?.trim() || `exp_rubro_${Date.now()}_${generateUUID().slice(0, 6)}`;
   const catRef = doc(db, CATEGORIES_COLLECTION, catId);
@@ -3430,7 +3488,10 @@ export async function deleteExpenseCategoryInFirestore(
   complexId: string,
   hardDelete: boolean = true
 ): Promise<{ deleted: boolean; status: 'deleted' | 'inactivo' }> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para eliminar rubro de gastos.');
+  }
   const catRef = doc(db, CATEGORIES_COLLECTION, categoryId);
 
   // Asegurar que no se vuelva a auto-sembrar si el usuario elimina un rubro
@@ -3515,7 +3576,11 @@ export function subscribeToExpenseItems(
   complexId: string,
   cb: (items: Product[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    cb([]);
+    return () => {};
+  }
   return sharedSubscribeExpenseItems(targetId, cb);
 }
 
@@ -3534,7 +3599,10 @@ export async function saveExpenseItemInFirestore(
     isSupplier?: boolean;
   }
 ): Promise<string> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para guardar concepto de gasto.');
+  }
   const itemId = item.id || `exp_item_${Date.now()}_${generateUUID().slice(0, 6)}`;
   const itemRef = doc(db, PRODUCTS_COLLECTION, itemId);
 
@@ -3569,7 +3637,10 @@ export async function deleteExpenseItemInFirestore(
   complexId: string,
   hardDelete: boolean = true
 ): Promise<{ deleted: boolean; status: 'deleted' | 'inactivo' }> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para eliminar concepto de gasto.');
+  }
   const itemRef = doc(db, PRODUCTS_COLLECTION, itemId);
   
   try {
@@ -3646,7 +3717,11 @@ export function subscribeToExpenseEntities(
   complexId: string,
   cb: (entities: ExpenseEntity[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    cb([]);
+    return () => {};
+  }
   return sharedSubscribeExpenseEntities(targetId, cb);
 }
 
@@ -3657,7 +3732,10 @@ export async function saveExpenseEntityInFirestore(
   complexId: string,
   entity: Partial<ExpenseEntity> & { name: string; type: ExpenseEntityType }
 ): Promise<ExpenseEntity> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para guardar entidad de gasto.');
+  }
   const cleanName = (entity.name || '').trim();
   if (!cleanName) {
     throw new Error('El nombre de la entidad es obligatorio.');
@@ -3772,7 +3850,10 @@ export async function saveSupplierConceptInFirestore(
     price?: number;
   }
 ): Promise<Product> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para guardar proveedor.');
+  }
   const cleanName = supplier.name.trim();
   const categoryName = (supplier.categoryName || 'Proveedores').trim();
   
@@ -3891,7 +3972,10 @@ export async function executeExpenseOperation(params: {
   amountPending: number;
   paymentStatus: OperationPaymentStatus;
 }> {
-  const targetId = (!params.complexId || params.complexId === 'complejo_central') ? 'B' : params.complexId;
+  const targetId = String(params.complexId || '').trim();
+  if (!targetId) {
+    throw new Error('El ID de complejo (complexId) es obligatorio.');
+  }
   const amount = Number(params.amount);
   if (isNaN(amount) || amount <= 0) {
     throw new Error('El importe del gasto debe ser un número mayor a 0.');
@@ -4120,7 +4204,11 @@ export function subscribeToProducts(
   complexId: string,
   cb: (products: Product[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    cb([]);
+    return () => {};
+  }
   return sharedSubscribeProducts(targetId, cb);
 }
 
@@ -4133,7 +4221,10 @@ export async function saveProductInFirestore(
   complexId: string,
   product: Partial<Product>
 ): Promise<string> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para guardar producto.');
+  }
   const colRef = collection(db, PRODUCTS_COLLECTION);
   const isNew = !product.id;
   const prodId = product.id || `prod_${Date.now()}`;
@@ -4330,7 +4421,10 @@ export async function adjustProductStockInFirestore(params: {
   notes?: string;
   actorName?: string;
 }): Promise<number> {
-  const targetId = (!params.complexId || params.complexId === 'complejo_central') ? 'B' : params.complexId;
+  const targetId = String(params.complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para ajustar stock.');
+  }
   const prodRef = doc(db, PRODUCTS_COLLECTION, params.productId);
   const snap = await getDoc(prodRef);
   if (!snap.exists()) {
@@ -4440,7 +4534,10 @@ export async function registerMerchandisePurchaseInFirestore(params: {
   newStock: number;
   batches: ProductBatch[];
 }> {
-  const targetId = (!params.complexId || params.complexId === 'complejo_central') ? 'B' : params.complexId;
+  const targetId = String(params.complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para registrar compra de mercadería.');
+  }
   const qty = Math.floor(Number(params.quantity));
   if (isNaN(qty) || qty <= 0) {
     throw new Error('La cantidad comprada debe ser un número entero mayor a 0.');
@@ -4722,7 +4819,10 @@ export async function deleteProductInFirestore(
   productId: string,
   complexId: string
 ): Promise<void> {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para eliminar producto.');
+  }
   try {
     // Verificar si el producto tiene ventas históricas en transactions
     const qTx = query(collection(db, TRANSACTIONS_COLLECTION), where('complejoId', '==', targetId));
@@ -4795,7 +4895,10 @@ export async function executePOSSale(sale: {
   notes?: string;
   idempotencyKey?: string;
 }): Promise<string> {
-  const targetId = (!sale.complejoId || sale.complejoId === 'complejo_central') ? 'B' : sale.complejoId;
+  const targetId = String(sale.complejoId || '').trim();
+  if (!targetId) {
+    throw new Error('complejoId requerido para ejecutar venta POS.');
+  }
   const saleIdemKey = sale.idempotencyKey || `pos_sale_${Date.now()}_${generateUUID().slice(0, 8)}`;
 
   // Separar cobros efectivos de asignación a fiado (cuenta corriente)
@@ -4921,8 +5024,13 @@ export async function settleFiadoTransaction(params: {
  * fusionando queries por complexId y complejoId para garantizar cobertura total.
  */
 const sharedSubscribeTransactions = createSharedSubscription<any[]>((targetId, emit) => {
+  const cleanId = String(targetId || '').trim();
+  if (!cleanId) {
+    emit([]);
+    return () => {};
+  }
   const colRef = collection(db, TRANSACTIONS_COLLECTION);
-  const targetIds = (targetId === 'B' || targetId === 'complejo_central') ? ['B', 'complejo_central'] : [targetId];
+  const targetIds = [cleanId];
 
   const maps = targetIds.flatMap(() => [new Map<string, any>(), new Map<string, any>()]);
   const unsubs: Array<() => void> = [];
@@ -4977,7 +5085,11 @@ export function subscribeToTransactions(
   complexId: string,
   cb: (transactions: any[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    cb([]);
+    return () => {};
+  }
   return sharedSubscribeTransactions(targetId, cb);
 }
 
@@ -5540,7 +5652,7 @@ export async function registerOperationPayment(
     throw new Error('complexId, operationId e idempotencyKey son obligatorios.');
   }
 
-  const targetComplexId = (!params.complexId || params.complexId === 'complejo_central') ? 'B' : params.complexId;
+  const targetComplexId = String(params.complexId).trim();
 
   const normalizedMethod = normalizeMonetaryPaymentMethod(params.paymentMethod);
   if (!normalizedMethod || normalizedMethod === 'mixed') {
@@ -5925,7 +6037,10 @@ export async function executeManualFinanceTransaction(params: {
   movementId: string;
   ticketCode: string;
 }> {
-  const targetId = (!params.complexId || params.complexId === 'complejo_central') ? 'B' : params.complexId;
+  const targetId = String(params.complexId || '').trim();
+  if (!targetId) {
+    throw new Error('complexId requerido para registrar movimiento manual.');
+  }
   const amount = Number(params.amount);
   if (isNaN(amount) || amount <= 0) {
     throw new Error('El importe del movimiento debe ser mayor a 0.');
@@ -6122,8 +6237,7 @@ export async function cancelOperationWithSettlement(
     let lockEntries: Array<{ ref: ReturnType<typeof doc>; snap: any }> = [];
     if (opData.bookingId && bookingSnap && bookingSnap.exists()) {
       const bData = bookingSnap.data();
-      const targetComplexId = String(bData.complejoId || bData.complexId || params.complexId || 'B');
-      const normalizedComplexId = targetComplexId === 'complejo_central' ? 'B' : targetComplexId;
+      const normalizedComplexId = String(bData.complejoId || bData.complexId || params.complexId || '').trim();
       const courtId = String(bData.courtId || bData.court_id || 'c_1');
       const date = bData.date;
       if (normalizedComplexId && courtId && date) {
@@ -6397,8 +6511,13 @@ export async function cancelOperationWithSettlement(
  * fusionando queries por complexId y complejoId para garantizar cobertura total en Vercel.
  */
 const sharedSubscribeOperations = createSharedSubscription<OperationDocument[]>((targetId, emit) => {
+  const cleanId = String(targetId || '').trim();
+  if (!cleanId) {
+    emit([]);
+    return () => {};
+  }
   const colRef = collection(db, OPERATIONS_COLLECTION);
-  const targetIds = (targetId === 'B' || targetId === 'complejo_central') ? ['B', 'complejo_central'] : [targetId];
+  const targetIds = [cleanId];
 
   const maps = targetIds.flatMap(() => [new Map<string, OperationDocument>(), new Map<string, OperationDocument>()]);
   const unsubs: Array<() => void> = [];
@@ -6458,7 +6577,11 @@ export function subscribeToOperations(
   complexId: string,
   cb: (operations: OperationDocument[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    cb([]);
+    return () => {};
+  }
   return sharedSubscribeOperations(targetId, cb);
 }
 
@@ -6467,8 +6590,13 @@ export function subscribeToOperations(
  * fusionando queries por complexId y complejoId para garantizar cobertura total en Vercel.
  */
 const sharedSubscribeFinancialMovements = createSharedSubscription<FinancialMovementDocument[]>((targetId, emit) => {
+  const cleanId = String(targetId || '').trim();
+  if (!cleanId) {
+    emit([]);
+    return () => {};
+  }
   const colRef = collection(db, FINANCIAL_MOVEMENTS_COLLECTION);
-  const targetIds = (targetId === 'B' || targetId === 'complejo_central') ? ['B', 'complejo_central'] : [targetId];
+  const targetIds = [cleanId];
 
   const maps = targetIds.flatMap(() => [new Map<string, FinancialMovementDocument>(), new Map<string, FinancialMovementDocument>()]);
   const unsubs: Array<() => void> = [];
@@ -6528,7 +6656,11 @@ export function subscribeToFinancialMovements(
   complexId: string,
   cb: (movements: FinancialMovementDocument[]) => void
 ): () => void {
-  const targetId = (!complexId || complexId === 'complejo_central') ? 'B' : complexId;
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    cb([]);
+    return () => {};
+  }
   return sharedSubscribeFinancialMovements(targetId, cb);
 }
 
@@ -6643,11 +6775,8 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
 
   // CASO B — Operación de Mostrador (pos_sale), Compra (purchase) o Gasto (expense)
   const effectiveOpId = opId || movDocData?.operationId || null;
-  const rawComplex = opDocData?.complexId || opDocData?.complejoId || movDocData?.complexId || movDocData?.complejoId || params.complexId || 'B';
-  const targetComplexId = rawComplex === 'complejo_central' ? 'B' : String(rawComplex);
-  const complexCandidates = (targetComplexId === 'B' || rawComplex === 'complejo_central')
-    ? ['B', 'complejo_central']
-    : [targetComplexId];
+  const targetComplexId = String(opDocData?.complexId || opDocData?.complejoId || movDocData?.complexId || movDocData?.complejoId || params.complexId || '').trim();
+  const complexCandidates = targetComplexId ? [targetComplexId] : [];
 
   if (opDocData) {
     const isSale = opDocData.operationType === 'pos_sale' || opDocData.type === 'pos' || opDocData.type === 'sale';
@@ -6959,7 +7088,10 @@ export async function registerOperationPaymentsBatch(params: {
   notes?: string;
   idempotencyKey?: string;
 }): Promise<PaymentRegistrationResult> {
-  const targetComplexId = (!params.complexId || params.complexId === 'complejo_central') ? 'B' : params.complexId;
+  const targetComplexId = String(params.complexId || '').trim();
+  if (!targetComplexId) {
+    throw new Error('complexId requerido para registrar cobros.');
+  }
 
   const realPayments = (Array.isArray(params.payments) ? params.payments : [])
     .map(p => ({
@@ -7208,7 +7340,10 @@ export async function settleLegacyOrVirtualDebt(params: {
   notes?: string;
   isExpense?: boolean;
 }): Promise<void> {
-  const targetComplexId = (!params.complexId || params.complexId === 'complejo_central') ? 'B' : params.complexId;
+  const targetComplexId = String(params.complexId || '').trim();
+  if (!targetComplexId) {
+    throw new Error('complexId requerido para liquidar deuda.');
+  }
 
   const realPayments = (Array.isArray(params.payments) ? params.payments : [])
     .map(p => ({
@@ -7414,7 +7549,10 @@ export async function registerBookingPaymentInFirestore(params: {
   notes?: string;
 }): Promise<{ success: boolean; movementId: string }> {
   const strBookingId = String(params.bookingId);
-  const targetComplexId = (!params.complexId || params.complexId === 'complejo_central') ? 'B' : params.complexId;
+  const targetComplexId = String(params.complexId || '').trim();
+  if (!targetComplexId) {
+    throw new Error('complexId requerido para registrar pago de reserva.');
+  }
 
   const rawPaymentsList = (Array.isArray(params.payments) && params.payments.length > 0
     ? params.payments
@@ -7762,8 +7900,7 @@ export async function cancelBookingWithPolicy(
     const userSnap = userRef ? await t.get(userRef) : null;
 
     // Leer complejo y booking_locks en Fase 1 para liberarlos dentro de la transacción
-    const rawComplex = bData.complejoId || bData.complexId || params.complexId || 'B';
-    const targetComplexId = rawComplex === 'complejo_central' ? 'B' : String(rawComplex);
+    const targetComplexId = String(bData.complejoId || bData.complexId || params.complexId || '').trim();
     const courtId = String(bData.courtId || bData.court_id || 'c_1');
     const date = bData.date;
 

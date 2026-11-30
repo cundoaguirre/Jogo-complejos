@@ -540,12 +540,12 @@ async function runTests() {
   // TEST 10: VENTA SIMPLE POS (MOTOR FINANCIERO + INVENTARIO ATÓMICO)
   // -----------------------------------------------------------------------
   console.log('\n--- TEST 10: VENTA SIMPLE POS ---');
-  env.setDoc('complex_counters/B', { pos_sale_sequence: 50, updatedAt: new Date() });
+  env.setDoc('complex_counters/complejo_pos_demo', { pos_sale_sequence: 50, updatedAt: new Date() });
   env.setDoc('products/prod_water', { name: 'Agua Mineral 500ml', stock: 25, salePrice: 1000 });
 
   const sale10Result = await env.runTransaction(async (t) => {
     // Phase 1: Reads (Read before write)
-    const counterSnap = await t.get('complex_counters/B');
+    const counterSnap = await t.get('complex_counters/complejo_pos_demo');
     const idemSnap = await t.get('idempotency_keys/sale_simple_101');
     const prodSnap = await t.get('products/prod_water');
 
@@ -560,10 +560,10 @@ async function runTests() {
     const movId = 'mov_sale_101';
 
     // Phase 3: Atomic writes
-    t.set('complex_counters/B', { pos_sale_sequence: nextSeq });
+    t.set('complex_counters/complejo_pos_demo', { pos_sale_sequence: nextSeq });
     t.set(`operations/${opId}`, {
       id: opId,
-      complexId: 'B',
+      complexId: 'complejo_pos_demo',
       ticketCode,
       operationType: 'pos_sale',
       contractualAmount: 2000,
@@ -574,7 +574,7 @@ async function runTests() {
     });
     t.set(`financial_movements/${movId}`, {
       id: movId,
-      complexId: 'B',
+      complexId: 'complejo_pos_demo',
       operationId: opId,
       ticketCode,
       amount: 2000,
@@ -584,7 +584,7 @@ async function runTests() {
     });
     t.set('idempotency_keys/sale_simple_101', {
       idempotencyKey: 'sale_simple_101',
-      complexId: 'B',
+      complexId: 'complejo_pos_demo',
       operationId: opId,
       amount: 2000,
       status: 'completed',
@@ -595,7 +595,7 @@ async function runTests() {
     t.update('products/prod_water', { stock: newStock });
     t.set('inventory_movements/inv_101', {
       productId: 'prod_water',
-      complejoId: 'B',
+      complejoId: 'complejo_pos_demo',
       operationId: opId,
       quantity: -2,
       resultingStock: newStock
@@ -609,10 +609,10 @@ async function runTests() {
   const prod10 = env.getDoc('products/prod_water').data();
 
   assertEqual(op10.contractualAmount, 2000, 'Operación POS debe tener monto contractual $2.000');
-  assertEqual(op10.complexId, 'B', 'Operación POS debe asociarse al complejo B');
+  assertEqual(op10.complexId, 'complejo_pos_demo', 'Operación POS debe asociarse al complejo pos_demo');
   assertEqual(op10.paymentStatus, 'paid', 'Operación POS pagada totalmente debe ser paid');
   assertEqual(mov10.operationId, 'op_sale_101', 'Movimiento financiero vinculado 1:1 a la operación');
-  assertEqual(mov10.complexId, 'B', 'Movimiento financiero asociado al complejo B');
+  assertEqual(mov10.complexId, 'complejo_pos_demo', 'Movimiento financiero asociado al complejo pos_demo');
   assertEqual(prod10.stock, 23, 'Stock descontado exactamente en 2 unidades (25 -> 23)');
 
   // -----------------------------------------------------------------------
@@ -621,7 +621,7 @@ async function runTests() {
   console.log('\n--- TEST 11: VENTA CON PAGOS DIVIDIDOS ---');
   await env.runTransaction(async (t) => {
     // Reads
-    const counterSnap = await t.get('complex_counters/B');
+    const counterSnap = await t.get('complex_counters/complejo_pos_demo');
     const prodSnap = await t.get('products/prod_water');
 
     const nextSeq = counterSnap.data().pos_sale_sequence + 1;
@@ -630,10 +630,10 @@ async function runTests() {
     const mov1Id = 'mov_split_cash';
     const mov2Id = 'mov_split_transfer';
 
-    t.set('complex_counters/B', { pos_sale_sequence: nextSeq });
+    t.set('complex_counters/complejo_pos_demo', { pos_sale_sequence: nextSeq });
     t.set(`operations/${opId}`, {
       id: opId,
-      complexId: 'B',
+      complexId: 'complejo_pos_demo',
       ticketCode,
       operationType: 'pos_sale',
       contractualAmount: 5000,
@@ -644,7 +644,7 @@ async function runTests() {
     // Movimiento 1: Efectivo $3.000
     t.set(`financial_movements/${mov1Id}`, {
       id: mov1Id,
-      complexId: 'B',
+      complexId: 'complejo_pos_demo',
       operationId: opId,
       ticketCode,
       amount: 3000,
@@ -655,7 +655,7 @@ async function runTests() {
     // Movimiento 2: Transferencia $2.000
     t.set(`financial_movements/${mov2Id}`, {
       id: mov2Id,
-      complexId: 'B',
+      complexId: 'complejo_pos_demo',
       operationId: opId,
       ticketCode,
       amount: 2000,
@@ -728,20 +728,20 @@ async function runTests() {
 
     t.set('operations/op_energy_sale', {
       id: 'op_energy_sale',
-      complexId: 'B',
+      complexId: 'complejo_pos_demo',
       contractualAmount: 2000,
       totalCollected: 2000,
       paymentStatus: 'paid'
     });
     t.set(`financial_movements/mov_energy_sale`, {
       id: 'mov_energy_sale',
-      complexId: 'B',
+      complexId: 'complejo_pos_demo',
       operationId: 'op_energy_sale',
       amount: 2000
     });
     t.set(`idempotency_keys/${idemKey}`, {
       idempotencyKey: idemKey,
-      complexId: 'B',
+      complexId: 'complejo_pos_demo',
       operationId: 'op_energy_sale',
       amount: 2000,
       status: 'completed',

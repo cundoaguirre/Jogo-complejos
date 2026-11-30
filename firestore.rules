@@ -139,11 +139,7 @@ service cloud.firestore {
     }
 
     function listHasComplexId(listVal, complexId) {
-      return listVal is list && complexId != null && (
-        complexId in listVal ||
-        (complexId == 'complejo_central' && 'B' in listVal) ||
-        (complexId == 'B' && 'complejo_central' in listVal)
-      );
+      return listVal is list && complexId != null && complexId in listVal;
     }
 
     function canAccessUserDoc(data) {
