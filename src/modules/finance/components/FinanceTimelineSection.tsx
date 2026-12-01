@@ -50,27 +50,27 @@ const OPERATION_FILTER_OPTIONS: Array<{ value: OperationFilterValue; label: stri
 function renderTimelineBadge(kind: FinanceRowDisplay['kind']) {
   if (kind === 'booking') {
     return (
-      <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-lg bg-[#129D44]/20 text-[#129D44] dark:bg-emerald-500/20 dark:text-emerald-400 flex items-center justify-center shrink-0 transition-transform group-hover:scale-105">
+      <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-[6px] bg-[#129D44]/20 text-[#129D44] dark:bg-emerald-500/20 dark:text-emerald-400 flex items-center justify-center shrink-0 transition-transform group-hover:scale-105">
         <FinanceCalendarSolidIcon size={19} />
       </div>
     );
   }
   if (kind === 'purchase') {
     return (
-      <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-lg bg-purple-600/20 text-purple-600 dark:bg-purple-500/20 dark:text-purple-400 flex items-center justify-center shrink-0 transition-transform group-hover:scale-105">
+      <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-[6px] bg-purple-600/20 text-purple-600 dark:bg-purple-500/20 dark:text-purple-400 flex items-center justify-center shrink-0 transition-transform group-hover:scale-105">
         <FinancePurchaseSolidIcon size={19} />
       </div>
     );
   }
   if (kind === 'expense') {
     return (
-      <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-lg bg-red-500/20 text-red-500 dark:bg-red-500/20 dark:text-red-400 flex items-center justify-center shrink-0 transition-transform group-hover:scale-105">
+      <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-[6px] bg-red-500/20 text-red-500 dark:bg-red-500/20 dark:text-red-400 flex items-center justify-center shrink-0 transition-transform group-hover:scale-105">
         <FinanceExpenseSolidIcon size={19} />
       </div>
     );
   }
   return (
-    <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-lg bg-[#1d63b8]/20 text-[#1d63b8] dark:bg-blue-500/20 dark:text-blue-400 flex items-center justify-center shrink-0 transition-transform group-hover:scale-105">
+    <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-[6px] bg-[#062EFC]/20 text-[#062EFC] dark:bg-[#062EFC]/25 dark:text-[#6680FF] flex items-center justify-center shrink-0 transition-transform group-hover:scale-105">
       <FinanceStoreSolidIcon size={19} />
     </div>
   );
@@ -126,7 +126,7 @@ export const FinanceTimelineSection: React.FC<FinanceTimelineSectionProps> = ({
 
   return (
     <div className="lg:col-span-7">
-      <div className="bg-[#FFFFFF] dark:bg-slate-900 rounded-2xl border-0 shadow-none p-4 sm:p-5 pb-36 flex flex-col space-y-4">
+      <div className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-none p-4 sm:p-5 pb-36 flex flex-col space-y-4">
         {/* Fila Superior: Pestañas Movimientos | Operaciones y Filtro desplegable */}
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-5 sm:gap-6">

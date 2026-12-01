@@ -542,7 +542,7 @@ export const MembersModal: React.FC<MembersModalProps> = ({
                           member.role === 'owner' 
                             ? 'bg-emerald-100 dark:bg-emerald-950 text-[#129D44]' 
                             : member.role === 'manager'
-                              ? 'bg-blue-100 dark:bg-blue-950 text-blue-600 dark:text-blue-400'
+                              ? 'bg-[#062EFC]/10 dark:bg-[#062EFC]/20 text-[#062EFC] dark:text-[#6680FF]'
                               : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-gray-300'
                         }`}>
                           {member.role === 'owner' ? 'Propietario' : member.role === 'manager' ? 'Encargado' : 'Staff'}

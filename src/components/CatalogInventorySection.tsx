@@ -2910,7 +2910,7 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
                   </label>
                   <div className="grid grid-cols-5 gap-1">
                     {([
-                      { type: 'Empresa', label: 'Empresa', activeClass: 'bg-[#2563eb] text-white shadow-2xs' },
+                      { type: 'Empresa', label: 'Empresa', activeClass: 'bg-[#062EFC] text-white shadow-2xs' },
                       { type: 'Sector Público', label: 'S. Público', activeClass: 'bg-[#eab308] text-slate-900 shadow-2xs' },
                       { type: 'Persona', label: 'Persona', activeClass: 'bg-[#cbd5e1] text-slate-800 shadow-2xs' },
                       { type: 'ONG', label: 'ONG', activeClass: 'bg-[#9333ea] text-white shadow-2xs' },

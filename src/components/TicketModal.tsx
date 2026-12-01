@@ -349,8 +349,8 @@ export const TicketModal: React.FC<TicketModalProps> = ({
                   <Wallet size={28} strokeWidth={2} className="text-[#e53e3e]" />
                 </div>
               ) : (
-                <div className="w-14 h-14 rounded-2xl bg-[#eff6ff] flex items-center justify-center shrink-0">
-                  <ShoppingBag size={28} strokeWidth={2} className="text-[#1d63b8]" />
+                <div className="w-14 h-14 rounded-2xl bg-[#eef1ff] flex items-center justify-center shrink-0">
+                  <ShoppingBag size={28} strokeWidth={2} className="text-[#062EFC]" />
                 </div>
               )}
 

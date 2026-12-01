@@ -190,7 +190,7 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
           {halfHourMarkers.map((mk, mkIdx) => (
             <div
               key={`half-lbl-${mk.min}-${mkIdx}`}
-              className="absolute left-0 -translate-y-1/2 text-[10px] font-semibold text-blue-500 dark:text-blue-400 font-sans select-none"
+              className="absolute left-0 -translate-y-1/2 text-[10px] font-semibold text-[#062EFC] dark:text-[#6680FF] font-sans select-none"
               style={{ top: `${mk.topPx}px` }}
             >
               {mk.label}

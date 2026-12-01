@@ -54,7 +54,7 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
         badgeColor = 'bg-[#129D44]/15 text-[#129D44] font-bold border border-[#129D44]/30';
       } else if (i === 1) {
         badgeLabel = 'Semana anterior';
-        badgeColor = 'bg-blue-50 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 font-semibold';
+        badgeColor = 'bg-[#062EFC]/10 text-[#062EFC] dark:bg-[#062EFC]/20 dark:text-[#6680FF] font-semibold';
       } else {
         badgeLabel = `Semana ${format(mon, 'dd/MM')}`;
       }

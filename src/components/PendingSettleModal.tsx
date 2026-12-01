@@ -537,7 +537,7 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
   const amountSubtitle = isExpenseOrPurchase ? 'total a pagar' : 'total a cobrar';
 
   // Action button title and color
-  // Mostrador: #1d63b8 | Gastos: #7c12e8 | Compras: #7c12e8 | Reservas: #129D44
+  // Mostrador: #062EFC | Gastos: #7c12e8 | Compras: #7c12e8 | Reservas: #129D44
   const actionButtonText = isBooking
     ? 'Cobrar reserva'
     : isExpense
@@ -550,7 +550,7 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
     ? 'bg-[#129D44] hover:bg-[#099609]' 
     : isExpenseOrPurchase 
     ? 'bg-[#7c12e8] hover:bg-[#680ec9]' 
-    : 'bg-[#1d63b8] hover:bg-[#18549e]';
+    : 'bg-[#062EFC] hover:bg-[#0525D4]';
 
   // Badge background for amount
   const badgeBgColor = isFalta
@@ -559,7 +559,7 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
     ? 'bg-[#f1e8fc] text-[#7c12e8]'
     : isBooking
     ? 'bg-emerald-100 text-[#129D44]'
-    : 'bg-[#e8f0fe] text-[#1d63b8]';
+    : 'bg-[#EEF1FF] text-[#062EFC]';
 
   // Search results for Clients (users) or Entities (expenseEntities)
   const filteredUsers = users.filter((u: any) => {
@@ -942,7 +942,7 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
                                 return copy;
                               });
                             }}
-                            className="text-[11px] font-bold text-blue-600 underline cursor-pointer"
+                            className="text-[11px] font-bold text-[#062EFC] dark:text-[#6680FF] underline cursor-pointer"
                           >
                             Sobran ${sobrante.toLocaleString('es-AR')}
                           </button>

@@ -20,7 +20,7 @@ export const DAYS_OF_WEEK = [
 
 export const COURT_COLOR_PALETTE = [
   '#129D44',
-  '#2563EB',
+  '#062EFC',
   '#F59E0B',
   '#8B5CF6',
   '#EC4899',
@@ -482,7 +482,7 @@ export function computeDemandAnalytics(params: {
       name: complexName || 'Complejo',
       count: complexCount,
       revenue: complexRev,
-      color: '#2563EB',
+      color: '#062EFC',
     },
   ].sort((a, b) => b.count - a.count);
 

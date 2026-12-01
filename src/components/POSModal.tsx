@@ -1482,7 +1482,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                   placeholder="Buscar productos..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full h-11 pl-10 pr-8 rounded-full bg-white dark:bg-slate-800 border border-gray-100 dark:border-slate-700 shadow-2xs text-xs sm:text-sm font-medium text-gray-900 dark:text-white outline-none focus:ring-2 focus:ring-[#1d63b8]"
+                  className="w-full h-11 pl-10 pr-8 rounded-full bg-white dark:bg-slate-800 border border-gray-100 dark:border-slate-700 shadow-2xs text-xs sm:text-sm font-medium text-gray-900 dark:text-white outline-none focus:ring-2 focus:ring-[#062EFC]"
                 />
                 {searchQuery && (
                   <button
@@ -1568,7 +1568,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                             </span>
                             <div className="flex items-center gap-1.5 shrink-0">
                               {cartMatch && (
-                                <div className="w-5 h-5 rounded-full bg-[#1d63b8]/15 text-[#1d63b8] text-[11px] font-black flex items-center justify-center">
+                                <div className="w-5 h-5 rounded-full bg-[#062EFC]/15 text-[#062EFC] dark:bg-[#062EFC]/25 dark:text-[#6680FF] text-[11px] font-black flex items-center justify-center">
                                   {cartMatch.quantity}
                                 </div>
                               )}
@@ -1596,7 +1596,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                               e.stopPropagation();
                               if (!isOutOfStock) handleProductAdd(product);
                             }}
-                            className="w-8 h-8 rounded-full bg-[#1d63b8] text-white flex items-center justify-center shadow-xs active:scale-95 transition-transform cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                            className="w-8 h-8 rounded-full bg-[#062EFC] hover:bg-[#0525D4] text-white flex items-center justify-center shadow-xs active:scale-95 transition-transform cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                           >
                             <Plus size={16} strokeWidth={2.5} />
                           </button>
@@ -1687,7 +1687,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setStep(2)}
-                    className="w-full h-13 rounded-2xl bg-[#1d63b8] hover:bg-[#18539c] text-white font-black text-sm flex items-center justify-between px-5 shadow-lg shadow-[#1d63b8]/25 active:scale-[0.99] transition-all cursor-pointer"
+                    className="w-full h-13 rounded-2xl bg-[#062EFC] hover:bg-[#0525D4] text-white font-black text-sm flex items-center justify-between px-5 shadow-lg shadow-[#062EFC]/25 active:scale-[0.99] transition-all cursor-pointer"
                   >
                     <div className="flex items-center gap-2">
                       <ShoppingCart size={18} />
@@ -1776,7 +1776,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                           placeholder="Buscar por nombre o teléfono..."
                           value={clientSearchText}
                           onChange={(e) => setClientSearchText(e.target.value)}
-                          className="w-full h-8 pl-8 pr-3 rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-medium text-gray-900 dark:text-white outline-none focus:ring-1 focus:ring-[#1d63b8]"
+                          className="w-full h-8 pl-8 pr-3 rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-medium text-gray-900 dark:text-white outline-none focus:ring-1 focus:ring-[#062EFC]"
                           autoFocus
                         />
                       </div>
@@ -1793,7 +1793,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                                 setIsClientSearchOpen(false);
                                 setClientSearchText('');
                               }}
-                              className="p-2 hover:bg-blue-50 dark:hover:bg-slate-700/60 rounded-lg flex items-center justify-between cursor-pointer transition-colors"
+                              className="p-2 hover:bg-[#EEF1FF] dark:hover:bg-slate-700/60 rounded-lg flex items-center justify-between cursor-pointer transition-colors"
                             >
                               <div>
                                 <span className="font-bold text-gray-900 dark:text-white block">
@@ -1886,7 +1886,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                             className={`border-0 border-none ring-0 focus:ring-0 outline-none rounded-lg px-3 py-1.5 w-24 text-center font-bold text-xs sm:text-sm text-gray-900 dark:text-white transition-colors ${
                               isFalta 
                                 ? 'bg-[#fce8e8] dark:bg-red-950/50' 
-                                : 'bg-[#e8effa] dark:bg-blue-950/50'
+                                : 'bg-[#EEF1FF] dark:bg-[#062EFC]/20'
                             }`}
                           />
 
@@ -1947,7 +1947,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                           <button
                             type="button"
                             onClick={handleAutocorrectSobrante}
-                            className="text-[11px] font-bold text-[#1d63b8] underline cursor-pointer"
+                            className="text-[11px] font-bold text-[#062EFC] dark:text-[#6680FF] underline cursor-pointer"
                           >
                             Sobran ${sobrante.toLocaleString()}
                           </button>
@@ -1988,7 +1988,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                 disabled={!canFinalizeSale}
                 className={`w-full py-4 px-4 rounded-2xl font-black text-sm sm:text-base flex items-center justify-center gap-2 shadow-lg transition-all ${
                   canFinalizeSale
-                    ? 'bg-[#1d63b8] hover:bg-[#18539c] text-white shadow-[#1d63b8]/25 active:scale-98 cursor-pointer'
+                    ? 'bg-[#062EFC] hover:bg-[#0525D4] text-white shadow-[#062EFC]/25 active:scale-98 cursor-pointer'
                     : 'bg-gray-200 dark:bg-slate-800 text-gray-400 dark:text-slate-600 cursor-not-allowed shadow-none'
                 }`}
               >
@@ -2127,7 +2127,7 @@ export const POSModal: React.FC<POSModalProps> = ({
               <div 
                 className={`w-16 h-16 rounded-3xl flex items-center justify-center mx-auto shadow-inner ${
                   confirmationData.type === 'mostrador' 
-                    ? 'bg-blue-50 dark:bg-blue-950/80 text-[#1d63b8]' 
+                    ? 'bg-[#EEF1FF] dark:bg-[#062EFC]/20 text-[#062EFC] dark:text-[#6680FF]'
                     : 'bg-purple-50 dark:bg-purple-950/80 text-[#7c12e8]'
                 }`}
               >
@@ -2163,7 +2163,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                   </div>
                 )}
                 <div className={`pt-2 border-t border-gray-200 dark:border-slate-700 flex justify-between items-baseline font-black ${
-                  confirmationData.type === 'mostrador' ? 'text-[#1d63b8]' : 'text-[#7c12e8]'
+                  confirmationData.type === 'mostrador' ? 'text-[#062EFC] dark:text-[#6680FF]' : 'text-[#7c12e8]'
                 }`}>
                   <span className="text-xs uppercase tracking-wider">Total:</span>
                   <span className="font-mono text-2xl font-black">
@@ -2177,7 +2177,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                 onClick={handleCloseConfirmation}
                 className={`w-full py-3.5 text-white font-black text-xs sm:text-sm rounded-xl shadow-md transition-all cursor-pointer ${
                   confirmationData.type === 'mostrador'
-                    ? 'bg-[#1d63b8] hover:bg-[#18539c]'
+                    ? 'bg-[#062EFC] hover:bg-[#0525D4]'
                     : 'bg-[#7c12e8] hover:bg-[#680fc5]'
                 }`}
               >

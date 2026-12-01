@@ -202,8 +202,8 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
   const isJogoBillingOp = isJogoBillingOperation(operation);
 
   // Block color & hex
-  // Mostrador: #1d63b8 | Gastos/Compras: #7c12e8 | Reservas: #129D44
-  const blockBgClass = isBooking ? 'bg-[#129D44]' : isExpenseOrPurchase ? 'bg-[#7c12e8]' : 'bg-[#1d63b8]';
+  // Mostrador: #062EFC | Gastos/Compras: #7c12e8 | Reservas: #129D44
+  const blockBgClass = isBooking ? 'bg-[#129D44]' : isExpenseOrPurchase ? 'bg-[#7c12e8]' : 'bg-[#062EFC]';
 
   // Resolved client / entity name
   const resolvedName = useMemo(() => {
@@ -843,7 +843,7 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
                         </button>
                       )
                     ) : (
-                      <span className="bg-[#e8effa] text-[#1d63b8] font-bold text-xs px-4 py-1.5 rounded-xl inline-block shadow-2xs">
+                      <span className="bg-[#EEF1FF] text-[#062EFC] font-bold text-xs px-4 py-1.5 rounded-xl inline-block shadow-2xs">
                         Pagado
                       </span>
                     )}

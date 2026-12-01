@@ -417,8 +417,8 @@ export async function generateThermalTicketBlob(data: TicketImageData): Promise<
   // =========================================================================
   // 1. ENCABEZADO: Icon Square + Title + Complex name / phone + Date
   // =========================================================================
-  let iconBg = '#eff6ff';
-  let iconFg = '#1d63b8';
+  let iconBg = '#eef1ff';
+  let iconFg = '#062EFC';
   let headerTitle = 'Mostrador';
 
   if (isBooking) {

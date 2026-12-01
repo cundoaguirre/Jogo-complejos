@@ -174,7 +174,7 @@ export const BillingNoticeModal: React.FC<BillingNoticeModalProps> = ({
         >
           {/* Top Row */}
           <div className="flex items-center justify-between">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-blue-100 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800/60">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-[#062EFC]/10 dark:bg-[#062EFC]/20 text-[#062EFC] dark:text-[#6680FF] border border-[#062EFC]/20 dark:border-[#062EFC]/35">
               <Calendar size={13} />
               <span>Turnos de Jogo</span>
             </div>
@@ -247,7 +247,7 @@ export const BillingNoticeModal: React.FC<BillingNoticeModalProps> = ({
         >
           {/* Top Row */}
           <div className="flex items-center justify-between">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-blue-100 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800/60">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-[#062EFC]/10 dark:bg-[#062EFC]/20 text-[#062EFC] dark:text-[#6680FF] border border-[#062EFC]/20 dark:border-[#062EFC]/35">
               <Calendar size={13} />
               <span>Plan Jogo</span>
             </div>

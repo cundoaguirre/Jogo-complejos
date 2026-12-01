@@ -630,14 +630,14 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   // ===========================================================================
 
   // Fila Mostrador:
-  doc.setFillColor(239, 246, 255); // #EFF6FF
-  doc.setDrawColor(219, 234, 254); // #DBEAFE
+  doc.setFillColor(238, 241, 255); // #EEF1FF
+  doc.setDrawColor(214, 222, 255); // #D6DEFF
   doc.setLineWidth(0.3);
   doc.roundedRect(80, 76, 11, 11, 2.5, 2.5, 'FD');
 
-  // Ícono vectorial limpio de shopping basket en azul #2563EB centrado en el badge
-  doc.setDrawColor(37, 99, 235); // #2563EB
-  doc.setFillColor(37, 99, 235);
+  // Ícono vectorial limpio de shopping basket en azul #062EFC centrado en el badge
+  doc.setDrawColor(6, 46, 252); // #062EFC
+  doc.setFillColor(6, 46, 252);
   doc.setLineWidth(0.4);
   doc.roundedRect(82.5, 80.5, 6, 4.2, 0.8, 0.8, 'FD');
   // Ranuras interiores blancas
@@ -647,7 +647,7 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   doc.line(85.5, 81.3, 85.5, 83.8);
   doc.line(86.7, 81.3, 86.7, 83.8);
   // Asas diagonales
-  doc.setDrawColor(37, 99, 235);
+  doc.setDrawColor(6, 46, 252);
   doc.setLineWidth(0.5);
   doc.line(83.4, 80.5, 84.8, 78.5);
   doc.line(87.6, 80.5, 86.2, 78.5);

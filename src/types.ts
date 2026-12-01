@@ -746,7 +746,7 @@ export interface ExpenseEntity {
 export const getExpenseEntityTypeBadgeClass = (type?: ExpenseEntityType | string | null): string => {
   switch (type) {
     case 'Empresa':
-      return 'bg-[#2563eb] text-white';
+      return 'bg-[#062EFC] text-white';
     case 'Sector Público':
       return 'bg-[#eab308] text-slate-900';
     case 'Persona':

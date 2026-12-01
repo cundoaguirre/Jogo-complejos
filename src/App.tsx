@@ -4322,7 +4322,7 @@ const ExposureStatsModal = ({
     };
 
     const bookingModes = {
-      clasico: { id: 'clasico', label: 'Clásico', percentage: 54, colorHex: '#2563EB', count: Math.round(baseReservations * 0.54) },
+      clasico: { id: 'clasico', label: 'Clásico', percentage: 54, colorHex: '#062EFC', count: Math.round(baseReservations * 0.54) },
       falta_gente: { id: 'falta_gente', label: 'Falta gente', percentage: 31, colorHex: '#129D44', count: Math.round(baseReservations * 0.31) },
       desafio: { id: 'desafio', label: 'Desafío', percentage: 15, colorHex: '#8B5CF6', count: Math.round(baseReservations * 0.15) }
     };
@@ -4427,12 +4427,12 @@ const ExposureStatsModal = ({
       bg: 'bg-emerald-50 dark:bg-emerald-950/30'
     },
     visitas: {
-      stroke: '#3B82F6',
-      fill: 'rgba(59, 130, 246, 0.18)',
-      gradientStart: '#3B82F6',
-      gradientEnd: '#60A5FA',
-      text: 'text-blue-600 dark:text-blue-400',
-      bg: 'bg-blue-50 dark:bg-blue-950/30'
+      stroke: '#062EFC',
+      fill: 'rgba(6, 46, 252, 0.18)',
+      gradientStart: '#062EFC',
+      gradientEnd: '#5C78FF',
+      text: 'text-[#062EFC] dark:text-[#6680FF]',
+      bg: 'bg-[#062EFC]/10 dark:bg-[#062EFC]/20'
     },
     clic_reservas: {
       stroke: '#F59E0B',
@@ -4498,10 +4498,10 @@ const ExposureStatsModal = ({
       label: 'Clásico', 
       percentage: data?.bookingModes?.clasico?.percentage ?? 54, 
       count: data?.bookingModes?.clasico?.count ?? 41,
-      bgClass: 'bg-blue-600 dark:bg-blue-500', 
-      textClass: 'text-blue-600 dark:text-blue-400',
-      borderClass: 'border-blue-500',
-      dotClass: 'bg-blue-600'
+      bgClass: 'bg-[#062EFC]', 
+      textClass: 'text-[#062EFC] dark:text-[#6680FF]',
+      borderClass: 'border-[#062EFC]',
+      dotClass: 'bg-[#062EFC]'
     },
     falta_gente: { 
       label: 'Falta gente', 
@@ -4643,7 +4643,7 @@ const ExposureStatsModal = ({
             {/* Legend with total person counts next to each mode */}
             <div className="flex items-center justify-between text-[11px] pt-0.5 px-0.5">
               <div className="flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-blue-600 dark:bg-blue-500"></span>
+                <span className="w-2 h-2 rounded-full bg-[#062EFC]"></span>
                 <span className="font-semibold text-slate-700 dark:text-slate-300">
                   Clásico <strong className="text-slate-900 dark:text-white">{modesData.clasico.count}</strong>
                 </span>
@@ -4797,7 +4797,7 @@ const ExposureStatsModal = ({
                 <div className="flex-1 h-5 sm:h-5.5 rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5 overflow-hidden">
                   <div 
                     style={{ width: `${data?.demographicsSex?.men?.percentage ?? 68}%` }}
-                    className="bg-blue-600 dark:bg-blue-500 h-full rounded transition-all duration-500"
+                    className="bg-[#062EFC] h-full rounded transition-all duration-500"
                   />
                 </div>
                 <span className="text-xs font-black text-slate-900 dark:text-white w-12 text-right flex-shrink-0">
@@ -4834,7 +4834,7 @@ const ExposureStatsModal = ({
               {/* Legend for Age bars */}
               <div className="flex items-center gap-2.5 text-[11px]">
                 <div className="flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-blue-600 dark:bg-blue-500"></span>
+                  <span className="w-2 h-2 rounded-full bg-[#062EFC]"></span>
                   <span className="text-slate-600 dark:text-slate-300 font-medium">Hombres</span>
                 </div>
                 <div className="flex items-center gap-1">
@@ -4885,7 +4885,7 @@ const ExposureStatsModal = ({
                           {/* Men segment (Azul) */}
                           <div 
                             style={{ width: `${menFraction}%` }} 
-                            className="bg-blue-600 dark:bg-blue-500 h-full transition-all"
+                            className="bg-[#062EFC] h-full transition-all"
                           />
 
                           {/* Women segment (Rosa) */}
@@ -4911,7 +4911,7 @@ const ExposureStatsModal = ({
                             transition={{ duration: 0.12 }}
                             className="absolute -top-7 left-1/3 -translate-x-1/2 bg-slate-900/95 dark:bg-slate-800/95 text-white px-2.5 py-0.5 rounded-lg shadow-md border border-slate-700/60 flex items-center gap-2 text-[10px] whitespace-nowrap z-50 pointer-events-none select-none"
                           >
-                            <span className="text-blue-400 font-bold">Hombres: {menCount} ({ageRow.menPct}%)</span>
+                            <span className="text-[#6680FF] font-bold">Hombres: {menCount} ({ageRow.menPct}%)</span>
                             <span className="text-slate-500">•</span>
                             <span className="text-pink-400 font-bold">Mujeres: {womenCount} ({ageRow.womenPct}%)</span>
                           </motion.div>
@@ -5335,7 +5335,7 @@ const MatchListCard = ({
             </div>
           )}
           {category === 'proximos' && (
-            <span className="text-blue-600 dark:text-blue-400 font-bold text-xs lg:text-sm lg:px-2.5 lg:py-0.5 rounded-full">
+            <span className="text-[#062EFC] dark:text-[#6680FF] font-bold text-xs lg:text-sm lg:px-2.5 lg:py-0.5 rounded-full">
               Próximo
             </span>
           )}
@@ -8427,7 +8427,7 @@ export default function App() {
               </button>
             )}
             {activeTab === 'finance' && (
-              <div className="w-8 h-8 md:w-9 md:h-9 rounded-[10px] bg-[#129D44] flex items-center justify-center px-1.5 shrink-0 select-none">
+              <div className="w-8 h-8 md:w-9 md:h-9 rounded-[6px] bg-[#129D44] flex items-center justify-center px-1.5 shrink-0 select-none">
                 <img
                   src="/assets/jogo-logo-white.png"
                   onError={(e) => {

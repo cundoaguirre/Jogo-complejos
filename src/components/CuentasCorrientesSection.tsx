@@ -149,10 +149,10 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
 
         <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-gray-100 dark:border-slate-800 shadow-xs">
           <div className="flex items-center gap-2 text-xs font-bold text-gray-500 mb-1">
-            <User size={15} className="text-blue-500" />
+            <User size={15} className="text-[#062EFC] dark:text-[#6680FF]" />
             <span>Clientes con Deuda</span>
           </div>
-          <div className="text-2xl font-black text-blue-600 font-mono">
+          <div className="text-2xl font-black text-[#062EFC] dark:text-[#6680FF] font-mono">
             {debtors.length}
           </div>
           <p className="text-[11px] text-gray-400 mt-1">Usuarios registrados con saldo deudor</p>

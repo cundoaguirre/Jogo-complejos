@@ -17,7 +17,7 @@ function renderMethodIcon(bucketKey: CajaBreakdownBucketKey) {
     case 'cash':
       return <Banknote size={14} className="text-emerald-600 shrink-0" />;
     case 'transfer':
-      return <ArrowLeftRight size={14} className="text-sky-600 shrink-0" />;
+      return <ArrowLeftRight size={14} className="text-[#062EFC] dark:text-[#6680FF] shrink-0" />;
     case 'card':
       return <CreditCard size={14} className="text-violet-600 shrink-0" />;
     case 'mercado_pago':

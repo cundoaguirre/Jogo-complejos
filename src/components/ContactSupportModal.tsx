@@ -249,7 +249,7 @@ export const ContactSupportModal: React.FC<ContactSupportModalProps> = ({
         );
       default:
         return (
-          <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400">
+          <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-lg bg-[#062EFC]/10 dark:bg-[#062EFC]/20 text-[#062EFC] dark:text-[#6680FF]">
             <HelpCircle size={12} /> Consulta
           </span>
         );
@@ -261,7 +261,7 @@ export const ContactSupportModal: React.FC<ContactSupportModalProps> = ({
       case 'resolved':
         return <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-300">Resuelto</span>;
       case 'in_review':
-        return <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-300">En Revisión</span>;
+        return <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#062EFC]/10 text-[#062EFC] dark:bg-[#062EFC]/20 dark:text-[#6680FF]">En Revisión</span>;
       default:
         return <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-yellow-100 text-yellow-800 dark:bg-yellow-900/60 dark:text-yellow-300">Pendiente</span>;
     }
@@ -440,7 +440,7 @@ export const ContactSupportModal: React.FC<ContactSupportModalProps> = ({
                     {[
                       { id: 'bug', label: 'Reportar Error', sub: 'Falla o bug', icon: Bug, color: 'text-red-600 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/50' },
                       { id: 'feature', label: 'Sugerir Mejora', sub: 'Nueva función', icon: Lightbulb, color: 'text-amber-600 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900/50' },
-                      { id: 'inquiry', label: 'Consulta', sub: 'Duda o ayuda', icon: HelpCircle, color: 'text-blue-600 bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-900/50' },
+                      { id: 'inquiry', label: 'Consulta', sub: 'Duda o ayuda', icon: HelpCircle, color: 'text-[#062EFC] dark:text-[#6680FF] bg-[#062EFC]/10 dark:bg-[#062EFC]/20 border-[#062EFC]/25 dark:border-[#062EFC]/40' },
                       { id: 'urgent', label: 'Urgente', sub: 'Bloqueo total', icon: AlertTriangle, color: 'text-purple-600 bg-purple-50 dark:bg-purple-950/40 border-purple-200 dark:border-purple-900/50' },
                     ].map((item, itemIdx) => {
                       const isSelected = ticketType === item.id;
@@ -636,7 +636,7 @@ export const ContactSupportModal: React.FC<ContactSupportModalProps> = ({
                       type="button"
                       disabled={isSubmitting}
                       onClick={() => handleSend('email')}
-                      className="bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white font-bold py-3 px-4 rounded-xl flex items-center justify-center gap-2 text-xs shadow-md transition-all cursor-pointer disabled:opacity-50"
+                      className="bg-[#062EFC] hover:bg-[#0525D4] active:scale-[0.98] text-white font-bold py-3 px-4 rounded-xl flex items-center justify-center gap-2 text-xs shadow-md transition-all cursor-pointer disabled:opacity-50"
                     >
                       <Mail size={16} />
                       Enviar por Correo

@@ -225,7 +225,7 @@ export const CancelBookingModal: React.FC<CancelBookingModalProps> = ({
                 <div className="p-3.5 bg-gray-50 dark:bg-slate-800/80 rounded-2xl border border-gray-100 dark:border-slate-700 space-y-2 font-mono text-xs">
                   <div className="flex justify-between items-center text-gray-700 dark:text-slate-300">
                     <span>Devolución al cliente:</span>
-                    <span className="font-bold text-blue-600 dark:text-blue-400">
+                    <span className="font-bold text-[#062EFC] dark:text-[#6680FF]">
                       ${importeADevolver.toLocaleString()}
                     </span>
                   </div>
@@ -283,7 +283,7 @@ export const CancelBookingModal: React.FC<CancelBookingModalProps> = ({
                     <>
                       <div className="flex justify-between text-gray-700 dark:text-slate-300">
                         <span>• Devolver al cliente:</span>
-                        <span className="font-bold text-blue-600 dark:text-blue-400">
+                        <span className="font-bold text-[#062EFC] dark:text-[#6680FF]">
                           ${importeADevolver.toLocaleString()}
                         </span>
                       </div>
