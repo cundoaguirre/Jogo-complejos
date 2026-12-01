@@ -1,0 +1,39 @@
+/**
+ * Contratos de unificación de movimientos reales de caja (compatibles con financialMath.ts).
+ */
+
+import type { UnifiedFinancialMovementInput } from '../../../lib/financialMath';
+import type {
+  RawBookingSource,
+  RawLegacyTransactionSource,
+  RawMovementSource,
+  RawOperationSource,
+  StructuredPaymentLine,
+  UnifiedClientResolver,
+  UnifiedSourceKind
+} from './source.types';
+
+export interface UnifyMovementsParams {
+  targetId: string;
+  targetIds: string[];
+  financialMovements: RawMovementSource[];
+  operations?: RawOperationSource[];
+  legacyTransactions?: RawLegacyTransactionSource[];
+  bookings?: RawBookingSource[];
+  clientResolver?: UnifiedClientResolver;
+}
+
+export interface UnifiedMovementRecord extends UnifiedFinancialMovementInput {
+  date: Date | null;
+  hasValidDate: boolean;
+  hasExplicitTime: boolean;
+  category: string;
+  paymentMethod: string;
+  paymentLines: StructuredPaymentLine[];
+  responsibleName: string;
+  ticketCode?: string;
+  notes?: string;
+  isLegacy?: boolean;
+  sourceKind: UnifiedSourceKind;
+  originalDoc?: RawMovementSource | RawOperationSource;
+}

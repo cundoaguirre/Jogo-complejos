@@ -2,10 +2,8 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
 import {
   getFirestore,
-  initializeFirestore,
   doc,
   getDocFromServer,
-  type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -16,22 +14,7 @@ export const FIRESTORE_DATABASE_ID =
   firebaseConfig.firestoreDatabaseId ||
   'ai-studio-apidegestindecli-29cae824-e5de-47b3-b428-1f598e3f8424';
 
-function createFirestoreInstance(): Firestore {
-  try {
-    // Force long-polling to avoid WebChannel/HTTP2 stream stalls in proxied/iframe environments
-    return initializeFirestore(
-      app,
-      {
-        experimentalForceLongPolling: true,
-      },
-      FIRESTORE_DATABASE_ID
-    );
-  } catch {
-    return getFirestore(app, FIRESTORE_DATABASE_ID);
-  }
-}
-
-export const db = createFirestoreInstance(); /* CRITICAL: The app will break without this line */
+export const db = getFirestore(app, FIRESTORE_DATABASE_ID); /* CRITICAL: The app will break without this line */
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 // Force account selection so users with multiple Google accounts can choose which one to sign in with
