@@ -1,5 +1,9 @@
 import { format, isSameDay } from 'date-fns';
 import { es } from 'date-fns/locale';
+import type {
+  CajaBreakdownBucketKey,
+  CajaBreakdownResult
+} from '../../../lib/financialMath';
 import type { Court } from '../../../types';
 import { computeTrend } from '../domain/period';
 import type { FinanceTrendResult } from '../types/finance.types';
@@ -532,3 +536,72 @@ export function resolveTrendBadgeState({
   };
 }
 
+export interface CajaNetBreakdownRow {
+  key: CajaBreakdownBucketKey;
+  label: string;
+  amount: number;
+  income: number;
+  expense: number;
+}
+
+export interface CajaNetBreakdownResult {
+  rows: CajaNetBreakdownRow[];
+  netTotal: number;
+  hasMovements: boolean;
+}
+
+const CAJA_NET_BUCKET_ORDER: Array<{ key: CajaBreakdownBucketKey; label: string }> = [
+  { key: 'cash', label: 'Efectivo' },
+  { key: 'transfer', label: 'Transferencia' },
+  { key: 'card', label: 'Tarjeta' },
+  { key: 'mercado_pago', label: 'Mercado Pago' }
+];
+
+export function resolveCajaNetBreakdown(
+  breakdown?: CajaBreakdownResult | null
+): CajaNetBreakdownResult {
+  if (!breakdown) {
+    return {
+      rows: [],
+      netTotal: 0,
+      hasMovements: false
+    };
+  }
+
+  const incomeByKey = new Map<CajaBreakdownBucketKey, number>();
+  const expenseByKey = new Map<CajaBreakdownBucketKey, number>();
+
+  for (const item of breakdown.incomes || []) {
+    incomeByKey.set(item.key, (incomeByKey.get(item.key) ?? 0) + (Number(item.amount) || 0));
+  }
+
+  for (const item of breakdown.expenses || []) {
+    expenseByKey.set(item.key, (expenseByKey.get(item.key) ?? 0) + (Number(item.amount) || 0));
+  }
+
+  const rows: CajaNetBreakdownRow[] = [];
+  let netTotal = 0;
+
+  for (const bucket of CAJA_NET_BUCKET_ORDER) {
+    const income = Math.round(incomeByKey.get(bucket.key) ?? 0);
+    const expense = Math.round(expenseByKey.get(bucket.key) ?? 0);
+
+    if (income !== 0 || expense !== 0) {
+      const amount = income - expense;
+      rows.push({
+        key: bucket.key,
+        label: bucket.label,
+        amount,
+        income,
+        expense
+      });
+      netTotal += amount;
+    }
+  }
+
+  return {
+    rows,
+    netTotal,
+    hasMovements: Boolean(breakdown.hasMovements) && rows.length > 0
+  };
+}

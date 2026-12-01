@@ -538,7 +538,8 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
 
   return (
     <AnimatePresence>
-      <div 
+      <div
+        key="operation-ticket-card-overlay"
         className={cn("fixed inset-0 flex items-end justify-center bg-black/60 backdrop-blur-xs p-0 pointer-events-auto", zIndexClass || "z-[70]")}
         onClick={onClose}
       >
@@ -1133,6 +1134,7 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
         </motion.div>
       </div>
       <ConfirmDeleteCardModal
+        key="operation-ticket-confirm-delete"
         isOpen={showConfirmDelete}
         onClose={() => {
           if (!isDeleting) {

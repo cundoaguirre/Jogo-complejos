@@ -756,12 +756,13 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
   }, []);
 
   const handleSavePurchaseMethodsOrder = (newOrder: string[]) => {
-    setOrderedPurchaseMethods(newOrder);
+    const dedupedOrder = Array.from(new Set(newOrder));
+    setOrderedPurchaseMethods(dedupedOrder);
     try {
-      localStorage.setItem('jogo_payment_methods_order', JSON.stringify(newOrder));
+      localStorage.setItem('jogo_payment_methods_order', JSON.stringify(dedupedOrder));
       window.dispatchEvent(new Event('jogo_payment_methods_order_changed'));
     } catch (e) {}
-    setPurchasePayments(prev => prev.length === 1 ? [{ ...prev[0], method: newOrder[0] as any || 'Efectivo' }] : prev);
+    setPurchasePayments(prev => prev.length === 1 ? [{ ...prev[0], method: dedupedOrder[0] as any || 'Efectivo' }] : prev);
   };
   const purchaseSheetDragControls = useDragControls();
 

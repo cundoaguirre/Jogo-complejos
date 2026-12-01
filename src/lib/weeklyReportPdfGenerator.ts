@@ -110,8 +110,9 @@ function formatPeriodSubheader(startDateStr: string, endDateStr: string): string
  * Formatea importes en pesos argentinos con signo $.
  * Ej: $417.500
  */
-function formatARS(amount: number): string {
+export function formatARS(amount: number): string {
   const num = Math.round(Number(amount) || 0);
+  if (num < 0) return '-$' + Math.abs(num).toLocaleString('es-AR');
   return '$' + num.toLocaleString('es-AR');
 }
 

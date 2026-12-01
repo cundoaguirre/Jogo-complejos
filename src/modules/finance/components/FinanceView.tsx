@@ -61,7 +61,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   const {
     targetId,
     financialMovements,
-    rawBookings,
+    effectiveBookings,
     users,
     venueProfile,
     expenseCategories,
@@ -85,6 +85,8 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     financePeriod,
     includeExpenseCatalog: isManualTxModalOpen
   });
+
+  const effectiveUsers = parentUsers && parentUsers.length > 0 ? parentUsers : users;
 
   // Estado para Modal de Confirmación de Eliminación Definitiva y Toast
   const [deleteTarget, setDeleteTarget] = useState<DeleteFinanceRecordTarget | null>(null);
@@ -220,7 +222,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         onClose={() => setIsPOSModalOpen(false)}
         complexId={targetId}
         onNavigateToUserProfile={onNavigateToUserProfile}
-        users={parentUsers || users}
+        users={effectiveUsers}
       />
 
       {/* Modal de Tarjeta de Operación (Boleto Troquelado) */}
@@ -229,8 +231,8 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         onClose={() => setCardModalOperation(null)}
         operation={cardModalOperation}
         movements={ticketModalMovements}
-        users={parentUsers && parentUsers.length > 0 ? parentUsers : users}
-        bookings={rawBookings}
+        users={effectiveUsers}
+        bookings={effectiveBookings}
         complexId={targetId}
         onNavigateToUserProfile={onNavigateToUserProfile}
         onOpenFullTicket={(op) => {
@@ -264,8 +266,8 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         venueProfile={venueProfile}
         operatorName={auth.currentUser?.displayName || undefined}
         originSection={activeSection}
-        users={users}
-        bookings={rawBookings}
+        users={effectiveUsers}
+        bookings={effectiveBookings}
         complexId={targetId}
         onDeleted={(concept) => {
           if (ticketModalOperation) {
@@ -308,8 +310,8 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         }
         complexId={targetId}
         operatorId={auth.currentUser?.uid || 'pos_operator'}
-        users={users}
-        bookings={rawBookings}
+        users={effectiveUsers}
+        bookings={effectiveBookings}
         onSuccess={() => {
           setSettleModalTarget(null);
         }}

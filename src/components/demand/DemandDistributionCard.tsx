@@ -152,14 +152,14 @@ export const DemandDistributionCard: React.FC<DemandDistributionCardProps> = ({
                 }}
                 className="h-4 w-full rounded-full overflow-hidden flex bg-slate-100 dark:bg-slate-800 touch-pan-y select-none"
               >
-                {items.map((item) => {
+                {items.map((item, idx) => {
                   const widthPct =
                     totalValid > 0 ? (item.count / totalValid) * 100 : 0;
                   const isDimmed =
                     selectedKey !== null && selectedKey !== item.key;
                   return (
                     <div
-                      key={item.key}
+                      key={`${item.key}-${idx}`}
                       onPointerEnter={() => onSelectKey(item.key)}
                       onPointerDown={(e) => {
                         e.stopPropagation();
@@ -192,7 +192,7 @@ export const DemandDistributionCard: React.FC<DemandDistributionCardProps> = ({
                 const isActive = selectedKey === item.key;
                 return (
                   <button
-                    key={`origin_${item.key}`}
+                    key={`origin_${item.key}-${idx}`}
                     type="button"
                     onPointerEnter={() => onSelectKey(item.key)}
                     onClick={(e) => {
@@ -223,11 +223,11 @@ export const DemandDistributionCard: React.FC<DemandDistributionCardProps> = ({
             </div>
           ) : (
             <div className="space-y-1.5">
-              {items.map((item) => {
+              {items.map((item, idx) => {
                 const isActive = selectedKey === item.key;
                 return (
                   <div
-                    key={`legend_${item.key}`}
+                    key={`legend_${item.key}-${idx}`}
                     onPointerEnter={() => onSelectKey(item.key)}
                     onPointerDown={(e) => {
                       e.stopPropagation();

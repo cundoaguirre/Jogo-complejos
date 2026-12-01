@@ -112,12 +112,12 @@ export const StartTimeStaggeredPicker: React.FC<StartTimeStaggeredPickerProps> =
           >
             <div className="grid grid-cols-2 gap-x-2 items-start">
               <div className="space-y-1">
-                {onHourSlots.map((slot) => {
+                {onHourSlots.map((slot, sIdx) => {
                   const isAvail = availableSet.has(slot);
                   const isSelected = value === slot;
                   return (
                     <button
-                      key={`h_${slot}`}
+                      key={`h_${slot}_${sIdx}`}
                       type="button"
                       disabled={!isAvail}
                       onClick={() => {
@@ -141,12 +141,12 @@ export const StartTimeStaggeredPicker: React.FC<StartTimeStaggeredPickerProps> =
               </div>
 
               <div className={cn('space-y-1', compactRow ? 'pt-3' : 'pt-3.5')}>
-                {halfHourSlots.map((slot) => {
+                {halfHourSlots.map((slot, sIdx) => {
                   const isAvail = availableSet.has(slot);
                   const isSelected = value === slot;
                   return (
                     <button
-                      key={`hh_${slot}`}
+                      key={`hh_${slot}_${sIdx}`}
                       type="button"
                       disabled={!isAvail}
                       onClick={() => {

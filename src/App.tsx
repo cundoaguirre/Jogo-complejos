@@ -2959,12 +2959,13 @@ const CreateMatchModal = ({
   }, []);
 
   const handleSaveBookingMethodsOrder = (newOrder: string[]) => {
-    setOrderedBookingMethods(newOrder);
+    const dedupedOrder = Array.from(new Set(newOrder));
+    setOrderedBookingMethods(dedupedOrder);
     try {
-      localStorage.setItem('jogo_payment_methods_order', JSON.stringify(newOrder));
+      localStorage.setItem('jogo_payment_methods_order', JSON.stringify(dedupedOrder));
       window.dispatchEvent(new Event('jogo_payment_methods_order_changed'));
     } catch (e) {}
-    setBookingPayments(prev => prev.length === 1 ? [{ ...prev[0], method: toBookingMethod(newOrder[0]) }] : prev);
+    setBookingPayments(prev => prev.length === 1 ? [{ ...prev[0], method: toBookingMethod(dedupedOrder[0]) }] : prev);
   };
   const [isBookingClientSearchOpen, setIsBookingClientSearchOpen] = useState(false);
   const bookingClientBoxRef = useRef<HTMLDivElement | null>(null);
@@ -3172,12 +3173,12 @@ const CreateMatchModal = ({
     }
 
     if (startH <= endH) {
-      return generateHalfHourSlots(startH, endH);
+      return Array.from(new Set(generateHalfHourSlots(startH, endH)));
     }
-    return [
+    return Array.from(new Set([
       ...generateHalfHourSlots(startH, 24),
       ...generateHalfHourSlots(0, endH),
-    ];
+    ]));
   }, [venue, data.date]);
 
   // 3. Hora: Desplegable con filtro reactivo de turnos ocupados cada 30 min

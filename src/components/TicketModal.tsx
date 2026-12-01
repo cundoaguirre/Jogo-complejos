@@ -397,7 +397,7 @@ export const TicketModal: React.FC<TicketModalProps> = ({
               {/* Renglones de Cliente / Proveedor / Jugadores en text-gray-400 con col derecha 115px */}
               {isBooking ? (
                 allBookingPlayers.map((p, idx) => (
-                  <div key={idx} className="grid grid-cols-[1fr_115px] items-center gap-2">
+                  <div key={`ticket-player-${idx}`} className="grid grid-cols-[1fr_115px] items-center gap-2">
                     <span className="flex items-center gap-1.5 text-xs font-medium text-gray-400 truncate">
                       <UserIcon size={14} className="text-gray-400 shrink-0" />
                       <span className="truncate">{p.name}</span>
@@ -478,7 +478,7 @@ export const TicketModal: React.FC<TicketModalProps> = ({
                 /* B / C. MOSTRADOR O COMPRAS CON ARTÍCULOS */
                 <div className="space-y-2">
                   {items.map((it, idx) => (
-                    <div key={idx} className="space-y-0.5">
+                    <div key={`ticket-item-${idx}`} className="space-y-0.5">
                       <div className="flex justify-between items-center text-xs text-gray-400 font-medium">
                         <span className="truncate pr-2">{it.name}</span>
                         <span className="text-gray-400 shrink-0 font-medium">
@@ -529,7 +529,7 @@ export const TicketModal: React.FC<TicketModalProps> = ({
               {/* Métodos de pago con su ícono y SIN fecha/hora al lado en text-gray-400 */}
               {formattedMovements.length > 0 ? (
                 formattedMovements.map((m, idx) => (
-                  <div key={idx} className="flex justify-between items-center text-xs text-gray-400 font-medium">
+                  <div key={`ticket-mov-${idx}`} className="flex justify-between items-center text-xs text-gray-400 font-medium">
                     <span className="flex items-center gap-1.5 truncate pr-2">
                       {getPaymentMethodIcon(m.method)}
                       <span className="text-gray-400">{m.method}</span>

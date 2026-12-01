@@ -166,14 +166,14 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
                     Detalle a regularizar:
                   </span>
                   <div className="divide-y divide-slate-200/60 dark:divide-slate-800 rounded-xl overflow-hidden border border-slate-200/60 dark:border-slate-800 bg-white dark:bg-slate-900">
-                    {relevantObligations.map((obl) => {
+                    {relevantObligations.map((obl, oblIdx) => {
                       const start = formatDDMM(obl.startDateStr);
                       const end = formatDDMM(obl.endDateStr);
                       const due = formatDDMM(obl.dueDateStr);
                       const isSub = obl.track === 'subscription' || obl.id.startsWith('sub_') || obl.id.startsWith('plan_');
                       const isPartial = obl.amountPaid > 0 && obl.remainingBalance > 0;
                       return (
-                        <div key={obl.id} className="p-3 flex items-center justify-between gap-3 text-xs">
+                        <div key={`${obl.id || 'obl'}-${oblIdx}`} className="p-3 flex items-center justify-between gap-3 text-xs">
                           <div className="min-w-0 flex-1">
                             <div className="font-bold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
                               <span>{isSub ? `Plan Jogo · ${start}–${end}` : `Turnos de Jogo · ${start}–${end}`}</span>

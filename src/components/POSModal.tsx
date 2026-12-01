@@ -306,14 +306,15 @@ export const POSModal: React.FC<POSModalProps> = ({
 
   // Save methods order to localStorage when modified & broadcast event
   const handleSaveMethodsOrder = (newOrder: string[]) => {
-    setOrderedMethods(newOrder);
+    const dedupedOrder = Array.from(new Set(newOrder));
+    setOrderedMethods(dedupedOrder);
     try {
-      localStorage.setItem(STORAGE_PAYMENT_ORDER_KEY, JSON.stringify(newOrder));
+      localStorage.setItem(STORAGE_PAYMENT_ORDER_KEY, JSON.stringify(dedupedOrder));
       window.dispatchEvent(new Event('jogo_payment_methods_order_changed'));
     } catch (e) {}
     // Sincronía inmediata en el modal actual si hay 1 solo pago
-    setPayments(prev => prev.length === 1 ? [{ ...prev[0], method: newOrder[0] || 'Efectivo' }] : prev);
-    setExpensePayments(prev => prev.length === 1 ? [{ ...prev[0], method: newOrder[0] || 'Efectivo' }] : prev);
+    setPayments(prev => prev.length === 1 ? [{ ...prev[0], method: dedupedOrder[0] || 'Efectivo' }] : prev);
+    setExpensePayments(prev => prev.length === 1 ? [{ ...prev[0], method: dedupedOrder[0] || 'Efectivo' }] : prev);
   };
 
   // Sync payments state when entering Step 2 in Mostrador (always orderedMethods[0] default)

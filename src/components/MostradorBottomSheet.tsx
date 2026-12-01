@@ -910,12 +910,13 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
   };
 
   const handleSavePurchaseMethodsOrder = (newOrder: string[]) => {
-    setOrderedPurchaseMethods(newOrder);
+    const dedupedOrder = Array.from(new Set(newOrder));
+    setOrderedPurchaseMethods(dedupedOrder);
     try {
-      localStorage.setItem('jogo_payment_methods_order', JSON.stringify(newOrder));
+      localStorage.setItem('jogo_payment_methods_order', JSON.stringify(dedupedOrder));
       window.dispatchEvent(new Event('jogo_payment_methods_order_changed'));
     } catch (e) {}
-    setPurchasePayments(prev => prev.length === 1 ? [{ ...prev[0], method: newOrder[0] as any || 'Efectivo' }] : prev);
+    setPurchasePayments(prev => prev.length === 1 ? [{ ...prev[0], method: dedupedOrder[0] as any || 'Efectivo' }] : prev);
   };
   const purchaseSheetDragControls = useDragControls();
 
@@ -2705,7 +2706,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 
                             return (
                               <div
-                                key={`batch-card-${batch.id || bIdx}`}
+                                key={`batch-card-${batch.id || 'b'}-${bIdx}`}
                                 className="p-3.5 rounded-2xl bg-white dark:bg-slate-800/80 border border-slate-100 dark:border-slate-800 shadow-xs space-y-1.5"
                               >
                                 {/* Renglón 1: Círculo numerado + Orden en gris oscuro + Unidades en gris oscuro */}

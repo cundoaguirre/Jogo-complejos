@@ -4,6 +4,7 @@ import { motion } from 'motion/react';
 import { ArrowLeftRight, Banknote, CreditCard, QrCode } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import type { CajaBreakdownBucketKey, CajaBreakdownResult } from '../../lib/financialMath';
+import { resolveCajaNetBreakdown } from '../../modules/finance/formatters/financeDisplayFormatters';
 
 interface KpiBreakdownTriggerProps {
   breakdown: CajaBreakdownResult;
@@ -15,20 +16,23 @@ interface KpiBreakdownTriggerProps {
 function renderMethodIcon(bucketKey: CajaBreakdownBucketKey) {
   switch (bucketKey) {
     case 'cash':
-      return <Banknote size={14} className="text-emerald-600 shrink-0" />;
+      return <Banknote size={9.5} className="text-[#535353] dark:text-slate-300 shrink-0" />;
     case 'transfer':
-      return <ArrowLeftRight size={14} className="text-[#062EFC] dark:text-[#6680FF] shrink-0" />;
+      return <ArrowLeftRight size={9.5} className="text-[#535353] dark:text-slate-300 shrink-0" />;
     case 'card':
-      return <CreditCard size={14} className="text-violet-600 shrink-0" />;
+      return <CreditCard size={9.5} className="text-[#535353] dark:text-slate-300 shrink-0" />;
     case 'mercado_pago':
-      return <QrCode size={14} className="text-cyan-600 shrink-0" />;
+      return <QrCode size={9.5} className="text-[#535353] dark:text-slate-300 shrink-0" />;
   }
 }
 
 function formatArs(amount: number, isAmountsHidden?: boolean): string {
   if (isAmountsHidden) return '$••••';
   const rounded = Math.round(Number(amount) || 0);
-  return `$${Math.abs(rounded).toLocaleString('es-AR')}`;
+  if (rounded < 0) {
+    return `-$${Math.abs(rounded).toLocaleString('es-AR')}`;
+  }
+  return `$${rounded.toLocaleString('es-AR')}`;
 }
 
 export const KpiBreakdownTrigger: React.FC<KpiBreakdownTriggerProps> = ({
@@ -37,6 +41,7 @@ export const KpiBreakdownTrigger: React.FC<KpiBreakdownTriggerProps> = ({
   className,
   children
 }) => {
+  const netBreakdown = resolveCajaNetBreakdown(breakdown);
   const [isPressed, setIsPressed] = useState(false);
   const [isOpen, setIsOpen] = useState(false);
   const [openCycle, setOpenCycle] = useState(0);
@@ -215,70 +220,35 @@ export const KpiBreakdownTrigger: React.FC<KpiBreakdownTriggerProps> = ({
                 : { top: `${coords.top}px` }),
               left: `${coords.left}px`
             }}
-            className="z-[9999] pointer-events-none w-[224px] rounded-2xl bg-white text-slate-900 border border-slate-200 shadow-lg px-3.5 py-3"
+            className="z-[9999] pointer-events-none w-[224px] rounded-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-lg px-3.5 py-3"
           >
-            {!breakdown.hasMovements ||
-            (breakdown.incomes.length === 0 && breakdown.expenses.length === 0) ? (
-              <div className="text-xs font-medium text-slate-600 leading-snug">
+            {!netBreakdown.hasMovements || netBreakdown.rows.length === 0 ? (
+              <div className="text-[9.5px] font-normal text-[#999494] dark:text-slate-400 leading-snug">
                 Sin movimientos en caja
               </div>
             ) : (
-              <div>
-                {breakdown.incomes.length > 0 && (
-                  <div className="space-y-2">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                      Entrado
+              <div className="space-y-2">
+                <div className="text-[9.5px] font-normal text-[#999494] dark:text-slate-400 leading-tight">
+                  Saldo neto
+                </div>
+                <div className="space-y-1.5">
+                  {netBreakdown.rows.map((item, idx) => (
+                    <div
+                      key={`net-${item.key}-${idx}`}
+                      className="flex items-center justify-between gap-2.5 text-[9.5px] leading-tight"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {renderMethodIcon(item.key)}
+                        <span className="text-[9.5px] font-bold text-[#535353] dark:text-slate-100 truncate">
+                          {item.label}
+                        </span>
+                      </div>
+                      <span className="text-[9.5px] font-bold tabular-nums text-[#535353] dark:text-slate-100 shrink-0 text-right">
+                        {formatArs(item.amount, isAmountsHidden)}
+                      </span>
                     </div>
-                    <div className="space-y-1.5">
-                      {breakdown.incomes.map((item) => (
-                        <div
-                          key={`in-${item.key}`}
-                          className="flex items-center justify-between gap-2.5 text-xs leading-tight"
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            {renderMethodIcon(item.key)}
-                            <span className="font-medium text-slate-600 truncate">
-                              {item.label}
-                            </span>
-                          </div>
-                          <span className="font-bold tabular-nums text-slate-900 shrink-0">
-                            {formatArs(item.amount, isAmountsHidden)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {breakdown.incomes.length > 0 && breakdown.expenses.length > 0 && (
-                  <div className="my-2.5 border-t border-slate-100" />
-                )}
-
-                {breakdown.expenses.length > 0 && (
-                  <div className="space-y-2">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                      Salido
-                    </div>
-                    <div className="space-y-1.5">
-                      {breakdown.expenses.map((item) => (
-                        <div
-                          key={`out-${item.key}`}
-                          className="flex items-center justify-between gap-2.5 text-xs leading-tight"
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            {renderMethodIcon(item.key)}
-                            <span className="font-medium text-slate-600 truncate">
-                              {item.label}
-                            </span>
-                          </div>
-                          <span className="font-bold tabular-nums text-red-600 shrink-0">
-                            {formatArs(item.amount, isAmountsHidden)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                  ))}
+                </div>
               </div>
             )}
           </motion.div>,

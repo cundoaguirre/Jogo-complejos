@@ -6,7 +6,11 @@ import type { Court, FinancialMovementDocument, OperationDocument } from '../../
 import { unifyMovements } from '../domain/movements';
 import { unifyOperations } from '../domain/operations';
 import { getPeriodRange } from '../domain/period';
-import { buildFinanceViewSnapshot } from '../domain/summary';
+import {
+  buildFinanceViewSnapshot,
+  isBookingOperation,
+  isExpenseOperation
+} from '../domain/summary';
 import {
   formatMovementCategoryLabel,
   formatMovementPaymentLabel,
@@ -14,7 +18,7 @@ import {
   resolveFinanceRowDisplay,
   type FinanceRowDisplay
 } from '../formatters/financeDisplayFormatters';
-import type { FinancePeriod } from '../types/finance.types';
+import type { FinancePeriod, UnifiedOperationRecord } from '../types/finance.types';
 import { useFinanceSubscriptions } from './useFinanceSubscriptions';
 
 export type FinanceSectionTab = 'movements' | 'operations';
@@ -85,6 +89,115 @@ export function buildPendingSettleTargetFromOperation(
     originalDoc: op,
     ...(player !== undefined ? { targetPlayer: player } : {})
   };
+}
+
+export function matchesFinanceMovementFilter(
+  m: {
+    date: Date | null;
+    flow: 'income' | 'expense';
+    category: string;
+    bookingId?: string | number;
+    operationId?: string | null;
+    ticketCode?: string;
+    responsibleName?: string;
+    notes?: string;
+    paymentMethod?: string;
+    paymentMethodLabel?: string;
+  },
+  params: {
+    movementFilter: MovementFilterValue;
+    searchQuery: string;
+    isOwner: boolean;
+    currentRange: { start: Date; end: Date };
+  }
+): boolean {
+  const { movementFilter, searchQuery, isOwner, currentRange } = params;
+
+  // Si no es propietario (Encargado o Staff), filtrar estrictamente por la fecha de Hoy
+  if (!isOwner) {
+    if (!m.date) return false;
+    const t = m.date.getTime();
+    if (t < currentRange.start.getTime() || t > currentRange.end.getTime()) {
+      return false;
+    }
+  }
+
+  const isExpense = m.flow === 'expense';
+  const lowerCat = (m.category || '').toLowerCase();
+  const isReserva =
+    Boolean(m.bookingId) ||
+    Boolean(m.operationId && m.operationId.endsWith('-booking')) ||
+    (!isExpense &&
+      (lowerCat.includes('reserva') ||
+        lowerCat.includes('cancha') ||
+        lowerCat.includes('alquiler')));
+  const isMostrador = !isReserva && !isExpense;
+
+  if (movementFilter === 'reservas' && !isReserva) return false;
+  if (movementFilter === 'mostrador' && !isMostrador) return false;
+  if (movementFilter === 'income' && m.flow !== 'income') return false;
+  if (movementFilter === 'expense' && m.flow !== 'expense') return false;
+
+  if (searchQuery.trim()) {
+    const q = searchQuery.toLowerCase().trim();
+    const matchTicket = m.ticketCode?.toLowerCase().includes(q);
+    const matchName = m.responsibleName?.toLowerCase().includes(q);
+    const matchCat = m.category?.toLowerCase().includes(q);
+    const matchNotes = m.notes?.toLowerCase().includes(q);
+    const matchMethod = m.paymentMethodLabel?.toLowerCase().includes(q) || m.paymentMethod?.toLowerCase().includes(q);
+    if (!matchTicket && !matchName && !matchCat && !matchNotes && !matchMethod) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function matchesFinanceOperationFilter(
+  op: UnifiedOperationRecord,
+  params: {
+    operationFilter: OperationFilterValue;
+    searchQuery: string;
+    isOwner: boolean;
+    currentRange: { start: Date; end: Date };
+  }
+): boolean {
+  const { operationFilter, searchQuery, isOwner, currentRange } = params;
+
+  // Si no es propietario (Encargado o Staff), filtrar estrictamente por la fecha de Hoy
+  if (!isOwner) {
+    if (!op.date) return false;
+    const opTime = op.date.getTime();
+    if (opTime < currentRange.start.getTime() || opTime > currentRange.end.getTime()) {
+      return false;
+    }
+  }
+
+  const isExpense = isExpenseOperation(op);
+  const isReserva =
+    !isExpense &&
+    (isBookingOperation(op) ||
+      op.concept.toLowerCase().includes('alquiler') ||
+      op.concept.toLowerCase().includes('cancha'));
+  const isMostrador = !isReserva && !isExpense;
+
+  if (operationFilter === 'pending' && !(op.amountPending > 0)) return false;
+  if (operationFilter === 'mostrador' && !isMostrador) return false;
+  if (operationFilter === 'reservas' && !isReserva) return false;
+  if (operationFilter === 'income' && isExpense) return false;
+  if (operationFilter === 'expense' && !isExpense) return false;
+
+  if (searchQuery.trim()) {
+    const q = searchQuery.toLowerCase().trim();
+    const matchTicket = op.ticketCode?.toLowerCase().includes(q);
+    const matchName = op.clientName?.toLowerCase().includes(q);
+    const matchConcept = op.concept?.toLowerCase().includes(q);
+    const matchPhone = op.originalDoc?.clientPhone?.toLowerCase().includes(q);
+    const matchNotes = op.originalDoc?.notes?.toLowerCase().includes(q);
+    if (!matchTicket && !matchName && !matchConcept && !matchPhone && !matchNotes) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function useFinanceData({
@@ -243,84 +356,25 @@ export function useFinanceData({
   // Filtros y Búsqueda de Tarjeta 2
   // -------------------------------------------------------------------------
   const filteredCombinedMovements = useMemo(() => {
-    return combinedMovements.filter((m) => {
-      // Si no es propietario (Encargado o Staff), filtrar estrictamente por la fecha de Hoy
-      if (!isOwner) {
-        if (!m.date) return false;
-        const t = m.date.getTime();
-        if (t < currentRange.start.getTime() || t > currentRange.end.getTime()) {
-          return false;
-        }
-      }
-
-      const isReserva =
-        m.category.toLowerCase().includes('reserva') ||
-        m.category.toLowerCase().includes('cancha') ||
-        m.category.toLowerCase().includes('alquiler') ||
-        (m.operationId && m.operationId.endsWith('-booking'));
-      const isExpense = m.flow === 'expense';
-      const isMostrador = !isReserva && !isExpense;
-
-      if (movementFilter === 'reservas' && !isReserva) return false;
-      if (movementFilter === 'mostrador' && !isMostrador) return false;
-      if (movementFilter === 'income' && m.flow !== 'income') return false;
-      if (movementFilter === 'expense' && m.flow !== 'expense') return false;
-
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const matchTicket = m.ticketCode?.toLowerCase().includes(q);
-        const matchName = m.responsibleName?.toLowerCase().includes(q);
-        const matchCat = m.category?.toLowerCase().includes(q);
-        const matchNotes = m.notes?.toLowerCase().includes(q);
-        const matchMethod = m.paymentMethodLabel?.toLowerCase().includes(q) || m.paymentMethod?.toLowerCase().includes(q);
-        if (!matchTicket && !matchName && !matchCat && !matchNotes && !matchMethod) {
-          return false;
-        }
-      }
-      return true;
-    });
+    return combinedMovements.filter((m) =>
+      matchesFinanceMovementFilter(m, {
+        movementFilter,
+        searchQuery,
+        isOwner,
+        currentRange
+      })
+    );
   }, [combinedMovements, movementFilter, searchQuery, isOwner, currentRange]);
 
   const filteredCombinedOperations = useMemo(() => {
-    return combinedOperations.filter((op) => {
-      // Si no es propietario (Encargado o Staff), filtrar estrictamente por la fecha de Hoy
-      if (!isOwner) {
-        if (!op.date) return false;
-        const opTime = op.date.getTime();
-        if (opTime < currentRange.start.getTime() || opTime > currentRange.end.getTime()) {
-          return false;
-        }
-      }
-
-      const isReserva =
-        op.originalDoc?.operationType === 'court_booking' ||
-        op.originalDoc?.operationType === 'booking' ||
-        Boolean(op.originalDoc?.bookingId) ||
-        op.id.endsWith('-booking') ||
-        op.concept.toLowerCase().includes('alquiler') ||
-        op.concept.toLowerCase().includes('cancha');
-      const isExpense = Boolean(op.isExpense || op.originalDoc?.operationType === 'expense');
-      const isMostrador = !isReserva && !isExpense;
-
-      if (operationFilter === 'pending' && !(op.amountPending > 0)) return false;
-      if (operationFilter === 'mostrador' && !isMostrador) return false;
-      if (operationFilter === 'reservas' && !isReserva) return false;
-      if (operationFilter === 'income' && isExpense) return false;
-      if (operationFilter === 'expense' && !isExpense) return false;
-
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const matchTicket = op.ticketCode?.toLowerCase().includes(q);
-        const matchName = op.clientName?.toLowerCase().includes(q);
-        const matchConcept = op.concept?.toLowerCase().includes(q);
-        const matchPhone = op.originalDoc?.clientPhone?.toLowerCase().includes(q);
-        const matchNotes = op.originalDoc?.notes?.toLowerCase().includes(q);
-        if (!matchTicket && !matchName && !matchConcept && !matchPhone && !matchNotes) {
-          return false;
-        }
-      }
-      return true;
-    });
+    return combinedOperations.filter((op) =>
+      matchesFinanceOperationFilter(op, {
+        operationFilter,
+        searchQuery,
+        isOwner,
+        currentRange
+      })
+    );
   }, [combinedOperations, operationFilter, searchQuery, isOwner, currentRange]);
 
   // Agrupación cronológica por fecha para el timeline
@@ -407,6 +461,7 @@ export function useFinanceData({
     operations,
     financialMovements,
     rawBookings,
+    effectiveBookings,
     users,
     venueProfile,
     expenseCategories,

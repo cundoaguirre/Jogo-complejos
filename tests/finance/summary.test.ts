@@ -16,6 +16,7 @@ import {
   isExpenseOperation,
   isMostradorOperation
 } from '../../src/modules/finance/domain/summary';
+import { resolveCajaNetBreakdown } from '../../src/modules/finance/formatters/financeDisplayFormatters';
 import type { RawBookingSource, RawMovementSource, RawOperationSource } from '../../src/modules/finance/types/finance.types';
 
 test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mostrador)', async (t) => {
@@ -934,5 +935,239 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
       { key: 'transfer', label: 'Transferencia', amount: 5000 },
       { key: 'mercado_pago', label: 'Mercado Pago', amount: 15000 }
     ]);
+  });
+
+  await t.test('Etapa 4.1: Saldo neto por medio de pago en Caja (Casos A-F: entradas/salidas, parciales, deuda pendiente, pago posterior e integridad)', () => {
+    const complexId = 'complejo-caja-41';
+    const week1 = parseYmdRangeToPeriod('2026-05-04', '2026-05-10', 'weekly');
+    const week2 = parseYmdRangeToPeriod('2026-05-11', '2026-05-17', 'weekly');
+
+    const rawOps: RawOperationSource[] = [
+      // Caso C: Operación $100.000 con pago parcial de $40.000 efectivo
+      {
+        id: 'op-c-partial',
+        complexId,
+        operationType: 'court_booking',
+        bookingId: 'bk-c',
+        contractualAmount: 100000,
+        totalCollected: 40000,
+        amountPending: 60000,
+        paymentStatus: 'partial',
+        paymentMethod: 'cash',
+        createdAt: '2026-05-05T18:00:00'
+      },
+      // Caso D + E: Compra $100.000 inicialmente impaga en semana 1, con pago posterior de $60.000 en semana 2 vía transferencia
+      {
+        id: 'op-d-purchase',
+        complexId,
+        operationType: 'purchase',
+        isExpense: true,
+        contractualAmount: 100000,
+        totalCollected: 60000,
+        amountPending: 40000,
+        paymentStatus: 'partial',
+        paymentMethod: 'transfer',
+        createdAt: '2026-05-06T12:00:00'
+      },
+      // Caso B componentes en semana 1: entradas adicionales y salidas reales
+      {
+        id: 'op-b-in-split',
+        complexId,
+        operationType: 'pos_sale',
+        contractualAmount: 140000,
+        totalCollected: 140000,
+        amountPending: 0,
+        paymentStatus: 'paid',
+        paymentMethod: 'mixed',
+        createdAt: '2026-05-07T15:00:00'
+      },
+      {
+        id: 'op-b-out',
+        complexId,
+        operationType: 'expense',
+        isExpense: true,
+        contractualAmount: 100000,
+        totalCollected: 100000,
+        amountPending: 0,
+        paymentStatus: 'paid',
+        paymentMethod: 'mixed',
+        createdAt: '2026-05-08T10:00:00'
+      },
+      // Caso F: Reserva cancelada con reintegro total en semana 1
+      {
+        id: 'op-f-refund',
+        complexId,
+        operationType: 'court_booking',
+        bookingId: 'bk-f',
+        contractualAmount: 20000,
+        totalCollected: 5000,
+        totalRefunded: 5000,
+        netCollected: 0,
+        amountPending: 0,
+        paymentStatus: 'fully_refunded',
+        status: 'cancelado',
+        createdAt: '2026-05-09T11:00:00'
+      }
+    ];
+
+    const rawMovs: RawMovementSource[] = [
+      // Caso C: movimiento real de $40.000 efectivo (no $100.000)
+      {
+        id: 'mov-c-1',
+        complexId,
+        operationId: 'op-c-partial',
+        flow: 'income',
+        category: 'Seña Reserva',
+        amount: 40000,
+        paymentMethod: 'cash',
+        idempotencyKey: 'idem_c1',
+        paidAt: '2026-05-05T18:00:00'
+      },
+      // Caso B ingresos semana 1 (split sin duplicación): +$60.000 efectivo + $50.000 transferencia + $30.000 tarjeta
+      {
+        id: 'mov-b-in-0',
+        complexId,
+        operationId: 'op-b-in-split',
+        flow: 'income',
+        category: 'Venta Mostrador',
+        amount: 60000,
+        paymentMethod: 'cash',
+        idempotencyKey: 'idem_bin_pay_0',
+        paidAt: '2026-05-07T15:00:00'
+      },
+      {
+        id: 'mov-b-in-1',
+        complexId,
+        operationId: 'op-b-in-split',
+        flow: 'income',
+        category: 'Venta Mostrador',
+        amount: 50000,
+        paymentMethod: 'transfer',
+        idempotencyKey: 'idem_bin_pay_1',
+        paidAt: '2026-05-07T15:00:00'
+      },
+      {
+        id: 'mov-b-in-2',
+        complexId,
+        operationId: 'op-b-in-split',
+        flow: 'income',
+        category: 'Venta Mostrador',
+        amount: 30000,
+        paymentMethod: 'card',
+        idempotencyKey: 'idem_bin_pay_2',
+        paidAt: '2026-05-07T15:00:00'
+      },
+      // Caso B salidas semana 1 (split sin duplicación): -$70.000 efectivo -$30.000 tarjeta
+      {
+        id: 'mov-b-out-0',
+        complexId,
+        operationId: 'op-b-out',
+        flow: 'expense',
+        category: 'Gasto Operativo',
+        amount: 70000,
+        paymentMethod: 'cash',
+        idempotencyKey: 'idem_bout_pay_0',
+        paidAt: '2026-05-08T10:00:00'
+      },
+      {
+        id: 'mov-b-out-1',
+        complexId,
+        operationId: 'op-b-out',
+        flow: 'expense',
+        category: 'Gasto Operativo',
+        amount: 30000,
+        paymentMethod: 'card',
+        idempotencyKey: 'idem_bout_pay_1',
+        paidAt: '2026-05-08T10:00:00'
+      },
+      // Caso F: cobro y reintegro de $5.000 Mercado Pago en semana 1 -> neto $0
+      {
+        id: 'mov-f-in',
+        complexId,
+        operationId: 'op-f-refund',
+        flow: 'income',
+        category: 'Seña Reserva',
+        amount: 5000,
+        paymentMethod: 'mercado_pago',
+        idempotencyKey: 'idem_f_in',
+        paidAt: '2026-05-09T11:00:00'
+      },
+      {
+        id: 'mov-f-out',
+        complexId,
+        operationId: 'op-f-refund',
+        flow: 'expense',
+        category: 'Devolución de Seña',
+        amount: 5000,
+        paymentMethod: 'mercado_pago',
+        idempotencyKey: 'idem_f_out',
+        paidAt: '2026-05-09T14:00:00'
+      },
+      // Caso E: pago posterior de $60.000 de la deuda de op-d-purchase en semana 2 vía transferencia
+      {
+        id: 'mov-e-week2',
+        complexId,
+        operationId: 'op-d-purchase',
+        flow: 'expense',
+        category: 'Pago Compra',
+        amount: 60000,
+        paymentMethod: 'transfer',
+        idempotencyKey: 'idem_e_w2',
+        paidAt: '2026-05-12T16:00:00'
+      }
+    ];
+
+    const unifiedOps = unifyOperations({
+      targetId: complexId,
+      targetIds: [complexId],
+      operations: rawOps,
+      bookings: []
+    });
+    const unifiedMovs = unifyMovements({
+      targetId: complexId,
+      targetIds: [complexId],
+      financialMovements: rawMovs,
+      operations: rawOps,
+      bookings: []
+    });
+
+    // Semana 1: Efectivo +40k +60k -70k = 30k; Transferencia +50k; Tarjeta +30k -30k = 0; MP +5k -5k = 0. Compra impaga no resta.
+    const snapWeek1 = buildFinanceViewSnapshot({
+      targetIds: [complexId],
+      operations: unifiedOps,
+      movements: unifiedMovs,
+      rawFinancialMovements: rawMovs,
+      range: week1
+    });
+    const netWeek1 = resolveCajaNetBreakdown(snapWeek1.cajaBreakdown);
+    assert.equal(netWeek1.hasMovements, true);
+    assert.equal(netWeek1.netTotal, snapWeek1.currentSummary.cashAvailable);
+    assert.equal(netWeek1.netTotal, 80000);
+    assert.deepEqual(
+      netWeek1.rows.map((r) => ({ key: r.key, label: r.label, amount: r.amount })),
+      [
+        { key: 'cash', label: 'Efectivo', amount: 30000 },
+        { key: 'transfer', label: 'Transferencia', amount: 50000 },
+        { key: 'card', label: 'Tarjeta', amount: 0 },
+        { key: 'mercado_pago', label: 'Mercado Pago', amount: 0 }
+      ]
+    );
+
+    // Semana 2: Pago posterior de deuda -$60.000 por Transferencia impacta en semana 2
+    const snapWeek2 = buildFinanceViewSnapshot({
+      targetIds: [complexId],
+      operations: unifiedOps,
+      movements: unifiedMovs,
+      rawFinancialMovements: rawMovs,
+      range: week2
+    });
+    const netWeek2 = resolveCajaNetBreakdown(snapWeek2.cajaBreakdown);
+    assert.equal(netWeek2.hasMovements, true);
+    assert.equal(netWeek2.netTotal, snapWeek2.currentSummary.cashAvailable);
+    assert.equal(netWeek2.netTotal, -60000);
+    assert.deepEqual(
+      netWeek2.rows.map((r) => ({ key: r.key, label: r.label, amount: r.amount })),
+      [{ key: 'transfer', label: 'Transferencia', amount: -60000 }]
+    );
   });
 });

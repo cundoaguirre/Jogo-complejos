@@ -46,8 +46,7 @@ export const ManualTransactionModal: React.FC<ManualTransactionModalProps> = ({
     const paymentMethodMap: Record<string, FinancialPaymentMethod> = {
       Efectivo: 'cash',
       Transferencia: 'transfer',
-      Tarjeta: 'credit',
-      MercadoPago: 'mercado_pago'
+      Tarjeta: 'credit'
     };
     const mappedPaymentMethod: FinancialPaymentMethod = paymentMethodMap[newTx.paymentMethod] || 'cash';
 
@@ -119,7 +118,7 @@ export const ManualTransactionModal: React.FC<ManualTransactionModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const firstCat = expenseCategories[0]?.id || 'Servicios';
+                    const firstCat = expenseCategories[0]?.name || 'Servicios';
                     setNewTx({ ...newTx, type: 'expense', category: firstCat });
                   }}
                   className={cn(
@@ -258,7 +257,6 @@ export const ManualTransactionModal: React.FC<ManualTransactionModalProps> = ({
                   <option value="Efectivo">Efectivo</option>
                   <option value="Transferencia">Transferencia Bancaria</option>
                   <option value="Tarjeta">Tarjeta de Débito/Crédito</option>
-                  <option value="MercadoPago">Mercado Pago</option>
                 </select>
               </div>
 

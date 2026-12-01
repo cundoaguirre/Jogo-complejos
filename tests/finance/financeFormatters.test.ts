@@ -9,6 +9,7 @@ import {
   isGenericExpenseCategory,
   resolveFinanceCourtName,
   resolveFinanceRowDisplay,
+  resolveCajaNetBreakdown,
   resolveTrendBadgeState
 } from '../../src/modules/finance/formatters/financeDisplayFormatters';
 import type { Court } from '../../src/types';
@@ -227,5 +228,77 @@ test('JOGO SAAS — FINANZAS HITO 2: financeDisplayFormatters', async (t) => {
       }),
       { pct: '+50%', text: '••%', rawPct: 50, isFavorable: false }
     );
+  });
+
+  await t.test('resolveCajaNetBreakdown calcula saldo neto por medio de pago (Etapa 4.1)', () => {
+    // Caso A — Solo entradas
+    const caseA = resolveCajaNetBreakdown({
+      incomes: [
+        { key: 'cash', label: 'Efectivo', amount: 100000 },
+        { key: 'transfer', label: 'Transferencia', amount: 50000 }
+      ],
+      expenses: [],
+      expensesTotal: 0,
+      hasMovements: true
+    });
+    assert.equal(caseA.hasMovements, true);
+    assert.equal(caseA.netTotal, 150000);
+    assert.deepEqual(
+      caseA.rows.map((r) => ({ key: r.key, label: r.label, amount: r.amount })),
+      [
+        { key: 'cash', label: 'Efectivo', amount: 100000 },
+        { key: 'transfer', label: 'Transferencia', amount: 50000 }
+      ]
+    );
+
+    // Caso B — Entradas y salidas (incluye medio con neto $0 cuando tuvo entradas y salidas iguales)
+    const caseB = resolveCajaNetBreakdown({
+      incomes: [
+        { key: 'cash', label: 'Efectivo', amount: 100000 },
+        { key: 'transfer', label: 'Transferencia', amount: 50000 },
+        { key: 'card', label: 'Tarjeta', amount: 30000 }
+      ],
+      expenses: [
+        { key: 'cash', label: 'Efectivo', amount: 70000 },
+        { key: 'card', label: 'Tarjeta', amount: 30000 }
+      ],
+      expensesTotal: 100000,
+      hasMovements: true
+    });
+    assert.equal(caseB.hasMovements, true);
+    assert.equal(caseB.netTotal, 80000);
+    assert.deepEqual(
+      caseB.rows.map((r) => ({ key: r.key, label: r.label, amount: r.amount })),
+      [
+        { key: 'cash', label: 'Efectivo', amount: 30000 },
+        { key: 'transfer', label: 'Transferencia', amount: 50000 },
+        { key: 'card', label: 'Tarjeta', amount: 0 }
+      ]
+    );
+
+    // Medio únicamente con salidas en el período -> neto negativo
+    const onlyOut = resolveCajaNetBreakdown({
+      incomes: [{ key: 'cash', label: 'Efectivo', amount: 20000 }],
+      expenses: [{ key: 'transfer', label: 'Transferencia', amount: 60000 }],
+      expensesTotal: 60000,
+      hasMovements: true
+    });
+    assert.equal(onlyOut.netTotal, -40000);
+    assert.deepEqual(
+      onlyOut.rows.map((r) => ({ key: r.key, label: r.label, amount: r.amount })),
+      [
+        { key: 'cash', label: 'Efectivo', amount: 20000 },
+        { key: 'transfer', label: 'Transferencia', amount: -60000 }
+      ]
+    );
+
+    // Sin movimientos
+    const empty = resolveCajaNetBreakdown({
+      incomes: [],
+      expenses: [],
+      expensesTotal: 0,
+      hasMovements: false
+    });
+    assert.deepEqual(empty, { rows: [], netTotal: 0, hasMovements: false });
   });
 });

@@ -5,15 +5,21 @@ import { unifyMovements } from '../../src/modules/finance/domain/movements';
 import { getPeriodRange, parseYmdRangeToPeriod } from '../../src/modules/finance/domain/period';
 import { buildFinanceViewSnapshot } from '../../src/modules/finance/domain/summary';
 import { buildPlayerCommercialOperations } from '../../src/modules/finance/domain/playerOperations';
-import { buildUnifiedReportSnapshotData } from '../../src/lib/weeklyReportPdfGenerator';
+import { buildUnifiedReportSnapshotData, formatARS } from '../../src/lib/weeklyReportPdfGenerator';
 import {
   computeCajaPaymentBreakdown,
   computeComplexFinancialSummary
 } from '../../src/lib/financialMath';
+import { resolveCajaNetBreakdown } from '../../src/modules/finance/formatters/financeDisplayFormatters';
+import {
+  matchesFinanceMovementFilter,
+  matchesFinanceOperationFilter
+} from '../../src/modules/finance/hooks/useFinanceData';
 import type {
   RawBookingSource,
   RawLegacyTransactionSource,
-  RawOperationSource
+  RawOperationSource,
+  UnifiedOperationRecord
 } from '../../src/modules/finance/types/finance.types';
 
 const COMPLEX_A = 'complejo_a';
@@ -790,6 +796,243 @@ test('JOGO SAAS — FINANZAS: INTEGRACIÓN COMPLETA UI vs PDF Y CONSUMIDORES DE 
     assert.equal(cancelledItem.totalCollected, 4000);
     assert.equal(cancelledItem.amountPending, 0);
     assert.equal(cancelledItem.isPending, false);
+  });
+
+  await t.test('ETAPA 4: Filtros Movimientos/Operaciones, formato negativo PDF y compatibilidad residual Mercado Pago', () => {
+    const todayStart = new Date(2026, 4, 15, 0, 0, 0, 0);
+    const todayEnd = new Date(2026, 4, 15, 23, 59, 59, 999);
+    const todayAtNoon = new Date(2026, 4, 15, 12, 0, 0, 0);
+    const yesterdayAtNoon = new Date(2026, 4, 14, 12, 0, 0, 0);
+
+    // 1. Formato negativo en PDF (-$5.000, nunca $-5.000)
+    assert.equal(formatARS(-5000), '-$5.000');
+    assert.equal(formatARS(0), '$0');
+    assert.equal(formatARS(417500), '$417.500');
+
+    // 2. Filtros de Movimientos: gasto "Alquiler del Predio" / "Mantenimiento Cancha" no debe entrar en Reservas
+    const rentExpenseMov = {
+      id: 'mov_rent_exp',
+      date: todayAtNoon,
+      flow: 'expense' as const,
+      category: 'Alquiler del Predio',
+      paymentMethod: 'transfer',
+      paymentMethodLabel: 'Transferencia'
+    };
+    const bookingIncomeMov = {
+      id: 'mov_bk_in',
+      date: todayAtNoon,
+      flow: 'income' as const,
+      category: 'Seña Alquiler Cancha',
+      bookingId: 'bk_1',
+      operationId: 'bk_1-booking',
+      paymentMethod: 'cash',
+      paymentMethodLabel: 'Efectivo'
+    };
+    const posIncomeMov = {
+      id: 'mov_pos_in',
+      date: todayAtNoon,
+      flow: 'income' as const,
+      category: 'Cobro Venta Mostrador',
+      operationId: 'op_pos_1',
+      paymentMethod: 'card',
+      paymentMethodLabel: 'Tarjeta'
+    };
+
+    assert.equal(
+      matchesFinanceMovementFilter(rentExpenseMov, {
+        movementFilter: 'reservas',
+        searchQuery: '',
+        isOwner: true,
+        currentRange: { start: todayStart, end: todayEnd }
+      }),
+      false
+    );
+    assert.equal(
+      matchesFinanceMovementFilter(rentExpenseMov, {
+        movementFilter: 'expense',
+        searchQuery: '',
+        isOwner: true,
+        currentRange: { start: todayStart, end: todayEnd }
+      }),
+      true
+    );
+    assert.equal(
+      matchesFinanceMovementFilter(bookingIncomeMov, {
+        movementFilter: 'reservas',
+        searchQuery: '',
+        isOwner: true,
+        currentRange: { start: todayStart, end: todayEnd }
+      }),
+      true
+    );
+    assert.equal(
+      matchesFinanceMovementFilter(posIncomeMov, {
+        movementFilter: 'mostrador',
+        searchQuery: '',
+        isOwner: true,
+        currentRange: { start: todayStart, end: todayEnd }
+      }),
+      true
+    );
+    // Staff (no propietario) restringido estrictamente a Hoy
+    assert.equal(
+      matchesFinanceMovementFilter(
+        { ...posIncomeMov, date: yesterdayAtNoon },
+        {
+          movementFilter: 'all',
+          searchQuery: '',
+          isOwner: false,
+          currentRange: { start: todayStart, end: todayEnd }
+        }
+      ),
+      false
+    );
+
+    // 3. Filtros de Operaciones: purchase sin flag isExpense y gasto de alquiler
+    const purchaseOp: UnifiedOperationRecord = {
+      id: 'op_purchase_1',
+      complexId: COMPLEX_A,
+      ticketCode: 'C-001',
+      sourceKind: 'operation',
+      date: todayAtNoon,
+      hasValidDate: true,
+      hasExplicitTime: true,
+      operationType: 'purchase',
+      concept: 'Compra de mercadería',
+      clientName: 'Proveedor Bebidas',
+      contractualAmount: 15000,
+      totalCollected: 15000,
+      amountPending: 0,
+      paymentStatus: 'paid',
+      isExpense: false, // simula documento legacy/manual sin flag booleano explícito
+      originalDoc: { id: 'op_purchase_1', operationType: 'purchase' } as any
+    };
+    const rentExpenseOp: UnifiedOperationRecord = {
+      id: 'op_exp_rent',
+      complexId: COMPLEX_A,
+      ticketCode: 'G-002',
+      sourceKind: 'operation',
+      date: todayAtNoon,
+      hasValidDate: true,
+      hasExplicitTime: true,
+      operationType: 'expense',
+      concept: 'Alquiler del Predio',
+      clientName: 'Propietario',
+      contractualAmount: 80000,
+      totalCollected: 80000,
+      amountPending: 0,
+      paymentStatus: 'paid',
+      isExpense: true,
+      originalDoc: { id: 'op_exp_rent', operationType: 'expense' } as any
+    };
+
+    assert.equal(
+      matchesFinanceOperationFilter(purchaseOp, {
+        operationFilter: 'mostrador',
+        searchQuery: '',
+        isOwner: true,
+        currentRange: { start: todayStart, end: todayEnd }
+      }),
+      false
+    );
+    assert.equal(
+      matchesFinanceOperationFilter(purchaseOp, {
+        operationFilter: 'expense',
+        searchQuery: '',
+        isOwner: true,
+        currentRange: { start: todayStart, end: todayEnd }
+      }),
+      true
+    );
+    assert.equal(
+      matchesFinanceOperationFilter(rentExpenseOp, {
+        operationFilter: 'reservas',
+        searchQuery: '',
+        isOwner: true,
+        currentRange: { start: todayStart, end: todayEnd }
+      }),
+      false
+    );
+    assert.equal(
+      matchesFinanceOperationFilter(rentExpenseOp, {
+        operationFilter: 'expense',
+        searchQuery: '',
+        isOwner: true,
+        currentRange: { start: todayStart, end: todayEnd }
+      }),
+      true
+    );
+
+    // 4. Caja activa solo con Efectivo/Transferencia/Tarjeta NO muestra Mercado Pago;
+    // registros históricos con mercado_pago mantienen paridad exacta con cashAvailable.
+    const activeRange = parseYmdRangeToPeriod('2026-05-11', '2026-05-17', 'weekly');
+    const activeOps: RawOperationSource[] = [
+      {
+        id: 'op_3m_1',
+        complexId: COMPLEX_A,
+        operationType: 'pos_sale',
+        contractualAmount: 30000,
+        totalCollected: 30000,
+        amountPending: 0,
+        paymentStatus: 'paid',
+        paymentMethod: 'mixed',
+        createdAt: '2026-05-15T12:00:00'
+      }
+    ];
+    const activeMovs = [
+      {
+        id: 'm_cash',
+        complexId: COMPLEX_A,
+        operationId: 'op_3m_1',
+        idempotencyKey: 'k_0',
+        flow: 'income' as const,
+        category: 'sale_collection',
+        amount: 10000,
+        paymentMethod: 'cash',
+        paidAt: '2026-05-15T12:00:00'
+      },
+      {
+        id: 'm_transf',
+        complexId: COMPLEX_A,
+        operationId: 'op_3m_1',
+        idempotencyKey: 'k_1',
+        flow: 'income' as const,
+        category: 'sale_collection',
+        amount: 12000,
+        paymentMethod: 'transfer',
+        paidAt: '2026-05-15T12:00:01'
+      },
+      {
+        id: 'm_card',
+        complexId: COMPLEX_A,
+        operationId: 'op_3m_1',
+        idempotencyKey: 'k_2',
+        flow: 'income' as const,
+        category: 'sale_collection',
+        amount: 8000,
+        paymentMethod: 'credit',
+        paidAt: '2026-05-15T12:00:02'
+      }
+    ];
+    const activeSnap = buildFinanceViewSnapshot({
+      targetIds: [COMPLEX_A],
+      operations: unifyOperations({ targetId: COMPLEX_A, targetIds: [COMPLEX_A], operations: activeOps, bookings: [] }),
+      movements: unifyMovements({
+        targetId: COMPLEX_A,
+        targetIds: [COMPLEX_A],
+        financialMovements: activeMovs,
+        operations: activeOps,
+        bookings: []
+      }),
+      rawFinancialMovements: activeMovs,
+      range: activeRange
+    });
+    const activeNet = resolveCajaNetBreakdown(activeSnap.cajaBreakdown);
+    assert.deepEqual(
+      activeNet.rows.map((r) => r.key),
+      ['cash', 'transfer', 'card']
+    );
+    assert.equal(activeNet.netTotal, activeSnap.currentSummary.cashAvailable);
   });
 });
 
