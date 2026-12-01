@@ -1001,12 +1001,12 @@ export const POSModal: React.FC<POSModalProps> = ({
                     </button>
                     {expenseCategories
                       .filter((c) => c.status !== 'inactivo')
-                      .map((rubro) => {
+                      .map((rubro, rIdx) => {
                         const isSelected = expenseCategoryFilter === rubro.name;
                         return (
                           <button
                             type="button"
-                            key={`exp-rubro-txt-${rubro.id}`}
+                            key={`exp-rubro-txt-${rubro.id || rIdx}-${rIdx}`}
                             onClick={() => setExpenseCategoryFilter(isSelected ? 'all' : rubro.name)}
                             className={`transition-colors whitespace-nowrap cursor-pointer ${
                               isSelected
@@ -1034,13 +1034,13 @@ export const POSModal: React.FC<POSModalProps> = ({
                     </div>
                   ) : (
                     <div className="grid grid-cols-2 gap-3">
-                      {displayedExpenseConcepts.map((concept) => {
+                      {displayedExpenseConcepts.map((concept, cIdx) => {
                         const isSelected = selectedExpenseConcept?.id === concept.id;
                         const refPrice = Number(concept.purchasePrice || concept.price || 0);
 
                         return (
                           <div
-                            key={`exp-card-${concept.id}`}
+                            key={`exp-card-${concept.id || cIdx}-${cIdx}`}
                             onClick={() => handleSelectExpenseConcept(concept)}
                             className={`bg-white dark:bg-slate-800 rounded-2xl p-3.5 shadow-2xs border transition-all relative flex flex-col justify-between min-h-[105px] cursor-pointer ${
                               isSelected
@@ -1237,9 +1237,9 @@ export const POSModal: React.FC<POSModalProps> = ({
                             {filteredExpenseEntities.length === 0 ? (
                               <p className="p-2 text-gray-400 text-center">No hay entidades disponibles</p>
                             ) : (
-                              filteredExpenseEntities.map((ent) => (
+                              filteredExpenseEntities.map((ent, eIdx) => (
                                 <div
-                                  key={`ent-opt-${ent.id}`}
+                                  key={`ent-opt-${ent.id || eIdx}-${eIdx}`}
                                   onClick={() => {
                                     setSelectedExpenseEntity(ent);
                                     setIsEntitySearchOpen(false);
@@ -1306,7 +1306,7 @@ export const POSModal: React.FC<POSModalProps> = ({
 
                       return (
                         <div
-                          key={`exp-pay-block-${p.id}`}
+                          key={`exp-pay-block-${p.id}-${idx}`}
                           className="bg-transparent border-none shadow-none py-1.5 relative"
                         >
                           {/* Fila principal en una sola línea horizontal */}
@@ -1508,12 +1508,12 @@ export const POSModal: React.FC<POSModalProps> = ({
                 >
                   Todos
                 </button>
-                {categories.map((cat) => {
+                {categories.map((cat, cIdx) => {
                   const isSelected = selectedCategories.includes(cat);
                   return (
                     <button
                       type="button"
-                      key={`cat-txt-${cat}`}
+                      key={`cat-txt-${cat}-${cIdx}`}
                       onClick={() => handleToggleCategory(cat)}
                       className={`transition-colors whitespace-nowrap cursor-pointer ${
                         isSelected
@@ -1542,7 +1542,7 @@ export const POSModal: React.FC<POSModalProps> = ({
                 </div>
               ) : (
                 <div className="grid grid-cols-2 gap-3">
-                  {displayedProducts.map((product) => {
+                  {displayedProducts.map((product, pIdx) => {
                     const cartMatch = cartItems.find((it) => it.product.id === product.id);
                     const inCartQty = cartMatch?.quantity || 0;
                     const availableStock = Math.max(0, Number(product.stock || 0) - inCartQty);
@@ -1550,7 +1550,7 @@ export const POSModal: React.FC<POSModalProps> = ({
 
                     return (
                       <div
-                        key={`pos-product-${product.id}`}
+                        key={`pos-product-${product.id || pIdx}-${pIdx}`}
                         onClick={() => {
                           if (!isOutOfStock) handleProductAdd(product);
                         }}
@@ -1624,11 +1624,11 @@ export const POSModal: React.FC<POSModalProps> = ({
                         Productos elegidos
                       </span>
                       <div className="space-y-2">
-                        {cartItems.map((item) => {
+                        {cartItems.map((item, idx) => {
                           const itemSubtotal = Number(item.product.salePrice || 0) * item.quantity;
                           return (
                             <div
-                              key={`cart-row-${item.product.id}`}
+                              key={`cart-row-${item.product.id || idx}-${idx}`}
                               className="flex items-center justify-between gap-2 p-1.5 bg-gray-50 dark:bg-slate-900 rounded-xl"
                             >
                               <div className="min-w-0 flex-1">
@@ -1730,8 +1730,8 @@ export const POSModal: React.FC<POSModalProps> = ({
                 ${cartTotal.toLocaleString()}
               </span>
               <div className="max-w-[240px] sm:max-w-[260px] mx-auto pt-1.5 space-y-1.5 max-h-24 overflow-y-auto no-scrollbar">
-                {cartItems.map((it) => (
-                  <div key={it.product.id} className="flex items-start justify-between gap-2 text-left">
+                {cartItems.map((it, idx) => (
+                  <div key={`checkout-item-${it.product.id || idx}-${idx}`} className="flex items-start justify-between gap-2 text-left">
                     <div className="min-w-0 flex-1">
                       <p className="text-xs font-medium text-gray-500 dark:text-slate-400 truncate leading-tight">
                         {it.product.name}
@@ -1785,9 +1785,9 @@ export const POSModal: React.FC<POSModalProps> = ({
                         {filteredClients.length === 0 ? (
                           <p className="p-2 text-gray-400 text-center">No se encontraron clientes</p>
                         ) : (
-                          filteredClients.map((client) => (
+                          filteredClients.map((client, cIdx) => (
                             <div
-                              key={`client-opt-${client.id}`}
+                              key={`client-opt-${client.id || cIdx}-${cIdx}`}
                               onClick={() => {
                                 setSelectedClient(client);
                                 setIsClientSearchOpen(false);
@@ -1849,7 +1849,7 @@ export const POSModal: React.FC<POSModalProps> = ({
 
                   return (
                     <div
-                      key={`pay-block-${p.id}`}
+                      key={`pay-block-${p.id}-${idx}`}
                       className="bg-transparent border-none shadow-none py-1.5 relative"
                     >
                       {/* Fila principal en una sola línea horizontal */}

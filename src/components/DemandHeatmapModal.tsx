@@ -281,11 +281,11 @@ export const DemandHeatmapModal: React.FC<DemandHeatmapModalProps> = ({
                   >
                     Todos
                   </button>
-                  {availableSports.map((sp) => {
+                  {availableSports.map((sp, spIdx) => {
                     const active = selectedSports.includes(sp);
                     return (
                       <button
-                        key={sp}
+                        key={`sport-${sp}-${spIdx}`}
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
@@ -332,12 +332,12 @@ export const DemandHeatmapModal: React.FC<DemandHeatmapModalProps> = ({
                   >
                     Todas
                   </button>
-                  {visibleCourts.map((c: any) => {
-                    const cid = String(c.id);
+                  {visibleCourts.map((c: any, cIdx: number) => {
+                    const cid = String(c.id ?? cIdx);
                     const active = selectedCourtIds.includes(cid);
                     return (
                       <button
-                        key={cid}
+                        key={`court-chip-${cid}-${cIdx}`}
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();

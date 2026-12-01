@@ -1834,11 +1834,11 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {categories.map((cat) => {
+                    {categories.map((cat, cIdx) => {
                       const count = productCountByCategory[cat] || 0;
                       return (
                         <div
-                          key={`cat-item-${cat}`}
+                          key={`cat-item-${cat}-${cIdx}`}
                           onClick={() => setSelectedCategory(cat)}
                           className="w-full p-4 rounded-2xl bg-white dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-800 hover:border-emerald-300 dark:hover:border-emerald-700 hover:shadow-sm active:scale-[0.99] transition-all flex items-center justify-between cursor-pointer group"
                         >
@@ -1903,10 +1903,10 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                   </div>
                 ) : (
                   <div className="grid grid-cols-2 gap-3">
-                    {displayedProducts.map((prod) => {
+                    {displayedProducts.map((prod, pIdx) => {
                       return (
                         <div
-                          key={`prod-card-${prod.id}`}
+                          key={`prod-card-${prod.id || pIdx}-${pIdx}`}
                           onClick={() => setSelectedProduct(prod)}
                           className="p-3.5 rounded-2xl bg-white dark:bg-slate-800 border border-slate-100 dark:border-slate-800 hover:border-emerald-300 dark:hover:border-emerald-700 shadow-xs hover:shadow-sm active:scale-[0.98] transition-all cursor-pointer flex flex-col justify-between min-h-[92px]"
                         >
@@ -1998,14 +1998,14 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                         </button>
 
                         {/* Individual Rubro Pills */}
-                        {expenseRubros.map((rubro) => {
+                        {expenseRubros.map((rubro, rIdx) => {
                           const count = activeExpenseConcepts.filter(c => 
                             c.categoryId === rubro.name || c.categoryName === rubro.name || c.categoryId === rubro.id
                           ).length;
                           const isSelected = selectedRubroPill === rubro.name;
                           return (
                             <button
-                              key={`rubro-pill-${rubro.id}`}
+                              key={`rubro-pill-${rubro.id || rIdx}-${rIdx}`}
                               type="button"
                               onClick={() => setSelectedRubroPill(rubro.name)}
                               className={cn(
@@ -2041,9 +2041,9 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                         </div>
                       ) : (
                         <div className="grid grid-cols-2 gap-3">
-                          {filteredConcepts.map((concept) => (
+                          {filteredConcepts.map((concept, cIdx) => (
                             <div
-                              key={`concept-card-${concept.id}`}
+                              key={`concept-card-${concept.id || cIdx}-${cIdx}`}
                               onClick={() => handleOpenEditConcept(concept)}
                               className="bg-white dark:bg-slate-800 p-3.5 rounded-2xl border border-slate-100 dark:border-slate-700/60 shadow-xs hover:shadow-md transition-all cursor-pointer flex flex-col justify-between min-h-[76px]"
                             >
@@ -2108,13 +2108,13 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                         </div>
                       ) : (
                         <div className="divide-y divide-slate-100 dark:divide-slate-700/50">
-                          {filteredEntities.map((entity) => {
+                          {filteredEntities.map((entity, eIdx) => {
                             const phoneClean = (entity.phone || '').trim();
                             const waUrl = getWhatsAppUrl(phoneClean);
 
                             return (
                               <div
-                                key={`entity-row-${entity.id}`}
+                                key={`entity-row-${entity.id || eIdx}-${eIdx}`}
                                 onClick={() => handleOpenEditEntity(entity)}
                                 className="flex items-center px-4 py-3 hover:bg-slate-50/80 dark:hover:bg-slate-750 transition cursor-pointer text-xs"
                               >
@@ -2499,8 +2499,8 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                       onChange={(e) => setEditingExpenseItem({ ...editingExpenseItem, categoryId: e.target.value })}
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white"
                     >
-                      {expenseCategories.map(c => (
-                        <option key={`opt-exp-c-${c.id}`} value={c.name}>
+                      {expenseCategories.map((c, cIdx) => (
+                        <option key={`opt-exp-c-${c.id || cIdx}-${cIdx}`} value={c.name}>
                           {c.name} {c.status === 'inactivo' ? '(Inactivo)' : ''}
                         </option>
                       ))}
@@ -2776,7 +2776,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                           </div>
                         ) : (
                           <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                            {productMovements.map((mov) => {
+                            {productMovements.map((mov, mIdx) => {
                               const isPositive = mov.quantity > 0;
                               const isPurchase = mov.type === 'purchase' || mov.type === 'restock' || mov.typeLabel === 'Reposición de stock' || mov.typeLabel?.toLowerCase().includes('compra');
                               const isSale = !isPurchase && (mov.type === 'sale' || mov.typeLabel === 'Venta' || mov.typeLabel?.toLowerCase().includes('venta'));
@@ -2798,7 +2798,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 
                               return (
                                 <div
-                                  key={`mov-${mov.id}`}
+                                  key={`mov-${mov.id || mIdx}-${mIdx}`}
                                   className="py-2.5 flex items-center justify-between gap-3 text-xs"
                                 >
                                   <div className="space-y-0.5 min-w-0">
@@ -3101,8 +3101,8 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                               onChange={(e) => setProductForm({ ...productForm, categoryId: e.target.value })}
                               className="w-full h-9.5 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
                             >
-                              {categories.map((c) => (
-                                <option key={`opt-cat-prod-${c}`} value={c}>
+                              {categories.map((c, cIdx) => (
+                                <option key={`opt-cat-prod-${c}-${cIdx}`} value={c}>
                                   {c}
                                 </option>
                               ))}
@@ -3293,11 +3293,11 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                               {isPurchaseRubroDropdownOpen && (
                                 <div className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 max-h-44 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-700/50">
                                   {filteredPurchaseRubros.length > 0 ? (
-                                    filteredPurchaseRubros.map((r) => {
+                                    filteredPurchaseRubros.map((r, rIdx) => {
                                       const isSelected = selectedPurchaseRubro?.id === r.id;
                                       return (
                                         <button
-                                          key={`purch-bs-rubro-${r.id}`}
+                                          key={`purch-bs-rubro-${r.id || rIdx}-${rIdx}`}
                                           type="button"
                                           onClick={() => handleSelectPurchaseRubro(r)}
                                           className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between hover:bg-emerald-50 dark:hover:bg-slate-700/80 transition-colors cursor-pointer ${
@@ -3361,11 +3361,11 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                               {isPurchaseConceptDropdownOpen && (
                                 <div className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 max-h-44 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-700/50">
                                   {filteredPurchaseConcepts.length > 0 ? (
-                                    filteredPurchaseConcepts.map((c) => {
+                                    filteredPurchaseConcepts.map((c, cIdx) => {
                                       const isSelected = selectedPurchaseConcept?.id === c.id;
                                       return (
                                         <button
-                                          key={`purch-bs-concept-${c.id}`}
+                                          key={`purch-bs-concept-${c.id || cIdx}-${cIdx}`}
                                           type="button"
                                           onClick={() => handleSelectPurchaseConcept(c)}
                                           className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between hover:bg-emerald-50 dark:hover:bg-slate-700/80 transition-colors cursor-pointer ${
@@ -3498,9 +3498,9 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                                         {filteredPurchaseEntities.length === 0 ? (
                                           <p className="p-2 text-gray-400 text-center">No hay entidades disponibles</p>
                                         ) : (
-                                          filteredPurchaseEntities.map((ent) => (
+                                          filteredPurchaseEntities.map((ent, eIdx) => (
                                             <div
-                                              key={`purch-ent-opt-${ent.id}`}
+                                              key={`purch-ent-opt-${ent.id || eIdx}-${eIdx}`}
                                               onClick={() => {
                                                 setSelectedPurchaseEntity(ent);
                                                 setIsPurchaseEntityDropdownOpen(false);
@@ -3567,7 +3567,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 
                                   return (
                                     <div
-                                      key={`purch-pay-block-${p.id}`}
+                                      key={`purch-pay-block-${p.id}-${idx}`}
                                       className={cn("bg-transparent border-none shadow-none py-1.5 relative", isDeleteOpen ? "z-40" : "z-10")}
                                     >
                                       {/* Fila principal en una sola línea horizontal */}
@@ -4117,8 +4117,8 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                         onChange={(e) => setConceptForm({ ...conceptForm, categoryId: e.target.value })}
                         className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 cursor-pointer"
                       >
-                        {expenseRubros.map((r) => (
-                          <option key={`opt-rubro-${r.id}`} value={r.name}>
+                        {expenseRubros.map((r, rIdx) => (
+                          <option key={`opt-rubro-${r.id || rIdx}-${rIdx}`} value={r.name}>
                             {r.name}
                           </option>
                         ))}
@@ -4281,10 +4281,10 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                   {expenseRubros.length === 0 ? (
                     <p className="text-center text-xs text-slate-400 py-6">No hay rubros creados aún.</p>
                   ) : (
-                    expenseRubros.map((rubro) => {
+                    expenseRubros.map((rubro, rIdx) => {
                       const isEditingThis = editingRubroId === rubro.id;
                       return (
-                        <div key={`mgr-rubro-${rubro.id}`} className="py-2.5 flex items-center justify-between gap-2 text-xs">
+                        <div key={`mgr-rubro-${rubro.id || rIdx}-${rIdx}`} className="py-2.5 flex items-center justify-between gap-2 text-xs">
                           {isEditingThis ? (
                             <div className="flex items-center gap-2 flex-1">
                               <input

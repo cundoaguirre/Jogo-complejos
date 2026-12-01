@@ -482,7 +482,7 @@ export const MembersModal: React.FC<MembersModalProps> = ({
             </div>
 
             <div className="divide-y divide-gray-100 dark:divide-slate-800 border border-gray-100 dark:border-slate-800 rounded-2xl overflow-hidden bg-white dark:bg-slate-900">
-              {members.map((member) => {
+              {members.map((member, mIdx) => {
                 const isSelf = member.uid === currentUserId;
                 const isOnlyOwner = member.role === 'owner' && ownersCount <= 1;
                 const canModifyRole = isOwner && !isOnlyOwner;
@@ -490,7 +490,7 @@ export const MembersModal: React.FC<MembersModalProps> = ({
 
                 return (
                   <div 
-                    key={`member-row-${member.uid}`}
+                    key={`member-row-${member.uid || mIdx}-${mIdx}`}
                     className="p-3.5 sm:p-4 flex items-center justify-between gap-3 hover:bg-gray-50/60 dark:hover:bg-slate-800/40 transition-colors"
                   >
                     {/* Avatar y Datos del Usuario */}

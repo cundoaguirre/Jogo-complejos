@@ -7,6 +7,7 @@ import type { CajaBreakdownBucketKey, CajaBreakdownResult } from '../../lib/fina
 
 interface KpiBreakdownTriggerProps {
   breakdown: CajaBreakdownResult;
+  isAmountsHidden?: boolean;
   className?: string;
   children: React.ReactNode;
 }
@@ -24,13 +25,15 @@ function renderMethodIcon(bucketKey: CajaBreakdownBucketKey) {
   }
 }
 
-function formatArs(amount: number): string {
+function formatArs(amount: number, isAmountsHidden?: boolean): string {
+  if (isAmountsHidden) return '$••••';
   const rounded = Math.round(Number(amount) || 0);
   return `$${Math.abs(rounded).toLocaleString('es-AR')}`;
 }
 
 export const KpiBreakdownTrigger: React.FC<KpiBreakdownTriggerProps> = ({
   breakdown,
+  isAmountsHidden = false,
   className,
   children
 }) => {
@@ -239,7 +242,7 @@ export const KpiBreakdownTrigger: React.FC<KpiBreakdownTriggerProps> = ({
                             </span>
                           </div>
                           <span className="font-bold tabular-nums text-slate-900 shrink-0">
-                            {formatArs(item.amount)}
+                            {formatArs(item.amount, isAmountsHidden)}
                           </span>
                         </div>
                       ))}
@@ -269,7 +272,7 @@ export const KpiBreakdownTrigger: React.FC<KpiBreakdownTriggerProps> = ({
                             </span>
                           </div>
                           <span className="font-bold tabular-nums text-red-600 shrink-0">
-                            {formatArs(item.amount)}
+                            {formatArs(item.amount, isAmountsHidden)}
                           </span>
                         </div>
                       ))}

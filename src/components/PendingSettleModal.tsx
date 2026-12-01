@@ -836,7 +836,7 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
 
                   return (
                     <div
-                      key={`settle-pay-row-${p.id}`}
+                      key={`settle-pay-row-${p.id}-${idx}`}
                       className="bg-transparent border-none py-1 relative"
                     >
                       <div className="flex items-center justify-between w-full">

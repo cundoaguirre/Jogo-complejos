@@ -200,7 +200,7 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
                 const isDisabled = isOccupied || isInactive;
                 return (
                   <option
-                    key={`court-opt-${court.id || cIdx}`}
+                    key={`court-opt-${court.id || cIdx}-${cIdx}`}
                     value={String(court.id)}
                     disabled={isDisabled}
                   >

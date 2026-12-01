@@ -331,14 +331,16 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       const authorized: AuthorizedComplexItem[] = [];
+      const seenAuthorizedCids = new Set<string>();
       const revokedComplexIds: string[] = [];
       const nowMs = Date.now();
       const upcomingExpirations: number[] = [];
 
       for (const m of memberships) {
         const cid = m.complexId;
-        if (!cid) continue;
+        if (!cid || seenAuthorizedCids.has(cid)) continue;
         if (!respondedComplexIds.has(cid) || !respondedMemberIds.has(cid)) continue;
+        seenAuthorizedCids.add(cid);
 
         const cData = liveComplexMap[cid];
         if (!cData) {

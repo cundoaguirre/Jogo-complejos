@@ -370,13 +370,13 @@ export const POSView: React.FC<POSViewProps> = ({
                 Todos ({products.filter(p => p.status !== 'inactivo').length})
               </button>
 
-              {categories.map((cat) => {
+              {categories.map((cat, cIdx) => {
                 const count = products.filter(p => p.status !== 'inactivo' && p.categoryId === cat).length;
                 const isSelected = selectedCategory === cat;
                 return (
                   <button
                     type="button"
-                    key={`pos-cat-${cat}`}
+                    key={`pos-cat-${cat}-${cIdx}`}
                     onClick={() => setSelectedCategory(cat)}
                     className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
                       isSelected
@@ -416,14 +416,14 @@ export const POSView: React.FC<POSViewProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              {filteredProducts.map((product) => {
+              {filteredProducts.map((product, pIdx) => {
                 const cartMatch = cartItems.find(it => it.product.id === product.id);
                 const isOutOfStock = product.stock <= 0;
                 const isLowStock = product.stock > 0 && product.stock <= 5;
 
                 return (
                   <motion.div
-                    key={`prod-pos-card-${product.id}`}
+                    key={`prod-pos-card-${product.id || pIdx}-${pIdx}`}
                     whileTap={!isOutOfStock ? { scale: 0.97 } : undefined}
                     onClick={() => {
                       if (!isOutOfStock) {
@@ -523,11 +523,11 @@ export const POSView: React.FC<POSViewProps> = ({
                 <p className="text-[11px] text-gray-400 mt-0.5">Tocá cualquier producto de la izquierda para sumar.</p>
               </div>
             ) : (
-              cartItems.map((item) => {
+              cartItems.map((item, idx) => {
                 const itemSubtotal = Number(item.product.salePrice || 0) * item.quantity;
                 return (
                   <div
-                    key={`cart-item-${item.product.id}`}
+                    key={`cart-item-${item.product.id || idx}-${idx}`}
                     className="flex items-center justify-between gap-2 p-2.5 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-100 dark:border-slate-700/60"
                   >
                     <div className="min-w-0 flex-1">
@@ -644,10 +644,10 @@ export const POSView: React.FC<POSViewProps> = ({
 
                 {isClientDropdownOpen && filteredClients.length > 0 && (
                   <div className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 rounded-xl shadow-xl z-50 max-h-48 overflow-y-auto divide-y divide-gray-100 dark:divide-slate-800">
-                    {filteredClients.map((c) => (
+                    {filteredClients.map((c, cIdx) => (
                       <button
                         type="button"
-                        key={`pos-client-opt-${c.id}`}
+                        key={`pos-client-opt-${c.id || cIdx}-${cIdx}`}
                         onClick={() => {
                           setSelectedClient(c);
                           setClientSearch(c.name);

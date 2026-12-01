@@ -335,8 +335,8 @@ export const DemandLineChart: React.FC<DemandLineChartProps> = ({
 
       <div className="flex gap-2">
         <div className="flex flex-col justify-between text-[10px] font-mono text-slate-400 py-1 pr-1 text-right min-w-[26px] h-36">
-          {yAxis.ticks.map((t) => (
-            <span key={t}>{t}</span>
+          {yAxis.ticks.map((t, tIdx) => (
+            <span key={`y-tick-${t}-${tIdx}`}>{t}</span>
           ))}
         </div>
         <div
@@ -376,11 +376,11 @@ export const DemandLineChart: React.FC<DemandLineChartProps> = ({
                   </linearGradient>
                 </defs>
 
-                {[0, 0.25, 0.5, 0.75, 1].map((stepRatio) => {
+                {[0, 0.25, 0.5, 0.75, 1].map((stepRatio, sIdx) => {
                   const yLine = 94 - stepRatio * 88;
                   return (
                     <line
-                      key={stepRatio}
+                      key={`y-grid-${stepRatio}-${sIdx}`}
                       x1="0"
                       y1={yLine}
                       x2="1000"
@@ -432,7 +432,7 @@ export const DemandLineChart: React.FC<DemandLineChartProps> = ({
                 const isActive = selectedPoint === idx;
                 return (
                   <div
-                    key={`dot_${pt.key}`}
+                    key={`dot_${pt.key}_${idx}`}
                     className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-none transition-all ${
                       isActive
                         ? 'w-3.5 h-3.5 bg-[#129D44] ring-4 ring-[#129D44]/25 z-10'
@@ -460,7 +460,7 @@ export const DemandLineChart: React.FC<DemandLineChartProps> = ({
               <div className="absolute inset-0 flex">
                 {chartPoints.map((pt, idx) => (
                   <div
-                    key={`hit_${pt.key}`}
+                    key={`hit_${pt.key}_${idx}`}
                     onPointerEnter={() => {
                       if (!pinchRef.current.active) onSelectPoint(idx);
                     }}
@@ -484,7 +484,7 @@ export const DemandLineChart: React.FC<DemandLineChartProps> = ({
             <div className="flex pt-1">
               {chartPoints.map((pt, idx) => (
                 <div
-                  key={`lbl_${pt.key}`}
+                  key={`lbl_${pt.key}_${idx}`}
                   className={`flex-1 min-w-0 text-center font-mono whitespace-nowrap transition-colors ${
                     showHalfHourLabels ? 'text-[9px]' : 'text-[10px]'
                   } ${

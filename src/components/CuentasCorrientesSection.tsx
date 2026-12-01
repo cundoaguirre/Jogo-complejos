@@ -196,7 +196,7 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
           </div>
         ) : (
           <div className="divide-y divide-gray-100 dark:divide-slate-800">
-            {pendingFiados.map((tx) => {
+            {pendingFiados.map((tx, txIdx) => {
               const fiadoPayment = Array.isArray(tx.payments) 
                 ? tx.payments.find((p: any) => p.method === 'fiado') 
                 : null;
@@ -206,7 +206,7 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
 
               return (
                 <div 
-                  key={`fiado-tx-${tx.id}`}
+                  key={`fiado-tx-${tx.id || txIdx}-${txIdx}`}
                   className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-gray-50/50 dark:hover:bg-slate-800/30 rounded-xl px-2 transition-colors"
                 >
                   <div className="space-y-1 min-w-0">

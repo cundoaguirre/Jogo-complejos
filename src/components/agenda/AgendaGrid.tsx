@@ -158,9 +158,9 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
       <div className="flex items-center pb-2">
         <div className="w-14 shrink-0" />
         <div className="flex-1 flex gap-2">
-          {displayedCourts.map((c) => (
+          {displayedCourts.map((c, cIdx) => (
             <div
-              key={`col-header-${c.id}`}
+              key={`col-header-${c.id || cIdx}-${cIdx}`}
               className="flex-1 text-center text-sm font-medium text-gray-600 dark:text-slate-300 truncate"
             >
               {c.name}
@@ -187,9 +187,9 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
             );
           })}
 
-          {halfHourMarkers.map((mk) => (
+          {halfHourMarkers.map((mk, mkIdx) => (
             <div
-              key={`half-lbl-${mk.min}`}
+              key={`half-lbl-${mk.min}-${mkIdx}`}
               className="absolute left-0 -translate-y-1/2 text-[10px] font-semibold text-blue-500 dark:text-blue-400 font-sans select-none"
               style={{ top: `${mk.topPx}px` }}
             >
@@ -235,9 +235,9 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
                 className="flex items-stretch gap-2 py-1"
                 style={{ height: `${slotHeight}px` }}
               >
-                {displayedCourts.map((court) => (
+                {displayedCourts.map((court, cIdx) => (
                   <div
-                    key={`grid-cell-${court.id}-${rawHour}`}
+                    key={`grid-cell-${court.id || cIdx}-${cIdx}-${rawHour}-${hIdx}`}
                     onClick={() => {
                       const suggestedStart = resolveEmptySlotStart(court, rawHour);
                       const dur = getCourtDefaultDuration(court);
@@ -266,20 +266,20 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
             className="absolute inset-0 flex gap-2 pointer-events-none z-10"
             style={{ height: `${totalHeightPx}px` }}
           >
-            {displayedCourts.map((court) => {
+            {displayedCourts.map((court, cIdx) => {
               const courtMatches = getMatchesForCourt(court);
               const courtBlockings = getBlockingMatchesForCourt(court);
 
               return (
-                <div key={`overlay-col-${court.id}`} className="flex-1 relative h-full min-w-0">
-                  {courtBlockings.map((bm) => {
+                <div key={`overlay-col-${court.id || cIdx}-${cIdx}`} className="flex-1 relative h-full min-w-0">
+                  {courtBlockings.map((bm, bIdx) => {
                     const win = resolveBookingWindow(bm, firstSlotHour);
                     if (!win) return null;
                     const topPx = ((win.startMin - firstSlotHour * 60) / 60) * slotHeight + 4;
                     const heightPx = Math.max(22, (win.durationMin / 60) * slotHeight - 8);
                     return (
                       <div
-                        key={`block_${court.id}_${bm.id}`}
+                        key={`block_${court.id || cIdx}_${cIdx}_${bm.id || bIdx}_${bIdx}`}
                         style={{ top: `${topPx}px`, height: `${heightPx}px` }}
                         className="absolute left-0 right-0 rounded-2xl bg-amber-50/90 dark:bg-amber-950/60 border border-amber-200/80 dark:border-amber-900/60 flex items-center justify-center px-2 text-center select-none cursor-not-allowed pointer-events-auto"
                         title={`Bloqueada por turno confirmado en ${bm.courtName || bm.court_name || 'cancha superpuesta'}`}
@@ -291,7 +291,7 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
                     );
                   })}
 
-                  {courtMatches.map((match) => {
+                  {courtMatches.map((match, mIdx) => {
                     const win = resolveBookingWindow(match, firstSlotHour);
                     if (!win) return null;
                     const topPx = ((win.startMin - firstSlotHour * 60) / 60) * slotHeight + 4;
@@ -310,7 +310,7 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
 
                     return (
                       <div
-                        key={`card_${court.id}_${match.id}`}
+                        key={`card_${court.id || cIdx}_${cIdx}_${match.id || mIdx}_${mIdx}`}
                         onClick={(e) => {
                           e.preventDefault();
                           e.stopPropagation();

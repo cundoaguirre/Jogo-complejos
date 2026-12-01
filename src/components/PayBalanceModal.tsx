@@ -167,10 +167,10 @@ export const PayBalanceModal: React.FC<PayBalanceModalProps> = ({
                 Detalle ({activeItems.length}):
               </span>
               <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-850/50">
-                {activeItems.map((item) => {
+                {activeItems.map((item, idx) => {
                   const isSub = isSubscriptionItem(item);
                   return (
-                    <div key={item.id} className="p-2.5 px-3 flex items-center justify-between text-xs gap-2">
+                    <div key={`${item.id || idx}-${idx}`} className="p-2.5 px-3 flex items-center justify-between text-xs gap-2">
                       <div className="min-w-0">
                         <span className="font-bold text-slate-800 dark:text-slate-200">
                           {isSub ? 'Plan Jogo' : 'Turnos de Jogo'} · {formatDDMM(item.startDateStr)}–{formatDDMM(item.endDateStr)}

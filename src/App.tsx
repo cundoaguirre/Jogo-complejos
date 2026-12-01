@@ -36,11 +36,13 @@ import {
 import { createSaasInvitation } from './lib/invitations';
 import { calculateUserLifecycleMetrics, formatDDMMYY, parseYMD, differenceInCalendarDays, isBookingPlayed, type UserLifecycleMetrics } from './lib/userMetrics';
 import { buildCrmActivityIndex, normalizePhoneNumber, isGenericPlaceholderName, findMatchingLocalUser, isUserHiddenForComplex } from './lib/crmActivityIndex';
-import { computeComplexFinancialSummary, computeCajaPaymentBreakdown } from './lib/financialMath';
-import { FINANCE_PERIOD_OPTIONS, getPeriodRange, computeTrend } from './modules/finance/domain/period';
-import { unifyOperations } from './modules/finance/domain/operations';
-import { unifyMovements } from './modules/finance/domain/movements';
-import type { FinancePeriod } from './modules/finance/types/finance.types';
+import {
+  FinanceView,
+  ReportsModal,
+  FinanceChartModal,
+  buildPlayerCommercialOperations,
+  type FinancePeriod
+} from './modules/finance';
 import { doc, getDoc } from 'firebase/firestore';
 import { db, auth } from './lib/firebase';
 import { 
@@ -60,22 +62,14 @@ import {
   subscribeToVenueProfile,
   saveVenueProfileInFirestore,
   subscribeToTransactions,
-  settleFiadoTransaction,
   subscribeToOperations,
   subscribeToFinancialMovements,
   registerBookingPaymentInFirestore,
   timeStringToMinutes,
-  intervalsOverlap,
-  resolveClientName,
-  resolveClientPhone,
-  subscribeToExpenseCategories,
-  subscribeToExpenseItems,
-  permanentlyDeleteFinancialRecordInFirestore,
-  executeManualFinanceTransaction
+  intervalsOverlap
 } from './lib/firestoreSync';
-import type { OperationDocument, FinancialMovementDocument, ProductCategory, Product, FinancialPaymentMethod } from './types';
+import type { OperationDocument, FinancialMovementDocument, FinancialPaymentMethod } from './types';
 import { POSView } from './components/POSView';
-import { POSModal } from './components/POSModal';
 import { CatalogInventorySection } from './components/CatalogInventorySection';
 import { CuentasCorrientesSection } from './components/CuentasCorrientesSection';
 import { MostradorBottomSheet } from './components/MostradorBottomSheet';
@@ -86,7 +80,6 @@ import { OperationTicketCardModal } from './components/OperationTicketCardModal'
 import { CancelBookingModal } from './components/CancelBookingModal';
 import { DeleteBookingModal } from './components/DeleteBookingModal';
 import { ConfirmDeleteCardModal } from './components/ConfirmDeleteCardModal';
-import { downloadUnifiedWeeklyReportPdf } from './lib/weeklyReportPdfGenerator';
 import { requestNotificationPermissionAndGetToken, initForegroundNotificationListener } from './lib/notifications';
 import {
   areCourtsMutuallyBlocked,
@@ -99,7 +92,6 @@ import {
 import { CourtEditModal } from './components/CourtEditModal';
 import { BookingStepOneForm } from './components/booking/BookingStepOneForm';
 import { AgendaGrid } from './components/agenda/AgendaGrid';
-import { KpiBreakdownTrigger } from './components/finance/KpiBreakdownBadge';
 
 // --- Components ---
 
@@ -1258,319 +1250,17 @@ const UserDetailModal = ({
     });
   }, [bookings, currentUser, normUserPhone]);
 
-  // Commercial operations of the player in the active complex (identical model to Finanzas)
+  // Commercial operations of the player in the active complex (unified Finance domain model)
   const playerCommercialOperations = useMemo(() => {
-    if (!currentUser) return [];
-
-    const userIdStr = String(currentUser.id || '');
-    const userCanonicalId = currentUser.canonicalId || (currentUser as any).personId || (currentUser as any).erpUserId;
-    const userHistoricalIds = Array.isArray(currentUser.historicalIds) ? currentUser.historicalIds.map(String) : [];
-    if (currentUser.historicalId) userHistoricalIds.push(String(currentUser.historicalId));
-    const targetComplexIds = complexId ? [String(complexId).trim()] : [];
-
-    const list: Array<{
-      id: string;
-      ticketCode: string;
-      rawDate: any;
-      formattedDate: string;
-      title: string;
-      iconType: 'booking' | 'pos';
-      contractualAmount: number;
-      totalCollected: number;
-      amountPending: number;
-      isPending: boolean;
-      originalDoc: OperationDocument;
-      isCancelled?: boolean;
-      status?: string;
-      paymentStatus?: string;
-    }> = [];
-
-    const processedOpIds = new Set<string>();
-    const processedBookingIds = new Set<string>();
-    const processedLegacyIds = new Set<string>();
-
-    const matchesPlayer = (entity: any) => {
-      if (!entity) return false;
-      const eUserId = entity.userId || entity.clientId || entity.host_id;
-      if (eUserId && String(eUserId) === userIdStr) return true;
-      if (userCanonicalId && entity.canonicalId && String(entity.canonicalId) === String(userCanonicalId)) return true;
-      if (entity.historicalId && userHistoricalIds.includes(String(entity.historicalId))) return true;
-      if (Array.isArray(entity.historicalIds) && entity.historicalIds.some((hId: any) => userHistoricalIds.includes(String(hId)))) return true;
-      const ePhone = normalizePhoneNumber(entity.userPhone || entity.clientPhone || entity.phone || entity.host_phone || '');
-      if (normUserPhone && ePhone && ePhone === normUserPhone) return true;
-      if (entity.userName && currentUser.name && entity.userName.trim().toLowerCase() === currentUser.name.trim().toLowerCase()) return true;
-      if (entity.clientName && currentUser.name && entity.clientName.trim().toLowerCase() === currentUser.name.trim().toLowerCase()) return true;
-      return false;
-    };
-
-    // 1. Process operations from /operations
-    operations.forEach(op => {
-      const c = op.complexId || op.complejoId;
-      if (c && !targetComplexIds.includes(c)) return;
-
-      if (!matchesPlayer(op)) return;
-
-      processedOpIds.add(op.id);
-      if (op.legacySaleId) processedLegacyIds.add(op.legacySaleId);
-      if (op.bookingId) processedBookingIds.add(String(op.bookingId));
-      if (op.id.endsWith('-booking')) processedBookingIds.add(op.id.replace('-booking', ''));
-
-      const isBooking = op.operationType === 'court_booking' || op.operationType === 'booking' || Boolean(op.bookingId);
-
-      let contractual = Number(op.contractualAmount ?? (op as any).total ?? (op as any).amount ?? (op as any).price ?? 0);
-      let collected = Number(op.totalCollected ?? (op as any).amount_paid ?? (op as any).collected ?? (op as any).paid ?? 0);
-      let pending = Number(op.amountPending ?? (op as any).pending ?? (op as any).debt ?? (op.paymentStatus !== 'paid' ? Math.max(0, contractual - collected) : 0));
-
-      const isCancelledOp = op.status === 'cancelado' || op.status === 'cancelled' || String(op.paymentStatus || '').toLowerCase().includes('cancel');
-      if (isCancelledOp) {
-        // En canceladas, contractualAmount visible debe reflejar estrictamente el ingreso real cobrado por la reserva
-        const associatedBooking = isBooking ? bookings.find(bk => String(bk.id) === String(op.bookingId || op.id.replace('-booking', ''))) : null;
-        const cancelledIncome = Number(
-          op.totalCollected ?? 
-          (op as any).amount_paid ?? 
-          (op as any).deposit ?? 
-          (associatedBooking as any)?.amount_paid ?? 
-          (associatedBooking as any)?.deposit ?? 
-          0
-        );
-        contractual = cancelledIncome;
-        collected = cancelledIncome;
-        pending = 0;
-      }
-      
-      let title = isBooking ? 'Alquiler de Cancha' : 'Mostrador';
-      if (isBooking) {
-        const b = bookings.find(bk => String(bk.id) === String(op.bookingId || op.id.replace('-booking', '')));
-        if (b && (b.courtName || b.court_name)) {
-          title = `Reserva (${b.courtName || b.court_name})`;
-        } else if (op.notes && op.notes.includes('Reserva')) {
-          title = op.notes;
-        } else {
-          title = op.notes || 'Reserva (Cancha 1)';
-        }
-      } else {
-        title = 'Mostrador';
-      }
-
-      const rawDate = op.createdAt || (op as any).date;
-      const isPending = pending > 0 && op.paymentStatus !== 'paid';
-
-      list.push({
-        id: op.id,
-        ticketCode: op.ticketCode || op.id.slice(0, 8).toUpperCase(),
-        rawDate,
-        formattedDate: formatTimelineDate(rawDate),
-        title,
-        iconType: isBooking ? 'booking' : 'pos',
-        contractualAmount: contractual,
-        totalCollected: collected,
-        amountPending: pending,
-        isPending,
-        isCancelled: isCancelledOp,
-        status: isCancelledOp ? 'cancelado' : (op.status || 'completed'),
-        paymentStatus: op.paymentStatus,
-        originalDoc: {
-          ...op,
-          contractualAmount: contractual,
-          totalCollected: collected,
-          amountPending: pending,
-          userName: op.userName || currentUser.name,
-          clientName: op.clientName || currentUser.name
-        }
-      });
+    return buildPlayerCommercialOperations({
+      user: currentUser,
+      complexId,
+      operations,
+      legacyTransactions,
+      bookings,
+      normUserPhone,
+      formatDate: formatTimelineDate
     });
-
-    // 2. Process legacy transactions from /transactions
-    legacyTransactions.forEach(t => {
-      const c = t.complexId || t.complejoId;
-      if (c && !targetComplexIds.includes(c)) return;
-
-      if (processedOpIds.has(t.id) || processedLegacyIds.has(t.id)) return;
-      if (t.bookingId && processedBookingIds.has(String(t.bookingId))) return;
-
-      if (!matchesPlayer(t)) return;
-
-      processedOpIds.add(t.id);
-      if (t.bookingId) processedBookingIds.add(String(t.bookingId));
-
-      const isGasto = t.type === 'expense' || t.type === 'gasto' || t.type === 'egreso';
-      if (isGasto) return;
-
-      let tot = Number(t.total ?? t.amount ?? 0);
-      let collected = tot;
-      let pending = 0;
-      let status = 'paid';
-
-      if (t.paymentStatus === 'fiado' || t.paymentStatus === 'partial' || t.paymentStatus === 'pending' || t.paymentStatus === 'unpaid') {
-        const fiadoAmt = Array.isArray(t.payments)
-          ? t.payments.filter((p: any) => p.method === 'fiado' || p.method === 'pending').reduce((s: number, p: any) => s + Number(p.amount || 0), 0)
-          : Number(t.pendingAmount ?? t.debtAmount ?? (t.paymentStatus === 'unpaid' ? tot : 0));
-        pending = fiadoAmt;
-        collected = Math.max(0, tot - pending);
-        status = collected >= tot && tot > 0 ? 'paid' : (collected > 0 ? 'partial' : 'unpaid');
-      }
-
-      const isCancelledTx = t.status === 'cancelled' || t.status === 'cancelado' || String(t.paymentStatus || '').toLowerCase().includes('cancel');
-      if (isCancelledTx) {
-        const associatedBooking = t.bookingId ? bookings.find(bk => String(bk.id) === String(t.bookingId)) : null;
-        const cancelledIncome = Number(
-          t.totalCollected ?? 
-          (t as any).amount_paid ?? 
-          (t as any).deposit ?? 
-          (associatedBooking as any)?.amount_paid ?? 
-          (associatedBooking as any)?.deposit ?? 
-          0
-        );
-        tot = cancelledIncome;
-        collected = cancelledIncome;
-        pending = 0;
-        status = 'cancelled';
-      }
-
-      const isBooking = Boolean(t.bookingId);
-      const title = isBooking ? 'Reserva (Cancha 1)' : 'Mostrador';
-      const rawDate = t.createdAt || t.date;
-      const isPending = pending > 0 && status !== 'paid';
-
-      const virtualOp: OperationDocument = {
-        id: t.id,
-        complexId: complexId || '',
-        ticketCode: t.ticketCode || t.id.slice(0, 8).toUpperCase(),
-        operationType: isBooking ? 'court_booking' : 'pos_sale',
-        responsibleType: 'user',
-        userId: currentUser.id ? String(currentUser.id) : null,
-        clientId: currentUser.id ? String(currentUser.id) : null,
-        userName: currentUser.name,
-        clientName: currentUser.name,
-        userPhone: currentUser.phone || '',
-        clientPhone: currentUser.phone || '',
-        contractualAmount: tot,
-        totalCollected: collected,
-        totalRefunded: 0,
-        netCollected: collected,
-        retainedAmount: Number(t.retainedAmount ?? 0),
-        amountPending: pending,
-        paymentStatus: status as any,
-        status: isCancelledTx ? 'cancelado' : 'completed',
-        currentAccountAssigned: pending > 0,
-        currentAccountDebtAmount: pending,
-        notes: title,
-        createdAt: rawDate || new Date(),
-        updatedAt: rawDate || new Date(),
-        createdBy: 'histórico'
-      };
-
-      list.push({
-        id: t.id,
-        ticketCode: virtualOp.ticketCode,
-        rawDate,
-        formattedDate: formatTimelineDate(rawDate),
-        title,
-        iconType: isBooking ? 'booking' : 'pos',
-        contractualAmount: tot,
-        totalCollected: collected,
-        amountPending: pending,
-        isPending,
-        isCancelled: isCancelledTx,
-        status: isCancelledTx ? 'cancelado' : 'completed',
-        paymentStatus: status,
-        originalDoc: virtualOp
-      });
-    });
-
-    // 3. Process bookings not having an operation
-    bookings.forEach(b => {
-      if (!b) return;
-      const c = b.complexId || b.complejoId;
-      if (c && !targetComplexIds.includes(c)) return;
-
-      if (processedBookingIds.has(String(b.id))) return;
-      if (!matchesPlayer(b)) return;
-
-      processedBookingIds.add(String(b.id));
-
-      const bStatus = String(b.status || '').toLowerCase();
-      const isCancelledBooking = bStatus === 'cancelado' || bStatus === 'cancelled' || String(b.payment_status || b.paymentStatus || '').toLowerCase().includes('cancel');
-
-      let tot = Number(b.price || b.price_total || 0);
-      const isPaid = b.payment_status === 'paid' || b.paymentStatus === 'paid' || b.payment_status === 'pagado';
-      const rawPaid = Number(b.amount_paid ?? b.deposit ?? 0);
-      let paid = isPaid ? (rawPaid > 0 ? Math.max(rawPaid, tot) : tot) : rawPaid;
-      let pending = Math.max(0, tot - paid);
-      let status = paid >= tot && tot > 0 ? 'paid' : (paid > 0 ? 'partial' : 'unpaid');
-
-      if (isCancelledBooking) {
-        // En canceladas, contractualAmount visible debe reflejar estrictamente el ingreso real cobrado por la reserva
-        const cancelledIncome = Number(b.amount_paid ?? b.deposit ?? 0);
-        tot = cancelledIncome;
-        paid = cancelledIncome;
-        pending = 0;
-        status = 'cancelled';
-      }
-
-      const rawDate = b.startTime || b.start_time || b.date;
-      const courtTitle = `Reserva (${b.courtName || b.court_name || 'Cancha 1'})`;
-      const isPending = pending > 0 && status !== 'paid';
-
-      const virtualBookingOp: OperationDocument = {
-        id: `${b.id}-booking`,
-        complexId: complexId || '',
-        ticketCode: `B-${String(b.id).slice(0, 6).toUpperCase()}`,
-        operationType: 'court_booking',
-        bookingId: String(b.id),
-        responsibleType: 'user',
-        userId: currentUser.id ? String(currentUser.id) : null,
-        clientId: currentUser.id ? String(currentUser.id) : null,
-        userName: currentUser.name,
-        clientName: currentUser.name,
-        userPhone: currentUser.phone || '',
-        clientPhone: currentUser.phone || '',
-        contractualAmount: tot,
-        totalCollected: paid,
-        totalRefunded: Number(b.totalRefunded ?? 0),
-        netCollected: paid,
-        retainedAmount: Number(b.retainedAmount ?? 0),
-        amountPending: pending,
-        paymentStatus: status as any,
-        status: isCancelledBooking ? 'cancelado' : 'completed',
-        currentAccountAssigned: pending > 0,
-        currentAccountDebtAmount: pending,
-        notes: courtTitle,
-        createdAt: rawDate || new Date(),
-        updatedAt: rawDate || new Date(),
-        createdBy: 'reserva'
-      };
-
-      list.push({
-        id: virtualBookingOp.id,
-        ticketCode: virtualBookingOp.ticketCode,
-        rawDate,
-        formattedDate: formatTimelineDate(rawDate, b.startTime || b.start_time),
-        title: courtTitle,
-        iconType: 'booking',
-        contractualAmount: tot,
-        totalCollected: paid,
-        amountPending: pending,
-        isPending,
-        isCancelled: isCancelledBooking,
-        status: isCancelledBooking ? 'cancelado' : 'completed',
-        paymentStatus: status,
-        originalDoc: virtualBookingOp
-      });
-    });
-
-    // Sort chronologically (newest first)
-    const getMs = (val: any) => {
-      if (!val) return 0;
-      if (typeof val?.toMillis === 'function') return val.toMillis();
-      if (typeof val?.toDate === 'function') return val.toDate().getTime();
-      if (val instanceof Date) return val.getTime();
-      const t = new Date(val).getTime();
-      return isNaN(t) ? 0 : t;
-    };
-
-    list.sort((a, b) => getMs(b.rawDate) - getMs(a.rawDate));
-    return list;
   }, [currentUser, operations, legacyTransactions, bookings, complexId, normUserPhone]);
 
   // Exclusive pending operations with real pending balance > 0
@@ -4171,7 +3861,7 @@ const CreateMatchModal = ({
                         ) : (
                           filteredUsers.map((u, uIdx) => (
                             <div
-                              key={`booking-client-opt-${u.id || uIdx}`}
+                              key={`booking-client-opt-${u.id || uIdx}-${uIdx}`}
                               onClick={() => {
                                 setData((prev: any) => ({
                                   ...prev,
@@ -4258,7 +3948,7 @@ const CreateMatchModal = ({
 
                   return (
                     <div
-                      key={`bpay-row-${p.id}`}
+                      key={`bpay-row-${p.id}-${idx}`}
                       className="bg-transparent border-none shadow-none py-1.5 relative"
                     >
                       {/* Fila principal en una sola línea horizontal */}
@@ -5163,7 +4853,7 @@ const ExposureStatsModal = ({
                 { bracket: '36-45', totalPct: 16, menPct: 11.0, womenPct: 5.0 },
                 { bracket: '46-55', totalPct: 7, menPct: 4.8, womenPct: 2.2 },
                 { bracket: '56+', totalPct: 3, menPct: 2.0, womenPct: 1.0 }
-              ]).map((ageRow) => {
+              ]).map((ageRow, aIdx) => {
                 const maxPct = 40; // Scale maximum for bar representation
                 const barWidth = Math.min(100, (ageRow.totalPct / maxPct) * 100);
                 const menFraction = (ageRow.menPct / ageRow.totalPct) * 100;
@@ -5175,7 +4865,7 @@ const ExposureStatsModal = ({
                 const isSelectedBracket = activeAgeBracket === ageRow.bracket;
 
                 return (
-                  <div key={`age-bracket-${ageRow.bracket}`} className="relative space-y-0.5">
+                  <div key={`age-bracket-${ageRow.bracket}-${aIdx}`} className="relative space-y-0.5">
                     {/* Bracket Label */}
                     <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                       {ageRow.bracket} años
@@ -5248,12 +4938,12 @@ const ExposureStatsModal = ({
 
               {/* Day of Week Selector: Do, Lu, Ma, Mi, Ju, Vi, Sa */}
               <div className="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5">
-                {dayTabs.map((day) => {
+                {dayTabs.map((day, dIdx) => {
                   const isDaySelected = selectedDayId === day.id;
                   return (
                     <button
                       type="button"
-                      key={`activity-day-${day.id}`}
+                      key={`activity-day-${day.id}-${dIdx}`}
                       onClick={() => setSelectedDayId(day.id)}
                       className={cn(
                         "w-7 h-7 sm:w-8 sm:h-8 rounded-lg font-bold text-xs flex items-center justify-center transition-all cursor-pointer select-none",
@@ -5298,13 +4988,13 @@ const ExposureStatsModal = ({
                 Nivel de actividad (08:00 a 23:00 hs)
               </div>
               <div className="grid grid-cols-8 sm:grid-cols-16 gap-1 pt-1">
-                {activeDayData.hours.map((hSlot) => {
+                {activeDayData.hours.map((hSlot, hIdx) => {
                   const isHigh = hSlot.level >= 80;
                   const isMedium = hSlot.level >= 50 && hSlot.level < 80;
 
                   return (
                     <div 
-                      key={`hour-slot-${activeDayData.id}-${hSlot.hour}`}
+                      key={`hour-slot-${activeDayData.id}-${hSlot.hour}-${hIdx}`}
                       className="flex flex-col items-center gap-0.5 group relative cursor-pointer"
                     >
                       {/* Bar Container */}
@@ -6204,12 +5894,12 @@ const ScheduleView = ({
 
             {/* 7 Columnas: Lun a Dom */}
             <div className="grid grid-cols-7 gap-1 sm:gap-2">
-              {weekDays.map((day) => {
+              {weekDays.map((day, dIdx) => {
                 const isSelected = day.dateStr === selectedDateStr;
                 return (
                   <button
                     type="button"
-                    key={`weekday-${day.dateStr}`}
+                    key={`weekday-${day.dateStr}-${dIdx}`}
                     onClick={() => setSelectedDateStr(day.dateStr)}
                     className={cn(
                       "flex flex-col items-center justify-center rounded-2xl transition-all cursor-pointer relative py-2 lg:py-3",
@@ -6334,7 +6024,7 @@ const ScheduleView = ({
                 ) : (
                   enJuego.map((m, idx) => (
                     <MatchListCard 
-                      key={`list-ej-${m.id || idx}`} 
+                      key={`list-ej-${m.id || idx}-${idx}`} 
                       match={m} 
                       category="en_juego" 
                       courtsCount={courts.length} 
@@ -6372,7 +6062,7 @@ const ScheduleView = ({
                 ) : (
                   proximos.map((m, idx) => (
                     <MatchListCard 
-                      key={`list-prox-${m.id || idx}`} 
+                      key={`list-prox-${m.id || idx}-${idx}`} 
                       match={m} 
                       category="proximos" 
                       courtsCount={courts.length} 
@@ -6410,7 +6100,7 @@ const ScheduleView = ({
                 ) : (
                   jugados.map((m, idx) => (
                     <MatchListCard 
-                      key={`list-jug-${m.id || idx}`} 
+                      key={`list-jug-${m.id || idx}-${idx}`} 
                       match={m} 
                       category="jugados" 
                       courtsCount={courts.length} 
@@ -6448,7 +6138,7 @@ const ScheduleView = ({
                 ) : (
                   cancelados.map((m, idx) => (
                     <MatchListCard 
-                      key={`list-canc-${m.id || idx}`} 
+                      key={`list-canc-${m.id || idx}-${idx}`} 
                       match={m} 
                       category="cancelados" 
                       courtsCount={courts.length} 
@@ -6783,7 +6473,7 @@ const UsersView = ({
 
                   return (
                     <tr 
-                      key={`user-row-${user.id || idx}`}
+                      key={`user-row-${user.id || idx}-${idx}`}
                       onClick={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
@@ -6942,2166 +6632,6 @@ const AnalyticsView = ({ complexId = '' }: { complexId?: string }) => {
     </div>
   );
 };
-
-const FinanceChartModal = ({ isOpen, onClose, complexId = '' }: { isOpen: boolean, onClose: () => void, complexId?: string }) => {
-  const [chartPeriod, setChartPeriod] = useState<'today' | 'week' | 'month' | 'year'>('month');
-  const [chartData, setChartData] = useState<any[]>([]);
-  const [bookings, setBookings] = useState<Match[]>([]);
-  
-  useEffect(() => {
-    if (!isOpen || !complexId) return;
-    const unsub = subscribeToBookings(complexId, (b) => setBookings(Array.isArray(b) ? b : []));
-    return () => unsub();
-  }, [isOpen, complexId]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const today = new Date();
-    let incomeTx = bookings.filter(b => b.status !== 'cancelled').map(b => {
-      const price = Number(b.price || b.price_total || 0);
-      const paid = b.payment_status === 'paid' ? price : Number(b.amount_paid || b.deposit || 0);
-      return {
-        date: b.date || (b.start_time ? String(b.start_time).split('T')[0] : new Date().toISOString().split('T')[0]),
-        time: b.startTime || '18:00',
-        amount: paid > 0 ? paid : price
-      };
-    });
-
-    if (chartPeriod === 'today') {
-      incomeTx = incomeTx.filter((t: any) => {
-        const parsed = safeParseDate(t?.date);
-        return parsed ? isSameDay(parsed, today) : false;
-      });
-    } else if (chartPeriod === 'week') {
-      incomeTx = incomeTx.filter((t: any) => {
-        const parsed = safeParseDate(t?.date);
-        return parsed ? differenceInDays(today, parsed) <= 7 && differenceInDays(today, parsed) >= 0 : false;
-      });
-    } else if (chartPeriod === 'month') {
-      incomeTx = incomeTx.filter((t: any) => {
-        const parsed = safeParseDate(t?.date);
-        return parsed ? isSameMonth(parsed, today) : false;
-      });
-    }
-    
-    let grouped: Record<string, number> = {};
-    incomeTx.forEach((tx: any) => {
-      const dateObj = new Date(tx.date);
-      let key = '';
-      if (chartPeriod === 'today') {
-        key = tx.time.split(':')[0].padStart(2, '0') + ':00';
-      } else if (chartPeriod === 'week' || chartPeriod === 'month') {
-        key = `${dateObj.getDate().toString().padStart(2, '0')}/${(dateObj.getMonth() + 1).toString().padStart(2, '0')}`;
-      } else if (chartPeriod === 'year') {
-        const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-        key = months[dateObj.getMonth()];
-      }
-      grouped[key] = (grouped[key] || 0) + tx.amount;
-    });
-
-    if (chartPeriod === 'today') {
-       const hours = [];
-       for (let i = 8; i <= 23; i++) hours.push(i.toString().padStart(2, '0') + ':00');
-       hours.forEach(h => { if (!grouped[h]) grouped[h] = 0; });
-    } else if (chartPeriod === 'year') {
-       const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-       months.forEach(m => { if (!grouped[m]) grouped[m] = 0; });
-    }
-
-    let dataArray = Object.entries(grouped).map(([time, amount]) => ({ time, amount }));
-    if (chartPeriod === 'today' || chartPeriod === 'week' || chartPeriod === 'month') {
-      dataArray.sort((a, b) => {
-         if (chartPeriod === 'today') return a.time.localeCompare(b.time);
-         const [dA, mA] = a.time.split('/');
-         const [dB, mB] = b.time.split('/');
-         const d1 = new Date(2024, Number(mA)-1, Number(dA));
-         const d2 = new Date(2024, Number(mB)-1, Number(dB));
-         return d1.getTime() - d2.getTime();
-      });
-    } else {
-       const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-       dataArray.sort((a, b) => months.indexOf(a.time) - months.indexOf(b.time));
-    }
-
-    setChartData(dataArray);
-  }, [isOpen, bookings, chartPeriod]);
-
-  if (!isOpen) return null;
-
-  return (
-    <div 
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" 
-      onClick={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }}
-    >
-      <motion.div 
-        initial={{ opacity: 0, scale: 0.95 }}
-        animate={{ opacity: 1, scale: 1 }}
-        onClick={(e) => e.stopPropagation()}
-        className="bg-white w-full max-w-2xl rounded-3xl overflow-hidden shadow-2xl flex flex-col"
-      >
-        <div className="p-4 md:p-6 border-b border-gray-100 flex justify-between items-start">
-          <div>
-            <h3 className="font-bold text-lg md:text-xl text-gray-900">Gráfico de Ingresos</h3>
-            <div className="text-xs sm:text-sm text-gray-500 font-medium mt-1">
-              {chartPeriod === 'today' 
-                ? '24hs' 
-                : chartPeriod === 'week' 
-                  ? `${safeFormatDate(startOfWeek(new Date(), { weekStartsOn: 1 }), "dd/MM")} al ${safeFormatDate(endOfWeek(new Date(), { weekStartsOn: 1 }), "dd/MM")}` 
-                  : chartPeriod === 'month' 
-                    ? safeFormatDate(new Date(), 'MMMM', { locale: es }).replace(/^./, (c) => c.toUpperCase())
-                    : safeFormatDate(new Date(), 'yyyy')}
-            </div>
-          </div>
-          <button 
-            type="button" 
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onClose();
-            }} 
-            className="text-gray-400 hover:text-gray-600"
-          >
-            <X size={24} />
-          </button>
-        </div>
-        
-        <div className="p-4 md:p-6 flex-1 min-h-[300px]">
-          <div className="flex justify-between items-center mb-6">
-            <div className="flex gap-2 overflow-x-auto no-scrollbar">
-               {[
-                 { id: 'today', label: 'Hoy' },
-                 { id: 'week', label: 'Sem' },
-                 { id: 'month', label: 'Mes' }
-              ].map((tab, tIdx) => (
-                 <button type="button"
-                   key={`chart-modal-tab-${tab.id}-${tIdx}`}
-                   onClick={() => setChartPeriod(tab.id as any)}
-                   className={cn(
-                     "px-4 py-2 rounded-full text-sm font-bold whitespace-nowrap transition-all",
-                     chartPeriod === tab.id ? "bg-emerald-50 text-emerald-600 border border-emerald-200 shadow-sm" : "bg-gray-50 text-gray-500 hover:bg-gray-100"
-                   )}
-                 >
-                   {tab.label}
-                 </button>
-               ))}
-            </div>
-            <div className="text-emerald-600 font-bold text-lg tracking-tight whitespace-nowrap pl-4">
-              ${chartData.reduce((acc, curr) => acc + curr.amount, 0).toLocaleString()}
-            </div>
-          </div>
-
-          <div className="w-full h-[250px] md:h-[300px]">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={chartData} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
-                <defs>
-                  <linearGradient id="colorIncome" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#10b981" stopOpacity={0.3}/>
-                    <stop offset="95%" stopColor="#10b981" stopOpacity={0}/>
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f3f4f6" />
-                <XAxis 
-                  dataKey="time" 
-                  axisLine={false} 
-                  tickLine={false} 
-                  tick={{ fontSize: 12, fill: '#9ca3af' }} 
-                  dy={10} 
-                  tickFormatter={(val) => {
-                    if (chartPeriod === 'today') return val.split(':')[0]; 
-                    if (chartPeriod === 'week' || chartPeriod === 'month') return val.split('/')[0];
-                    return val;
-                  }}
-                />
-                <YAxis 
-                  axisLine={false} 
-                  tickLine={false} 
-                  tick={{ fontSize: 12, fill: '#9ca3af' }} 
-                  tickFormatter={(value) => {
-                    if (value >= 1000000) return (value / 1000000).toFixed(value % 1000000 === 0 ? 0 : 1) + 'M';
-                    if (value >= 1000) return (value / 1000).toFixed(value % 1000 === 0 ? 0 : 1) + 'k';
-                    return value;
-                  }}
-                  width={40}
-                />
-                <Tooltip 
-                  cursor={{ stroke: '#10b981', strokeWidth: 1, strokeDasharray: '4 4' }}
-                  contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 4px 6px -1px rgba(0, 0, 0, 0.1)' }}
-                  formatter={(value: number) => [`${value.toLocaleString()}`, 'Ingresos']}
-                  labelStyle={{ color: '#6b7280', fontWeight: 'bold', marginBottom: '4px' }}
-                />
-                <Area type="monotone" dataKey="amount" stroke="#10b981" strokeWidth={3} fillOpacity={1} fill="url(#colorIncome)" />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-      </motion.div>
-    </div>
-  );
-};
-
-
-function resolveFinanceCourtName(
-  item?: any,
-  linkedBooking?: any,
-  linkedOp?: any,
-  courts: Court[] = []
-): string {
-  // 1. Buscá primero la reserva vinculada (linkedBooking)
-  if (linkedBooking) {
-    const bName = linkedBooking.courtName || linkedBooking.court_name || linkedBooking.court;
-    if (bName && typeof bName === 'string' && bName.trim() && bName.trim().toLowerCase() !== 'cancha') {
-      return bName.trim();
-    }
-    const bCourtId = linkedBooking.courtId ?? linkedBooking.court_id;
-    if (bCourtId) {
-      const foundCourt = courts.find(c => String(c.id) === String(bCourtId));
-      if (foundCourt?.name) return foundCourt.name;
-    }
-  }
-
-  // 1.b Buscar por courtId en el ítem directamente
-  const directCourtId = item?.courtId ?? item?.court_id ?? item?.originalDoc?.courtId;
-  if (directCourtId) {
-    const foundCourt = courts.find(c => String(c.id) === String(directCourtId));
-    if (foundCourt?.name) return foundCourt.name;
-  }
-
-  // 2. Buscá en la operación vinculada (linkedOp)
-  if (linkedOp) {
-    const opName = linkedOp.courtName || linkedOp.metadata?.courtName;
-    if (opName && typeof opName === 'string' && opName.trim() && opName.trim().toLowerCase() !== 'cancha') {
-      return opName.trim();
-    }
-    const opCourtId = linkedOp.courtId || linkedOp.metadata?.courtId;
-    if (opCourtId) {
-      const foundCourt = courts.find(c => String(c.id) === String(opCourtId));
-      if (foundCourt?.name) return foundCourt.name;
-    }
-  }
-
-  // 3. Analizar textos (item.notes, item.category, item.concept, linkedOp?.notes, linkedBooking?.notes)
-  const textCandidates = [
-    item?.courtName,
-    item?.notes,
-    item?.concept,
-    item?.category,
-    linkedOp?.notes,
-    linkedOp?.concept,
-    linkedBooking?.notes
-  ].filter(Boolean) as string[];
-
-  for (const text of textCandidates) {
-    // Buscar patrones específicos como "Alquiler Cancha (El Maracaná)" o "Reserva (Cancha 1)"
-    const parenMatch = text.match(/(?:Alquiler\s+Cancha|Reserva|Cobro\s+reserva)\s*\(([^)]+)\)/i);
-    if (parenMatch && parenMatch[1]?.trim() && parenMatch[1].trim().toLowerCase() !== 'cancha') {
-      return parenMatch[1].trim();
-    }
-
-    // Buscar "Cancha X" o "Cancha <Nombre>"
-    const canchaMatch = text.match(/Cancha\s+[A-Za-z0-9]+/i);
-    if (canchaMatch) {
-      return canchaMatch[0];
-    }
-
-    // Buscar "El <Nombre>" como "El Maracaná", "El Monumental", "El Cilindro"
-    const elMatch = text.match(/El\s+[A-Za-z0-9áéíóúÁÉÍÓÚñÑ]+/i);
-    if (elMatch) {
-      return elMatch[0];
-    }
-
-    // Buscar nombres de canchas registradas en courts dentro del texto
-    for (const c of courts) {
-      if (c.name && c.name.toLowerCase() !== 'cancha' && text.toLowerCase().includes(c.name.toLowerCase())) {
-        return c.name;
-      }
-    }
-  }
-
-  // Si la reserva vinculada tenía algún nombre aunque fuera genérico
-  if (linkedBooking?.courtName) return linkedBooking.courtName;
-  if (linkedBooking?.court_name) return linkedBooking.court_name;
-
-  // 4. Fallback final
-  return 'Cancha';
-}
-
-function cleanFinanceText(raw?: string): string {
-  if (!raw || typeof raw !== 'string') return '';
-  let text = raw.trim();
-
-  // 1. Quitar métodos de pago entre paréntesis: (cash), (Efectivo), (Transferencia), etc.
-  text = text.replace(/\s*\((?:cash|efectivo|transferencia|tarjeta|débito|debito|crédito|credito|mercadopago|mp|fiado|cuenta corriente|otro)\)/gi, '');
-
-  // 2. Quitar métodos de pago al inicio con guión, dos puntos o punto medio: "Efectivo - Luz" -> "Luz"
-  text = text.replace(/^(?:cash|efectivo|transferencia|tarjeta|débito|debito|crédito|credito|mercadopago|mp)\s*[-–—·:]\s*/gi, '');
-
-  // 3. Quitar métodos de pago al final con guión, dos puntos o punto medio: "Luz - Efectivo" -> "Luz"
-  text = text.replace(/\s*[-–—·:]\s*(?:cash|efectivo|transferencia|tarjeta|débito|debito|crédito|credito|mercadopago|mp)$/gi, '');
-
-  // 4. Quitar prefijos repetitivos de pagos/compras
-  text = text.replace(/^(?:pago\s+de\s+gasto|pago\s+gasto|pago\s+de\s+compra\s+de\s+mercader[ií]a|pago\s+compra\s+de\s+mercader[ií]a|pago\s+compra\s+mercader[ií]a|pago\s+compra|compra\s+de\s+mercader[ií]a|compra\s+mercader[ií]a)\s*[-–—·:]*\s*/gi, '');
-
-  // 5. Quitar etiquetas redundantes tipo "(Rubro - Concepto · Rubro)"
-  text = text.replace(/\s*\(Rubro\s*-\s*Concepto\s*·\s*Rubro\)/gi, '');
-
-  // 6. Limpiar signos de puntuación sueltos en bordes
-  text = text.replace(/^[\s·\-–—:,]+|[\s·\-–—:,]+$/g, '').trim();
-
-  return text;
-}
-
-function isGenericExpenseCategory(cat?: string): boolean {
-  if (!cat || typeof cat !== 'string') return true;
-  const lower = cat.trim().toLowerCase();
-  return (
-    lower === '' ||
-    lower === 'gasto' ||
-    lower === 'gastos' ||
-    lower === 'pago gasto' ||
-    lower === 'pago gastos' ||
-    lower === 'pago de gasto' ||
-    lower === 'pago de gastos' ||
-    lower === 'expense_payment' ||
-    lower === 'expense' ||
-    lower === 'expenses' ||
-    lower === 'egreso' ||
-    lower === 'egresos' ||
-    lower === 'gasto operativo' ||
-    lower === 'gastos operativos'
-  );
-}
-
-interface FinanceRowDisplay {
-  kind: 'booking' | 'pos' | 'expense' | 'purchase';
-  title: string;
-  subtitle: string;
-  isCancelled?: boolean;
-}
-
-function resolveFinanceRowDisplay(
-  rawItem: any,
-  linkedOp?: any,
-  linkedBooking?: any,
-  courts: Court[] = [],
-  users: any[] = []
-): FinanceRowDisplay {
-  const isCancelled = Boolean(
-    linkedBooking?.status === 'cancelado' ||
-    linkedBooking?.status === 'cancelled' ||
-    linkedOp?.status === 'cancelado' ||
-    linkedOp?.status === 'cancelled' ||
-    (rawItem as any)?.status === 'cancelado' ||
-    (rawItem as any)?.status === 'cancelled' ||
-    ['cancelled_unpaid', 'cancelled_retained', 'partial_refunded', 'fully_refunded', 'cancelled', 'cancelado'].includes(String(linkedOp?.paymentStatus || rawItem?.paymentStatus || (rawItem as any)?.originalDoc?.paymentStatus || ''))
-  );
-
-  const opType = rawItem?.originalDoc?.operationType || linkedOp?.operationType || rawItem?.operationType;
-  const rawId = String(rawItem?.id || '');
-  const opId = String(rawItem?.operationId || linkedOp?.id || '');
-  const hasBookingId = Boolean(rawItem?.bookingId || (rawItem as any)?.booking_id || linkedOp?.bookingId || linkedBooking);
-  const textCategory = String(rawItem?.category || rawItem?.originalDoc?.metadata?.category || linkedOp?.metadata?.category || '').toLowerCase();
-  const textConcept = String(rawItem?.concept || rawItem?.notes || linkedOp?.notes || linkedOp?.concept || '').toLowerCase();
-
-  const isReserva = (
-    opType === 'court_booking' ||
-    opType === 'booking' ||
-    hasBookingId ||
-    rawId.endsWith('-booking') ||
-    opId.endsWith('-booking') ||
-    textCategory.includes('alquiler cancha') ||
-    textCategory.includes('seña alquiler') ||
-    textCategory.includes('liquidación alquiler') ||
-    textCategory.includes('reserva') ||
-    (textConcept.includes('alquiler') && !rawItem?.isExpense && rawItem?.flow !== 'expense')
-  );
-
-  // 1. Reserva (booking)
-  if (isReserva) {
-    const courtName = resolveFinanceCourtName(rawItem, linkedBooking, linkedOp, courts);
-    const title = `Reserva (${courtName})`;
-
-    const rawClient =
-      linkedBooking?.clientName ||
-      linkedBooking?.client_name ||
-      linkedBooking?.userName ||
-      linkedBooking?.name ||
-      linkedBooking?.responsibleName ||
-      linkedOp?.clientName ||
-      linkedOp?.customerName ||
-      rawItem?.clientName ||
-      rawItem?.responsibleName ||
-      rawItem?.userName;
-
-    let subtitle = 'NN';
-    if (rawClient && typeof rawClient === 'string') {
-      const trimmed = rawClient.trim();
-      const lower = trimmed.toLowerCase();
-      if (lower !== '' && lower !== 'nn' && lower !== 'cliente mostrador') {
-        subtitle = trimmed;
-      }
-    }
-
-    return {
-      kind: 'booking',
-      title,
-      subtitle,
-      isCancelled
-    };
-  }
-
-  // 2. Compra de mercadería (purchase)
-  const isPurchase = (
-    opType === 'purchase' ||
-    textCategory.includes('compra') ||
-    textCategory.includes('mercader') ||
-    textConcept.includes('compra') ||
-    textConcept.includes('mercader')
-  );
-
-  if (isPurchase) {
-    const title = 'Compra de mercadería';
-
-    // Subtítulo: Nombre de la Entidad / Lugar de compra seleccionado en la tarjeta de compra
-    const entityCandidates = [
-      linkedOp?.entityName,
-      rawItem?.entityName,
-      rawItem?.originalDoc?.entityName,
-      linkedOp?.supplierName,
-      rawItem?.supplierName,
-      rawItem?.originalDoc?.supplierName,
-      linkedOp?.metadata?.purchasePlace,
-      rawItem?.originalDoc?.metadata?.purchasePlace,
-      linkedOp?.supplier,
-      rawItem?.supplier
-    ];
-
-    let entityName = '';
-    for (const cand of entityCandidates) {
-      if (cand && typeof cand === 'string' && cand.trim()) {
-        const trimmed = cand.trim();
-        const lower = trimmed.toLowerCase();
-        if (
-          lower !== '' &&
-          lower !== 'nn' &&
-          lower !== 'cliente mostrador' &&
-          lower !== 'compra de mercadería' &&
-          lower !== 'compra'
-        ) {
-          entityName = trimmed;
-          break;
-        }
-      }
-    }
-
-    let subtitle = '';
-    if (entityName) {
-      subtitle = entityName;
-    } else {
-      // Si no se cargó ninguna entidad, mostrar la Categoría del producto comprado
-      const catCandidate =
-        linkedOp?.metadata?.category ||
-        rawItem?.originalDoc?.metadata?.category ||
-        linkedOp?.category ||
-        rawItem?.category;
-
-      if (catCandidate && typeof catCandidate === 'string' && catCandidate.trim()) {
-        const cleaned = cleanFinanceText(catCandidate);
-        if (cleaned && cleaned.toLowerCase() !== 'compra de mercadería' && cleaned.toLowerCase() !== 'compra') {
-          subtitle = cleaned;
-        }
-      }
-
-      if (!subtitle) {
-        const items = linkedOp?.items || rawItem?.originalDoc?.items || rawItem?.items;
-        if (Array.isArray(items) && items.length > 0 && items[0]?.name) {
-          subtitle = items[0].name;
-        } else {
-          subtitle = 'Mercadería';
-        }
-      }
-    }
-
-    return {
-      kind: 'purchase',
-      title,
-      subtitle,
-      isCancelled
-    };
-  }
-
-  // 3. Gasto (expense)
-  const isExpense = (
-    rawItem?.flow === 'expense' ||
-    rawItem?.isExpense ||
-    opType === 'expense' ||
-    textCategory.includes('gasto') ||
-    textCategory.includes('egreso') ||
-    textConcept.includes('gasto')
-  );
-
-  if (isExpense) {
-    // Título: Rubro del gasto (si no tiene rubro, "Gasto")
-    const rubroCandidates = [
-      linkedOp?.metadata?.rubro,
-      linkedOp?.metadata?.category,
-      rawItem?.originalDoc?.metadata?.rubro,
-      rawItem?.originalDoc?.metadata?.category,
-      linkedOp?.category,
-      rawItem?.category
-    ].filter(c => c && !isGenericExpenseCategory(c) && c !== 'expense_payment' && c !== 'Pago Gasto') as string[];
-
-    let rubro = rubroCandidates[0] ? cleanFinanceText(rubroCandidates[0]) : '';
-    if (!rubro || rubro.toLowerCase() === 'gasto operativo') {
-      rubro = 'Gasto';
-    }
-    const title = rubro;
-
-    // Subtítulo: Nombre de la Entidad seleccionada en la tarjeta del gasto. Si no se cargó ninguna entidad, mostrar la Categoría / Concepto del gasto.
-    const entityCandidates = [
-      linkedOp?.entityName,
-      rawItem?.entityName,
-      rawItem?.originalDoc?.entityName,
-      linkedOp?.supplierName,
-      rawItem?.supplierName,
-      rawItem?.originalDoc?.supplierName,
-      linkedOp?.responsibleName,
-      rawItem?.responsibleName
-    ];
-
-    let entityName = '';
-    for (const cand of entityCandidates) {
-      if (cand && typeof cand === 'string' && cand.trim()) {
-        const trimmed = cand.trim();
-        const lower = trimmed.toLowerCase();
-        if (
-          lower !== '' &&
-          lower !== 'nn' &&
-          lower !== 'cliente mostrador' &&
-          lower !== 'administrador' &&
-          lower !== 'pos_operator' &&
-          lower !== 'gasto operativo'
-        ) {
-          entityName = trimmed;
-          break;
-        }
-      }
-    }
-
-    let subtitle = '';
-    if (entityName) {
-      subtitle = entityName;
-    } else {
-      const conceptCandidates = [
-        linkedOp?.concept,
-        rawItem?.concept,
-        rawItem?.originalDoc?.concept,
-        linkedOp?.notes,
-        rawItem?.notes,
-        rawItem?.originalDoc?.notes,
-        rawItem?.description,
-        linkedOp?.description
-      ].filter(Boolean) as string[];
-
-      for (const d of conceptCandidates) {
-        const cleaned = cleanFinanceText(d);
-        if (cleaned && cleaned.toLowerCase() !== 'gasto' && cleaned.toLowerCase() !== 'pago gasto') {
-          subtitle = cleaned;
-          break;
-        }
-      }
-      if (!subtitle) {
-        subtitle = 'Gasto General';
-      }
-    }
-
-    return {
-      kind: 'expense',
-      title,
-      subtitle,
-      isCancelled
-    };
-  }
-
-  // 4. Default: Mostrador (pos)
-  const title = 'Mostrador';
-  const rawClient =
-    rawItem?.clientName ||
-    linkedOp?.clientName ||
-    rawItem?.responsibleName ||
-    rawItem?.customerName ||
-    rawItem?.userName;
-
-  let subtitle = 'NN';
-  if (rawClient && typeof rawClient === 'string') {
-    const trimmed = rawClient.trim();
-    const lower = trimmed.toLowerCase();
-    if (lower !== '' && lower !== 'nn' && lower !== 'cliente mostrador') {
-      subtitle = trimmed;
-    }
-  }
-
-  return {
-    kind: 'pos',
-    title,
-    subtitle,
-    isCancelled
-  };
-}
-
-function extractCourtName(concept?: string, notes?: string, category?: string, bookingId?: string | number, bookingsMap?: Map<string, any>): string {
-  const linkedBooking = bookingId && bookingsMap ? bookingsMap.get(String(bookingId)) : undefined;
-  return resolveFinanceCourtName({ concept, notes, category }, linkedBooking);
-}
-
-function formatTimelineGroupDate(d: Date): { key: string; label: string } {
-  const now = new Date();
-  if (isSameDay(d, now)) {
-    return { key: 'hoy', label: 'Hoy' };
-  }
-  const yesterday = new Date(now.getTime() - 24 * 3600 * 1000);
-  if (isSameDay(d, yesterday)) {
-    return { key: 'ayer', label: 'Ayer' };
-  }
-  const dayNum = d.getDate();
-  const rawMonth = format(d, 'MMMM', { locale: es });
-  const capitalizedMonth = rawMonth.charAt(0).toUpperCase() + rawMonth.slice(1);
-  return { key: format(d, 'yyyy-MM-dd'), label: `${dayNum} ${capitalizedMonth}` };
-}
-
-function formatPaymentMethodName(method?: string): string {
-  if (!method) return 'Efectivo';
-  const m = method.toLowerCase().trim();
-  if (m === 'cash' || m.includes('efectivo')) return 'Efectivo';
-  if (m === 'transfer' || m.includes('transferencia') || m.includes('transf')) return 'Transferencia';
-  if (m === 'mercado_pago' || m === 'mercadopago' || m === 'mp') return 'Mercado Pago';
-  if (m === 'credit' || m === 'debit' || m === 'card' || m.includes('tarjeta') || m.includes('crédito') || m.includes('credito') || m.includes('debito') || m.includes('débito')) return 'Tarjeta';
-  if (m === 'fiado' || m.includes('pendiente') || m === 'pending') return 'Pendiente';
-  if (m === 'mixed' || m === 'mixto') return 'Mixto';
-  return method.charAt(0).toUpperCase() + method.slice(1);
-}
-
-function formatMovementCategoryLabel(category: string, operationType?: string): string {
-  if (category === 'sale_collection') return 'Cobro Venta Mostrador';
-  if (category === 'booking_deposit') return 'Seña Alquiler Cancha';
-  if (category === 'booking_settlement') return 'Liquidación Alquiler Cancha';
-  if (category === 'historical_debt_payment') return 'Abono Deuda Histórica';
-  if (category === 'refund') return 'Reintegro / Devolución';
-  if (category === 'expense_payment') return 'Pago Gasto';
-  if (category === 'booking_auto') {
-    return operationType === 'court_booking' || operationType === 'booking'
-      ? 'Cobro Alquiler Cancha'
-      : 'Cobro Venta Mostrador';
-  }
-  return category;
-}
-
-function formatMovementPaymentLabel(
-  paymentMethod: string,
-  paymentLines: Array<{ method: string; paymentMethod?: string; amount: number }>
-): string {
-  if (Array.isArray(paymentLines) && paymentLines.length > 0) {
-    const nonZero = paymentLines.filter(l => Number(l.amount || 0) > 0);
-    const active = nonZero.length > 0 ? nonZero : paymentLines;
-    const unique = Array.from(
-      new Set(active.map(l => formatPaymentMethodName(String(l.method || l.paymentMethod || ''))).filter(Boolean))
-    );
-    if (unique.length > 0) return unique.join(' + ');
-  }
-  return formatPaymentMethodName(paymentMethod) || 'Efectivo';
-}
-
-const FinanceView = ({ 
-  complexId = '',
-  bookings: parentBookings,
-  courts: parentCourts,
-  onNavigateToUserProfile,
-  financePeriod = 'today',
-  onPeriodChange,
-  users: parentUsers,
-  onEditBooking
-}: { 
-  complexId?: string;
-  bookings?: any[];
-  courts?: Court[];
-  onNavigateToUserProfile?: (userId: string) => void;
-  financePeriod?: FinancePeriod;
-  onPeriodChange?: (period: FinancePeriod) => void;
-  users?: any[];
-  onEditBooking?: (booking: any) => void;
-}) => {
-  const { isOwner } = useFirebase();
-  const targetId = String(complexId || '').trim();
-  const targetIds = useMemo(() => {
-    return targetId ? [targetId] : [];
-  }, [targetId]);
-  
-  const [activeSection, setActiveSection] = useState<'movements' | 'operations'>('movements');
-
-  // Datasets
-  const [operations, setOperations] = useState<OperationDocument[]>([]);
-  const [financialMovements, setFinancialMovements] = useState<FinancialMovementDocument[]>([]);
-  const [legacyTransactions, setLegacyTransactions] = useState<any[]>([]);
-  const [rawBookings, setRawBookings] = useState<any[]>([]);
-  const [courts, setCourts] = useState<Court[]>([]);
-  const [users, setUsers] = useState<any[]>([]);
-  const [venueProfile, setVenueProfile] = useState<any>(null);
-
-  // Filters & Search
-  const [movementFilter, setMovementFilter] = useState<'all' | 'reservas' | 'mostrador' | 'income' | 'expense'>('all');
-  const [operationFilter, setOperationFilter] = useState<'all' | 'pending' | 'mostrador' | 'reservas' | 'income' | 'expense'>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-
-  // Modals & Navigation
-  const [isPOSModalOpen, setIsPOSModalOpen] = useState(false);
-  const [isManualTxModalOpen, setIsManualTxModalOpen] = useState(false);
-  const [ticketModalOperation, setTicketModalOperation] = useState<OperationDocument | null>(null);
-  const [cardModalOperation, setCardModalOperation] = useState<OperationDocument | null>(null);
-  const [ticketModalMovements, setTicketModalMovements] = useState<FinancialMovementDocument[]>([]);
-  const [settleModalTarget, setSettleModalTarget] = useState<any | null>(null);
-
-  // Manual transaction state
-  const [newTx, setNewTx] = useState({
-    type: 'income' as 'income' | 'expense',
-    amount: '',
-    category: 'Alquiler de Cancha',
-    paymentMethod: 'Transferencia',
-    description: ''
-  });
-  const [customCategory, setCustomCategory] = useState('');
-
-  // Expense categories and items from Editar mostrador
-  const [expenseCategories, setExpenseCategories] = useState<ProductCategory[]>([]);
-  const [expenseItems, setExpenseItems] = useState<Product[]>([]);
-  const [selectedExpenseItemName, setSelectedExpenseItemName] = useState<string>('');
-
-  // Estado para Modal de Confirmación de Eliminación Definitiva y Toast
-  const [deleteTarget, setDeleteTarget] = useState<{
-    type: 'movement' | 'operation' | 'pending';
-    id: string;
-    movementId?: string | null;
-    operationId?: string | null;
-    bookingId?: string | null;
-    title: string;
-    client: string;
-    amount: number;
-    isIncome: boolean;
-  } | null>(null);
-  const [isDeletingTarget, setIsDeletingTarget] = useState(false);
-  const [deleteToast, setDeleteToast] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!deleteToast) return;
-    const timer = setTimeout(() => {
-      setDeleteToast(null);
-    }, 3500);
-    return () => clearTimeout(timer);
-  }, [deleteToast]);
-
-  const handleConfirmPermanentDelete = async () => {
-    if (!deleteTarget) return;
-    setIsDeletingTarget(true);
-    const targetOpId = deleteTarget.operationId || (deleteTarget.type === 'operation' || deleteTarget.type === 'pending' ? deleteTarget.id : null);
-    const targetMovId = deleteTarget.movementId || (deleteTarget.type === 'movement' ? deleteTarget.id : null);
-    const targetBId = deleteTarget.bookingId || (targetOpId && targetOpId.endsWith('-booking') ? targetOpId.replace('-booking', '') : null);
-
-    try {
-      await permanentlyDeleteFinancialRecordInFirestore({
-        complexId: targetId,
-        operationId: deleteTarget.operationId,
-        movementId: deleteTarget.movementId,
-        bookingId: deleteTarget.bookingId
-      });
-      const deletedTitle = deleteTarget.title;
-
-      // Limpieza inmediata en estados locales para feedback visual instantáneo (latencia cero)
-      if (targetOpId) {
-        setOperations(prev => prev.filter(o => o.id !== targetOpId && (!targetBId || o.bookingId !== targetBId)));
-      }
-      if (targetMovId || targetOpId || targetBId) {
-        setFinancialMovements(prev => prev.filter(m => 
-          (!targetMovId || m.id !== targetMovId) &&
-          (!targetOpId || (m.operationId !== targetOpId && (!targetBId || m.operationId !== `${targetBId}-booking`))) &&
-          (!targetBId || m.bookingId !== targetBId)
-        ));
-      }
-      if (targetBId) {
-        setRawBookings(prev => prev.filter(b => String(b.id) !== String(targetBId)));
-      }
-      if (targetOpId || targetBId) {
-        setLegacyTransactions(prev => prev.filter(t => 
-          (!targetOpId || (t.id !== targetOpId && t.operationId !== targetOpId)) &&
-          (!targetBId || t.bookingId !== targetBId)
-        ));
-      }
-
-      setDeleteTarget(null);
-      if (ticketModalOperation && (ticketModalOperation.id === deleteTarget.operationId || ticketModalOperation.id === deleteTarget.id)) {
-        setTicketModalOperation(null);
-      }
-      setDeleteToast(`Se ha eliminado ${deletedTitle} completamente del sistema.`);
-    } catch (err) {
-      console.error('Error eliminando registro definitivamente:', err);
-    } finally {
-      setIsDeletingTarget(false);
-    }
-  };
-
-  // 1. Subscriptions to real collections
-  useEffect(() => {
-    if (!targetId) return;
-
-    const unsubOps = subscribeToOperations(targetId, (opList) => {
-      setOperations(Array.isArray(opList) ? opList : []);
-    });
-
-    const unsubMovs = subscribeToFinancialMovements(targetId, (movList) => {
-      setFinancialMovements(Array.isArray(movList) ? movList : []);
-    });
-
-    const unsubTxs = subscribeToTransactions(targetId, (txList) => {
-      setLegacyTransactions(Array.isArray(txList) ? txList : []);
-    });
-
-    const unsubBookings = subscribeToBookings(targetId, (bList) => {
-      setRawBookings(Array.isArray(bList) ? bList : []);
-    });
-
-    const unsubCourts = subscribeToCourts(targetId, (courtList) => {
-      setCourts(Array.isArray(courtList) ? courtList : []);
-    });
-
-    const unsubClients = subscribeToClients(targetId, (cList) => {
-      setUsers(Array.isArray(cList) ? cList : []);
-    });
-
-    const unsubVenue = subscribeToVenueProfile(targetId, (prof) => {
-      setVenueProfile(prof);
-    });
-
-    const unsubExpCats = subscribeToExpenseCategories(targetId, (cats) => {
-      setExpenseCategories(cats);
-    });
-
-    const unsubExpItems = subscribeToExpenseItems(targetId, (items) => {
-      setExpenseItems(items);
-    });
-
-    return () => {
-      unsubOps();
-      unsubMovs();
-      unsubTxs();
-      unsubBookings();
-      unsubCourts();
-      unsubClients();
-      unsubVenue();
-      unsubExpCats();
-      unsubExpItems();
-    };
-  }, [targetId]);
-
-  const effectiveCourts = useMemo(() => {
-    if (Array.isArray(parentCourts) && parentCourts.length > 0) return parentCourts;
-    return courts;
-  }, [parentCourts, courts]);
-
-  // Combinación unificada de reservas
-  const effectiveBookings = useMemo(() => {
-    const map = new Map<string, any>();
-    if (Array.isArray(parentBookings)) {
-      parentBookings.forEach(b => {
-        if (b && b.id) map.set(String(b.id), b);
-      });
-    }
-    rawBookings.forEach(b => {
-      if (b && b.id) map.set(String(b.id), b);
-    });
-    return Array.from(map.values());
-  }, [parentBookings, rawBookings]);
-
-  // Map lookups para resolución rápida e íntegra de entidades cruzadas
-  const operationsMap = useMemo(() => {
-    const map = new Map<string, OperationDocument>();
-    operations.forEach(op => {
-      if (op.id) map.set(String(op.id), op);
-      if (op.ticketCode) map.set(String(op.ticketCode), op);
-      if (op.bookingId) {
-        map.set(String(op.bookingId), op);
-        map.set(`${op.bookingId}-booking`, op);
-      }
-      if (op.legacySaleId) map.set(String(op.legacySaleId), op);
-    });
-    return map;
-  }, [operations]);
-
-  const bookingsMap = useMemo(() => {
-    const map = new Map<string, any>();
-    effectiveBookings.forEach(b => {
-      if (b.id) {
-        map.set(String(b.id), b);
-        map.set(`${b.id}-booking`, b);
-      }
-    });
-    return map;
-  }, [effectiveBookings]);
-
-  // Handle opening ticket from an operation or movement
-  const handleOpenTicket = (op: OperationDocument) => {
-    const associatedMovements = financialMovements.filter(m => 
-      m.operationId === op.id || 
-      (op.bookingId && (m.bookingId === op.bookingId || m.operationId === `${op.bookingId}-booking`)) ||
-      (op.id.endsWith('-booking') && (m.bookingId === op.id.replace('-booking', '') || m.operationId === op.id))
-    );
-    setTicketModalMovements(associatedMovements);
-    setTicketModalOperation(op);
-  };
-
-  // Handle opening perforated operation card modal
-  const handleOpenOperationCard = (op: OperationDocument) => {
-    const associatedMovements = financialMovements.filter(m => 
-      m.operationId === op.id || 
-      (op.bookingId && (m.bookingId === op.bookingId || m.operationId === `${op.bookingId}-booking`)) ||
-      (op.id.endsWith('-booking') && (m.bookingId === op.id.replace('-booking', '') || m.operationId === op.id))
-    );
-    setTicketModalMovements(associatedMovements);
-    setCardModalOperation(op);
-  };
-
-  // 1. SECCIÓN MOVIMIENTOS: Libro diario de dinero real (unificación centralizada)
-  const combinedMovements = useMemo(() => {
-    const unified = unifyMovements({
-      targetId,
-      targetIds,
-      financialMovements,
-      operations,
-      legacyTransactions,
-      bookings: effectiveBookings,
-      clientResolver: {
-        resolveName: (doc, linkedDoc) => resolveClientName(doc, users, linkedDoc)
-      }
-    });
-
-    return unified.map(m => {
-      const origOpType =
-        m.originalDoc && 'operationType' in m.originalDoc ? m.originalDoc.operationType : undefined;
-      return {
-        ...m,
-        rawCategory: m.category,
-        category: formatMovementCategoryLabel(m.category, origOpType ? String(origOpType) : undefined),
-        paymentMethodLabel: formatMovementPaymentLabel(m.paymentMethod, m.paymentLines)
-      };
-    });
-  }, [targetId, targetIds, financialMovements, operations, legacyTransactions, effectiveBookings, users]);
-
-  // 2. SECCIÓN OPERACIONES: Vista comercial unificada (unificación centralizada)
-  const combinedOperations = useMemo(() => {
-    return unifyOperations({
-      targetId,
-      targetIds,
-      operations,
-      bookings: effectiveBookings,
-      legacyTransactions,
-      clientResolver: {
-        resolveName: (doc, linkedDoc) => resolveClientName(doc, users, linkedDoc),
-        resolvePhone: (doc, linkedDoc) => resolveClientPhone(doc, users, linkedDoc)
-      }
-    });
-  }, [targetId, targetIds, operations, effectiveBookings, legacyTransactions, users]);
-
-  const handleOpenTicketFromMovement = (opId?: string | null) => {
-    if (!opId) return;
-    const foundInCombined = combinedOperations.find(o => o.id === opId)?.originalDoc;
-    if (foundInCombined) {
-      handleOpenTicket(foundInCombined);
-      return;
-    }
-    const foundInDirect = operations.find(o => o.id === opId);
-    if (foundInDirect) {
-      handleOpenTicket(foundInDirect);
-    }
-  };
-
-  // Handle manual transaction submission
-  const handleSaveTx = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const amountVal = Number(newTx.amount);
-    if (isNaN(amountVal) || amountVal <= 0) return;
-
-    const categoryToSave = newTx.category === 'Otro' && customCategory ? customCategory.trim() : newTx.category;
-    const conceptToSave = selectedExpenseItemName ? selectedExpenseItemName : (newTx.description?.trim() || categoryToSave);
-
-    const paymentMethodMap: Record<string, FinancialPaymentMethod> = {
-      'Efectivo': 'cash',
-      'Transferencia': 'transfer',
-      'Tarjeta': 'credit',
-      'MercadoPago': 'mercado_pago'
-    };
-    const mappedPaymentMethod: FinancialPaymentMethod = paymentMethodMap[newTx.paymentMethod] || 'cash';
-
-    try {
-      await executeManualFinanceTransaction({
-        complexId: targetId,
-        type: newTx.type,
-        amount: amountVal,
-        category: categoryToSave,
-        concept: conceptToSave,
-        description: newTx.description || `${newTx.paymentMethod} - ${conceptToSave}`,
-        paymentMethod: mappedPaymentMethod,
-        operatorId: auth.currentUser?.uid || 'administrador',
-        idempotencyKey: `manual_tx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
-      });
-
-      setIsManualTxModalOpen(false);
-      setNewTx({ type: 'income', amount: '', category: 'Alquiler de Cancha', paymentMethod: 'Transferencia', description: '' });
-      setCustomCategory('');
-      setSelectedExpenseItemName('');
-    } catch (err) {
-      console.warn('Error saving tx to Firestore:', err);
-    }
-  };
-
-  // -------------------------------------------------------------------------
-  // Métricas Financieras del Período Seleccionado vs Período Anterior
-  // -------------------------------------------------------------------------
-  const effectiveFinancePeriod: FinancePeriod = !isOwner ? 'today' : financePeriod;
-
-  const { current: currentRange, previous: previousRange, compareLabel } = useMemo(() => {
-    return getPeriodRange(effectiveFinancePeriod);
-  }, [effectiveFinancePeriod, isOwner]);
-
-  const periodOperations = useMemo(() => {
-    return combinedOperations.filter(op => {
-      if (!op.date) return false;
-      const t = op.date.getTime();
-      return t >= currentRange.start.getTime() && t <= currentRange.end.getTime();
-    });
-  }, [combinedOperations, currentRange]);
-
-  const periodMovements = useMemo(() => {
-    return combinedMovements.filter(m => {
-      if (!m.date) return false;
-      const t = m.date.getTime();
-      return t >= currentRange.start.getTime() && t <= currentRange.end.getTime();
-    });
-  }, [combinedMovements, currentRange]);
-
-  const previousOperations = useMemo(() => {
-    return combinedOperations.filter(op => {
-      if (!op.date) return false;
-      const t = op.date.getTime();
-      return t >= previousRange.start.getTime() && t <= previousRange.end.getTime();
-    });
-  }, [combinedOperations, previousRange]);
-
-  const previousMovements = useMemo(() => {
-    return combinedMovements.filter(m => {
-      if (!m.date) return false;
-      const t = m.date.getTime();
-      return t >= previousRange.start.getTime() && t <= previousRange.end.getTime();
-    });
-  }, [combinedMovements, previousRange]);
-
-  // Si no hay operaciones en el período seleccionado, pero existen operaciones totales en el complejo,
-  // usamos las operaciones del período para que refleje fielmente el lapso elegido.
-  const financialSummary = useMemo(() => {
-    return computeComplexFinancialSummary({
-      targetComplexIds: targetIds,
-      operations: periodOperations.map(op => ({
-        id: op.id,
-        complexId: targetId,
-        complejoId: targetId,
-        contractualAmount: op.contractualAmount,
-        totalCollected: op.totalCollected,
-        amountPending: op.amountPending,
-        paymentStatus: op.paymentStatus,
-        isExpense: op.isExpense,
-        operationType: op.operationType,
-        bookingId: op.bookingId,
-        retainedAmount: op.retainedAmount,
-        netCollected: op.netCollected
-      })),
-      movements: periodMovements.map(m => ({
-        id: m.id,
-        complexId: targetId,
-        complejoId: targetId,
-        flow: m.flow,
-        category: m.rawCategory || m.category,
-        amount: m.amount,
-        paymentMethod: m.paymentMethod,
-        paymentLines: m.paymentLines,
-        operationId: m.operationId,
-        bookingId: m.bookingId,
-        status: m.status
-      }))
-    });
-  }, [periodOperations, periodMovements, targetIds, targetId]);
-
-  const previousSummary = useMemo(() => {
-    return computeComplexFinancialSummary({
-      targetComplexIds: targetIds,
-      operations: previousOperations.map(op => ({
-        id: op.id,
-        complexId: targetId,
-        complejoId: targetId,
-        contractualAmount: op.contractualAmount,
-        totalCollected: op.totalCollected,
-        amountPending: op.amountPending,
-        paymentStatus: op.paymentStatus,
-        isExpense: op.isExpense,
-        operationType: op.operationType,
-        bookingId: op.bookingId,
-        retainedAmount: op.retainedAmount,
-        netCollected: op.netCollected
-      })),
-      movements: previousMovements.map(m => ({
-        id: m.id,
-        complexId: targetId,
-        complejoId: targetId,
-        flow: m.flow,
-        category: m.rawCategory || m.category,
-        amount: m.amount,
-        paymentMethod: m.paymentMethod,
-        paymentLines: m.paymentLines,
-        operationId: m.operationId,
-        bookingId: m.bookingId,
-        status: m.status
-      }))
-    });
-  }, [previousOperations, previousMovements, targetIds, targetId]);
-
-  const incomeTrend = useMemo(() => {
-    return computeTrend(financialSummary.economicIncome, previousSummary.economicIncome);
-  }, [financialSummary.economicIncome, previousSummary.economicIncome]);
-
-  const cashTrend = useMemo(() => {
-    return computeTrend(financialSummary.cashAvailable, previousSummary.cashAvailable);
-  }, [financialSummary.cashAvailable, previousSummary.cashAvailable]);
-
-  const cajaBreakdown = useMemo(() => {
-    return computeCajaPaymentBreakdown({
-      targetComplexIds: targetIds,
-      periodMovements,
-      rawFinancialMovements: financialMovements
-    });
-  }, [targetIds, periodMovements, financialMovements]);
-
-  const porCobrarPct = financialSummary.economicIncome > 0
-    ? Math.round((financialSummary.pendingToCollect / financialSummary.economicIncome) * 100)
-    : (financialSummary.pendingToCollect > 0 ? 100 : 0);
-
-  const porPagarPct = financialSummary.economicExpense > 0
-    ? Math.round((financialSummary.pendingToPay / financialSummary.economicExpense) * 100)
-    : (financialSummary.pendingToPay > 0 ? 100 : 0);
-
-  // Cantidad de ventas realizadas en mostrador en el período
-  const mostradorSalesCount = useMemo(() => {
-    return periodOperations.filter(op => {
-      const isBooking = op.originalDoc?.operationType === 'court_booking' || op.originalDoc?.operationType === 'booking' || Boolean(op.originalDoc?.bookingId) || op.id.endsWith('-booking');
-      return !op.isExpense && !isBooking;
-    }).length;
-  }, [periodOperations]);
-
-  // Cantidad de reservas confirmadas en el período
-  const periodBookingsCount = useMemo(() => {
-    return periodOperations.filter(op => {
-      return op.originalDoc?.operationType === 'court_booking' || op.originalDoc?.operationType === 'booking' || Boolean(op.originalDoc?.bookingId) || op.id.endsWith('-booking');
-    }).length;
-  }, [periodOperations]);
-
-  // -------------------------------------------------------------------------
-  // Filtros y Búsqueda de Tarjeta 2
-  // -------------------------------------------------------------------------
-  const filteredCombinedMovements = useMemo(() => {
-    return combinedMovements.filter(m => {
-      // Si no es propietario (Encargado o Staff), filtrar estrictamente por la fecha de Hoy
-      if (!isOwner) {
-        if (!m.date) return false;
-        const t = m.date.getTime();
-        if (t < currentRange.start.getTime() || t > currentRange.end.getTime()) {
-          return false;
-        }
-      }
-
-      const isReserva = m.category.toLowerCase().includes('reserva') ||
-                        m.category.toLowerCase().includes('cancha') ||
-                        m.category.toLowerCase().includes('alquiler') ||
-                        (m.operationId && m.operationId.endsWith('-booking'));
-      const isExpense = m.flow === 'expense';
-      const isMostrador = !isReserva && !isExpense;
-
-      if (movementFilter === 'reservas' && !isReserva) return false;
-      if (movementFilter === 'mostrador' && !isMostrador) return false;
-      if (movementFilter === 'income' && m.flow !== 'income') return false;
-      if (movementFilter === 'expense' && m.flow !== 'expense') return false;
-
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const matchTicket = m.ticketCode?.toLowerCase().includes(q);
-        const matchName = m.responsibleName?.toLowerCase().includes(q);
-        const matchCat = m.category?.toLowerCase().includes(q);
-        const matchNotes = m.notes?.toLowerCase().includes(q);
-        const matchMethod = m.paymentMethodLabel?.toLowerCase().includes(q) || m.paymentMethod?.toLowerCase().includes(q);
-        if (!matchTicket && !matchName && !matchCat && !matchNotes && !matchMethod) {
-          return false;
-        }
-      }
-      return true;
-    });
-  }, [combinedMovements, movementFilter, searchQuery, isOwner, currentRange]);
-
-  const filteredCombinedOperations = useMemo(() => {
-    return combinedOperations.filter(op => {
-      // Si no es propietario (Encargado o Staff), filtrar estrictamente por la fecha de Hoy
-      if (!isOwner) {
-        if (!op.date) return false;
-        const opTime = op.date.getTime();
-        if (opTime < currentRange.start.getTime() || opTime > currentRange.end.getTime()) {
-          return false;
-        }
-      }
-
-      const isReserva = op.originalDoc?.operationType === 'court_booking' ||
-                        op.originalDoc?.operationType === 'booking' ||
-                        Boolean(op.originalDoc?.bookingId) ||
-                        op.id.endsWith('-booking') ||
-                        op.concept.toLowerCase().includes('alquiler') ||
-                        op.concept.toLowerCase().includes('cancha');
-      const isExpense = Boolean(op.isExpense || op.originalDoc?.operationType === 'expense');
-      const isMostrador = !isReserva && !isExpense;
-
-      if (operationFilter === 'pending' && !(op.amountPending > 0)) return false;
-      if (operationFilter === 'mostrador' && !isMostrador) return false;
-      if (operationFilter === 'reservas' && !isReserva) return false;
-      if (operationFilter === 'income' && isExpense) return false;
-      if (operationFilter === 'expense' && !isExpense) return false;
-
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const matchTicket = op.ticketCode?.toLowerCase().includes(q);
-        const matchName = op.clientName?.toLowerCase().includes(q);
-        const matchConcept = op.concept?.toLowerCase().includes(q);
-        const matchPhone = op.originalDoc?.clientPhone?.toLowerCase().includes(q);
-        const matchNotes = op.originalDoc?.notes?.toLowerCase().includes(q);
-        if (!matchTicket && !matchName && !matchConcept && !matchPhone && !matchNotes) {
-          return false;
-        }
-      }
-      return true;
-    });
-  }, [combinedOperations, operationFilter, searchQuery, isOwner, currentRange]);
-
-  // Agrupación cronológica por fecha para el timeline
-  const groupedTimelineItems = useMemo(() => {
-    const groups: { key: string; label: string; items: any[] }[] = [];
-    const groupMap = new Map<string, { key: string; label: string; items: any[] }>();
-
-    if (activeSection === 'movements') {
-      filteredCombinedMovements.forEach(m => {
-        const d = m.date;
-        const { key, label } = d ? formatTimelineGroupDate(d) : { key: 'sin-fecha', label: 'Sin fecha' };
-        if (!groupMap.has(key)) {
-          const groupObj = { key, label, items: [] };
-          groupMap.set(key, groupObj);
-          groups.push(groupObj);
-        }
-
-        const linkedOp =
-          (m.operationId ? operationsMap.get(String(m.operationId)) : undefined) ||
-          (m.ticketCode ? operationsMap.get(String(m.ticketCode)) : undefined);
-
-        const linkedBooking =
-          (m.bookingId ? bookingsMap.get(String(m.bookingId)) : undefined) ||
-          (linkedOp?.bookingId ? bookingsMap.get(String(linkedOp.bookingId)) : undefined) ||
-          (m.operationId ? bookingsMap.get(String(m.operationId)) : undefined) ||
-          (m.operationId?.endsWith('-booking') ? bookingsMap.get(m.operationId.replace('-booking', '')) : undefined);
-
-        const display = resolveFinanceRowDisplay(m, linkedOp, linkedBooking, effectiveCourts, users);
-
-        let icon = <ShoppingBasket size={20} className="text-[#1d63b8]" />;
-        if (display.kind === 'booking') {
-          icon = <Calendar size={20} className="text-[#129D44]" />;
-        } else if (display.kind === 'purchase') {
-          icon = <Package size={20} className="text-purple-600" />;
-        } else if (display.kind === 'expense') {
-          icon = <Receipt size={20} className="text-red-500" />;
-        }
-
-        groupMap.get(key)!.items.push({
-          id: m.id,
-          date: d,
-          icon,
-          title: display.title,
-          subtitle: display.subtitle,
-          amount: m.amount,
-          amountPending: 0,
-          flow: m.flow,
-          isExpense: m.flow === 'expense',
-          isCancelled: Boolean(display.isCancelled),
-          time: d && m.hasExplicitTime ? format(d, 'HH:mm') : '—',
-          onClick: () => {
-            if (m.operationId) handleOpenTicketFromMovement(m.operationId);
-          }
-        });
-      });
-    } else {
-      filteredCombinedOperations.forEach(op => {
-        const d = op.date;
-        const { key, label } = d ? formatTimelineGroupDate(d) : { key: 'sin-fecha', label: 'Sin fecha' };
-        if (!groupMap.has(key)) {
-          const groupObj = { key, label, items: [] };
-          groupMap.set(key, groupObj);
-          groups.push(groupObj);
-        }
-
-        const linkedBooking =
-          (op.originalDoc?.bookingId ? bookingsMap.get(String(op.originalDoc.bookingId)) : undefined) ||
-          (op.id.endsWith('-booking') ? bookingsMap.get(op.id.replace('-booking', '')) : undefined);
-
-        const display = resolveFinanceRowDisplay(op, op.originalDoc, linkedBooking, effectiveCourts, users);
-
-        let icon = <ShoppingBasket size={20} className="text-[#1d63b8]" />;
-        if (display.kind === 'booking') {
-          icon = <Calendar size={20} className="text-[#129D44]" />;
-        } else if (display.kind === 'purchase') {
-          icon = <Package size={20} className="text-purple-600" />;
-        } else if (display.kind === 'expense') {
-          icon = <Receipt size={20} className="text-red-500" />;
-        }
-
-        groupMap.get(key)!.items.push({
-          id: op.id,
-          date: d,
-          icon,
-          title: display.title,
-          subtitle: display.subtitle,
-          amount: op.contractualAmount,
-          amountPending: op.amountPending,
-          totalCollected: op.totalCollected,
-          flow: op.isExpense ? 'expense' : 'income',
-          isExpense: Boolean(op.isExpense),
-          isCancelled: Boolean(display.isCancelled),
-          time: d && op.hasExplicitTime ? format(d, 'HH:mm') : '—',
-          onClick: () => {
-            if (op.originalDoc) handleOpenOperationCard(op.originalDoc);
-          }
-        });
-      });
-    }
-
-    return groups;
-  }, [activeSection, filteredCombinedMovements, filteredCombinedOperations, bookingsMap, operationsMap, effectiveCourts, users]);
-
-  return (
-    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col space-y-3.5 lg:space-y-0 lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start relative pb-0">
-      
-      {/* =================================================================== */}
-      {/* COLUMNA IZQUIERDA (Desktop: col-span-5, sticky): MÉTRICAS           */}
-      {/* =================================================================== */}
-      <div className="lg:col-span-5 lg:sticky lg:top-4 space-y-3.5">
-        {/* 1. TARJETA GRANDE 1: LAYOUT DE 2 COLUMNAS (MÉTRICAS CONSOLIDADAS)   */}
-        <div className="bg-white dark:bg-slate-900 rounded-3xl shadow-sm border border-gray-100 dark:border-slate-800 p-3.5 sm:p-5 shrink-0">
-        <div className="grid grid-cols-12 gap-2.5 sm:gap-3.5 items-stretch">
-          
-          {/* 2.1. Columna Izquierda: Reducida a col-span-4 para no quitar espacio */}
-          <div className="col-span-4 border border-gray-200 dark:border-slate-700 rounded-2xl p-2.5 sm:p-3.5 flex flex-col justify-between space-y-2">
-            {/* 1. Ingresos */}
-            <div>
-              <div className="text-[10.5px] lg:text-xs font-semibold text-gray-500 dark:text-slate-400">
-                Ingresos
-              </div>
-              <div className="text-[14px] sm:text-[16px] lg:text-xl font-black text-gray-700 dark:text-slate-100 leading-tight">
-                ${financialSummary.economicIncome.toLocaleString('es-AR')}
-              </div>
-              <div className="mt-0.5 flex items-center whitespace-nowrap gap-1 overflow-hidden">
-                <span className={cn(
-                  "rounded-full px-1 py-0.2 text-[8px] sm:text-[8.5px] font-bold inline-flex items-center gap-0.5 shrink-0",
-                  incomeTrend.isUp
-                    ? "bg-emerald-100 text-[#129D44] dark:bg-emerald-950/60 dark:text-emerald-400"
-                    : "bg-red-100 text-red-600 dark:bg-red-950/60 dark:text-red-400"
-                )}>
-                  {incomeTrend.pct} {incomeTrend.isUp ? '↑' : '↓'}
-                </span>
-                <span className="text-[8px] sm:text-[8.5px] text-gray-400 truncate">
-                  {compareLabel}
-                </span>
-              </div>
-            </div>
-
-            {/* 2. Gastos */}
-            <div>
-              <div className="text-[10.5px] lg:text-xs font-semibold text-gray-500 dark:text-slate-400">
-                Gastos
-              </div>
-              <div className="text-[14px] sm:text-[16px] lg:text-xl font-black text-gray-700 dark:text-slate-100 leading-tight">
-                ${financialSummary.economicExpense.toLocaleString('es-AR')}
-              </div>
-            </div>
-
-            {/* 3. Neto */}
-            <div>
-              <div className="text-[10.5px] lg:text-xs font-semibold text-gray-500 dark:text-slate-400">
-                Neto
-              </div>
-              <div className="text-[14px] sm:text-[16px] lg:text-xl font-black text-gray-700 dark:text-slate-100 leading-tight">
-                ${financialSummary.netResult.toLocaleString('es-AR')}
-              </div>
-            </div>
-          </div>
-
-          {/* 2.2. Columna Derecha: Ampliada a col-span-8 para formato apaisado */}
-          <div className="col-span-8 flex flex-col justify-between space-y-2.5">
-            {/* Arriba: Sub-tarjeta Verde de Caja (Rectángulo acostado / apaisado con $) */}
-            <KpiBreakdownTrigger
-              breakdown={cajaBreakdown}
-              className="cursor-pointer"
-            >
-            <div className="bg-[#129D44] text-white rounded-2xl py-2 px-3 sm:py-2.5 sm:px-3.5 shadow-sm flex items-center justify-between gap-2">
-              {/* Izquierda: Caja */}
-              <div className="min-w-0">
-                <div className="text-[10px] font-normal text-white/90">
-                  Caja
-                </div>
-                <div className="text-[18px] sm:text-[20px] lg:text-2xl font-black text-white leading-tight my-0.5 whitespace-nowrap">
-                  ${financialSummary.cashAvailable.toLocaleString('es-AR')}
-                </div>
-                <div className="flex items-center gap-1 whitespace-nowrap text-[8px] sm:text-[8.5px] text-white/90 overflow-hidden">
-                  <span className={cn(
-                    "rounded-full px-1 py-0.2 text-[8px] sm:text-[8.5px] font-bold inline-flex items-center shrink-0",
-                    cashTrend.isUp
-                      ? "bg-emerald-100 text-[#129D44]"
-                      : "bg-red-100 text-red-600"
-                  )}>
-                    {cashTrend.pct} {cashTrend.isUp ? '↑' : '↓'}
-                  </span>
-                  <span className="truncate">
-                    {compareLabel}
-                  </span>
-                </div>
-              </div>
-
-              {/* Derecha: Por cobrar y Por pagar en negrita */}
-              <div className="space-y-1 shrink-0 text-right">
-                <div>
-                  <div className="flex items-center justify-end gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-300 shrink-0" />
-                    <span className="text-[9.5px] lg:text-xs font-bold text-white">Por cobrar ({porCobrarPct}%)</span>
-                  </div>
-                  <div className="text-[9.5px] lg:text-xs font-bold text-white">
-                    ${financialSummary.pendingToCollect.toLocaleString('es-AR')}
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-end gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-red-400 shrink-0" />
-                    <span className="text-[9.5px] lg:text-xs font-bold text-white">Por pagar ({porPagarPct}%)</span>
-                  </div>
-                  <div className="text-[9.5px] lg:text-xs font-bold text-white">
-                    ${financialSummary.pendingToPay.toLocaleString('es-AR')}
-                  </div>
-                </div>
-              </div>
-            </div>
-            </KpiBreakdownTrigger>
-
-            {/* Abajo: Mostrador y Agenda con montos perfectamente alineados al título */}
-            <div className="space-y-2 pt-0.5">
-              {/* Fila Mostrador */}
-              <div className="flex items-center gap-2.5 px-0.5">
-                <div className="w-8 h-8 rounded-xl bg-[#1d63b8] text-white flex items-center justify-center shrink-0">
-                  <ShoppingBasket size={16} />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between leading-tight">
-                    <span className="text-xs sm:text-[13px] lg:text-base font-bold text-gray-700 dark:text-slate-200">
-                      Mostrador
-                    </span>
-                    <span className="text-xs sm:text-[13px] lg:text-base font-bold text-gray-700 dark:text-slate-200">
-                      ${financialSummary.mostradorIncome.toLocaleString('es-AR')}
-                    </span>
-                  </div>
-                  <div className="text-[10px] lg:text-xs text-gray-400 mt-0.5">
-                    {mostradorSalesCount} {mostradorSalesCount === 1 ? 'venta' : 'ventas'}
-                  </div>
-                </div>
-              </div>
-
-              {/* Fila Agenda */}
-              <div className="flex items-center gap-2.5 px-0.5">
-                <div className="w-8 h-8 rounded-xl bg-[#129D44] text-white flex items-center justify-center shrink-0">
-                  <Calendar size={16} />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between leading-tight">
-                    <span className="text-xs sm:text-[13px] lg:text-base font-bold text-gray-700 dark:text-slate-200">
-                      Agenda
-                    </span>
-                    <span className="text-xs sm:text-[13px] lg:text-base font-bold text-gray-700 dark:text-slate-200">
-                      ${financialSummary.reservasIncome.toLocaleString('es-AR')}
-                    </span>
-                  </div>
-                  <div className="text-[10px] lg:text-xs text-gray-400 mt-0.5">
-                    {periodBookingsCount} {periodBookingsCount === 1 ? 'reserva' : 'reservas'}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-          </div>
-
-        </div>
-      </div>
-      </div>
-
-      {/* =================================================================== */}
-      {/* COLUMNA DERECHA (Desktop: col-span-7): MOVIMIENTOS & OPERACIONES   */}
-      {/* =================================================================== */}
-      <div className="lg:col-span-7">
-        <div className="bg-white dark:bg-slate-900 rounded-t-3xl rounded-b-none lg:rounded-3xl lg:border-b border-t border-x border-b-0 border-gray-100 dark:border-slate-800 p-4 sm:p-5 pb-36 shadow-sm flex flex-col space-y-4">
-        
-        {/* Fila Superior: Selector de sección y Filtro desplegable a la derecha */}
-        <div className="flex items-center justify-between">
-          {/* Izquierda: Movimientos | Operaciones */}
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setActiveSection('movements')}
-              className={cn(
-                "transition-all cursor-pointer",
-                activeSection === 'movements'
-                  ? "bg-gray-200/90 dark:bg-slate-800 text-gray-700 dark:text-white font-bold rounded-full px-4 py-1 text-xs sm:text-sm shadow-2xs"
-                  : "text-gray-400 hover:text-gray-600 dark:text-slate-400 font-semibold px-3 py-1 text-xs sm:text-sm"
-              )}
-            >
-              Movimientos
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveSection('operations')}
-              className={cn(
-                "transition-all cursor-pointer",
-                activeSection === 'operations'
-                  ? "bg-gray-200/90 dark:bg-slate-800 text-gray-700 dark:text-white font-bold rounded-full px-4 py-1 text-xs sm:text-sm shadow-2xs"
-                  : "text-gray-400 hover:text-gray-600 dark:text-slate-400 font-semibold px-3 py-1 text-xs sm:text-sm"
-              )}
-            >
-              Operaciones
-            </button>
-          </div>
-
-          {/* Derecha: Filtro desplegable Todo > */}
-          <div className="relative inline-flex items-center gap-1 text-gray-500 dark:text-slate-400 font-medium text-xs sm:text-sm cursor-pointer hover:text-gray-700 dark:hover:text-slate-200">
-            <span>
-              {activeSection === 'movements'
-                ? (movementFilter === 'all' ? 'Todo' : movementFilter === 'reservas' ? 'Reservas' : movementFilter === 'mostrador' ? 'Mostrador' : movementFilter === 'income' ? 'Ingreso' : 'Egreso')
-                : (operationFilter === 'all' ? 'Todo' : operationFilter === 'pending' ? 'Pendientes' : operationFilter === 'mostrador' ? 'Mostrador' : operationFilter === 'reservas' ? 'Reservas' : operationFilter === 'income' ? 'Ingreso' : 'Egreso')}
-            </span>
-            <ChevronRight size={14} className="text-gray-400" />
-            <select
-              value={activeSection === 'movements' ? movementFilter : operationFilter}
-              onChange={(e) => {
-                if (activeSection === 'movements') {
-                  setMovementFilter(e.target.value as any);
-                } else {
-                  setOperationFilter(e.target.value as any);
-                }
-              }}
-              className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-              title="Filtrar registros"
-            >
-              {activeSection === 'movements' ? (
-                <>
-                  <option value="all" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Todo</option>
-                  <option value="reservas" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Reservas</option>
-                  <option value="mostrador" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Mostrador</option>
-                  <option value="income" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Ingreso</option>
-                  <option value="expense" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Egreso</option>
-                </>
-              ) : (
-                <>
-                  <option value="all" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Todo</option>
-                  <option value="pending" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Pendientes</option>
-                  <option value="mostrador" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Mostrador</option>
-                  <option value="reservas" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Reservas</option>
-                  <option value="income" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Ingreso</option>
-                  <option value="expense" className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">Egreso</option>
-                </>
-              )}
-            </select>
-          </div>
-        </div>
-
-        {/* Buscador debajo de las pestañas */}
-        <div className="relative w-full">
-          <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-300 dark:text-slate-500 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Buscar ticket, usuario o categoría"
-            className="w-full rounded-full border border-gray-200 dark:border-slate-700 py-2 pl-9 pr-8 text-xs sm:text-sm text-gray-700 dark:text-slate-200 placeholder:text-gray-300 dark:placeholder:text-slate-500 outline-none bg-white dark:bg-slate-800/50 focus:border-emerald-500 transition-colors"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => setSearchQuery('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 p-0.5 cursor-pointer"
-              title="Borrar búsqueda"
-            >
-              <X size={14} />
-            </button>
-          )}
-        </div>
-
-        {/* Timeline agrupado por fecha con badges cuadrados redondeados y línea vertical conectora */}
-        {groupedTimelineItems.length === 0 ? (
-          <div className="text-center py-16 text-gray-400">
-            <Receipt size={36} className="mx-auto mb-2 opacity-30" />
-            <p className="text-sm font-bold text-gray-700 dark:text-slate-300">
-              No hay {activeSection === 'movements' ? 'movimientos' : 'operaciones'} en esta vista
-            </p>
-            {searchQuery && (
-              <p className="text-xs text-gray-400 mt-1">Intenta con otro término de búsqueda.</p>
-            )}
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {groupedTimelineItems.map((group) => (
-              <div key={`group-${group.key}`} className="space-y-1">
-                {/* Encabezado de Fecha: Hoy, Ayer, 23 Octubre */}
-                <div className="text-xs sm:text-sm font-bold text-gray-500 dark:text-slate-400 pt-2 pb-1 px-1">
-                  {group.label}
-                </div>
-
-                <div className="space-y-1">
-                  {group.items.map((item, idx) => {
-                    const isFirst = idx === 0;
-                    const isLast = idx === group.items.length - 1;
-                    const hasMultiple = group.items.length > 1;
-
-                    return (
-                      <div
-                        key={`timeline-row-${group.key}-${item.id}-${idx}`}
-                        onClick={item.onClick}
-                        className="relative flex items-center justify-between gap-3 py-2 cursor-pointer group hover:bg-gray-50/70 dark:hover:bg-slate-800/40 rounded-2xl px-2 transition-colors select-none"
-                      >
-                        {/* Columna Izquierda con Badge e Hilo conector vertical */}
-                        <div className="flex items-center gap-3 min-w-0 flex-1">
-                          <div className="relative flex items-center justify-center w-11 h-11 shrink-0">
-                            {/* Línea vertical conectora centrada detrás del badge */}
-                            {hasMultiple && (
-                              <div
-                                className={cn(
-                                  "absolute left-1/2 -translate-x-1/2 w-[1.5px] bg-gray-200 dark:bg-slate-700 pointer-events-none z-0",
-                                  isFirst ? "top-1/2 bottom-0" : isLast ? "top-0 bottom-1/2" : "top-0 bottom-0"
-                                )}
-                              />
-                            )}
-
-                            {/* Badge cuadrado con bordes redondeados, fondo blanco y borde/sombra difuminada suave */}
-                            <div className="w-11 h-11 rounded-2xl bg-white dark:bg-slate-800 border border-gray-200/80 dark:border-slate-700 shadow-2xs flex items-center justify-center shrink-0 z-10 transition-transform group-hover:scale-105">
-                              {item.icon}
-                            </div>
-                          </div>
-
-                          {/* Textos del ítem: Arriba nombre, abajo usuario o concepto */}
-                          <div className="min-w-0 flex-1">
-                            <div className="font-bold text-xs sm:text-sm text-gray-700 dark:text-slate-100 truncate leading-snug">
-                              {item.isCancelled ? (
-                                <>
-                                  <span>{item.title}</span>
-                                  <span className="font-normal text-gray-400 ml-1">(cancelado)</span>
-                                </>
-                              ) : (
-                                item.title
-                              )}
-                            </div>
-                            <div className="text-xs text-gray-400 dark:text-slate-400 truncate mt-0.5">
-                              {item.subtitle}
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Columna Derecha con Monto y Hora */}
-                        <div className="text-right shrink-0">
-                          {activeSection === 'movements' ? (
-                            item.flow === 'expense' ? (
-                              <div className="text-gray-900 dark:text-white font-mono font-black text-sm sm:text-base leading-tight">
-                                -${item.amount.toLocaleString('es-AR')}
-                              </div>
-                            ) : (
-                              <div className="text-emerald-600 dark:text-emerald-400 font-mono font-black text-sm sm:text-base leading-tight">
-                                +${item.amount.toLocaleString('es-AR')}
-                              </div>
-                            )
-                          ) : (
-                            <div className={cn(
-                              "font-mono font-black text-sm sm:text-base leading-tight",
-                              Number(item.amountPending || 0) > 0
-                                ? "text-red-600 dark:text-red-400"
-                                : "text-gray-900 dark:text-white"
-                            )}>
-                              {item.isExpense ? `-$${item.amount.toLocaleString('es-AR')}` : `$${item.amount.toLocaleString('es-AR')}`}
-                            </div>
-                          )}
-                          <div className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
-                            {item.time}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        </div>
-      </div>
-
-      {/* =================================================================== */}
-      {/* 4. BOTÓN FLOTANTE (FAB): EJE, TAMAÑO Y COLOR VERDE (#129D44)       */}
-      {/* =================================================================== */}
-      <button 
-        type="button" 
-        onClick={() => setIsPOSModalOpen(true)}
-        className="fixed bottom-20 right-4 sm:right-6 lg:bottom-8 lg:right-8 z-30 w-13 h-13 sm:w-14 sm:h-14 bg-[#129D44] hover:bg-[#099309] active:scale-95 text-white rounded-2xl shadow-lg shadow-emerald-950/20 flex items-center justify-center transition-all cursor-pointer"
-        title="Abrir Mostrador (POS)"
-        aria-label="Abrir Mostrador (POS)"
-      >
-        <div className="relative flex items-center justify-center">
-          <Store size={26} strokeWidth={2.2} />
-          <span className="absolute -bottom-1 -right-1 text-white font-black text-xs leading-none">+</span>
-        </div>
-      </button>
-
-      {/* Modal del Mostrador (POS) */}
-      <POSModal 
-        isOpen={isPOSModalOpen}
-        onClose={() => setIsPOSModalOpen(false)}
-        complexId={targetId}
-        onNavigateToUserProfile={onNavigateToUserProfile}
-        users={parentUsers || users}
-      />
-
-      {/* Modal de Tarjeta de Operación (Boleto Troquelado) */}
-      <OperationTicketCardModal
-        isOpen={Boolean(cardModalOperation)}
-        onClose={() => setCardModalOperation(null)}
-        operation={cardModalOperation}
-        movements={ticketModalMovements}
-        users={(parentUsers && parentUsers.length > 0) ? parentUsers : users}
-        bookings={rawBookings}
-        complexId={targetId}
-        onNavigateToUserProfile={onNavigateToUserProfile}
-        onOpenFullTicket={(op) => {
-          setTicketModalOperation(op);
-        }}
-        onOpenSettleModal={(op, player) => {
-          setSettleModalTarget({
-            id: op.id,
-            ticketCode: op.ticketCode,
-            clientName: player?.name || op.userName,
-            userName: player?.name || op.userName,
-            userPhone: player?.phone || op.userPhone,
-            clientPhone: player?.phone || op.clientPhone,
-            concept: op.notes || (op.operationType === 'court_booking' ? 'Alquiler Cancha' : 'Operación comercial'),
-            contractualAmount: op.contractualAmount,
-            amountPending: op.amountPending,
-            totalCollected: op.totalCollected,
-            isLegacy: (op as any).isLegacy,
-            userId: player?.id || op.userId,
-            bookingId: op.bookingId,
-            originalDoc: op,
-            targetPlayer: player
-          });
-        }}
-        onEditBooking={(b) => {
-          setCardModalOperation(null);
-          onEditBooking?.(b);
-        }}
-        onDeleted={(concept) => {
-          if (cardModalOperation) {
-            const opId = cardModalOperation.id;
-            const bId = cardModalOperation.bookingId || (opId.endsWith('-booking') ? opId.replace('-booking', '') : null);
-            setOperations(prev => prev.filter(o => o.id !== opId && (!bId || o.bookingId !== bId)));
-            setFinancialMovements(prev => prev.filter(m => m.operationId !== opId && (!bId || (m.operationId !== `${bId}-booking` && m.bookingId !== bId))));
-            if (bId) setRawBookings(prev => prev.filter(b => String(b.id) !== String(bId)));
-            setLegacyTransactions(prev => prev.filter(t => t.operationId !== opId && (!bId || t.bookingId !== bId)));
-          }
-          setCardModalOperation(null);
-          setDeleteToast(`Se ha eliminado ${concept || 'el registro'} completamente del sistema.`);
-        }}
-      />
-
-      {/* Modal de Ticket de Venta */}
-      <TicketModal
-        isOpen={Boolean(ticketModalOperation)}
-        onClose={() => setTicketModalOperation(null)}
-        operation={ticketModalOperation}
-        movements={ticketModalMovements}
-        venueProfile={venueProfile}
-        operatorName={auth.currentUser?.displayName || undefined}
-        originSection={activeSection}
-        users={users}
-        bookings={rawBookings}
-        complexId={targetId}
-        onDeleted={(concept) => {
-          if (ticketModalOperation) {
-            const opId = ticketModalOperation.id;
-            const bId = ticketModalOperation.bookingId || (opId.endsWith('-booking') ? opId.replace('-booking', '') : null);
-            setOperations(prev => prev.filter(o => o.id !== opId && (!bId || o.bookingId !== bId)));
-            setFinancialMovements(prev => prev.filter(m => m.operationId !== opId && (!bId || (m.operationId !== `${bId}-booking` && m.bookingId !== bId))));
-            if (bId) setRawBookings(prev => prev.filter(b => String(b.id) !== String(bId)));
-            setLegacyTransactions(prev => prev.filter(t => t.operationId !== opId && (!bId || t.bookingId !== bId)));
-          }
-          setTicketModalOperation(null);
-          setDeleteToast(`Se ha eliminado ${concept || 'el registro'} completamente del sistema.`);
-        }}
-        onRegisterPayment={(op) => {
-          setTicketModalOperation(null);
-          setSettleModalTarget({
-            id: op.id,
-            ticketCode: op.ticketCode,
-            clientName: op.userName,
-            userName: op.userName,
-            concept: op.notes || (op.operationType === 'court_booking' ? 'Alquiler Cancha' : 'Operación comercial'),
-            contractualAmount: op.contractualAmount,
-            amountPending: op.amountPending,
-            totalCollected: op.totalCollected,
-            isLegacy: (op as any).isLegacy,
-            userId: op.userId,
-            bookingId: op.bookingId,
-            originalDoc: op
-          });
-        }}
-      />
-
-      {/* Modal de Cobro de Pendientes / Fiados */}
-      <PendingSettleModal
-        isOpen={Boolean(settleModalTarget)}
-        onClose={() => setSettleModalTarget(null)}
-        preselectedPlayer={settleModalTarget?.targetPlayer}
-        operation={settleModalTarget ? {
-          id: settleModalTarget.id,
-          ticketCode: settleModalTarget.ticketCode,
-          userName: settleModalTarget.clientName || settleModalTarget.userName,
-          clientName: settleModalTarget.clientName || settleModalTarget.userName,
-          concept: settleModalTarget.concept,
-          contractualAmount: settleModalTarget.contractualAmount,
-          amountPending: settleModalTarget.amountPending,
-          totalCollected: settleModalTarget.totalCollected,
-          isLegacy: settleModalTarget.isLegacy,
-          userId: settleModalTarget.userId,
-          bookingId: settleModalTarget.bookingId,
-          originalDoc: settleModalTarget.originalDoc
-        } : null}
-        complexId={targetId}
-        operatorId={auth.currentUser?.uid || 'pos_operator'}
-        users={users}
-        bookings={rawBookings}
-        onSuccess={() => {
-          setSettleModalTarget(null);
-        }}
-      />
-
-      {/* Modal de Confirmación de Eliminación Definitiva */}
-      {deleteTarget && (
-        <div 
-          className="fixed inset-0 z-[75] flex items-center justify-center bg-black/75 backdrop-blur-xs p-4 animate-in fade-in duration-150"
-          onClick={() => {
-            if (!isDeletingTarget) setDeleteTarget(null);
-          }}
-        >
-          <div 
-            onClick={(e) => e.stopPropagation()}
-            className="bg-white dark:bg-slate-900 rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-gray-100 dark:border-slate-800 space-y-4"
-          >
-            <div className="w-12 h-12 rounded-2xl bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 flex items-center justify-center mx-auto">
-              <Trash2 size={24} />
-            </div>
-
-            <div className="text-center space-y-2.5">
-              <h3 className="text-sm font-black text-gray-900 dark:text-white">
-                ¿Estás seguro de eliminar este registro?
-              </h3>
-              
-              <div className="p-3 bg-gray-50 dark:bg-slate-800/60 rounded-xl text-left space-y-1 font-mono text-xs border border-gray-100 dark:border-slate-700/60">
-                <div className="flex justify-between items-center text-gray-800 dark:text-slate-200 font-bold">
-                  <span className="text-gray-400 font-sans text-[11px]">Concepto:</span>
-                  <span className="truncate max-w-[180px]">{deleteTarget.title}</span>
-                </div>
-                {deleteTarget.client && (
-                  <div className="flex justify-between items-center text-gray-600 dark:text-slate-400 text-[11px]">
-                    <span className="text-gray-400 font-sans">Cliente/Prov:</span>
-                    <span className="truncate max-w-[180px]">{deleteTarget.client}</span>
-                  </div>
-                )}
-                <div className="flex justify-between items-center pt-1 border-t border-gray-200/60 dark:border-slate-700/60">
-                  <span className="text-gray-400 font-sans text-[11px]">Monto:</span>
-                  <span className={cn(
-                    "font-black text-sm",
-                    deleteTarget.isIncome ? "text-emerald-600" : "text-red-600"
-                  )}>
-                    ${deleteTarget.amount.toLocaleString('es-AR')}
-                  </span>
-                </div>
-              </div>
-
-              <p className="text-[11px] text-gray-500 dark:text-slate-400 leading-relaxed text-left">
-                Se eliminará absolutamente de todos lados (Finanzas, Agenda de reservas, Stock de productos, Cuenta corriente del usuario y base de datos en la nube) como si nunca hubiera existido. Esta acción no se puede deshacer.
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2 pt-2">
-              <button
-                type="button"
-                disabled={isDeletingTarget}
-                onClick={() => setDeleteTarget(null)}
-                className="flex-1 py-2.5 rounded-xl bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 dark:hover:bg-slate-700 text-gray-700 dark:text-slate-300 text-xs font-bold transition-colors cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                disabled={isDeletingTarget}
-                onClick={handleConfirmPermanentDelete}
-                className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 active:scale-95 text-white text-xs font-bold transition-all shadow-md shadow-red-900/20 cursor-pointer flex items-center justify-center gap-1.5"
-              >
-                {isDeletingTarget ? (
-                  <span>Eliminando...</span>
-                ) : (
-                  <>
-                    <Trash2 size={14} />
-                    <span>Sí, eliminar definitivamente</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Notificación flotante Toast verde/esmeralda visible por 3.5 segundos */}
-      {deleteToast && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[80] bg-emerald-600 text-white px-5 py-3 rounded-2xl shadow-2xl font-bold text-xs sm:text-sm flex items-center gap-2.5 animate-in fade-in slide-in-from-bottom-3 duration-200 border border-emerald-500/50">
-          <CheckCircle2 size={18} className="shrink-0 text-white" />
-          <span>{deleteToast}</span>
-        </div>
-      )}
-
-      {/* Modal de Carga Manual Administrativa */}
-      <AnimatePresence>
-        {isManualTxModalOpen && (
-          <div 
-            key="modal-new-tx-backdrop"
-            className="fixed inset-0 z-[60] flex items-end justify-center bg-black/50 backdrop-blur-sm"
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setIsManualTxModalOpen(false);
-            }}
-          >
-            <motion.div 
-              key="modal-new-tx-sheet"
-              initial={{ y: "100%" }}
-              animate={{ y: 0 }}
-              exit={{ y: "100%" }}
-              onClick={(e) => e.stopPropagation()}
-              className="bg-white w-full max-w-lg rounded-t-3xl p-6 shadow-2xl max-h-[85vh] overflow-y-auto"
-            >
-              <div className="flex justify-between items-center mb-6">
-                <h3 className="font-bold text-xl text-gray-900">Nueva Transacción</h3>
-                <button 
-                  type="button" 
-                  onClick={() => setIsManualTxModalOpen(false)} 
-                  className="p-2 bg-gray-100 rounded-full text-gray-500 hover:bg-gray-200 cursor-pointer"
-                >
-                  <X size={20} />
-                </button>
-              </div>
-              
-              <form className="space-y-6" onSubmit={handleSaveTx}>
-                <div className="flex bg-gray-100 p-1 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={() => setNewTx({ ...newTx, type: 'income', category: 'Alquiler de Cancha' })}
-                    className={cn(
-                      "flex-1 py-2 rounded-lg font-bold text-sm transition-all",
-                      newTx.type === 'income' ? "bg-white text-emerald-600 shadow-sm" : "text-gray-500"
-                    )}
-                  >
-                    Ingreso
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const firstCat = expenseCategories[0]?.id || 'Servicios';
-                      setNewTx({ ...newTx, type: 'expense', category: firstCat });
-                    }}
-                    className={cn(
-                      "flex-1 py-2 rounded-lg font-bold text-sm transition-all",
-                      newTx.type === 'expense' ? "bg-white text-red-600 shadow-sm" : "text-gray-500"
-                    )}
-                  >
-                    Gasto
-                  </button>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Monto ($)</label>
-                  <input
-                    type="number"
-                    required
-                    min="1"
-                    value={newTx.amount}
-                    onChange={(e) => setNewTx({ ...newTx, amount: e.target.value })}
-                    placeholder="0"
-                    className="w-full text-3xl font-black text-gray-900 border-b-2 border-gray-200 focus:border-emerald-500 outline-none pb-2"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Categoría / Rubro</label>
-                  <select
-                    value={newTx.category}
-                    onChange={(e) => {
-                      const selectedVal = e.target.value;
-                      setNewTx({ ...newTx, category: selectedVal });
-                      if (selectedVal !== 'Otro') {
-                        setCustomCategory('');
-                      }
-                      setSelectedExpenseItemName('');
-                    }}
-                    className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-700 outline-none focus:border-emerald-500"
-                  >
-                    {newTx.type === 'income' ? (
-                      <>
-                        <option value="Alquiler de Cancha">Alquiler de Cancha</option>
-                        <option value="Venta Mostrador">Venta Mostrador</option>
-                        <option value="Escuelita / Clases">Escuelita / Clases</option>
-                        <option value="Torneo">Inscripción Torneo</option>
-                        <option value="Otro">Otro Ingreso (Especificar)</option>
-                      </>
-                    ) : (
-                      <>
-                        {expenseCategories.length > 0 ? (
-                          expenseCategories.map(cat => (
-                            <option key={`exp-cat-${cat.id}`} value={cat.name}>
-                              {cat.name}
-                            </option>
-                          ))
-                        ) : (
-                          <>
-                            <option value="Servicios">Servicios (Luz, Agua, Gas, Internet)</option>
-                            <option value="Mantenimiento">Mantenimiento de Canchas / Instalaciones</option>
-                            <option value="Sueldos">Personal / Sueldos</option>
-                            <option value="Mercadería">Compra de Bebidas / Insumos Mostrador</option>
-                            <option value="Alquiler del Predio">Alquiler del Predio</option>
-                            <option value="Impuestos">Impuestos / Tasas</option>
-                          </>
-                        )}
-                        <option value="Otro">Otro Egreso (Especificar)</option>
-                      </>
-                    )}
-                  </select>
-
-                  {/* Campo para especificar rubro personalizado si elige Otro */}
-                  {newTx.category === 'Otro' && (
-                    <div className="mt-2.5">
-                      <input
-                        type="text"
-                        required
-                        value={customCategory}
-                        onChange={(e) => setCustomCategory(e.target.value)}
-                        placeholder="Escribe el nombre del rubro / categoría..."
-                        className="w-full p-3 bg-white border border-emerald-500 rounded-xl font-medium text-gray-700 outline-none text-sm"
-                        autoFocus
-                      />
-                    </div>
-                  )}
-
-                  {/* Selector de concepto / ítem predefinido cuando es Egreso */}
-                  {newTx.type === 'expense' && newTx.category !== 'Otro' && (() => {
-                    const itemsForCat = expenseItems.filter(it => it.categoryId === newTx.category && it.status !== 'inactivo');
-                    if (itemsForCat.length === 0) return null;
-                    return (
-                      <div className="mt-2.5">
-                        <label className="block text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">
-                          Concepto predefinido de "{newTx.category}"
-                        </label>
-                        <select
-                          value={selectedExpenseItemName}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setSelectedExpenseItemName(val);
-                            const found = itemsForCat.find(i => i.name === val);
-                            if (found && Number(found.purchasePrice || 0) > 0) {
-                              setNewTx(prev => ({ ...prev, amount: String(found.purchasePrice) }));
-                            }
-                          }}
-                          className="w-full p-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold text-gray-700 outline-none"
-                        >
-                          <option value="">Seleccionar concepto frecuente (opcional)...</option>
-                          {itemsForCat.map(it => (
-                            <option key={`exp-it-opt-${it.id}`} value={it.name}>
-                              {it.name} {Number(it.purchasePrice || 0) > 0 ? `($${Number(it.purchasePrice).toLocaleString('es-AR')})` : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    );
-                  })()}
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Método de Pago</label>
-                  <select
-                    value={newTx.paymentMethod}
-                    onChange={(e) => setNewTx({ ...newTx, paymentMethod: e.target.value })}
-                    className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-700 outline-none focus:border-emerald-500"
-                  >
-                    <option value="Efectivo">Efectivo</option>
-                    <option value="Transferencia">Transferencia Bancaria</option>
-                    <option value="Tarjeta">Tarjeta de Débito/Crédito</option>
-                    <option value="MercadoPago">Mercado Pago</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">Descripción (Opcional)</label>
-                  <input
-                    type="text"
-                    value={newTx.description}
-                    onChange={(e) => setNewTx({ ...newTx, description: e.target.value })}
-                    placeholder="Detalle o nota interna..."
-                    className="w-full p-3 bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-700 outline-none focus:border-emerald-500"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  className={cn(
-                    "w-full py-4 text-white font-bold rounded-xl shadow-lg transition-transform active:scale-95 cursor-pointer",
-                    newTx.type === 'income' ? "bg-emerald-600 hover:bg-emerald-700 shadow-emerald-200" : "bg-red-600 hover:bg-red-700 shadow-red-200"
-                  )}
-                >
-                  Registrar {newTx.type === 'income' ? 'Ingreso' : 'Gasto'}
-                </button>
-              </form>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-    </div>
-  );
-};
-
 
 const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '' }: { onDataChange?: () => void, isDarkMode?: boolean, onToggleDarkMode?: () => void, complexId?: string }) => {
   const { user, activeComplex, collaboratorData, logout, isStaff, isOwner } = useFirebase();
@@ -9498,7 +7028,7 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
 
             return (
               <div
-                key={`profile-court-pill-${court.id || cIdx}`}
+                key={`profile-court-pill-${court.id || cIdx}-${cIdx}`}
                 onClick={!isStaff ? () => {
                   setEditingCourt({
                     ...court,
@@ -9873,282 +7403,6 @@ const BottomNav = ({ active, onNavigate }: { active: NavTabId | string, onNaviga
 };
 
 // --- Main Layout ---
-
-const ReportsModal = ({ 
-  isOpen, 
-  onClose, 
-  complexId = '',
-  complexName = 'Mi Complejo'
-}: { 
-  isOpen: boolean; 
-  onClose: () => void; 
-  complexId?: string;
-  complexName?: string;
-}) => {
-  const [activeTab, setActiveTab] = useState<'weekly' | 'monthly'>('weekly');
-  const [downloadingWeek, setDownloadingWeek] = useState<string | null>(null);
-  const [downloadingMonth, setDownloadingMonth] = useState<string | null>(null);
-
-  // Generate last 8 weeks (Monday to Sunday)
-  const weeks = useMemo(() => {
-    const list = [];
-    const now = new Date();
-    // Monday of current week
-    const currentMonday = startOfWeek(now, { weekStartsOn: 1 });
-    for (let i = 0; i < 8; i++) {
-      const mon = new Date(currentMonday.getTime() - i * 7 * 86400000);
-      const sun = new Date(mon.getTime() + 6 * 86400000);
-      const startStr = format(mon, 'yyyy-MM-dd');
-      const endStr = format(sun, 'yyyy-MM-dd');
-      const key = `${startStr}_${endStr}`;
-      
-      let badgeLabel = '';
-      let badgeColor = 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300';
-      if (i === 0) {
-        badgeLabel = 'Esta semana (En curso)';
-        badgeColor = 'bg-[#129D44]/15 text-[#129D44] font-bold border border-[#129D44]/30';
-      } else if (i === 1) {
-        badgeLabel = 'Semana anterior';
-        badgeColor = 'bg-blue-50 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 font-semibold';
-      } else {
-        badgeLabel = `Semana ${format(mon, 'dd/MM')}`;
-      }
-
-      list.push({
-        key,
-        startStr,
-        endStr,
-        label: `${format(mon, 'dd/MM')} al ${format(sun, 'dd/MM/yyyy')}`,
-        badgeLabel,
-        badgeColor,
-        isCurrent: i === 0
-      });
-    }
-    return list;
-  }, []);
-
-  // Generate last 6 months
-  const months = useMemo(() => {
-    const list = [];
-    const currentDate = new Date();
-    for (let i = 0; i < 6; i++) {
-      const d = new Date(currentDate.getFullYear(), currentDate.getMonth() - i, 1);
-      list.push({
-        id: format(d, 'yyyy-MM'),
-        label: format(d, 'MMMM yyyy', { locale: es }),
-        date: d
-      });
-    }
-    return list;
-  }, []);
-
-  const handleDownloadWeeklyReport = async (w: { startStr: string; endStr: string; key: string }) => {
-    if (downloadingWeek || !complexId) return;
-    try {
-      setDownloadingWeek(w.key);
-      await downloadUnifiedWeeklyReportPdf({
-        complexId,
-        complexName: complexName || 'Mi Complejo',
-        startDateStr: w.startStr,
-        endDateStr: w.endStr
-      });
-    } catch (err) {
-      console.error('Error generating unified weekly PDF:', err);
-    } finally {
-      setDownloadingWeek(null);
-    }
-  };
-
-  const handleDownloadMonthly = async (monthId: string, monthLabel: string) => {
-    if (downloadingMonth || !complexId) return;
-    try {
-      setDownloadingMonth(monthId);
-      const targetComplexId = String(complexId).trim();
-      
-      const [year, month] = monthId.split('-').map(Number);
-      const startDateStr = `${monthId}-01`;
-      const lastDay = new Date(year, month, 0).getDate();
-      const endDateStr = `${monthId}-${String(lastDay).padStart(2, '0')}`;
-
-      await downloadUnifiedWeeklyReportPdf({
-        complexId: targetComplexId,
-        complexName: complexName || 'Mi Complejo',
-        periodType: 'monthly',
-        startDateStr,
-        endDateStr,
-        periodLabel: monthLabel
-      });
-    } catch (e) {
-      console.error("Error generating unified monthly PDF:", e);
-    } finally {
-      setDownloadingMonth(null);
-    }
-  };
-
-  if (!isOpen) return null;
-  return (
-    <div 
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4"
-      onClick={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }}
-    >
-      <motion.div 
-        initial={{ opacity: 0, scale: 0.95 }}
-        animate={{ opacity: 1, scale: 1 }}
-        exit={{ opacity: 0, scale: 0.95 }}
-        onClick={(e) => e.stopPropagation()}
-        className="bg-white dark:bg-slate-900 rounded-3xl shadow-2xl w-full max-w-md overflow-hidden border border-slate-100 dark:border-slate-800"
-      >
-        {/* Header */}
-        <div className="flex justify-between items-start p-5 border-b border-gray-100 dark:border-slate-800">
-          <div>
-            <h2 className="text-xl font-bold text-gray-900 dark:text-white flex items-center gap-2">
-              <span>Reportes de Gestión</span>
-              <span className="text-[10px] font-black tracking-wider uppercase px-2 py-0.5 rounded-full bg-[#129D44]/15 text-[#129D44]">
-                PDF Oficial
-              </span>
-            </h2>
-            <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-              Descargá resúmenes ejecutivos con finanzas, ocupación y métricas
-            </p>
-          </div>
-          <button 
-            type="button" 
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onClose();
-            }} 
-            className="p-2 bg-gray-100 dark:bg-slate-800 text-gray-500 rounded-full hover:bg-gray-200 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-          >
-            <X size={18} />
-          </button>
-        </div>
-
-        {/* Tab Selector */}
-        <div className="px-5 pt-3">
-          <div className="grid grid-cols-2 p-1 bg-gray-100 dark:bg-slate-800 rounded-xl">
-            <button
-              type="button"
-              onClick={() => setActiveTab('weekly')}
-              className={`py-2 text-xs font-bold rounded-lg transition-all ${
-                activeTab === 'weekly'
-                  ? 'bg-white dark:bg-slate-900 text-[#129D44] shadow-sm'
-                  : 'text-gray-500 dark:text-gray-400 hover:text-gray-800'
-              }`}
-            >
-              Reporte Semanal (Ejecutivo)
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('monthly')}
-              className={`py-2 text-xs font-bold rounded-lg transition-all ${
-                activeTab === 'monthly'
-                  ? 'bg-white dark:bg-slate-900 text-[#129D44] shadow-sm'
-                  : 'text-gray-500 dark:text-gray-400 hover:text-gray-800'
-              }`}
-            >
-              Resúmenes Mensuales
-            </button>
-          </div>
-        </div>
-
-        {/* Body content */}
-        <div className="p-5 space-y-2 max-h-[60vh] overflow-y-auto">
-          {activeTab === 'weekly' ? (
-            <div className="space-y-2">
-              <div className="text-[11px] font-medium text-gray-400 px-1 mb-2">
-                Semanas de Lunes a Domingo (con desglose financiero, ocupación y Jogo):
-              </div>
-              {weeks.map((w) => {
-                const isLoading = downloadingWeek === w.key;
-                return (
-                  <button
-                    type="button"
-                    key={`report-week-${w.key}`}
-                    onClick={() => handleDownloadWeeklyReport(w)}
-                    disabled={Boolean(downloadingWeek)}
-                    className="w-full flex items-center justify-between p-3.5 bg-gray-50 dark:bg-slate-800/60 hover:bg-[#129D44]/5 hover:border-[#129D44]/30 rounded-2xl border border-gray-100 dark:border-slate-800 transition-all text-left group disabled:opacity-60 cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="p-2.5 bg-white dark:bg-slate-800 rounded-xl text-[#129D44] shadow-sm border border-gray-100 dark:border-slate-700 group-hover:bg-[#129D44] group-hover:text-white transition-colors">
-                        <FileText size={18} />
-                      </div>
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-gray-800 dark:text-slate-100 text-sm">
-                            {w.label}
-                          </span>
-                        </div>
-                        <span className={`inline-block text-[10px] px-2 py-0.5 rounded-full mt-1 ${w.badgeColor}`}>
-                          {w.badgeLabel}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 pl-2">
-                      {isLoading ? (
-                        <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#129D44]/10 text-[#129D44] text-xs font-semibold">
-                          <Loader2 size={16} className="animate-spin" />
-                          <span>Generando...</span>
-                        </div>
-                      ) : (
-                        <div className="p-2 rounded-xl text-gray-400 group-hover:text-[#129D44] group-hover:bg-[#129D44]/10 transition-colors">
-                          <Download size={18} />
-                        </div>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="space-y-2">
-              <div className="text-[11px] font-medium text-gray-400 px-1 mb-2">
-                Resúmenes mensuales consolidados de ingresos y egresos:
-              </div>
-              {months.map((m, mIdx) => {
-                const isLoading = downloadingMonth === m.id;
-                return (
-                  <button 
-                    type="button"
-                    key={`report-month-${m.id || mIdx}-${mIdx}`}
-                    onClick={() => handleDownloadMonthly(m.id, m.label)}
-                    disabled={Boolean(downloadingMonth)}
-                    className="w-full flex items-center justify-between p-3.5 bg-gray-50 dark:bg-slate-800/60 hover:bg-[#129D44]/5 hover:border-[#129D44]/30 rounded-2xl border border-gray-100 dark:border-slate-800 transition-all text-left group disabled:opacity-60 cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="p-2.5 bg-white dark:bg-slate-800 rounded-xl text-[#129D44] shadow-sm border border-gray-100 dark:border-slate-700 group-hover:bg-[#129D44] group-hover:text-white transition-colors">
-                        <FileText size={18} />
-                      </div>
-                      <span className="font-bold text-gray-800 dark:text-slate-100 text-sm capitalize">
-                        {m.label}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 pl-2">
-                      {isLoading ? (
-                        <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#129D44]/10 text-[#129D44] text-xs font-semibold">
-                          <Loader2 size={16} className="animate-spin" />
-                          <span>Generando...</span>
-                        </div>
-                      ) : (
-                        <div className="p-2 rounded-xl text-gray-400 group-hover:text-[#129D44] group-hover:bg-[#129D44]/10 transition-colors">
-                          <Download size={18} />
-                        </div>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </motion.div>
-    </div>
-  );
-};
 
 /**
  * Modal de Información Personal (Dueño y Encargado del complejo)
@@ -10551,6 +7805,7 @@ export default function App() {
   const [activeBookings, setActiveBookings] = useState<Match[]>([]);
   const [dayBookingsCount, setDayBookingsCount] = useState<number>(0);
   const [financePeriod, setFinancePeriod] = useState<FinancePeriod>('today');
+  const [isFinanceAmountsHidden, setIsFinanceAmountsHidden] = useState(false);
 
   // Enforce today-only view in Finance tab when active role is not owner
   useEffect(() => {
@@ -11111,7 +8366,10 @@ export default function App() {
 
   return (
     <POSCartProvider complexId={activeComplexId}>
-      <div className="flex w-full h-[100dvh] overflow-hidden bg-white dark:bg-slate-950 font-sans text-slate-900 dark:text-slate-100 transition-colors">
+      <div className={cn(
+        "flex w-full h-[100dvh] overflow-hidden font-sans text-slate-900 dark:text-slate-100 transition-colors",
+        activeTab === 'finance' ? "bg-[#FAFAFA] dark:bg-slate-950" : "bg-white dark:bg-slate-950"
+      )}>
       {isOwner && (
         <Sidebar 
           active={activeTab} 
@@ -11134,32 +8392,59 @@ export default function App() {
         />
       )}
 
-      <div className="flex-1 flex flex-col overflow-hidden">
+      <div className="flex-1 flex flex-col overflow-hidden relative">
         {/* Header */}
         <header className={cn(
-          "h-16 md:h-20 flex items-center justify-between px-4 md:px-6 z-20 relative transition-colors",
-          (activeTab === 'users' || activeTab === 'schedule' || activeTab === 'finance' || activeTab === 'profile')
-            ? "bg-[#f4f5f7] dark:bg-slate-900 text-slate-700 dark:text-slate-100 border-b border-transparent"
-            : "bg-[#129D44] dark:bg-[#129D44] text-white"
+          "h-16 md:h-20 flex items-center justify-between px-4 md:px-6 transition-colors",
+          activeTab === 'finance'
+            ? "absolute top-0 inset-x-0 z-30 pointer-events-none text-[#535353] dark:text-slate-100"
+            : (activeTab === 'users' || activeTab === 'schedule' || activeTab === 'profile')
+              ? "relative z-20 bg-[#f4f5f7] dark:bg-slate-900 text-slate-700 dark:text-slate-100 border-b border-transparent"
+              : "relative z-20 bg-[#129D44] dark:bg-[#129D44] text-white"
         )}>
-          <div className="flex items-center gap-3 sm:gap-4">
+          {activeTab === 'finance' && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-0 h-20 md:h-24 -z-10 bg-[#FAFAFA]/95 dark:bg-slate-950/95 backdrop-blur-[6px] [mask-image:linear-gradient(to_bottom,black_0%,black_58%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_bottom,black_0%,black_58%,transparent_100%)]"
+            />
+          )}
+          <div className={cn("flex items-center gap-3 sm:gap-3.5 min-w-0", activeTab === 'finance' && "pointer-events-auto")}>
             {isOwner && (
               <button 
                 type="button" 
                 onClick={() => setSidebarOpen(true)} 
                 className={cn(
-                  "lg:hidden p-1 -ml-1 cursor-pointer transition-colors",
-                  (activeTab === 'users' || activeTab === 'schedule' || activeTab === 'finance' || activeTab === 'profile') ? "text-slate-600 dark:text-slate-100 hover:text-slate-800" : "text-white hover:text-white/80"
+                  "lg:hidden p-1 -ml-1 cursor-pointer transition-colors shrink-0",
+                  activeTab === 'finance'
+                    ? "text-[#111827] dark:text-slate-100 hover:text-black"
+                    : (activeTab === 'users' || activeTab === 'schedule' || activeTab === 'profile')
+                      ? "text-slate-600 dark:text-slate-100 hover:text-slate-800"
+                      : "text-white hover:text-white/80"
                 )} 
                 aria-label="Abrir menú lateral"
               >
-                <Menu size={(activeTab === 'users' || activeTab === 'schedule' || activeTab === 'finance' || activeTab === 'profile') ? 30 : 32} strokeWidth={2.5} />
+                <Menu size={activeTab === 'finance' ? 24 : (activeTab === 'users' || activeTab === 'schedule' || activeTab === 'profile') ? 30 : 32} strokeWidth={2.5} />
               </button>
             )}
-            <div className="flex flex-col">
+            {activeTab === 'finance' && (
+              <div className="w-8 h-8 md:w-9 md:h-9 rounded-[10px] bg-[#129D44] flex items-center justify-center px-1.5 shrink-0 select-none">
+                <img
+                  src="/assets/jogo-logo-white.png"
+                  onError={(e) => {
+                    const target = e.currentTarget;
+                    if (!target.src.includes('logo-white.png')) {
+                      target.src = '/logo-white.png';
+                    }
+                  }}
+                  alt="Jogo"
+                  className="w-full h-auto object-contain pointer-events-none"
+                />
+              </div>
+            )}
+            <div className="flex flex-col min-w-0">
               <h2 className={cn(
                 activeTab === 'finance'
-                  ? "text-xl sm:text-2xl font-bold text-slate-600 dark:text-slate-100 tracking-tight leading-tight"
+                  ? "text-[14px] md:text-base font-bold text-[#535353] dark:text-slate-100 tracking-tight leading-tight truncate"
                   : activeTab === 'profile'
                     ? "text-2xl sm:text-3xl font-bold text-slate-600 dark:text-slate-100 tracking-tight leading-tight"
                     : (activeTab === 'users' || activeTab === 'schedule') 
@@ -11181,8 +8466,8 @@ export default function App() {
                     className="text-xs bg-black/25 hover:bg-black/35 text-white font-semibold rounded-lg px-2 py-0.5 pr-5 border border-white/20 outline-none cursor-pointer appearance-none"
                     title="Cambiar entre tus complejos deportivos autorizados"
                   >
-                    {authorizedComplexes.map((c) => (
-                      <option key={c.complexId} value={c.complexId} className="bg-slate-900 text-white">
+                    {authorizedComplexes.map((c, cIdx) => (
+                      <option key={`${c.complexId}-${cIdx}`} value={c.complexId} className="bg-slate-900 text-white">
                         {c.complexName}
                       </option>
                     ))}
@@ -11197,7 +8482,7 @@ export default function App() {
               ) : null}
             </div>
           </div>
-          <div className="flex items-center gap-2 sm:gap-4">
+          <div className={cn("flex items-center gap-2 sm:gap-4 shrink-0", activeTab === 'finance' && "pointer-events-auto")}>
             {activeTab === 'users' ? (
               <div className="flex items-center gap-1.5 text-slate-800 dark:text-slate-100 font-bold text-2xl md:text-3xl mr-1">
                 <UserIcon size={26} strokeWidth={2.4} />
@@ -11209,28 +8494,20 @@ export default function App() {
                 <span>{dayBookingsCount}</span>
               </div>
             ) : activeTab === 'finance' ? (
-              !isOwner ? (
-                <div className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-200 font-bold text-lg sm:text-xl select-none">
-                  <span>Hoy</span>
-                </div>
-              ) : (
-                <div className="relative inline-flex items-center gap-1 text-slate-600 dark:text-slate-200 font-bold text-lg sm:text-xl cursor-pointer">
-                  <span>{FINANCE_PERIOD_OPTIONS.find(p => p.id === financePeriod)?.label || 'Hoy'}</span>
-                  <ChevronRight size={20} className="text-slate-400" />
-                  <select
-                    value={financePeriod}
-                    onChange={(e) => setFinancePeriod(e.target.value as FinancePeriod)}
-                    className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                    title="Seleccionar período de finanzas"
-                  >
-                    {FINANCE_PERIOD_OPTIONS.map(opt => (
-                      <option key={opt.id} value={opt.id} className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 text-sm">
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )
+              <button
+                type="button"
+                onClick={() => setIsFinanceAmountsHidden(prev => !prev)}
+                aria-label={isFinanceAmountsHidden ? 'Mostrar montos financieros' : 'Ocultar montos financieros'}
+                aria-pressed={isFinanceAmountsHidden}
+                title={isFinanceAmountsHidden ? 'Mostrar montos' : 'Ocultar montos'}
+                className="min-w-[40px] min-h-[40px] -mr-2 flex items-center justify-center rounded-full text-[#535353] hover:text-black dark:text-slate-300 dark:hover:text-white hover:bg-black/[0.04] dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                {isFinanceAmountsHidden ? (
+                  <EyeOff size={15} strokeWidth={2} />
+                ) : (
+                  <Eye size={15} strokeWidth={2} />
+                )}
+              </button>
             ) : activeTab === 'profile' ? (
               null
             ) : (
@@ -11291,12 +8568,14 @@ export default function App() {
         <main 
           id="main-scroll" 
           className={cn(
-            "flex-1 relative pt-0", 
+            "flex-1 relative", 
             activeTab === 'users' 
-              ? "bg-[#f4f5f7] dark:bg-slate-900 px-2 sm:px-4 md:px-6 pb-16 lg:pb-3 flex flex-col min-h-0 overflow-hidden" 
-              : (activeTab === 'schedule' || activeTab === 'finance')
-                ? "bg-[#f4f5f7] dark:bg-slate-900 px-3 md:px-6 pb-0 overflow-y-auto flex flex-col"
-                : "bg-[#f0f2f5] dark:bg-slate-900 px-3 md:px-6 pb-24 lg:pb-6 overflow-y-auto" 
+              ? "bg-[#f4f5f7] dark:bg-slate-900 pt-0 px-2 sm:px-4 md:px-6 pb-16 lg:pb-3 flex flex-col min-h-0 overflow-hidden" 
+              : activeTab === 'finance'
+                ? "bg-[#FAFAFA] dark:bg-slate-950 pt-16 md:pt-20 px-3 md:px-6 pb-0 overflow-y-auto flex flex-col"
+                : activeTab === 'schedule'
+                  ? "bg-[#f4f5f7] dark:bg-slate-900 pt-0 px-3 md:px-6 pb-0 overflow-y-auto flex flex-col"
+                  : "bg-[#f0f2f5] dark:bg-slate-900 pt-0 px-3 md:px-6 pb-24 lg:pb-6 overflow-y-auto" 
           )}
         >
           {activationSuccessBanner && (
@@ -11322,7 +8601,7 @@ export default function App() {
           )}
 
           <ErrorBoundary key={`section-boundary-${activeTab}`} sectionName={activeTab}>
-            <div className={cn("w-full", activeTab === 'users' ? "flex-1 flex flex-col min-h-0 pt-1.5 sm:pt-3" : (activeTab === 'schedule' || activeTab === 'finance') ? "flex-1 flex flex-col pt-3 md:pt-5" : "pt-3 md:pt-5")}>
+            <div className={cn("w-full", activeTab === 'users' ? "flex-1 flex flex-col min-h-0 pt-1.5 sm:pt-3" : activeTab === 'finance' ? "flex-1 flex flex-col pt-1 md:pt-2" : activeTab === 'schedule' ? "flex-1 flex flex-col pt-3 md:pt-5" : "pt-3 md:pt-5")}>
               {activeTab === 'schedule' && (
                 <ScheduleView 
                   key="view-schedule"
@@ -11373,6 +8652,7 @@ export default function App() {
                   onNavigateToUserProfile={handleUserClick} 
                   financePeriod={financePeriod}
                   onPeriodChange={setFinancePeriod}
+                  isAmountsHidden={isFinanceAmountsHidden}
                   onEditBooking={(b) => {
                     setSelectedMatch(b);
                     setCreateMatchOpen(true);
@@ -11594,7 +8874,7 @@ export default function App() {
         {showDemandStats && <DemandHeatmapModal key="modal-demand-stats" onClose={() => setShowDemandStats(false)} complexId={activeComplexId} complexName={activeComplejoName || activeComplex?.name || 'Complejo'} bookings={activeBookings} courts={courts} />}
         {showRetentionStats && <RetentionStats key="modal-retention-stats" onClose={() => setShowRetentionStats(false)} complexId={activeComplexId} />}
         {showFinanceChart && <FinanceChartModal key="modal-finance-chart" isOpen={showFinanceChart} onClose={() => setShowFinanceChart(false)} complexId={activeComplexId} />}
-        {showReportsModal && <ReportsModal key="modal-reports" isOpen={showReportsModal} onClose={() => setShowReportsModal(false)} complexId={activeComplexId} complexName={activeComplejoName} />}
+        {showReportsModal && <ReportsModal key="modal-reports" isOpen={showReportsModal} onClose={() => setShowReportsModal(false)} complexId={activeComplexId} complexName={activeComplejoName} bookings={activeBookings} courts={courts} venueProfile={activeComplex ?? undefined} />}
         {showGlobalSupportModal && (
           <ContactSupportModal
             key="modal-global-support"

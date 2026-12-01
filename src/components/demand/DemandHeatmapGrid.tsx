@@ -142,7 +142,7 @@ export const DemandHeatmapGrid: React.FC<DemandHeatmapGridProps> = ({
             const hourLabel = `${String(h % 24).padStart(2, '0')}:00`;
             return (
               <div
-                key={h}
+                key={`heat-row-${h}-${rowIdx}`}
                 className="grid grid-cols-[36px_repeat(7,minmax(0,1fr))] items-center"
               >
                 <div className="text-[10.5px] font-mono font-semibold text-slate-500 dark:text-slate-400 text-center pr-0.5 leading-none">
@@ -172,7 +172,7 @@ export const DemandHeatmapGrid: React.FC<DemandHeatmapGridProps> = ({
 
                   return (
                     <button
-                      key={`${d.key}_${h}`}
+                      key={`heat-cell-${d.key}_${h}_${rowIdx}_${colIdx}`}
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -206,9 +206,9 @@ export const DemandHeatmapGrid: React.FC<DemandHeatmapGridProps> = ({
 
         <div className="grid grid-cols-[36px_repeat(7,minmax(0,1fr))] mt-1">
           <div />
-          {DAYS_OF_WEEK.map((d) => (
+          {DAYS_OF_WEEK.map((d, dIdx) => (
             <div
-              key={d.key}
+              key={`heat-day-${d.key}-${dIdx}`}
               className="text-[10.5px] font-mono font-semibold text-slate-500 dark:text-slate-400 text-center py-0.5"
             >
               {d.label}

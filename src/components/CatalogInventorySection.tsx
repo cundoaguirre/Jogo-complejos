@@ -1166,13 +1166,13 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
             Todas ({products.length})
           </button>
 
-          {categories.map((cat) => {
+          {categories.map((cat, cIdx) => {
             const count = products.filter(p => p.categoryId === cat).length;
             const isSelected = selectedCategoryTab === cat;
             return (
               <button
                 type="button"
-                key={`cat-pill-${cat}`}
+                key={`cat-pill-${cat}-${cIdx}`}
                 onClick={() => setSelectedCategoryTab(cat)}
                 className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
                   isSelected
@@ -1244,7 +1244,7 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 dark:divide-slate-800">
-                {filteredProducts.map((prod) => {
+                {filteredProducts.map((prod, pIdx) => {
                   const margin = Number(prod.salePrice || 0) - Number(prod.purchasePrice || 0);
                   const marginPct = prod.salePrice > 0 ? Math.round((margin / prod.salePrice) * 100) : 0;
                   const isLowStock = prod.stock <= 5 && prod.stock > 0;
@@ -1252,7 +1252,7 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
 
                   return (
                     <tr 
-                      key={`prod-row-${prod.id}`}
+                      key={`prod-row-${prod.id || pIdx}-${pIdx}`}
                       className="hover:bg-gray-50/70 dark:hover:bg-slate-800/40 transition-colors"
                     >
                       <td className="py-3 px-3">
@@ -1407,8 +1407,8 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
                       }}
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500/20"
                     >
-                      {products.map(p => (
-                        <option key={`purch-opt-${p.id}`} value={p.id}>
+                      {products.map((p, pIdx) => (
+                        <option key={`purch-opt-${p.id || pIdx}-${pIdx}`} value={p.id}>
                           {p.name} (Stock: {p.stock} u.)
                         </option>
                       ))}
@@ -1491,11 +1491,11 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
                       {isPurchaseRubroDropdownOpen && (
                         <div className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 max-h-44 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-700/50">
                           {filteredPurchaseRubros.length > 0 ? (
-                            filteredPurchaseRubros.map((r) => {
+                            filteredPurchaseRubros.map((r, rIdx) => {
                               const isSelected = selectedPurchaseRubro?.id === r.id;
                               return (
                                 <button
-                                  key={`purch-rubro-${r.id}`}
+                                  key={`purch-rubro-${r.id || rIdx}-${rIdx}`}
                                   type="button"
                                   onClick={() => handleSelectPurchaseRubro(r)}
                                   className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between hover:bg-emerald-50 dark:hover:bg-slate-700/80 transition-colors cursor-pointer ${
@@ -1559,11 +1559,11 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
                       {isPurchaseConceptDropdownOpen && (
                         <div className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 max-h-44 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-700/50">
                           {filteredPurchaseConcepts.length > 0 ? (
-                            filteredPurchaseConcepts.map((c) => {
+                            filteredPurchaseConcepts.map((c, cIdx) => {
                               const isSelected = selectedPurchaseConcept?.id === c.id;
                               return (
                                 <button
-                                  key={`purch-concept-${c.id}`}
+                                  key={`purch-concept-${c.id || cIdx}-${cIdx}`}
                                   type="button"
                                   onClick={() => handleSelectPurchaseConcept(c)}
                                   className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between hover:bg-emerald-50 dark:hover:bg-slate-700/80 transition-colors cursor-pointer ${
@@ -1688,9 +1688,9 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
                                 {filteredPurchaseEntities.length === 0 ? (
                                   <p className="p-2 text-gray-400 text-center">No hay entidades disponibles</p>
                                 ) : (
-                                  filteredPurchaseEntities.map((ent) => (
+                                  filteredPurchaseEntities.map((ent, eIdx) => (
                                     <div
-                                      key={`purch-ent-opt-${ent.id}`}
+                                      key={`purch-ent-opt-${ent.id || eIdx}-${eIdx}`}
                                       onClick={() => {
                                         setSelectedPurchaseEntity(ent);
                                         setIsPurchaseEntityDropdownOpen(false);
@@ -1757,7 +1757,7 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
 
                           return (
                             <div
-                              key={`purch-pay-block-${p.id}`}
+                              key={`purch-pay-block-${p.id}-${idx}`}
                               className={cn("bg-transparent border-none shadow-none py-1.5 relative", isDeleteOpen ? "z-40" : "z-10")}
                             >
                               {/* Fila principal en una sola línea horizontal */}
@@ -2065,8 +2065,8 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
                         onChange={(e) => setEditingProduct({ ...editingProduct, categoryId: e.target.value })}
                         className="w-full h-9.5 px-3 rounded-xl border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs sm:text-sm text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 cursor-pointer"
                       >
-                        {categories.map((c) => (
-                          <option key={`opt-cat-${c}`} value={c}>
+                        {categories.map((c, cIdx) => (
+                          <option key={`opt-cat-${c}-${cIdx}`} value={c}>
                             {c}
                           </option>
                         ))}
@@ -2197,13 +2197,13 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
 
               {/* Lista de Categorías Existentes con Renombrar y Eliminar */}
               <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                {categories.map((cat) => {
+                {categories.map((cat, cIdx) => {
                   const associatedCount = products.filter(p => p.categoryId === cat).length;
                   const isEditingThis = editingCategory?.oldName === cat;
 
                   return (
                     <div 
-                      key={`cat-manage-item-${cat}`}
+                      key={`cat-manage-item-${cat}-${cIdx}`}
                       className="flex items-center justify-between p-2.5 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-100 dark:border-slate-700/60 gap-2"
                     >
                       {isEditingThis ? (
@@ -2379,14 +2379,14 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
                 Todos ({expenseConcepts.length})
               </button>
 
-              {expenseRubros.map((rubro) => {
+              {expenseRubros.map((rubro, rIdx) => {
                 const count = expenseConcepts.filter(c => c.categoryId === rubro.name || c.categoryName === rubro.name).length;
                 const isSelected = selectedRubroTab === rubro.name;
                 const isInactive = rubro.status === 'inactivo';
                 return (
                   <button
                     type="button"
-                    key={`rubro-pill-${rubro.id}`}
+                    key={`rubro-pill-${rubro.id || rIdx}-${rIdx}`}
                     onClick={() => setSelectedRubroTab(rubro.name)}
                     className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center gap-1.5 cursor-pointer ${
                       isSelected
@@ -2451,13 +2451,13 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {filteredExpenseConcepts.map((concept) => {
+              {filteredExpenseConcepts.map((concept, cIdx) => {
                 const isInactive = concept.status === 'inactivo';
                 const refPrice = Number(concept.purchasePrice || concept.price || 0);
 
                 return (
                   <div
-                    key={`concept-card-${concept.id}`}
+                    key={`concept-card-${concept.id || cIdx}-${cIdx}`}
                     className={`p-4 rounded-2xl border transition-all flex flex-col justify-between space-y-3 ${
                       isInactive
                         ? 'bg-amber-50/20 dark:bg-amber-950/20 border-amber-200/60 dark:border-amber-900/40 opacity-75'
@@ -2582,14 +2582,14 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
 
                   {/* Lista de rubros existentes */}
                   <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                    {expenseRubros.map((rubro) => {
+                    {expenseRubros.map((rubro, rIdx) => {
                       const associatedCount = expenseConcepts.filter(c => c.categoryId === rubro.name || c.categoryName === rubro.name).length;
                       const isEditing = editingRubro?.id === rubro.id;
                       const isInactive = rubro.status === 'inactivo';
 
                       return (
                         <div 
-                          key={`rubro-row-${rubro.id}`}
+                          key={`rubro-row-${rubro.id || rIdx}-${rIdx}`}
                           className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${
                             isInactive ? 'bg-amber-50/30 border-amber-200/60' : 'bg-gray-50 dark:bg-slate-800 border-gray-100 dark:border-slate-700'
                           }`}
@@ -2744,8 +2744,8 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
                         onChange={(e) => setEditingConcept({ ...editingConcept, categoryId: e.target.value })}
                         className="w-full h-10 px-3 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-xs font-bold text-gray-900 dark:text-white outline-none"
                       >
-                        {expenseRubros.map((r) => (
-                          <option key={`opt-rubro-${r.id}`} value={r.name}>
+                        {expenseRubros.map((r, rIdx) => (
+                          <option key={`opt-rubro-${r.id || rIdx}-${rIdx}`} value={r.name}>
                             {r.name} {r.status === 'inactivo' ? '(Pausado)' : ''}
                           </option>
                         ))}

@@ -8,11 +8,18 @@
 import jsPDF from 'jspdf';
 import { collection, getDocs, query, where, doc as firestoreDoc, getDoc } from 'firebase/firestore';
 import { db } from './firebase';
-import { computeComplexFinancialSummary } from './financialMath';
-import { computeTrend } from '../modules/finance/domain/period';
-import { resolveFinanceDateFromCandidates } from '../modules/finance/domain/dateParsing';
+import { parseYmdRangeToPeriod } from '../modules/finance/domain/period';
 import { unifyOperations } from '../modules/finance/domain/operations';
 import { unifyMovements } from '../modules/finance/domain/movements';
+import { buildFinanceViewSnapshot } from '../modules/finance/domain/summary';
+import { computeOperationalReportMetrics } from '../modules/finance/domain/reportMetrics';
+import type {
+  FinancePeriodRange,
+  FinanceViewSnapshot,
+  OperationalReportMetrics,
+  UnifiedMovementRecord,
+  UnifiedOperationRecord
+} from '../modules/finance/types/finance.types';
 
 export interface UnifiedReportOptions {
   complexId: string;
@@ -84,25 +91,6 @@ async function loadLogoBase64(): Promise<LogoInfo | null> {
 
 
 /**
- * Extrae la fecha normalizada YYYY-MM-DD para agrupaciones y gráficos.
- */
-function getDateStr(val: any): string {
-  if (!val) return '';
-  if (typeof val === 'string') {
-    if (val.includes('T')) return val.split('T')[0];
-    if (/^\d{4}-\d{2}-\d{2}$/.test(val)) return val;
-    return val.slice(0, 10);
-  }
-  if (typeof val.toDate === 'function') {
-    return val.toDate().toISOString().split('T')[0];
-  }
-  if (val instanceof Date) {
-    return val.toISOString().split('T')[0];
-  }
-  return '';
-}
-
-/**
  * Formatea el rango de fechas para el subencabezado.
  * Ej: "14 de sep al 21 de sep, 2026" o "1 de oct al 31 de oct, 2026"
  */
@@ -136,97 +124,6 @@ function formatNumberARS(amount: number): string {
   return num.toLocaleString('es-AR');
 }
 
-/**
- * Convierte strings HH:MM a horas decimales y calcula la duración con cruce de medianoche.
- */
-function parseHoursFromTimes(open: string, close: string): number {
-  if (!open || !close) return 0;
-  const [sH, sM] = open.split(':').map(Number);
-  const [eH, eM] = close.split(':').map(Number);
-  const startHours = (sH || 0) + ((sM || 0) / 60);
-  let endHours = (eH || 0) + ((eM || 0) / 60);
-  if (endHours <= startHours || endHours === 0) {
-    endHours += 24;
-  }
-  return Math.max(0, endHours - startHours);
-}
-
-/**
- * Calcula la capacidad en horas del complejo deportivo para cualquier período de días.
- */
-function calculatePeriodCapacityHours(
-  venueProfile: any,
-  startDateStr: string,
-  endDateStr: string,
-  courtsCount: number
-): number {
-  const [sY, sM, sD] = startDateStr.split('-').map(Number);
-  const [eY, eM, eD] = endDateStr.split('-').map(Number);
-  const dtStart = new Date(Date.UTC(sY, sM - 1, sD));
-  const dtEnd = new Date(Date.UTC(eY, eM - 1, eD));
-  const diffDays = Math.max(1, Math.round((dtEnd.getTime() - dtStart.getTime()) / 86400000) + 1);
-
-  const count = Math.max(1, courtsCount);
-  const dayNamesEs = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado'];
-  const dayNamesWithAccents = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
-
-  let totalVenueHours = 0;
-
-  if (venueProfile?.weeklySchedule && typeof venueProfile.weeklySchedule === 'object') {
-    for (let i = 0; i < diffDays; i++) {
-      const curDt = new Date(dtStart.getTime() + i * 86400000);
-      const dayIdx = curDt.getUTCDay();
-      const dayName = dayNamesEs[dayIdx];
-      const dayNameAccent = dayNamesWithAccents[dayIdx];
-      const dayData = venueProfile.weeklySchedule[dayName] || venueProfile.weeklySchedule[dayNameAccent];
-      if (dayData && !dayData.isClosed && dayData.open && dayData.close) {
-        totalVenueHours += parseHoursFromTimes(dayData.open, dayData.close);
-      }
-    }
-  } else if (Array.isArray(venueProfile?.hours) && venueProfile.hours.length > 0) {
-    for (const h of venueProfile.hours) {
-      if (h.open !== false && (h.start || h.openTime) && (h.end || h.closeTime)) {
-        const start = h.start || h.openTime;
-        const end = h.end || h.closeTime;
-        totalVenueHours += parseHoursFromTimes(start, end);
-      }
-    }
-  }
-
-  if (totalVenueHours <= 0) {
-    const open = venueProfile?.openTime || venueProfile?.openingTime || '14:00';
-    const close = venueProfile?.closeTime || venueProfile?.closingTime || '00:00';
-    const daily = parseHoursFromTimes(open, close) || 10;
-    totalVenueHours = daily * diffDays;
-  }
-
-  return Math.round(totalVenueHours * count);
-}
-
-/**
- * Calcula el precio promedio por hora de las canchas del complejo.
- */
-function getAverageCourtPrice(courts: any[] = [], activeBookings: any[] = [], defaultPrice = 15000): number {
-  if (Array.isArray(courts) && courts.length > 0) {
-    const prices = courts
-      .map(c => Number(c.price || c.pricePerHour || c.hourlyRate || c.rate || 0))
-      .filter(p => p > 0);
-    if (prices.length > 0) {
-      return Math.round(prices.reduce((a, b) => a + b, 0) / prices.length);
-    }
-  }
-
-  if (Array.isArray(activeBookings) && activeBookings.length > 0) {
-    const bPrices = activeBookings
-      .map(b => Number(b.price || b.price_total || b.totalCollected || b.amount_paid || 0))
-      .filter(p => p > 0);
-    if (bPrices.length > 0) {
-      return Math.round(bPrices.reduce((a, b) => a + b, 0) / bPrices.length);
-    }
-  }
-
-  return defaultPrice;
-}
 
 /**
  * Dibuja una pastilla (pill badge) comparativa de variación porcentual.
@@ -265,9 +162,98 @@ function drawPillBadge(
   return pillW;
 }
 
+export interface BuildUnifiedReportSnapshotParams {
+  targetId: string;
+  targetIds: string[];
+  periodType?: 'weekly' | 'monthly';
+  startDateStr: string;
+  endDateStr: string;
+  bookings?: any[];
+  operations?: any[];
+  movements?: any[];
+  legacyTransactions?: any[];
+  venueProfile?: any;
+  courts?: any[];
+}
+
+export interface UnifiedReportSnapshotData {
+  range: FinancePeriodRange;
+  unifiedOperations: UnifiedOperationRecord[];
+  unifiedMovements: UnifiedMovementRecord[];
+  snapshot: FinanceViewSnapshot;
+  operationalMetrics: OperationalReportMetrics;
+}
+
+/**
+ * Construye de forma pura el snapshot financiero y las métricas operativas del reporte
+ * utilizando exactamente las mismas funciones de dominio que FinanceView.
+ */
+export function buildUnifiedReportSnapshotData(
+  params: BuildUnifiedReportSnapshotParams
+): UnifiedReportSnapshotData {
+  const {
+    targetId,
+    targetIds,
+    periodType = 'weekly',
+    startDateStr,
+    endDateStr,
+    bookings = [],
+    operations = [],
+    movements = [],
+    legacyTransactions = [],
+    venueProfile = null,
+    courts = []
+  } = params;
+
+  const range = parseYmdRangeToPeriod(startDateStr, endDateStr, periodType);
+
+  const unifiedOperations = unifyOperations({
+    targetId,
+    targetIds,
+    operations,
+    bookings,
+    legacyTransactions
+  });
+
+  const unifiedMovements = unifyMovements({
+    targetId,
+    targetIds,
+    financialMovements: movements,
+    operations,
+    legacyTransactions,
+    bookings
+  });
+
+  const snapshot = buildFinanceViewSnapshot({
+    targetIds,
+    operations: unifiedOperations,
+    movements: unifiedMovements,
+    rawFinancialMovements: movements,
+    range
+  });
+
+  const operationalMetrics = computeOperationalReportMetrics({
+    targetIds,
+    bookings,
+    courts,
+    venueProfile,
+    startDateStr,
+    endDateStr,
+    periodType
+  });
+
+  return {
+    range,
+    unifiedOperations,
+    unifiedMovements,
+    snapshot,
+    operationalMetrics
+  };
+}
+
 /**
  * Función principal unificada de generación y descarga del reporte ejecutivo en PDF (Semanal o Mensual).
- * Consume directamente la capa centralizada de dominio y computeComplexFinancialSummary de financialMath.ts.
+ * Consume directamente la capa centralizada de dominio (buildFinanceViewSnapshot + computeOperationalReportMetrics).
  */
 export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOptions): Promise<void> {
   const {
@@ -286,22 +272,29 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   } = params;
 
   const isMonthly = periodType === 'monthly';
-  const targetId = complexId || '';
+  const targetId = String(complexId || '').trim();
   const targetIds = targetId ? [targetId] : [];
   const complexName = (rawComplexName || 'Complejo Deportivo').trim();
 
   // ---------------------------------------------------------------------------
-  // 1. Obtención y Resiliencia de Datos (Firestore)
+  // 1. Obtención y Resiliencia Controlada de Datos (solo fallback si prop === undefined)
   // ---------------------------------------------------------------------------
-  let bookings = propBookings || [];
-  let operations = propOperations || [];
-  let movements = propMovements || [];
-  let legacyTransactions = propTransactions || [];
-  let venueProfile = propVenue || null;
-  let courts = propCourts || [];
+  const hasPropVenue = propVenue !== undefined;
+  const hasPropCourts = propCourts !== undefined;
+  const hasPropBookings = propBookings !== undefined;
+  const hasPropOperations = propOperations !== undefined;
+  const hasPropMovements = propMovements !== undefined;
+  const hasPropTransactions = propTransactions !== undefined;
+
+  let venueProfile = propVenue ?? null;
+  let courts = propCourts ?? [];
+  let bookings = propBookings ?? [];
+  let operations = propOperations ?? [];
+  let movements = propMovements ?? [];
+  let legacyTransactions = propTransactions ?? [];
 
   try {
-    if (!venueProfile && targetId) {
+    if (!hasPropVenue && targetId) {
       const snap = await getDoc(firestoreDoc(db, 'complejos', targetId));
       if (snap.exists()) {
         venueProfile = snap.data();
@@ -312,10 +305,10 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   }
 
   try {
-    if (courts.length === 0) {
+    if (!hasPropCourts) {
       if (Array.isArray(venueProfile?.courts) && venueProfile.courts.length > 0) {
         courts = venueProfile.courts;
-      } else {
+      } else if (targetId) {
         const qC = query(collection(db, 'courts'), where('complejoId', '==', targetId));
         const snapC = await getDocs(qC);
         courts = snapC.docs.map(d => ({ id: d.id, ...d.data() }));
@@ -326,7 +319,7 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   }
 
   try {
-    if (bookings.length === 0) {
+    if (!hasPropBookings && targetIds.length > 0) {
       const allB: any[] = [];
       for (const tId of targetIds) {
         const qB1 = query(collection(db, 'bookings'), where('complejoId', '==', tId));
@@ -345,7 +338,7 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   }
 
   try {
-    if (operations.length === 0) {
+    if (!hasPropOperations && targetIds.length > 0) {
       const allO: any[] = [];
       for (const tId of targetIds) {
         const qO1 = query(collection(db, 'operations'), where('complexId', '==', tId));
@@ -364,7 +357,7 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   }
 
   try {
-    if (movements.length === 0) {
+    if (!hasPropMovements && targetIds.length > 0) {
       const allM: any[] = [];
       for (const tId of targetIds) {
         const qM1 = query(collection(db, 'financial_movements'), where('complexId', '==', tId));
@@ -383,7 +376,7 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   }
 
   try {
-    if (legacyTransactions.length === 0) {
+    if (!hasPropTransactions && targetIds.length > 0) {
       const allT: any[] = [];
       for (const tId of targetIds) {
         const qT1 = query(collection(db, 'transactions'), where('complexId', '==', tId));
@@ -402,227 +395,49 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   }
 
   // ---------------------------------------------------------------------------
-  // 2. Unificación Integral de Operaciones y Movimientos (Capa Centralizada de Dominio)
+  // 2. Ejecución Unificada del Dominio Financiero + Métricas Operativas
   // ---------------------------------------------------------------------------
-  const unifiedOperations = unifyOperations({
+  const { snapshot, operationalMetrics } = buildUnifiedReportSnapshotData({
     targetId,
     targetIds,
-    operations,
+    periodType,
+    startDateStr,
+    endDateStr,
     bookings,
-    legacyTransactions
-  });
-  const unifiedMovements = unifyMovements({
-    targetId,
-    targetIds,
-    financialMovements: movements,
     operations,
+    movements,
     legacyTransactions,
-    bookings
+    venueProfile,
+    courts
   });
 
-  // ---------------------------------------------------------------------------
-  // 3. Delimitación Estricta de Períodos: Actual vs. Previo
-  // ---------------------------------------------------------------------------
-  const [sY, sM, sD] = startDateStr.split('-').map(Number);
-  const [eY, eM, eD] = endDateStr.split('-').map(Number);
+  const {
+    currentSummary,
+    incomeTrend,
+    cashTrend,
+    porCobrarPct: pendingPct,
+    porPagarPct: pendingPayPct,
+    mostradorCount: mostradorSalesCount,
+    agendaBookingsCount
+  } = snapshot;
 
-  // Período Actual: startDateStr 00:00:00.000 a endDateStr 23:59:59.999
-  const curStart = new Date(sY, sM - 1, sD, 0, 0, 0, 0);
-  const curEnd = new Date(eY, eM - 1, eD, 23, 59, 59, 999);
+  const {
+    periodBookingsCount: totalCreatedBookings,
+    totalPlayedHours,
+    totalCapacityHours,
+    emptyAvailableHours,
+    occupancyRate,
+    lostIncome,
+    cancelCount,
+    cancelRate,
+    pctComplejo,
+    pctJogo,
+    chartSeries
+  } = operationalMetrics;
 
-  // Período Previo:
-  // - Semanal: exactamente (startDate - 7 días 00:00:00) a (startDate - 1 día 23:59:59.999)
-  // - Mensual: mes calendario anterior completo (ej. 2026-10-01 -> 2026-09-01 a 2026-09-30)
-  let prevStart: Date;
-  let prevEnd: Date;
+  const chartPointsCount = chartSeries.counts;
+  const chartLabels = chartSeries.labels;
 
-  if (isMonthly) {
-    const prevY = sM === 1 ? sY - 1 : sY;
-    const prevM = sM === 1 ? 12 : sM - 1;
-    const prevLastDay = new Date(prevY, prevM, 0).getDate();
-    prevStart = new Date(prevY, prevM - 1, 1, 0, 0, 0, 0);
-    prevEnd = new Date(prevY, prevM - 1, prevLastDay, 23, 59, 59, 999);
-  } else {
-    const prevStartRef = new Date(curStart.getTime() - 7 * 86400000);
-    const prevEndRef = new Date(curStart.getTime() - 1 * 86400000);
-    prevStart = new Date(prevStartRef.getFullYear(), prevStartRef.getMonth(), prevStartRef.getDate(), 0, 0, 0, 0);
-    prevEnd = new Date(prevEndRef.getFullYear(), prevEndRef.getMonth(), prevEndRef.getDate(), 23, 59, 59, 999);
-  }
-
-  const curStartMs = curStart.getTime();
-  const curEndMs = curEnd.getTime();
-  const prevStartMs = prevStart.getTime();
-  const prevEndMs = prevEnd.getTime();
-
-  // Filtrado de operaciones y movimientos por ventana temporal exacta (registros sin fecha válida quedan excluidos)
-  const currentOps = unifiedOperations.filter(op => {
-    if (!op.date) return false;
-    const t = op.date.getTime();
-    return t >= curStartMs && t <= curEndMs;
-  });
-  const currentMovs = unifiedMovements.filter(m => {
-    if (!m.date) return false;
-    const t = m.date.getTime();
-    return t >= curStartMs && t <= curEndMs;
-  });
-
-  const prevOps = unifiedOperations.filter(op => {
-    if (!op.date) return false;
-    const t = op.date.getTime();
-    return t >= prevStartMs && t <= prevEndMs;
-  });
-  const prevMovs = unifiedMovements.filter(m => {
-    if (!m.date) return false;
-    const t = m.date.getTime();
-    return t >= prevStartMs && t <= prevEndMs;
-  });
-
-  // ---------------------------------------------------------------------------
-  // 4. Ejecución del Motor Contable Oficial (computeComplexFinancialSummary)
-  // ---------------------------------------------------------------------------
-  const currentSummary = computeComplexFinancialSummary({
-    targetComplexIds: [targetId],
-    operations: currentOps,
-    movements: currentMovs
-  });
-
-  const previousSummary = computeComplexFinancialSummary({
-    targetComplexIds: [targetId],
-    operations: prevOps,
-    movements: prevMovs
-  });
-
-  // Cálculo de tendencias porcentuales idéntico a FinanceView
-  const incomeTrend = computeTrend(currentSummary.economicIncome, previousSummary.economicIncome);
-  const cashTrend = computeTrend(currentSummary.cashAvailable, previousSummary.cashAvailable);
-
-  const pendingPct = currentSummary.economicIncome > 0
-    ? Math.round((currentSummary.pendingToCollect / currentSummary.economicIncome) * 100)
-    : (currentSummary.pendingToCollect > 0 ? 100 : 0);
-
-  const pendingPayPct = currentSummary.economicExpense > 0
-    ? Math.round((currentSummary.pendingToPay / currentSummary.economicExpense) * 100)
-    : (currentSummary.pendingToPay > 0 ? 100 : 0);
-
-  // Cantidad de ventas realizadas en mostrador en el período
-  const mostradorSalesCount = currentOps.filter(op => {
-    const isBooking = op.operationType === 'court_booking' ||
-                      op.operationType === 'booking' ||
-                      Boolean(op.bookingId) ||
-                      op.id.endsWith('-booking');
-    return !isBooking && !op.isExpense;
-  }).length;
-
-  // ---------------------------------------------------------------------------
-  // 5. Reservas, Horas y Ocupación Física del Período
-  // ---------------------------------------------------------------------------
-  const periodBookings = bookings.filter((b: any) => {
-    const { date: d } = resolveFinanceDateFromCandidates([b.date, b.startTime, b.start_time, b.createdAt]);
-    if (!d) return false;
-    const t = d.getTime();
-    return t >= curStartMs && t <= curEndMs;
-  });
-
-  // A. Horas Jugadas (Excluye cancelaciones de la ocupación física real)
-  const activeBookings = periodBookings.filter(b => {
-    const st = String(b.status || '').toLowerCase().trim();
-    return st !== 'cancelado' && st !== 'cancelled';
-  });
-
-  const totalPlayedHours = Math.round(activeBookings.reduce((sum, b) => {
-    let mins = Number(b.durationMinutes ?? b.duration);
-    if (!mins || isNaN(mins) || mins <= 0) {
-      if (b.startTime && b.endTime) {
-        const diffMs = new Date(b.endTime).getTime() - new Date(b.startTime).getTime();
-        if (diffMs > 0) mins = Math.round(diffMs / 60000);
-      }
-    }
-    if (!mins || isNaN(mins) || mins <= 0) mins = 60;
-    return sum + (mins / 60);
-  }, 0));
-
-  // B. Capacidad Horaria y Horas Disponibles
-  const courtsCount = Math.max(1, courts.length || (venueProfile?.courts?.length) || 1);
-  const totalCapacityHours = calculatePeriodCapacityHours(venueProfile, startDateStr, endDateStr, courtsCount);
-  const emptyAvailableHours = Math.max(0, totalCapacityHours - totalPlayedHours);
-
-  // C. Ocupación Semanal / Mensual (%)
-  const occupancyRate = totalCapacityHours > 0 ? Math.round((totalPlayedHours / totalCapacityHours) * 100) : 0;
-
-  // D. Dinero Perdido por Desocupación
-  const avgCourtPrice = getAverageCourtPrice(courts, activeBookings, 15000);
-  const lostIncome = Math.round(emptyAvailableHours * avgCourtPrice);
-
-  // E. Cancelaciones
-  const cancelledBookings = periodBookings.filter(b => {
-    const st = String(b.status || '').toLowerCase().trim();
-    return st === 'cancelado' || st === 'cancelled';
-  });
-  const cancelCount = cancelledBookings.length;
-  const cancelRate = periodBookings.length > 0 ? Math.round((cancelCount / periodBookings.length) * 100) : 0;
-
-  // F. Atribución de Reservas (Complejo vs. Jogo)
-  const totalCreatedBookings = periodBookings.length;
-  const isJogo = (b: any) => {
-    const src = String(b.createdSource || b.source || '').toLowerCase();
-    return src === 'jogo' || src === 'erp' || Boolean(b.isExternalBooking);
-  };
-  const jogoCount = periodBookings.filter(isJogo).length;
-  const complejoCount = totalCreatedBookings - jogoCount;
-  const pctComplejo = totalCreatedBookings > 0 ? Math.round((complejoCount / totalCreatedBookings) * 100) : 100;
-  const pctJogo = totalCreatedBookings > 0 ? Math.round((jogoCount / totalCreatedBookings) * 100) : 0;
-
-  // G. Distribución de Reservas para el Gráfico Central
-  let chartPointsCount: number[] = [];
-  let chartLabels: string[] = [];
-
-  if (isMonthly) {
-    chartLabels = ['Sem 1', 'Sem 2', 'Sem 3', 'Sem 4', 'Sem 5'];
-    chartPointsCount = [0, 0, 0, 0, 0];
-
-    periodBookings.forEach((b: any) => {
-      const rawDate = b.date || b.startTime || b.start_time;
-      const dStr = getDateStr(rawDate);
-      if (dStr) {
-        const parts = dStr.split('-');
-        const dayNum = Number(parts[2]) || 1;
-        if (dayNum <= 7) {
-          chartPointsCount[0]++;
-        } else if (dayNum <= 14) {
-          chartPointsCount[1]++;
-        } else if (dayNum <= 21) {
-          chartPointsCount[2]++;
-        } else if (dayNum <= 28) {
-          chartPointsCount[3]++;
-        } else {
-          chartPointsCount[4]++;
-        }
-      } else {
-        chartPointsCount[0]++;
-      }
-    });
-  } else {
-    chartLabels = ['Lun', 'Mar', 'Mie', 'Jue', 'Vie', 'Sab', 'Dom'];
-    chartPointsCount = [0, 0, 0, 0, 0, 0, 0];
-
-    periodBookings.forEach((b: any) => {
-      const rawDate = b.date || b.startTime || b.start_time;
-      const dStr = getDateStr(rawDate);
-      if (dStr) {
-        const [y, m, d] = dStr.split('-').map(Number);
-        const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
-        const jsDay = dt.getUTCDay(); // 0 is Sunday, 1 is Monday...
-        const idx = jsDay === 0 ? 6 : jsDay - 1;
-        if (idx >= 0 && idx < 7) {
-          chartPointsCount[idx]++;
-        } else {
-          chartPointsCount[0]++;
-        }
-      } else {
-        chartPointsCount[0]++;
-      }
-    });
-  }
 
   // ---------------------------------------------------------------------------
   // 6. Renderizado Visual jsPDF (A4 Portrait 210mm x 297mm - Estética Canva)
@@ -888,11 +703,11 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   doc.setTextColor(55, 65, 81); // #374151
   doc.text('Agenda', 94, 98.5);
 
-  // Subtítulo con "reservas"
+  // Subtítulo con "reservas" (KPI financiero Agenda Opción B2, paridad con FinanceView)
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
   doc.setTextColor(107, 114, 128); // #6B7280
-  doc.text(`${totalCreatedBookings} ${totalCreatedBookings === 1 ? 'reserva' : 'reservas'}`, 94, 103.5);
+  doc.text(`${agendaBookingsCount} ${agendaBookingsCount === 1 ? 'reserva' : 'reservas'}`, 94, 103.5);
 
   // Monto a la derecha
   doc.setFont('helvetica', 'bold');

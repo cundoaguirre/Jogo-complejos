@@ -394,7 +394,7 @@ export const CourtEditModal: React.FC<CourtEditModalProps> = ({
                   return (
                     <button
                       type="button"
-                      key={`overlap-court-${c.id || cIdx}`}
+                      key={`overlap-court-${c.id || cIdx}-${cIdx}`}
                       onClick={() => {
                         const currentBlocked = (editingCourt.blockedCourts || []).map(String);
                         const strCId = String(c.id);
