@@ -4,16 +4,14 @@
  * Contratos:
  * - `matchesStrictComplexScope`: fuente única de verdad para consumidores de dominio
  *   consolidados (`summary.ts`, `reportMetrics.ts`, alineado con `financialMath.ts`).
- *   Normaliza con `trim().toLowerCase()` y excluye registros sin `complexId` ni `complejoId`
+ *   Normaliza con `trim().toLowerCase()` y excluye registros sin `complexId`
  *   cuando se consulta un subconjunto específico de complejos (`targetIds` no vacío).
- * - `matchesComplexScope`: compatibilidad histórica documentada para adaptadores de ingesta
- *   2D.1 (`/operations`, `/transactions`, `/bookings`, `/financial_movements`), conservando
- *   tolerancia a registros huérfanos sin identificador mientras normaliza `trim().toLowerCase()`.
+ * - `matchesComplexScope`: tolerancia controlada para registros sin `complexId`
+ *   mientras normaliza `trim().toLowerCase()` sobre `complexId`.
  */
 
 export interface ComplexScopedDoc {
   complexId?: string | null;
-  complejoId?: string | null;
 }
 
 /**
@@ -42,13 +40,8 @@ function toAllowedSet(
     : normalizeTargetComplexIds(targetIds as ReadonlyArray<string>);
 }
 
-function extractNormalizedComplexIds(doc: ComplexScopedDoc): {
-  c1: string;
-  c2: string;
-} {
-  const c1 = doc.complexId ? String(doc.complexId).trim().toLowerCase() : '';
-  const c2 = doc.complejoId ? String(doc.complejoId).trim().toLowerCase() : '';
-  return { c1, c2 };
+function extractNormalizedComplexId(doc: ComplexScopedDoc): string {
+  return doc.complexId ? String(doc.complexId).trim().toLowerCase() : '';
 }
 
 /**
@@ -61,13 +54,12 @@ export function matchesStrictComplexScope(
 ): boolean {
   const allowedIds = toAllowedSet(targetIds);
   if (allowedIds.size === 0) return true;
-  const { c1, c2 } = extractNormalizedComplexIds(doc);
-  return Boolean((c1 && allowedIds.has(c1)) || (c2 && allowedIds.has(c2)));
+  const c1 = extractNormalizedComplexId(doc);
+  return Boolean(c1 && allowedIds.has(c1));
 }
 
 /**
- * Compatibilidad histórica documentada para adaptadores de ingesta 2D.1:
- * `(!complexId && !complejoId) || matches`. No endurecer sin migrar datos heredados.
+ * Alcance por complejo tolerante a registros sin `complexId` asignado.
  */
 export function matchesComplexScope(
   doc: ComplexScopedDoc,
@@ -75,7 +67,7 @@ export function matchesComplexScope(
 ): boolean {
   const allowedIds = normalizeTargetComplexIds(targetIds);
   if (allowedIds.size === 0) return true;
-  const { c1, c2 } = extractNormalizedComplexIds(doc);
-  if (!c1 && !c2) return true;
-  return Boolean((c1 && allowedIds.has(c1)) || (c2 && allowedIds.has(c2)));
+  const c1 = extractNormalizedComplexId(doc);
+  if (!c1) return true;
+  return allowedIds.has(c1);
 }

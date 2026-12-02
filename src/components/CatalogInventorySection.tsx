@@ -332,7 +332,7 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
       } else {
         setSelectedPurchaseRubro({
           id: concept.categoryId || catName,
-          complejoId: targetId,
+          complexId: targetId,
           name: catName,
           status: 'activo',
           catalogType: 'expense'
@@ -383,7 +383,7 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
       setIsRubroModalOpen(false);
       if (isPurchaseModalOpen) {
         setPurchaseRubroSearch(clean);
-        setSelectedPurchaseRubro({ id: savedId, complejoId: targetId, name: clean, status: 'activo', catalogType: 'expense' });
+        setSelectedPurchaseRubro({ id: savedId, complexId: targetId, name: clean, status: 'activo', catalogType: 'expense' });
         try {
           localStorage.setItem('jogo_last_purchase_rubro', clean);
         } catch {}
@@ -476,7 +476,7 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
         setPurchasePlace(placeVal);
         setSelectedPurchaseConcept({
           id: savedId,
-          complejoId: targetId,
+          complexId: targetId,
           name: cleanName,
           categoryId: cleanCat,
           categoryName: cleanCat,
@@ -494,7 +494,7 @@ export const CatalogInventorySection: React.FC<CatalogInventorySectionProps> = (
         if (matched) {
           setSelectedPurchaseRubro(matched);
         } else {
-          setSelectedPurchaseRubro({ id: cleanCat, complejoId: targetId, name: cleanCat, status: 'activo', catalogType: 'expense' });
+          setSelectedPurchaseRubro({ id: cleanCat, complexId: targetId, name: cleanCat, status: 'activo', catalogType: 'expense' });
         }
         if (Number(editingConcept.price || 0) > 0 && (!purchaseUnitCost || Number(purchaseUnitCost) === 0)) {
           setPurchaseUnitCost(Number(editingConcept.price));

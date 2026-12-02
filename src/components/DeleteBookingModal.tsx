@@ -3,7 +3,7 @@ import type { Match } from '../types';
 import { permanentlyDeleteBookingInFirestore } from '../lib/firestoreSync';
 import { ConfirmDeleteCardModal } from './ConfirmDeleteCardModal';
 
-interface DeleteBookingModalProps {
+export interface DeleteBookingModalProps {
   isOpen: boolean;
   onClose: () => void;
   booking: Match | any | null;

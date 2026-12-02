@@ -488,7 +488,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
       } else {
         setSelectedPurchaseRubro({
           id: concept.categoryId || catName,
-          complejoId: targetId,
+          complexId: targetId,
           name: catName,
           status: 'activo',
           catalogType: 'expense'
@@ -1180,7 +1180,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
       if (isProductModalOpen && editProductSubTab === 'compras') {
         const newRubro: ProductCategory = {
           id: savedId,
-          complejoId: targetId,
+          complexId: targetId,
           name: cleanName,
           status: editingExpenseCat.status || 'activo',
           catalogType: 'expense'
@@ -1254,7 +1254,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
       if (isProductModalOpen && editProductSubTab === 'compras') {
         const newConcept: Product = {
           id: savedId,
-          complejoId: targetId,
+          complexId: targetId,
           name: cleanName,
           categoryId: cleanCat,
           categoryName: cleanCat,
@@ -1280,7 +1280,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
         } else {
           setSelectedPurchaseRubro({
             id: cleanCat,
-            complejoId: targetId,
+            complexId: targetId,
             name: cleanCat,
             status: 'activo',
             catalogType: 'expense'

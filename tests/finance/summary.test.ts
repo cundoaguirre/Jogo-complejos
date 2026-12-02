@@ -145,7 +145,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
     const bookings: RawBookingSource[] = [
       {
         id: 'legacy-b7',
-        complejoId: complexId,
+        complexId: complexId,
         price: 18000,
         amount_paid: 0,
         status: 'confirmado',
@@ -155,7 +155,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
       // 7. Reserva virtual sin fecha válida -> Cuenta = No
       {
         id: 'legacy-b-nodate',
-        complejoId: complexId,
+        complexId: complexId,
         price: 18000,
         amount_paid: 5000,
         status: 'confirmado'
@@ -386,7 +386,6 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
       rawFinancialMovements: rawMovs.map((m) => ({
         id: m.id,
         complexId: m.complexId,
-        complejoId: m.complejoId,
         flow: m.flow === 'expense' ? 'expense' : 'income',
         amount: Number(m.amount) || 0,
         paymentMethod: m.paymentMethod,
@@ -502,7 +501,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
       },
       {
         id: 'op-a-legacy-field',
-        complejoId: ' complejo-a ',
+        complexId: ' complejo-a ',
         operationType: 'pos_sale',
         contractualAmount: 3000,
         totalCollected: 3000,
@@ -542,7 +541,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
       },
       {
         id: 'mov-a-legacy',
-        complejoId: ' complejo-a ',
+        complexId: ' complejo-a ',
         operationId: 'op-a-legacy-field',
         flow: 'income',
         category: 'Venta Mostrador',
@@ -579,8 +578,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
         bookings: []
       }).map((u) => ({
         ...u,
-        complexId: raw.complexId,
-        complejoId: raw.complejoId
+        complexId: raw.complexId
       }))
     );
     const allUnifiedMovs = mixedMovs.flatMap((raw) =>
@@ -592,8 +590,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
         bookings: []
       }).map((u) => ({
         ...u,
-        complexId: raw.complexId,
-        complejoId: raw.complejoId
+        complexId: raw.complexId
       }))
     );
 
@@ -669,7 +666,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
       // c2 período actual: reserva en Mercado Pago
       {
         id: 'h01-c2-book',
-        complejoId: 'C2',
+        complexId: 'C2',
         operationType: 'court_booking',
         bookingId: 'b-h01-c2',
         contractualAmount: 15000,
@@ -682,7 +679,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
       // c2 período anterior: mostrador
       {
         id: 'h01-c2-prev',
-        complejoId: 'c2',
+        complexId: 'c2',
         operationType: 'pos_sale',
         contractualAmount: 6000,
         totalCollected: 6000,
@@ -704,7 +701,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
         paymentMethod: 'card',
         createdAt: '2026-04-15T21:00:00'
       },
-      // Huérfano sin complexId ni complejoId (excluido en scopes específicos, incluido en global)
+      // Huérfano sin complexId (excluido en scopes específicos, incluido en global)
       {
         id: 'h01-orphan-pos',
         operationType: 'pos_sale',
@@ -763,7 +760,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
       },
       {
         id: 'h01-mov-c2-book',
-        complejoId: 'C2',
+        complexId: 'C2',
         operationId: 'h01-c2-book',
         flow: 'income',
         category: 'Cobro Reserva',
@@ -773,7 +770,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
       },
       {
         id: 'h01-mov-c2-prev',
-        complejoId: 'c2',
+        complexId: 'c2',
         operationId: 'h01-c2-prev',
         flow: 'income',
         category: 'Venta Mostrador',
@@ -810,8 +807,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
         bookings: []
       }).map((u) => ({
         ...u,
-        complexId: raw.complexId,
-        complejoId: raw.complejoId
+        complexId: raw.complexId
       }))
     );
 
@@ -822,7 +818,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
         financialMovements: [rawMovs[0], rawMovs[1]],
         operations: [rawOps[0]],
         bookings: []
-      }).map((u) => ({ ...u, complexId: 'c1', complejoId: undefined })),
+      }).map((u) => ({ ...u, complexId: 'c1' })),
       ...rawMovs.slice(2).flatMap((raw) =>
         unifyMovements({
           targetId: '',
@@ -832,8 +828,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/summary.ts (Snapshot + Agenda B2 + Mo
           bookings: []
         }).map((u) => ({
           ...u,
-          complexId: raw.complexId,
-          complejoId: raw.complejoId
+          complexId: raw.complexId
         }))
       )
     ];

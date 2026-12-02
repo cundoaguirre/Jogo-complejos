@@ -282,7 +282,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/reportMetrics.ts', async (t) => {
   await t.test('aislamiento multi-complejo estricto (trim, case-insensitive, huérfanas y paridad con summary.ts)', () => {
     const rawBookings: BookingMetricSource[] = [
       { id: 'b-upper', complexId: 'Complejo_A', date: '2026-04-15', durationMinutes: 60, status: 'confirmed', price: 20000 },
-      { id: 'b-legacy-field', complejoId: ' complejo_a ', date: '2026-04-16', durationMinutes: 120, status: 'confirmed', price: 20000 },
+      { id: 'b-legacy-field', complexId: ' complejo_a ', date: '2026-04-16', durationMinutes: 120, status: 'confirmed', price: 20000 },
       { id: 'b-foreign', complexId: 'complejo_b', date: '2026-04-15', durationMinutes: 60, status: 'confirmed', price: 20000 },
       { id: 'b-orphan', date: '2026-04-15', durationMinutes: 60, status: 'confirmed', price: 20000 }
     ];
@@ -321,7 +321,6 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/reportMetrics.ts', async (t) => {
           {
             id: b.id,
             complexId: b.complexId,
-            complejoId: b.complejoId,
             price: b.price,
             status: b.status,
             date: typeof b.date === 'string' ? b.date : '2026-04-15',
@@ -330,8 +329,7 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/reportMetrics.ts', async (t) => {
         ]
       }).map((u) => ({
         ...u,
-        complexId: b.complexId,
-        complejoId: b.complejoId
+        complexId: b.complexId
       }))
     );
     const unifiedMovs = unifyMovements({

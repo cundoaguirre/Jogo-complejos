@@ -29,14 +29,14 @@ test('Player Profile Editing - Form Fields and Validations', async (t) => {
         name: 'Carlos Tevez',
         phone: '+54 9 11 5555-0001',
         email: 'carlos@tevez.com',
-        originComplejoId: 'complejo_demo'
+        complexId: 'complejo_demo'
       },
       {
         id: 'user_2',
         name: 'Rodrigo De Paul',
         phone: '+54 9 11 5555-0002',
         email: 'rodrigo@depaul.com',
-        originComplejoId: 'complejo_demo'
+        complexId: 'complejo_demo'
       },
       {
         id: 'derived_phone_1155550003',
@@ -44,7 +44,7 @@ test('Player Profile Editing - Form Fields and Validations', async (t) => {
         phone: '+54 9 11 5555-0003',
         email: '',
         isDerived: true,
-        originComplejoId: 'complejo_demo'
+        complexId: 'complejo_demo'
       }
     ];
 
@@ -136,8 +136,8 @@ test('Player Profile Editing - Form Fields and Validations', async (t) => {
       acquisitionTime: '18:30',
       activationDate: '2024-01-16',
       activationTime: '10:00',
-      originComplejoId: 'complejo_demo',
-      originComplejoName: 'Central Fútbol',
+      complexId: 'complejo_demo',
+      complexName: 'Central Fútbol',
       totalBookings: 12,
       totalMatchesPlayed: 25,
       participatedMatches: 25,
@@ -177,8 +177,8 @@ test('Player Profile Editing - Form Fields and Validations', async (t) => {
       status: clientUpdate.status !== undefined ? clientUpdate.status : (existingDocData.status || 'activo'),
       isActivated: clientUpdate.isActivated !== undefined ? clientUpdate.isActivated : (existingDocData.isActivated ?? false),
       acquisitionChannel: clientUpdate.acquisitionChannel !== undefined ? clientUpdate.acquisitionChannel : (existingDocData.acquisitionChannel || 'WhatsApp'),
-      originComplejoId: existingDocData.originComplejoId,
-      originComplejoName: existingDocData.originComplejoName,
+      complexId: existingDocData.complexId,
+      complexName: existingDocData.complexName,
       totalBookings: existingDocData.totalBookings,
       totalMatchesPlayed: existingDocData.totalMatchesPlayed,
       participatedMatches: existingDocData.participatedMatches,
@@ -207,24 +207,24 @@ test('Player Profile Editing - Form Fields and Validations', async (t) => {
     assert.equal(payload.totalMatchesPlayed, 25);
     assert.equal(payload.debt, 0);
     assert.equal(payload.notes, 'Jugador histórico');
-    assert.equal(payload.originComplejoId, 'complejo_demo');
+    assert.equal(payload.complexId, 'complejo_demo');
     assert.equal(payload.canonicalId, 'canon_fideo_7');
     assert.deepEqual(payload.historicalIds, ['hist_7']);
   });
 
-  await t.test('5. Tenant isolation: originComplejoId is strictly preserved', () => {
+  await t.test('5. Tenant isolation: complexId is strictly preserved', () => {
     const complexAUser: User = {
       id: 'user_comp_a',
       name: 'Player Complex A',
       phone: '1122334455',
       email: 'user_a@test.com',
-      originComplejoId: 'complejo_a'
+      complexId: 'complejo_a'
     };
 
     const targetComplexId = 'complejo_b'; // Active complex in session
-    // Resolved origin logic:
-    const resolvedOriginId = complexAUser.originComplejoId || targetComplexId;
-    assert.equal(resolvedOriginId, 'complejo_a', 'Debe conservar el complejo de origen de la ficha original sin cambiarlo al complejo activo');
+    // Resolved complex logic:
+    const resolvedComplexId = complexAUser.complexId || targetComplexId;
+    assert.equal(resolvedComplexId, 'complejo_a', 'Debe conservar el complejo de origen de la ficha original sin cambiarlo al complejo activo');
   });
 
   await t.test('6. Derived guest users: editing is guarded against derived_* IDs', () => {

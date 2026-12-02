@@ -28,7 +28,7 @@ test('JOGO SAAS — FINANZAS: UNIFICACIÓN DE MOVIMIENTOS DE CAJA', async (t) =>
   await t.test('Aislamiento por complejo respeta targetIds y tolerancia histórica !complexId', () => {
     const movs: RawMovementSource[] = [
       { id: 'm_a', complexId: COMPLEX_A, flow: 'income', category: 'sale_collection', amount: 5000, paymentMethod: 'cash', createdAt: '2026-04-15T10:00:00' },
-      { id: 'm_b', complejoId: COMPLEX_B, flow: 'income', category: 'sale_collection', amount: 9000, paymentMethod: 'cash', createdAt: '2026-04-15T12:00:00' },
+      { id: 'm_b', complexId: COMPLEX_B, flow: 'income', category: 'sale_collection', amount: 9000, paymentMethod: 'cash', createdAt: '2026-04-15T12:00:00' },
       { id: 'm_orphan', flow: 'income', category: 'sale_collection', amount: 1500, paymentMethod: 'cash', createdAt: '2026-04-15T13:00:00' }
     ];
 

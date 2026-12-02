@@ -1,118 +1,53 @@
 import React, { useMemo } from 'react';
-import { format } from 'date-fns';
 import { User as UserIcon } from 'lucide-react';
-import type { Match } from '../../types';
-import {
-  areCourtsMutuallyBlocked,
-  computeEndTime,
-  getCourtDefaultDuration,
-  intervalsOverlap,
-  timeStringToMinutes,
-} from '../../lib/scheduleUtils';
+import { utcMsToZonedParts } from '../../../shared/temporal';
+import { areCourtsMutuallyBlocked } from '../../../lib/scheduleUtils';
+import { resolveGridEmptyCellPrefill } from '../domain/agendaTemporalHelpers';
+import type { AgendaGridProps } from '../types/agenda.types';
 
-interface AgendaGridProps {
-  timeSlots: number[];
-  slotHeight: number;
-  displayedCourts: any[];
-  courts: any[];
-  matches: Match[];
-  selectedDateStr: string;
-  currentTime: Date;
-  currentTimePos: number | null;
-  getMatchHostDisplayName: (match: Match) => string;
-  onMatchClick: (match: Match) => void;
-  onNewBooking: (prefill: any) => void;
-}
-
-function resolveBookingWindow(
-  m: Match,
-  firstSlotHour: number
-): { startMin: number; endMin: number; durationMin: number; startTimeStr: string } | null {
-  const startTimeStr =
-    m.startTime ||
-    (m.start_time && String(m.start_time).includes('T')
-      ? String(m.start_time).split('T')[1].substring(0, 5)
-      : '');
-  if (!startTimeStr) return null;
-
-  let startMin = timeStringToMinutes(startTimeStr);
-  const rawHour = Math.floor(startMin / 60);
-  if (rawHour <= 4 && firstSlotHour > 4) {
-    startMin += 24 * 60;
-  }
-
-  let durationMin = Number((m as any).durationMinutes || 0);
-  if (!durationMin || durationMin <= 0) {
-    const endTimeStr =
-      m.endTime ||
-      (m.end_time && String(m.end_time).includes('T')
-        ? String(m.end_time).split('T')[1].substring(0, 5)
-        : '');
-    if (endTimeStr) {
-      let parsedEnd = timeStringToMinutes(endTimeStr);
-      if (parsedEnd <= startMin) parsedEnd += 24 * 60;
-      durationMin = Math.max(30, parsedEnd - startMin);
-    } else {
-      durationMin = 60;
-    }
-  }
-
-  return {
-    startMin,
-    endMin: startMin + durationMin,
-    durationMin,
-    startTimeStr,
-  };
-}
+const HOUR_MS = 3_600_000;
 
 export const AgendaGrid: React.FC<AgendaGridProps> = ({
-  timeSlots,
+  hourRows,
+  rangeStartMs,
+  closingLabel,
   slotHeight,
   displayedCourts,
   courts,
-  matches,
-  selectedDateStr,
-  currentTime,
+  dayActiveMatches,
+  complexSchedule,
+  operationalWindow,
   currentTimePos,
+  currentTimeLabel,
   getMatchHostDisplayName,
   onMatchClick,
   onNewBooking,
 }) => {
-  const firstSlotHour = timeSlots[0] ?? 14;
-  const totalHeightPx = timeSlots.length * slotHeight;
+  const totalHeightPx = hourRows.length * slotHeight;
   const isNarrowLayout = displayedCourts.length >= 3;
-
-  const dayActiveMatches = useMemo(() => {
-    return (matches || []).filter((m) => {
-      if (!m) return false;
-      const st = String(m.status || '').toLowerCase();
-      if (st === 'cancelado' || st === 'cancelled') return false;
-      const matchDateStr =
-        m.date || (m.start_time ? String(m.start_time).split('T')[0] : '');
-      return matchDateStr === selectedDateStr;
-    });
-  }, [matches, selectedDateStr]);
 
   // Marcas :30 en el eje izquierdo si alguna reserva del día empieza a media hora
   const halfHourMarkers = useMemo(() => {
-    const map = new Map<number, string>();
-    dayActiveMatches.forEach((m) => {
-      const win = resolveBookingWindow(m, firstSlotHour);
-      if (!win) return;
-      if (win.startMin % 60 === 30) {
-        const hh = String(Math.floor(win.startMin / 60) % 24).padStart(2, '0');
-        map.set(win.startMin, `${hh}:30`);
+    const map = new Map<number, { startMs: number; label: string }>();
+    for (const item of dayActiveMatches) {
+      if (!item.temporal.valid || item.temporal.startAtMs === null) continue;
+      const parts = utcMsToZonedParts(item.temporal.startAtMs, complexSchedule.timeZone);
+      if (parts.minute === 30 && !map.has(item.temporal.startAtMs)) {
+        map.set(item.temporal.startAtMs, {
+          startMs: item.temporal.startAtMs,
+          label: parts.hhmm,
+        });
       }
-    });
-    return Array.from(map.entries()).map(([min, label]) => ({
-      min,
-      label,
-      topPx: ((min - firstSlotHour * 60) / 60) * slotHeight,
+    }
+    return Array.from(map.values()).map((mk) => ({
+      startMs: mk.startMs,
+      label: mk.label,
+      topPx: ((mk.startMs - rangeStartMs) / HOUR_MS) * slotHeight,
     }));
-  }, [dayActiveMatches, firstSlotHour, slotHeight]);
+  }, [dayActiveMatches, complexSchedule.timeZone, rangeStartMs, slotHeight]);
 
   const getMatchesForCourt = (court: any) => {
-    return dayActiveMatches.filter((m) => {
+    return dayActiveMatches.filter(({ match: m }) => {
       const cid = String(m.court_id ?? (m as any).courtId ?? '');
       return (
         cid === String(court.id) ||
@@ -122,35 +57,10 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
   };
 
   const getBlockingMatchesForCourt = (court: any) => {
-    return dayActiveMatches.filter((m) => {
+    return dayActiveMatches.filter(({ match: m }) => {
       const otherCourtId = (m as any).courtId || m.court_id;
       return areCourtsMutuallyBlocked(court.id, otherCourtId, courts);
     });
-  };
-
-  const resolveEmptySlotStart = (court: any, rawHour: number): string => {
-    const baseMin = rawHour * 60;
-    const relevant = [
-      ...getMatchesForCourt(court),
-      ...getBlockingMatchesForCourt(court),
-    ];
-
-    const isMinuteRangeOccupied = (startMin: number, endMin: number) =>
-      relevant.some((m) => {
-        const win = resolveBookingWindow(m, firstSlotHour);
-        return win ? intervalsOverlap(startMin, endMin, win.startMin, win.endMin) : false;
-      });
-
-    if (!isMinuteRangeOccupied(baseMin, baseMin + 30)) {
-      const hh = String(rawHour % 24).padStart(2, '0');
-      return `${hh}:00`;
-    }
-    if (!isMinuteRangeOccupied(baseMin + 30, baseMin + 60)) {
-      const hh = String(rawHour % 24).padStart(2, '0');
-      return `${hh}:30`;
-    }
-    const hh = String(rawHour % 24).padStart(2, '0');
-    return `${hh}:00`;
   };
 
   return (
@@ -171,25 +81,19 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
 
       <div className="relative flex">
         <div className="w-14 shrink-0 relative" style={{ height: `${totalHeightPx}px` }}>
-          {timeSlots.map((rawHour, i) => {
-            const hourLabel =
-              rawHour === 24
-                ? '00:00'
-                : `${String(rawHour % 24).padStart(2, '0')}:00`;
-            return (
-              <div
-                key={`hour-slot-lbl-${rawHour}-${i}`}
-                className="absolute left-0 -translate-y-1/2 text-xs font-medium text-gray-400 dark:text-slate-400 font-sans select-none"
-                style={{ top: `${i * slotHeight}px` }}
-              >
-                {hourLabel}
-              </div>
-            );
-          })}
+          {hourRows.map((row, i) => (
+            <div
+              key={`hour-slot-lbl-${row.slotStartMs}-${i}`}
+              className="absolute left-0 -translate-y-1/2 text-xs font-medium text-gray-400 dark:text-slate-400 font-sans select-none"
+              style={{ top: `${i * slotHeight}px` }}
+            >
+              {row.label}
+            </div>
+          ))}
 
           {halfHourMarkers.map((mk, mkIdx) => (
             <div
-              key={`half-lbl-${mk.min}-${mkIdx}`}
+              key={`half-lbl-${mk.startMs}-${mkIdx}`}
               className="absolute left-0 -translate-y-1/2 text-[10px] font-semibold text-[#062EFC] dark:text-[#6680FF] font-sans select-none"
               style={{ top: `${mk.topPx}px` }}
             >
@@ -197,20 +101,15 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
             </div>
           ))}
 
-          {timeSlots.length > 0 && (() => {
-            const lastHour = timeSlots[timeSlots.length - 1];
-            const closingHour = (lastHour + 1) % 24;
-            const closingLabel = `${String(closingHour).padStart(2, '0')}:00`;
-            return (
-              <div
-                key="hour-slot-lbl-closing"
-                className="absolute left-0 -translate-y-1/2 text-xs font-medium text-gray-400 dark:text-slate-400 font-sans select-none"
-                style={{ top: `${totalHeightPx}px` }}
-              >
-                {closingLabel}
-              </div>
-            );
-          })()}
+          {hourRows.length > 0 && (
+            <div
+              key="hour-slot-lbl-closing"
+              className="absolute left-0 -translate-y-1/2 text-xs font-medium text-gray-400 dark:text-slate-400 font-sans select-none"
+              style={{ top: `${totalHeightPx}px` }}
+            >
+              {closingLabel}
+            </div>
+          )}
         </div>
 
         <div className="flex-1 relative">
@@ -220,7 +119,7 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
               style={{ top: `${currentTimePos}px` }}
             >
               <div className="w-14 shrink-0 text-left pl-0 text-[10px] font-semibold text-red-500">
-                {format(currentTime, 'HH:mm')}
+                {currentTimeLabel}
               </div>
               <div className="w-2.5 h-2.5 rounded-full bg-red-500 shrink-0" />
               <div className="flex-1 h-[1.5px] bg-red-500" />
@@ -229,39 +128,49 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
 
           {/* Fondo de grilla fijo de 1 hora en 1 hora */}
           <div className="flex flex-col">
-            {timeSlots.map((rawHour, hIdx) => (
+            {hourRows.map((row, hIdx) => (
               <div
-                key={`grid-slot-row-${rawHour}-${hIdx}`}
+                key={`grid-slot-row-${row.slotStartMs}-${hIdx}`}
                 className="flex items-stretch gap-2 py-1"
                 style={{ height: `${slotHeight}px` }}
               >
-                {displayedCourts.map((court, cIdx) => (
-                  <div
-                    key={`grid-cell-${court.id || cIdx}-${cIdx}-${rawHour}-${hIdx}`}
-                    onClick={() => {
-                      const suggestedStart = resolveEmptySlotStart(court, rawHour);
-                      const dur = getCourtDefaultDuration(court);
-                      onNewBooking({
-                        court_id: court.id,
-                        courtId: court.id,
-                        courtName: court.name,
-                        date: selectedDateStr,
-                        startTime: suggestedStart,
-                        time: suggestedStart,
-                        endTime: computeEndTime(suggestedStart, dur),
-                        durationMinutes: dur,
-                        isPrefilledFromSlot: true,
-                      });
-                    }}
-                    className="flex-1 h-full min-w-0 rounded-2xl bg-[#eeeeef] dark:bg-slate-800/70 hover:bg-gray-200/80 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                    title={`Tocar para reservar ${court.name}`}
-                  />
-                ))}
+                {displayedCourts.map((court, cIdx) => {
+                  const canBook = row.isBookable;
+                  return (
+                    <div
+                      key={`grid-cell-${court.id || cIdx}-${cIdx}-${row.slotStartMs}-${hIdx}`}
+                      onClick={() => {
+                        if (!canBook) return;
+                        const prefill = resolveGridEmptyCellPrefill({
+                          court,
+                          courts,
+                          rowStartMs: row.slotStartMs,
+                          opWindow: operationalWindow,
+                          schedule: complexSchedule,
+                          dayActiveMatches,
+                        });
+                        if (prefill) {
+                          onNewBooking(prefill);
+                        }
+                      }}
+                      className={
+                        canBook
+                          ? 'flex-1 h-full min-w-0 rounded-2xl bg-[#eeeeef] dark:bg-slate-800/70 hover:bg-gray-200/80 dark:hover:bg-slate-800 transition-colors cursor-pointer'
+                          : 'flex-1 h-full min-w-0 rounded-2xl bg-slate-100/60 dark:bg-slate-900/40 border border-dashed border-slate-200/70 dark:border-slate-800/70 cursor-not-allowed'
+                      }
+                      title={
+                        canBook
+                          ? `Tocar para reservar ${court.name}`
+                          : 'Horario fuera de la configuración operativa actual'
+                      }
+                    />
+                  );
+                })}
               </div>
             ))}
           </div>
 
-          {/* Capa flotante de reservas y bloqueos posicionados por minuto real */}
+          {/* Capa flotante de reservas y bloqueos posicionados por instante UTC real */}
           <div
             className="absolute inset-0 flex gap-2 pointer-events-none z-10"
             style={{ height: `${totalHeightPx}px` }}
@@ -272,11 +181,16 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
 
               return (
                 <div key={`overlay-col-${court.id || cIdx}-${cIdx}`} className="flex-1 relative h-full min-w-0">
-                  {courtBlockings.map((bm, bIdx) => {
-                    const win = resolveBookingWindow(bm, firstSlotHour);
-                    if (!win) return null;
-                    const topPx = ((win.startMin - firstSlotHour * 60) / 60) * slotHeight + 4;
-                    const heightPx = Math.max(22, (win.durationMin / 60) * slotHeight - 8);
+                  {courtBlockings.map(({ match: bm, temporal }, bIdx) => {
+                    if (!temporal.valid || temporal.startAtMs === null || temporal.endAtMs === null) {
+                      return null;
+                    }
+                    const durationMin = Math.max(
+                      15,
+                      Math.round((temporal.endAtMs - temporal.startAtMs) / 60_000)
+                    );
+                    const topPx = ((temporal.startAtMs - rangeStartMs) / HOUR_MS) * slotHeight + 4;
+                    const heightPx = Math.max(22, (durationMin / 60) * slotHeight - 8);
                     return (
                       <div
                         key={`block_${court.id || cIdx}_${cIdx}_${bm.id || bIdx}_${bIdx}`}
@@ -291,11 +205,16 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
                     );
                   })}
 
-                  {courtMatches.map((match, mIdx) => {
-                    const win = resolveBookingWindow(match, firstSlotHour);
-                    if (!win) return null;
-                    const topPx = ((win.startMin - firstSlotHour * 60) / 60) * slotHeight + 4;
-                    const heightPx = Math.max(22, (win.durationMin / 60) * slotHeight - 8);
+                  {courtMatches.map(({ match, temporal }, mIdx) => {
+                    if (!temporal.valid || temporal.startAtMs === null || temporal.endAtMs === null) {
+                      return null;
+                    }
+                    const durationMin = Math.max(
+                      15,
+                      Math.round((temporal.endAtMs - temporal.startAtMs) / 60_000)
+                    );
+                    const topPx = ((temporal.startAtMs - rangeStartMs) / HOUR_MS) * slotHeight + 4;
+                    const heightPx = Math.max(22, (durationMin / 60) * slotHeight - 8);
 
                     const totalPrice = Number((match as any).price_total ?? match.price ?? 0);
                     const paidAmount =
@@ -306,7 +225,7 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
                       (totalPrice > 0 && paidAmount >= totalPrice) ||
                       match.payment_status === 'paid' ||
                       (match as any).paymentStatus === 'pagado';
-                    const isCompact = isNarrowLayout || win.durationMin <= 30;
+                    const isCompact = isNarrowLayout || durationMin <= 30;
 
                     return (
                       <div

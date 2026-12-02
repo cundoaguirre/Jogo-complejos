@@ -93,7 +93,6 @@ export function adaptLegacyTransactionMovements(params: {
           records.push({
             id: `${txId}_pay_${pIdx}`,
             complexId: targetId,
-            complejoId: targetId,
             date: resolvedDate.date,
             hasValidDate: resolvedDate.hasValidDate,
             hasExplicitTime: resolvedDate.hasExplicitTime,
@@ -155,7 +154,6 @@ export function adaptLegacyTransactionMovements(params: {
         records.push({
           id: txId,
           complexId: targetId,
-          complejoId: targetId,
           date: resolvedDate.date,
           hasValidDate: resolvedDate.hasValidDate,
           hasExplicitTime: resolvedDate.hasExplicitTime,
@@ -233,7 +231,6 @@ export function adaptLegacyBookingMovements(params: {
       records.push({
         id: `${bId}_deposit_legacy`,
         complexId: targetId,
-        complejoId: targetId,
         date: resolvedDate.date,
         hasValidDate: resolvedDate.hasValidDate,
         hasExplicitTime: resolvedDate.hasExplicitTime,

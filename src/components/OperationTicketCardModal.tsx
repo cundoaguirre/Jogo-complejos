@@ -434,7 +434,7 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
     setDeleteError(null);
     try {
       await permanentlyDeleteFinancialRecordInFirestore({
-        complexId: complexId || operation.complexId || (operation as any).complejoId || '',
+        complexId: complexId || operation.complexId || '',
         operationId: operation.id,
         bookingId: operation.bookingId,
         isLegacyTransaction: Boolean((operation as any).isLegacy)

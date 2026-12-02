@@ -2,7 +2,7 @@
   "entities": {
     "Complejo": {
       "title": "Complejo",
-      "description": "Documento central de la sede deportiva con array inmutable de canchas",
+      "description": "Documento central canónico de la sede deportiva en /complejos/{complexId} con array de canchas",
       "type": "object",
       "properties": {
         "id": {
@@ -39,9 +39,23 @@
           "maxLength": 1000,
           "description": "Descripción general del complejo"
         },
+        "timeZone": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Zona horaria IANA del complejo (default America/Argentina/Buenos_Aires)"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "UID del propietario del complejo"
+        },
+        "clientStatus": {
+          "type": "string",
+          "enum": ["active", "trial", "paused", "inactive"],
+          "description": "Estado comercial del complejo en el SaaS"
+        },
         "courts": {
           "type": "array",
-          "description": "Array inmutable de canchas dentro del complejo",
+          "description": "Array de canchas dentro del complejo",
           "items": {
             "type": "object",
             "properties": {
@@ -52,20 +66,19 @@
               "name": {
                 "type": "string",
                 "maxLength": 100,
-                "description": "Nombre provisto en el formulario"
+                "description": "Nombre de la cancha"
               },
               "sport": {
                 "type": "string",
-                "enum": ["fútbol 5", "fútbol 6", "fútbol 7", "fútbol 8", "fútbol 9", "fútbol 11"],
                 "description": "Deporte correspondiente"
               },
               "surface": {
                 "type": "string",
-                "description": "Tipo de superficie (sintético, cemento, césped, blindex, tierra, arena)"
+                "description": "Tipo de superficie"
               },
               "price": {
                 "type": "number",
-                "description": "Valor de la hora parseado del formulario"
+                "description": "Valor de la hora"
               },
               "status": {
                 "type": "string",
@@ -92,16 +105,20 @@
     },
     "Booking": {
       "title": "Booking",
-      "description": "Reserva de cancha con clave de enlace complejoId",
+      "description": "Reserva de cancha vinculada al complejo mediante el campo canónico complexId",
       "type": "object",
       "properties": {
-        "complejoId": {
+        "complexId": {
           "type": "string",
-          "description": "ID del complejo activo (estricto en español)"
+          "description": "ID canónico del complejo activo"
         },
-        "complejoName": {
+        "complexName": {
           "type": "string",
-          "description": "Nombre del complejo activo"
+          "description": "Nombre canónico del complejo activo"
+        },
+        "courtId": {
+          "type": "string",
+          "description": "ID de la cancha seleccionada"
         },
         "courtName": {
           "type": "string",
@@ -110,7 +127,7 @@
         "date": {
           "type": "string",
           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-          "description": "Fecha en formato YYYY-MM-DD"
+          "description": "Fecha operativa en formato YYYY-MM-DD"
         },
         "startTime": {
           "type": "string",
@@ -180,11 +197,11 @@
           "description": "Timestamp ISO de última edición"
         }
       },
-      "required": ["complejoId", "courtName", "date", "startTime", "endTime", "price", "status"]
+      "required": ["complexId", "courtName", "date", "startTime", "endTime", "price", "status"]
     },
     "User": {
       "title": "User",
-      "description": "Jugadores y clientes finales del complejo deportivo",
+      "description": "Jugadores y clientes finales del complejo deportivo con clave canónica complexId",
       "type": "object",
       "properties": {
         "id": {
@@ -194,24 +211,24 @@
         "name": {
           "type": "string",
           "maxLength": 100,
-          "description": "Nombre y apellido del cliente provisto en input"
+          "description": "Nombre y apellido del cliente"
         },
         "phone": {
           "type": "string",
           "maxLength": 30,
-          "description": "Teléfono provisto en input"
+          "description": "Teléfono del cliente"
         },
         "email": {
           "type": "string",
-          "description": "Correo electrónico provisto en input"
+          "description": "Correo electrónico del cliente"
         },
         "gender": {
           "type": "string",
-          "description": "Género seleccionado explícitamente en el desplegable"
+          "description": "Género del cliente"
         },
         "city": {
           "type": "string",
-          "description": "Ciudad o localidad provista en input"
+          "description": "Ciudad o localidad"
         },
         "category": {
           "type": "string",
@@ -227,7 +244,7 @@
         },
         "acquisitionChannel": {
           "type": "string",
-          "description": "Canal de adquisición seleccionado en desplegable"
+          "description": "Canal de adquisición"
         },
         "acquisitionDate": {
           "type": "string",
@@ -245,13 +262,13 @@
           "type": ["string", "null"],
           "description": "Hora de activación"
         },
-        "originComplejoId": {
+        "complexId": {
           "type": "string",
-          "description": "ID del complejo de origen"
+          "description": "ID canónico del complejo propietario/origen"
         },
-        "originComplejoName": {
+        "complexName": {
           "type": "string",
-          "description": "Nombre del complejo de origen"
+          "description": "Nombre canónico del complejo"
         },
         "associatedComplexIds": {
           "type": "array",
@@ -304,7 +321,7 @@
           "description": "Timestamp ISO de actualización"
         }
       },
-      "required": ["id", "name", "originComplejoId", "acquisitionChannel"]
+      "required": ["id", "name", "complexId", "acquisitionChannel"]
     },
     "Collaborator": {
       "title": "Collaborator",
@@ -321,27 +338,32 @@
         },
         "name": {
           "type": "string",
-          "description": "Nombre provisto por Google Auth (displayName)"
+          "description": "Nombre provisto por Google Auth"
         },
         "photoURL": {
           "type": "string",
           "description": "Foto de perfil provista por Google Auth"
         },
-        "activeComplejoId": {
+        "activeComplexId": {
           "type": "string",
           "description": "Complejo seleccionado actualmente para operar"
         },
+        "complexIds": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Lista de IDs de complejos autorizados para el operador"
+        },
         "memberships": {
           "type": "array",
-          "description": "Membresías del operador { complejoId, complejoName, role }",
+          "description": "Membresías del operador { complexId, complexName, role }",
           "items": {
             "type": "object",
             "properties": {
-              "complejoId": { "type": "string" },
-              "complejoName": { "type": "string" },
+              "complexId": { "type": "string" },
+              "complexName": { "type": "string" },
               "role": { "type": "string" }
             },
-            "required": ["complejoId", "complexName", "role"]
+            "required": ["complexId", "complexName", "role"]
           }
         },
         "createdAt": {
@@ -353,17 +375,49 @@
           "description": "Timestamp ISO de actualización"
         }
       },
-      "required": ["uid", "email", "activeComplejoId"]
+      "required": ["uid", "email", "activeComplexId"]
+    },
+    "ScopedOperationalRecord": {
+      "title": "ScopedOperationalRecord",
+      "description": "Registro operativo multi-tenant vinculado por el campo canónico complexId",
+      "type": "object",
+      "properties": {
+        "complexId": {
+          "type": "string",
+          "description": "ID canónico del complejo"
+        },
+        "complexName": {
+          "type": "string",
+          "description": "Nombre canónico del complejo"
+        }
+      },
+      "required": ["complexId"]
     }
   },
   "firestore": {
-    "/complejos/{complejoId}": {
+    "/admins/{adminId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Administradores globales del ERP"
+    },
+    "/complejos/{complexId}": {
       "schema": "Complejo",
-      "description": "Documento central de la sede deportiva con array courts"
+      "description": "Colección única canónica de complejos deportivos con array courts"
+    },
+    "/complejos/{complexId}/members/{memberUid}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Miembros autorizados y roles RBAC del complejo"
+    },
+    "/complejos/{complexId}/payment_obligations/{obligationId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Obligaciones comerciales del complejo"
     },
     "/bookings/{bookingId}": {
       "schema": "Booking",
-      "description": "Reservas de canchas asociadas a la sede mediante complejoId"
+      "description": "Reservas de canchas asociadas a la sede mediante complexId"
+    },
+    "/booking_locks/{lockId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Bloqueos atómicos v2 de disponibilidad por cancha y fecha"
     },
     "/users/{userId}": {
       "schema": "User",
@@ -373,17 +427,57 @@
       "schema": "Collaborator",
       "description": "Perfiles de operadores del complejo"
     },
+    "/saasInvitations/{token}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Invitaciones de acceso al complejo vinculadas por complexId"
+    },
+    "/products/{productId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Catálogo de productos y conceptos de gasto por complexId"
+    },
+    "/categories/{categoryId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Rubros y categorías del catálogo por complexId"
+    },
+    "/inventory_movements/{movementId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Movimientos de inventario por complexId"
+    },
+    "/batches/{batchId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Lotes PEPS de inventario por complexId"
+    },
     "/operations/{operationId}": {
-      "description": "Operaciones financieras unificadas (ventas POS, señas de reservas)"
+      "schema": "ScopedOperationalRecord",
+      "description": "Operaciones financieras unificadas (ventas POS, señas de reservas, gastos)"
     },
     "/financial_movements/{movementId}": {
+      "schema": "ScopedOperationalRecord",
       "description": "Movimientos de caja y cobros vinculados a operaciones"
     },
+    "/transactions/{transactionId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Transacciones históricas por complexId"
+    },
     "/complex_counters/{complexId}": {
+      "schema": "ScopedOperationalRecord",
       "description": "Contadores atómicos de numeración secuencial de comprobantes por complejo"
     },
     "/idempotency_keys/{key}": {
+      "schema": "ScopedOperationalRecord",
       "description": "Claves de idempotencia para prevención de duplicaciones"
+    },
+    "/support_tickets/{ticketId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Tickets de soporte asociados al complejo por complexId"
+    },
+    "/payment_obligations/{obligationId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Obligaciones de pago vinculadas por complexId"
+    },
+    "/settings/{docId}": {
+      "schema": "ScopedOperationalRecord",
+      "description": "Configuración global de facturación del ERP"
     }
   }
 }

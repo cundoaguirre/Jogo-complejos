@@ -24,7 +24,7 @@ test('JOGO SAAS — FINANZAS: UNIFICACIÓN DE OPERACIONES (/operations, /transac
   await t.test('Aislamiento por complejo respeta targetIds y tolerancia histórica !complexId', () => {
     const ops: RawOperationSource[] = [
       { id: 'op_a', complexId: COMPLEX_A, operationType: 'pos_sale', contractualAmount: 5000, totalCollected: 5000, createdAt: '2026-04-15T10:00:00' },
-      { id: 'op_a_es', complejoId: COMPLEX_A, operationType: 'pos_sale', contractualAmount: 3000, totalCollected: 3000, createdAt: '2026-04-15T11:00:00' },
+      { id: 'op_a_es', complexId: ` ${COMPLEX_A.toUpperCase()} `, operationType: 'pos_sale', contractualAmount: 3000, totalCollected: 3000, createdAt: '2026-04-15T11:00:00' },
       { id: 'op_b', complexId: COMPLEX_B, operationType: 'pos_sale', contractualAmount: 9000, totalCollected: 9000, createdAt: '2026-04-15T12:00:00' },
       { id: 'op_orphan', operationType: 'pos_sale', contractualAmount: 1500, totalCollected: 1500, createdAt: '2026-04-15T13:00:00' }
     ];

@@ -171,7 +171,6 @@ function toMathOperationInput(
   return {
     id: op.id,
     complexId: op.complexId,
-    complejoId: op.complejoId,
     contractualAmount: op.contractualAmount,
     totalCollected: op.totalCollected,
     amountPending: op.amountPending,
@@ -190,7 +189,6 @@ function toMathMovementInput(
   return {
     id: mov.id,
     complexId: mov.complexId,
-    complejoId: mov.complejoId,
     flow: mov.flow,
     category: mov.category,
     amount: mov.amount,
@@ -205,7 +203,6 @@ function toMathMovementInput(
 function toRawCajaMovementInput(mov: RawMovementSource): {
   id: string;
   complexId?: string | null;
-  complejoId?: string | null;
   flow: 'income' | 'expense';
   amount: number;
   paymentMethod?: string;
@@ -215,7 +212,6 @@ function toRawCajaMovementInput(mov: RawMovementSource): {
   return {
     id: String(mov.id),
     complexId: mov.complexId,
-    complejoId: mov.complejoId,
     flow: mov.flow === 'expense' ? 'expense' : 'income',
     amount: Math.max(0, Number(mov.amount) || 0),
     paymentMethod: mov.paymentMethod ? String(mov.paymentMethod) : undefined,

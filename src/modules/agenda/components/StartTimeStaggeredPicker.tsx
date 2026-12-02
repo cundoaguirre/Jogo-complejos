@@ -1,16 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Clock, ChevronRight } from 'lucide-react';
-import { cn } from '../../lib/utils';
-
-interface StartTimeStaggeredPickerProps {
-  value: string;
-  allSlots: string[];
-  availableSlots: string[];
-  disabled?: boolean;
-  placeholder?: string;
-  onChange: (time: string) => void;
-}
+import { cn } from '../../../lib/utils';
+import type { StartTimePickerCoords, StartTimeStaggeredPickerProps } from '../types/agenda.types';
 
 export const StartTimeStaggeredPicker: React.FC<StartTimeStaggeredPickerProps> = ({
   value,
@@ -21,7 +13,7 @@ export const StartTimeStaggeredPicker: React.FC<StartTimeStaggeredPickerProps> =
   onChange,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
-  const [coords, setCoords] = useState<{ top: number; left: number; width: number }>({
+  const [coords, setCoords] = useState<StartTimePickerCoords>({
     top: 0,
     left: 0,
     width: 230,

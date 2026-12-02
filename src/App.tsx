@@ -1,13 +1,13 @@
 import React, { Component, useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { motion, AnimatePresence, useMotionValue, useTransform, useSpring, Reorder, useDragControls } from 'motion/react';
+import { motion, AnimatePresence, useMotionValue, useTransform, useSpring } from 'motion/react';
 import { 
-  LayoutDashboard, Users, Calendar, CalendarPlus, TrendingUp, TrendingDown, DollarSign, CalendarCheck, Percent, Clock, 
+  LayoutDashboard, Users, Calendar, TrendingUp, TrendingDown, DollarSign, CalendarCheck, Percent, Clock, 
   Search, Bell, Menu, X, Phone, MapPin, Star, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, List, Plus, Sparkles,
   ArrowLeft, ArrowRight, Wallet, ArrowUpRight, ArrowDownRight, ArrowDownLeft, Store, Instagram, Check, ShieldCheck, 
   Car, Utensils, Wifi, Coffee, Shirt, Camera, Edit3, Trash2, ShoppingBag, ShoppingBasket, Flame, Moon, Sun, Eye, EyeOff, User as UserIcon, UserCheck, UserPlus, BarChart2, MoreVertical, MoreHorizontal, FileText, Download,
   MessageSquare, MessageCircle, Send, Bug, Lightbulb, Headphones, MousePointer, Activity, Target, Trophy, Wrench, Package, Zap, LogOut, LogIn, AlertCircle, AlertTriangle,
   Coins, Receipt, CheckCircle2, Mail, Copy, Building2, CreditCard, Info, Pencil, Footprints, Share2,
-  Landmark, CircleDollarSign, History, GripVertical, Loader2, FileDown
+  Loader2, FileDown
 } from 'lucide-react';
 import { format, differenceInDays, isSameDay, isSameWeek, isSameMonth, parseISO, startOfWeek, endOfWeek, startOfYear, endOfYear } from 'date-fns';
 import { es } from 'date-fns/locale';
@@ -43,6 +43,10 @@ import {
   buildPlayerCommercialOperations,
   type FinancePeriod
 } from './modules/finance';
+import {
+  ScheduleView,
+  CreateMatchModal,
+} from './modules/agenda';
 import { doc, getDoc } from 'firebase/firestore';
 import { db, auth } from './lib/firebase';
 import { 
@@ -64,9 +68,7 @@ import {
   subscribeToTransactions,
   subscribeToOperations,
   subscribeToFinancialMovements,
-  registerBookingPaymentInFirestore,
-  timeStringToMinutes,
-  intervalsOverlap
+  registerBookingPaymentInFirestore
 } from './lib/firestoreSync';
 import type { OperationDocument, FinancialMovementDocument, FinancialPaymentMethod } from './types';
 import { POSView } from './components/POSView';
@@ -79,19 +81,20 @@ import { PendingSettleModal } from './components/PendingSettleModal';
 import { OperationTicketCardModal } from './components/OperationTicketCardModal';
 import { CancelBookingModal } from './components/CancelBookingModal';
 import { DeleteBookingModal } from './components/DeleteBookingModal';
-import { ConfirmDeleteCardModal } from './components/ConfirmDeleteCardModal';
+import { NewUserModal } from './components/NewUserModal';
 import { requestNotificationPermissionAndGetToken, initForegroundNotificationListener } from './lib/notifications';
 import {
-  areCourtsMutuallyBlocked,
-  getCourtDefaultDuration,
   getCourtPriceForDuration,
   sanitizePricesByDuration,
-  computeEndTime,
-  generateHalfHourSlots,
 } from './lib/scheduleUtils';
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  DEFAULT_WEEKLY_HOURS,
+  doesCrossMidnightReal,
+  resolveComplexTimeZone,
+  validateComplexSchedule,
+} from './shared/temporal';
 import { CourtEditModal } from './components/CourtEditModal';
-import { BookingStepOneForm } from './components/booking/BookingStepOneForm';
-import { AgendaGrid } from './components/agenda/AgendaGrid';
 
 // --- Components ---
 
@@ -470,446 +473,6 @@ export function toCanonicalGender(gender?: string): 'masculino' | 'femenino' {
   if (g === 'mujer' || g === 'femenino') return 'femenino';
   return 'masculino';
 }
-
-interface NewUserModalProps {
-  isOpen: boolean;
-  onClose: () => void;
-  onSave: (user: any) => Promise<void> | void;
-  onDelete?: (userId: string | number) => Promise<void> | void;
-  initialData?: User | null;
-  isEdit?: boolean;
-  existingUsers?: User[];
-  deleteWarningInfo?: {
-    hasDebt?: boolean;
-    debtAmount?: number;
-    futureBookingsCount?: number;
-  };
-}
-
-const NewUserModal = ({ 
-  isOpen, 
-  onClose, 
-  onSave, 
-  onDelete,
-  initialData = null, 
-  isEdit = false, 
-  existingUsers = [],
-  deleteWarningInfo
-}: NewUserModalProps) => {
-  const nameInputRef = useRef<HTMLInputElement | null>(null);
-  const isFromJogoInitial = Boolean(
-    initialData?.acquisitionChannel === 'Jogo' || 
-    initialData?.acquisitionChannel?.toLowerCase() === 'jogo' || 
-    (initialData as any)?.createdSource === 'jogo' ||
-    (initialData as any)?.originSource === 'jogo'
-  );
-  const [formData, setFormData] = useState({
-    name: '',
-    phone: '',
-    email: '',
-    address: '',
-    gender: toCanonicalGender(initialData?.gender),
-    acquisitionChannel: isFromJogoInitial ? 'Jogo' : '',
-    category: initialData?.category || 'jugador',
-    birthDate: ''
-  });
-  const [error, setError] = useState<string | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isDeleting, setIsDeleting] = useState(false);
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-
-  useEffect(() => {
-    if (isOpen) {
-      const isJogo = Boolean(
-        initialData?.acquisitionChannel === 'Jogo' ||
-        initialData?.acquisitionChannel?.toLowerCase() === 'jogo' || 
-        (initialData as any)?.createdSource === 'jogo' ||
-        (initialData as any)?.originSource === 'jogo'
-      );
-      setFormData({
-        name: initialData?.name || '',
-        phone: initialData?.phone || '',
-        email: initialData?.email || '',
-        address: initialData?.address || initialData?.city || '',
-        gender: toCanonicalGender(initialData?.gender),
-        acquisitionChannel: isJogo ? 'Jogo' : (initialData?.acquisitionChannel || ''),
-        category: initialData?.category || 'jugador',
-        birthDate: initialData?.birthDate || ''
-      });
-      setError(null);
-      setIsSubmitting(false);
-      setIsDeleting(false);
-      setShowDeleteConfirm(false);
-
-      if (!isEdit) {
-        const timer = setTimeout(() => {
-          nameInputRef.current?.focus();
-        }, 100);
-        return () => clearTimeout(timer);
-      }
-    }
-  }, [isOpen, initialData, isEdit]);
-
-  const isAcquiredByJogo = (formData.acquisitionChannel === 'Jogo') || (initialData?.acquisitionChannel === 'Jogo') || ((initialData as any)?.createdSource === 'jogo');
-
-  if (!isOpen) return null;
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-
-    const trimmedName = formData.name.trim();
-    const trimmedPhone = formData.phone.trim();
-
-    if (!trimmedName) {
-      setError('El nombre y apellido es obligatorio.');
-      return;
-    }
-    if (!trimmedPhone) {
-      setError('El teléfono es obligatorio.');
-      return;
-    }
-
-    // Comprobar colisión de teléfono dentro de la sede activa
-    const normPhone = normalizePhoneNumber(trimmedPhone);
-    if (normPhone && Array.isArray(existingUsers) && existingUsers.length > 0) {
-      const currentId = initialData?.id ? String(initialData.id) : null;
-      const initialNormPhone = initialData?.phone ? normalizePhoneNumber(initialData.phone) : null;
-      const duplicate = existingUsers.find(u => {
-        if (currentId && String(u.id) === currentId) return false;
-        if (u.isDerived || String(u.id).startsWith('derived_')) return false;
-        if (initialNormPhone && initialNormPhone === normPhone && (
-          (u.canonicalId && initialData?.canonicalId && u.canonicalId === initialData.canonicalId) || 
-          (Array.isArray(u.historicalIds) && currentId && u.historicalIds.includes(currentId)) ||
-          String(initialData?.id || '').startsWith('derived_')
-        )) {
-          return false;
-        }
-        return normalizePhoneNumber(u.phone) === normPhone;
-      });
-      if (duplicate) {
-        setError(`Ya existe otro jugador registrado con este número de teléfono (${duplicate.name || 'Ficha existente'}) en el complejo.`);
-        return;
-      }
-    }
-
-    try {
-      setIsSubmitting(true);
-      await onSave({
-        name: trimmedName,
-        phone: trimmedPhone,
-        email: formData.email.trim(),
-        address: formData.address.trim(),
-        city: formData.address.trim(), // Compatibilidad hacia atrás
-        gender: formData.gender === 'femenino' ? 'femenino' : 'masculino',
-        acquisitionChannel: isAcquiredByJogo ? 'Jogo' : (formData.acquisitionChannel || 'WhatsApp'),
-        category: formData.category || 'jugador',
-        preferredFoot: '',
-        birthDate: formData.birthDate || '',
-        notes: ''
-      });
-      onClose();
-    } catch (err: any) {
-      console.error('Error al guardar jugador:', err);
-      setError(err?.message || 'Error al guardar los datos del jugador. Por favor intente nuevamente.');
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleDeleteUserClick = () => {
-    if (!initialData?.id || !onDelete) return;
-    setError(null);
-    setShowDeleteConfirm(true);
-  };
-
-  const handleConfirmDeleteUser = async () => {
-    if (!initialData?.id || !onDelete) return;
-    try {
-      setIsDeleting(true);
-      setError(null);
-      await onDelete(initialData.id);
-      setShowDeleteConfirm(false);
-      onClose();
-    } catch (err: any) {
-      console.error('Error al ocultar usuario de la sede:', err);
-      setError(err?.message || 'Error al eliminar el usuario de la sede.');
-    } finally {
-      setIsDeleting(false);
-    }
-  };
-
-  const isMasculino = formData.gender === 'masculino';
-  const isFemenino = formData.gender === 'femenino';
-  const isCapitan = (formData.category || '').toLowerCase() === 'capitán' || (formData.category || '').toLowerCase() === 'capitan';
-  const isJugador = !isCapitan;
-
-  return (
-    <div 
-      className="fixed inset-0 bg-black/60 z-[90] flex items-center justify-center p-3 sm:p-4 pointer-events-auto"
-      onClick={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!isSubmitting) onClose();
-      }}
-    >
-      <motion.div 
-        initial={{ opacity: 0, scale: 0.95 }}
-        animate={{ opacity: 1, scale: 1 }}
-        onClick={(e) => e.stopPropagation()}
-        className="bg-white dark:bg-slate-900 rounded-2xl w-full max-w-lg shadow-2xl flex flex-col max-h-[92vh] md:max-h-[85vh] border border-gray-100 dark:border-slate-800 pointer-events-auto"
-      >
-        <div className="p-4 sm:p-5 border-b border-gray-100 dark:border-slate-800 flex justify-between items-center shrink-0">
-          <div>
-            <h3 className="font-bold text-base sm:text-lg text-gray-900 dark:text-white">{isEdit ? 'Editar perfil' : 'Nuevo Usuario'}</h3>
-            <p className="text-[11px] sm:text-xs text-gray-500 dark:text-gray-400">{isEdit ? 'Modificar datos del jugador en la sede activa' : 'Alta de jugador o cliente para la sede activa'}</p>
-          </div>
-          <button 
-            type="button" 
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              if (!isSubmitting) onClose();
-            }} 
-            className="text-gray-400 hover:text-gray-600 dark:hover:text-slate-300 cursor-pointer p-1"
-          >
-            <X size={18} />
-          </button>
-        </div>
-
-        <form id="new-user-form" onSubmit={handleSubmit} className="p-3.5 sm:p-5 space-y-2 overflow-y-auto flex-1">
-          {error && (
-            <div className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 text-xs rounded-xl flex items-center gap-2">
-              <AlertCircle size={15} className="shrink-0 text-red-600 dark:text-red-400" />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {/* Formulario fijo en 2 columnas sin importar pantalla */}
-          <div className="grid grid-cols-2 gap-2">
-            {/* Fila 1: Nombre y Apellido — Canal de Adquisición */}
-            <div className="relative flex items-center">
-              <UserIcon size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-              <input 
-                ref={nameInputRef}
-                required
-                type="text" 
-                placeholder="Nombre y apellido *"
-                autoFocus={false}
-                className="w-full h-9 pl-8 pr-2.5 rounded-xl border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800 text-xs font-medium text-gray-900 dark:text-white placeholder:text-gray-400 focus:ring-2 focus:ring-[#129D44] outline-none"
-                value={formData.name}
-                onChange={e => setFormData({ ...formData, name: e.target.value })}
-              />
-            </div>
-
-            <div className="relative flex items-center">
-              <Share2 size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-              <select 
-                value={isAcquiredByJogo ? 'Jogo' : formData.acquisitionChannel}
-                disabled={isAcquiredByJogo}
-                onChange={e => {
-                  if (isAcquiredByJogo) return;
-                  setFormData({ ...formData, acquisitionChannel: e.target.value });
-                }}
-                className={cn(
-                  "w-full h-9 pl-8 pr-2.5 rounded-xl border border-gray-200 dark:border-slate-700 text-xs font-medium focus:ring-2 focus:ring-[#129D44] outline-none",
-                  isAcquiredByJogo
-                    ? "opacity-60 bg-gray-100 dark:bg-slate-800 cursor-not-allowed text-emerald-700 dark:text-emerald-400 font-bold"
-                    : !formData.acquisitionChannel ? "bg-gray-50 dark:bg-slate-800 text-gray-400" : "bg-gray-50 dark:bg-slate-800 text-gray-900 dark:text-white"
-                )}
-              >
-                <option value="" className="text-gray-400">Canal de adquisición</option>
-                <option value="Jogo" className="text-gray-900 dark:text-white">Jogo</option>
-                <option value="WhatsApp" className="text-gray-900 dark:text-white">WhatsApp</option>
-                <option value="Referido" className="text-gray-900 dark:text-white">Referido</option>
-                <option value="Instagram (Ig)" className="text-gray-900 dark:text-white">Instagram (Ig)</option>
-                <option value="Facebook (Fb)" className="text-gray-900 dark:text-white">Facebook (Fb)</option>
-                <option value="TikTok" className="text-gray-900 dark:text-white">TikTok</option>
-                <option value="Inbound" className="text-gray-900 dark:text-white">Inbound</option>
-                <option value="Outbound" className="text-gray-900 dark:text-white">Outbound</option>
-                <option value="Evento" className="text-gray-900 dark:text-white">Evento</option>
-                <option value="Cliente Presencial" className="text-gray-900 dark:text-white">Cliente Presencial</option>
-              </select>
-            </div>
-
-            {/* Fila 2: Teléfono — Email */}
-            <div className="relative flex items-center">
-              <Phone size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-              <input 
-                required
-                type="tel" 
-                placeholder="Teléfono *"
-                className="w-full h-9 pl-8 pr-2.5 rounded-xl border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800 text-xs font-medium text-gray-900 dark:text-white placeholder:text-gray-400 focus:ring-2 focus:ring-[#129D44] outline-none"
-                value={formData.phone}
-                onChange={e => setFormData({ ...formData, phone: e.target.value })}
-              />
-            </div>
-
-            <div className="relative flex items-center">
-              <Mail size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-              <input 
-                type="email" 
-                placeholder="Email (opcional)"
-                className="w-full h-9 pl-8 pr-2.5 rounded-xl border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800 text-xs font-medium text-gray-900 dark:text-white placeholder:text-gray-400 focus:ring-2 focus:ring-[#129D44] outline-none"
-                value={formData.email}
-                onChange={e => setFormData({ ...formData, email: e.target.value })}
-              />
-            </div>
-
-            {/* Fila 3: Género — Categoría */}
-            <div className="grid grid-cols-2 gap-1 p-0.5 bg-gray-100 dark:bg-slate-800 rounded-xl h-9 items-center">
-              <button
-                type="button"
-                onClick={() => setFormData(prev => ({ ...prev, gender: 'masculino' }))}
-                className={cn(
-                  "h-full rounded-lg text-xs transition-all flex items-center justify-center cursor-pointer",
-                  isMasculino
-                    ? "bg-white dark:bg-slate-700 text-gray-900 dark:text-white shadow-xs font-bold"
-                    : "text-gray-500 hover:text-gray-700 dark:text-gray-400 font-medium"
-                )}
-              >
-                Masculino
-              </button>
-              <button
-                type="button"
-                onClick={() => setFormData(prev => ({ ...prev, gender: 'femenino' }))}
-                className={cn(
-                  "h-full rounded-lg text-xs transition-all flex items-center justify-center cursor-pointer",
-                  isFemenino
-                    ? "bg-white dark:bg-slate-700 text-gray-900 dark:text-white shadow-xs font-bold"
-                    : "text-gray-500 hover:text-gray-700 dark:text-gray-400 font-medium"
-                )}
-              >
-                Femenino
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-1 p-0.5 bg-gray-100 dark:bg-slate-800 rounded-xl h-9 items-center">
-              <button
-                type="button"
-                onClick={() => setFormData(prev => ({ ...prev, category: 'jugador' }))}
-                className={cn(
-                  "h-full rounded-lg text-xs transition-all flex items-center justify-center cursor-pointer",
-                  isJugador
-                    ? "bg-white dark:bg-slate-700 text-gray-900 dark:text-white shadow-xs font-bold"
-                    : "text-gray-500 hover:text-gray-700 dark:text-gray-400 font-medium"
-                )}
-              >
-                Jugador
-              </button>
-              <button
-                type="button"
-                onClick={() => setFormData(prev => ({ ...prev, category: 'capitán' }))}
-                className={cn(
-                  "h-full rounded-lg text-xs transition-all flex items-center justify-center cursor-pointer",
-                  isCapitan
-                    ? "bg-white dark:bg-slate-700 text-gray-900 dark:text-white shadow-xs font-bold"
-                    : "text-gray-500 hover:text-gray-700 dark:text-gray-400 font-medium"
-                )}
-              >
-                Capitán
-              </button>
-            </div>
-
-            {/* Fila 4: Dirección — Fecha de nacimiento */}
-            <div className="relative flex items-center">
-              <MapPin size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-              <input 
-                type="text" 
-                placeholder="Dirección (opcional)"
-                className="w-full h-9 pl-8 pr-2.5 rounded-xl border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800 text-xs font-medium text-gray-900 dark:text-white placeholder:text-gray-400 focus:ring-2 focus:ring-[#129D44] outline-none"
-                value={formData.address}
-                onChange={e => setFormData({ ...formData, address: e.target.value })}
-              />
-            </div>
-
-            <div className="relative flex items-center">
-              <Calendar size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-              {!formData.birthDate && (
-                <span className="absolute left-8 top-1/2 -translate-y-1/2 text-xs text-gray-400 pointer-events-none select-none">
-                  Fecha de nac.
-                </span>
-              )}
-              <input 
-                type="date"
-                className={cn(
-                  "w-full h-9 pl-8 pr-7 rounded-xl border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800 text-xs font-medium focus:ring-2 focus:ring-[#129D44] outline-none",
-                  !formData.birthDate ? "text-transparent" : "text-gray-900 dark:text-white"
-                )}
-                value={formData.birthDate}
-                onChange={e => setFormData({ ...formData, birthDate: e.target.value })}
-              />
-              {formData.birthDate && (
-                <button 
-                  type="button" 
-                  onClick={() => setFormData(prev => ({ ...prev, birthDate: '' }))} 
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 p-1 cursor-pointer text-xs font-bold leading-none"
-                  title="Borrar fecha"
-                >
-                  ✕
-                </button>
-              )}
-            </div>
-          </div>
-        </form>
-
-        <div className="p-3.5 sm:p-4 border-t border-gray-100 dark:border-slate-800 flex items-center justify-between gap-2.5 shrink-0">
-          <div>
-            {isEdit && initialData?.id && onDelete && (
-              <button
-                type="button"
-                onClick={handleDeleteUserClick}
-                disabled={isSubmitting || isDeleting}
-                className="px-3 py-2 text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-              >
-                <Trash2 size={15} />
-                <span>{isDeleting ? 'Eliminando...' : 'Eliminar usuario'}</span>
-              </button>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <button 
-              type="button" 
-              onClick={onClose} 
-              disabled={isSubmitting || isDeleting}
-              className="px-4 py-2 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-slate-800 rounded-xl font-medium cursor-pointer disabled:opacity-50 text-xs sm:text-sm"
-            >
-              Cancelar
-            </button>
-            <button 
-              type="submit" 
-              form="new-user-form" 
-              disabled={!formData.name || !formData.phone || isSubmitting || isDeleting} 
-              className="px-5 py-2 bg-[#129D44] text-white rounded-xl font-bold hover:bg-[#129D44]/90 disabled:opacity-50 cursor-pointer shadow-md shadow-emerald-900/10 flex items-center gap-2 text-xs sm:text-sm"
-            >
-              {isSubmitting ? 'Guardando...' : (isEdit ? 'Guardar cambios' : 'Guardar Usuario')}
-            </button>
-          </div>
-        </div>
-      </motion.div>
-      <ConfirmDeleteCardModal
-        isOpen={showDeleteConfirm}
-        onClose={() => {
-          if (!isDeleting) {
-            setError(null);
-            setShowDeleteConfirm(false);
-          }
-        }}
-        onConfirm={handleConfirmDeleteUser}
-        targetName={initialData?.name || formData.name || 'este usuario'}
-        warningNote={
-          deleteWarningInfo?.hasDebt
-            ? `Saldo pendiente: $${Number(deleteWarningInfo.debtAmount || 0).toLocaleString('es-AR')}`
-            : Number(deleteWarningInfo?.futureBookingsCount || 0) > 0
-            ? `${deleteWarningInfo?.futureBookingsCount} reserva(s) próxima(s) en agenda`
-            : null
-        }
-        errorMessage={error}
-        isDeleting={isDeleting}
-      />
-    </div>
-  );
-};
 
 const TOOLTIP_DESCRIPTIONS: Record<string, string> = {
   canal: 'Canal de adquisición a través del cual el jugador conoció o contactó al complejo.',
@@ -2345,7 +1908,7 @@ const MatchDetailModal = ({
                     const remaining = Math.max(0, totalPrice - currentPaid);
                     try {
                       if (remaining > 0) {
-                        const resolvedComplexId = String((match as any).complexId || (match as any).complejoId || '').trim();
+                        const resolvedComplexId = String((match as any).complexId || '').trim();
                         if (!resolvedComplexId) throw new Error('Complejo no identificado en la reserva.');
                         await registerBookingPaymentInFirestore({
                           bookingId: match.id,
@@ -2404,7 +1967,7 @@ const MatchDetailModal = ({
                       try {
                         const addAmount = Number(manualAmount);
                         if (addAmount > 0) {
-                          const resolvedComplexId = String((match as any).complexId || (match as any).complejoId || '').trim();
+                          const resolvedComplexId = String((match as any).complexId || '').trim();
                           if (!resolvedComplexId) throw new Error('Complejo no identificado en la reserva.');
                           await registerBookingPaymentInFirestore({
                             bookingId: match.id,
@@ -2831,1365 +2394,6 @@ const CreateUserModal = ({ isOpen, onClose, onCreate }: { isOpen: boolean, onClo
         </form>
       </motion.div>
     </div>
-  );
-};
-
-const CreateMatchModal = ({ 
-  isOpen, 
-  onClose, 
-  courts, 
-  users, 
-  onCreate, 
-  onQuickAddUser, 
-  initialData,
-  complexId = '',
-  onNavigate,
-  onCancelBooking,
-  onDeleteBooking
-}: { 
-  isOpen: boolean, 
-  onClose: () => void, 
-  courts: Court[], 
-  users: User[], 
-  onCreate: (data: any) => void, 
-  onQuickAddUser?: (user: any) => Promise<string | undefined> | any, 
-  initialData?: any,
-  complexId?: string,
-  onNavigate?: (tab: NavTabId | string) => void,
-  onCancelBooking?: (booking: any) => void,
-  onDeleteBooking?: (booking: any) => void
-}) => {
-  const { isStaff } = useFirebase();
-  // Proceso de Reserva en 2 Pasos (Paso 1: Datos de reserva / Paso 2: Registrar pago)
-  const [step, setStep] = useState<1 | 2>(1);
-  const [bookingPayments, setBookingPayments] = useState<Array<{
-    id: string;
-    method: 'Efectivo' | 'Transferencia' | 'Crédito' | 'Pendiente';
-    amount: number | '';
-  }>>([
-    { id: 'bpay_1', method: 'Pendiente', amount: '' }
-  ]);
-
-  const [data, setData] = useState<any>({ 
-    court_id: '', 
-    host_id: '', 
-    clientName: '',
-    clientPhone: '',
-    clientEmail: '',
-    date: '', 
-    time: '', 
-    status: 'confirmado',
-    payment_status: 'pending',
-    amount_paid: 0,
-    notes: ''
-  });
-
-  const [existingBookings, setExistingBookings] = useState<any[]>([]);
-  const [venue, setVenue] = useState<any>(null);
-
-  // Desplegable de búsqueda de cliente
-  const userSearchInputRef = useRef<HTMLInputElement | null>(null);
-  const [userSearch, setUserSearch] = useState('');
-  const [isSelectUserOpen, setIsSelectUserOpen] = useState(false);
-
-  // Modal anidado para + Nuevo Cliente
-  const [isAddingNewUser, setIsAddingNewUser] = useState(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const initialPaidOnOpenRef = useRef<number>(0);
-
-  // Estados para filas de pago, popover de borrado y Sub-Bottom Sheet
-  const [deleteBookingMenuRowId, setDeleteBookingMenuRowId] = useState<string | null>(null);
-  const [isBookingPaymentSheetOpen, setIsBookingPaymentSheetOpen] = useState(false);
-  const [editingBookingPaymentIndex, setEditingBookingPaymentIndex] = useState<number | null>(null);
-  const [orderedBookingMethods, setOrderedBookingMethods] = useState<string[]>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const saved = localStorage.getItem('jogo_payment_methods_order');
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            const normalized = parsed.map((m: string) =>
-              m === 'Fiado' ? 'Pendiente' : (m === 'Crédito' || m === 'Credito') ? 'Tarjeta' : m
-            );
-            const defs = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
-            defs.forEach(d => {
-              if (!normalized.includes(d)) normalized.push(d);
-            });
-            return Array.from(new Set(normalized));
-          }
-        }
-      } catch (e) {}
-    }
-    return ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
-  });
-
-  const toBookingMethod = (m?: string): 'Efectivo' | 'Transferencia' | 'Crédito' | 'Pendiente' => {
-    if (!m) return 'Efectivo';
-    if (m === 'Tarjeta' || m === 'Credito' || m === 'Crédito') return 'Crédito';
-    if (m === 'Transferencia') return 'Transferencia';
-    if (m === 'Pendiente' || m === 'Fiado') return 'Pendiente';
-    return 'Efectivo';
-  };
-
-  // Escuchar cambios de orden de métodos emitidos globalmente
-  useEffect(() => {
-    const handleOrderChange = () => {
-      try {
-        const saved = localStorage.getItem('jogo_payment_methods_order');
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            const normalized = parsed.map((m: string) =>
-              m === 'Fiado' ? 'Pendiente' : (m === 'Crédito' || m === 'Credito') ? 'Tarjeta' : m
-            );
-            const defs = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
-            defs.forEach(d => {
-              if (!normalized.includes(d)) normalized.push(d);
-            });
-            const newOrder = Array.from(new Set(normalized));
-            setOrderedBookingMethods(newOrder);
-            setBookingPayments(prev => prev.length === 1 ? [{ ...prev[0], method: toBookingMethod(newOrder[0]) }] : prev);
-          }
-        }
-      } catch (e) {}
-    };
-    window.addEventListener('jogo_payment_methods_order_changed', handleOrderChange);
-    return () => window.removeEventListener('jogo_payment_methods_order_changed', handleOrderChange);
-  }, []);
-
-  const handleSaveBookingMethodsOrder = (newOrder: string[]) => {
-    const dedupedOrder = Array.from(new Set(newOrder));
-    setOrderedBookingMethods(dedupedOrder);
-    try {
-      localStorage.setItem('jogo_payment_methods_order', JSON.stringify(dedupedOrder));
-      window.dispatchEvent(new Event('jogo_payment_methods_order_changed'));
-    } catch (e) {}
-    setBookingPayments(prev => prev.length === 1 ? [{ ...prev[0], method: toBookingMethod(dedupedOrder[0]) }] : prev);
-  };
-  const [isBookingClientSearchOpen, setIsBookingClientSearchOpen] = useState(false);
-  const bookingClientBoxRef = useRef<HTMLDivElement | null>(null);
-  const bookingSheetDragControls = useDragControls();
-
-  const renderBookingMethodIcon = (method: string) => {
-    const m = method.toLowerCase();
-    if (m.includes('transf') || m.includes('transfer')) {
-      return <Landmark size={22} strokeWidth={1.8} className="text-gray-600 dark:text-slate-300 shrink-0" />;
-    }
-    if (m.includes('tarjeta') || m.includes('crédito') || m.includes('credito') || m.includes('credit')) {
-      return <CreditCard size={22} strokeWidth={1.8} className="text-gray-600 dark:text-slate-300 shrink-0" />;
-    }
-    if (m.includes('pendiente') || m.includes('fiado')) {
-      return <History size={22} strokeWidth={1.8} className="text-gray-600 dark:text-slate-300 shrink-0" />;
-    }
-    return <CircleDollarSign size={22} strokeWidth={1.8} className="text-gray-600 dark:text-slate-300 shrink-0" />;
-  };
-
-  // Suscripciones en tiempo real a Firestore para horarios del complejo y turnos existentes
-  useEffect(() => {
-    if (!isOpen || !complexId) return;
-    const unsubVenue = subscribeToVenueProfile(complexId, (profile) => {
-      if (profile) setVenue(profile);
-    });
-    const unsubBookings = subscribeToBookings(complexId, (bList) => {
-      setExistingBookings(Array.isArray(bList) ? bList : []);
-    });
-    return () => {
-      unsubVenue();
-      unsubBookings();
-    };
-  }, [isOpen, complexId]);
-
-  // Inicialización de datos al abrir o cambiar initialData
-  useEffect(() => {
-    if (!isOpen) return;
-
-    const isEvent = initialData && (
-      initialData.nativeEvent || 
-      initialData.target || 
-      initialData._reactName || 
-      typeof initialData.preventDefault === 'function'
-    );
-    const isPrefilledSlot = Boolean(
-      initialData?.isPrefilledFromSlot || 
-      initialData?.fromSlot || 
-      (!initialData?.id && (initialData?.courtId || initialData?.court_id || initialData?.startTime))
-    );
-    const isRealMatch = !isEvent && Boolean(initialData && initialData.id && !isPrefilledSlot);
-
-    let initialCourtId = courts.length > 0 ? courts[0].id : '';
-    let initialDate = new Date().toISOString().split('T')[0];
-    let initialTime = '18:00';
-    let initialHostId = '';
-    let initialClientName = '';
-    let initialClientPhone = '';
-    let initialClientEmail = '';
-    let initialStatus = 'confirmado';
-    let initialPaymentStatus = 'pending';
-    let initialAmountPaid = 0;
-    let initialNotes = '';
-
-    if (isRealMatch) {
-      if (initialData.court_id || initialData.courtId) {
-        initialCourtId = initialData.court_id || initialData.courtId;
-      }
-      const rawDateStr = initialData.start_time || initialData.startTime || initialData.date;
-      if (rawDateStr && typeof rawDateStr === 'string') {
-        const startDate = new Date(rawDateStr);
-        if (!isNaN(startDate.getTime())) {
-          initialTime = initialData.startTime || initialData.time || startDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-          initialDate = initialData.date || `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, '0')}-${String(startDate.getDate()).padStart(2, '0')}`;
-        }
-      }
-      if (initialData.date) initialDate = initialData.date;
-      if (initialData.startTime || initialData.time) initialTime = (initialData.startTime || initialData.time).substring(0, 5);
-      
-      initialHostId = initialData.host_id || initialData.userId || '';
-      initialClientName = initialData.userName || initialData.clientName || '';
-      initialClientPhone = initialData.userPhone || initialData.clientPhone || '';
-      initialClientEmail = initialData.userEmail || initialData.clientEmail || '';
-      initialStatus = initialData.status || 'confirmado';
-      initialPaymentStatus = initialData.payment_status || initialData.paymentStatus || 'pending';
-      initialAmountPaid = Number(initialData.amount_paid ?? initialData.deposit ?? 0);
-      initialNotes = initialData.notes || '';
-    } else if (initialData && typeof initialData === 'object' && !isEvent) {
-      if (initialData.date) initialDate = initialData.date;
-      if (initialData.courtId || initialData.court_id) initialCourtId = initialData.courtId || initialData.court_id;
-      if (initialData.startTime || initialData.time) initialTime = (initialData.startTime || initialData.time).substring(0, 5);
-      initialAmountPaid = 0;
-      initialPaymentStatus = 'pending';
-    }
-
-    const currentCourt = courts.find(c => String(c.id) === String(initialCourtId)) || (courts.length > 0 ? courts[0] : null);
-    const initialDuration = (isRealMatch && Number(initialData?.durationMinutes))
-      ? Number(initialData.durationMinutes)
-      : getCourtDefaultDuration(currentCourt);
-    const courtPrice = Number(
-      (isRealMatch ? (initialData?.price ?? initialData?.price_total) : undefined) ??
-      getCourtPriceForDuration(currentCourt, initialDuration)
-    );
-    if (isRealMatch) {
-      const hasExplicitPaid = initialData.amount_paid !== undefined || initialData.deposit !== undefined;
-      if (!hasExplicitPaid && initialPaymentStatus === 'partial' && initialAmountPaid === 0 && courtPrice > 0) {
-        initialAmountPaid = Math.round(courtPrice * 0.1);
-      } else if (!hasExplicitPaid && initialPaymentStatus === 'paid' && initialAmountPaid === 0 && courtPrice > 0) {
-        initialAmountPaid = courtPrice;
-      }
-    } else {
-      initialAmountPaid = 0;
-      initialPaymentStatus = 'pending';
-    }
-
-    const isEditingExisting = Boolean(isRealMatch && initialData?.id);
-    initialPaidOnOpenRef.current = isEditingExisting ? Math.max(0, Number(initialAmountPaid) || 0) : 0;
-
-    setData({
-      id: isRealMatch ? initialData.id : undefined,
-      court_id: initialCourtId,
-      host_id: initialHostId,
-      clientName: initialClientName,
-      clientPhone: initialClientPhone,
-      clientEmail: initialClientEmail,
-      date: initialDate,
-      time: initialTime,
-      durationMinutes: initialDuration,
-      status: initialStatus,
-      payment_status: initialPaymentStatus,
-      amount_paid: initialAmountPaid,
-      notes: initialNotes
-    });
-    if (!isEditingExisting) {
-      setIsSelectUserOpen(true);
-      setTimeout(() => {
-        userSearchInputRef.current?.focus();
-      }, 120);
-    } else {
-      setIsSelectUserOpen(false);
-    }
-    setUserSearch('');
-    setStep(1);
-    const defaultMethod = toBookingMethod(orderedBookingMethods[0]);
-    if (isEditingExisting) {
-      if (initialAmountPaid > 0 && initialAmountPaid < courtPrice) {
-        setBookingPayments([
-          { id: `bpay_${Date.now()}_1`, method: 'Efectivo', amount: initialAmountPaid },
-          { id: `bpay_${Date.now()}_2`, method: 'Pendiente', amount: courtPrice - initialAmountPaid }
-        ]);
-      } else if ((initialPaymentStatus === 'paid' || initialPaymentStatus === 'pagado') && initialAmountPaid >= courtPrice) {
-        setBookingPayments([
-          { id: `bpay_${Date.now()}`, method: 'Efectivo', amount: initialAmountPaid }
-        ]);
-      } else if (initialAmountPaid > 0) {
-        setBookingPayments([
-          { id: `bpay_${Date.now()}`, method: 'Efectivo', amount: initialAmountPaid }
-        ]);
-      } else {
-        setBookingPayments([
-          { id: `bpay_${Date.now()}`, method: 'Pendiente', amount: courtPrice > 0 ? courtPrice : '' }
-        ]);
-      }
-    } else {
-      // Nueva reserva: monto vacío (placeholder "0") y primer método predeterminado persistente
-      setBookingPayments([
-        { id: `bpay_${Date.now()}`, method: defaultMethod, amount: '' }
-      ]);
-    }
-  }, [isOpen, initialData, courts]);
-
-  if (!isOpen) return null;
-
-  const isJogoCreated = Boolean((initialData || data)?.createdSource === 'jogo' || (initialData as any)?.originalDoc?.createdSource === 'jogo');
-  const selectedCourt = courts.find(c => String(c.id) === String(data.court_id)) || (courts.length > 0 ? courts[0] : null);
-  const selectedDuration = Number(data.durationMinutes) || getCourtDefaultDuration(selectedCourt);
-  const priceTotal = getCourtPriceForDuration(selectedCourt, selectedDuration);
-
-  const allHalfHourSlots = useMemo(() => {
-    let startH = 8;
-    let endH = 24;
-
-    if (venue && Array.isArray(venue.hours) && data.date) {
-      const [y, m, d] = data.date.split('-').map(Number);
-      const selectedDateObj = new Date(y, m - 1, d);
-      if (!isNaN(selectedDateObj.getTime())) {
-        const dayNames = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
-        const targetDayName = dayNames[selectedDateObj.getDay()];
-        const hourConfig = venue.hours.find((h: any) => {
-          const dName = String(h?.day || '').toLowerCase().replace('é', 'e').replace('á', 'a');
-          return dName === targetDayName.replace('é', 'e').replace('á', 'a');
-        });
-
-        if (hourConfig && hourConfig.open === false) {
-          return [];
-        }
-
-        if (hourConfig) {
-          startH = parseInt(hourConfig.start?.split(':')[0] || hourConfig.openTime?.split(':')[0] || '14', 10);
-          endH = parseInt(hourConfig.end?.split(':')[0] || hourConfig.closeTime?.split(':')[0] || '0', 10);
-          if (isNaN(endH) || endH === 0 || hourConfig.crossesMidnight || hourConfig.end === '00:00') {
-            endH = 24;
-          }
-        }
-      }
-    }
-
-    if (startH <= endH) {
-      return Array.from(new Set(generateHalfHourSlots(startH, endH)));
-    }
-    return Array.from(new Set([
-      ...generateHalfHourSlots(startH, 24),
-      ...generateHalfHourSlots(0, endH),
-    ]));
-  }, [venue, data.date]);
-
-  // 3. Hora: Desplegable con filtro reactivo de turnos ocupados cada 30 min
-  const getAvailableHours = useCallback(() => {
-    if (allHalfHourSlots.length === 0) return [];
-
-    // Duración de la reserva que se está creando/editando
-    const newDurationMin = selectedDuration;
-
-    // Filtrar turnos activos que ocupan la cancha y fecha elegidas o canchas superpuestas bloqueadas
-    const activeBookingsForCourt = (existingBookings || []).filter(b => {
-      if (!b) return false;
-      if (data.id && String(b.id) === String(data.id)) return false;
-
-      const bStatus = String(b.status || '').toLowerCase();
-      if (bStatus === 'cancelado' || bStatus === 'cancelled') return false;
-
-      const bookingCourtId = b.courtId ?? b.court_id;
-      const sameCourt = String(bookingCourtId) === String(data.court_id) || 
-                        (selectedCourt && (b.court_name === selectedCourt.name || b.courtName === selectedCourt.name));
-      const isOverlapBlocked = areCourtsMutuallyBlocked(data.court_id, bookingCourtId, courts);
-      if (!sameCourt && !isOverlapBlocked) return false;
-
-      const bDate = b.date || (b.start_time ? String(b.start_time).split('T')[0] : '');
-      if (bDate !== data.date) return false;
-
-      return true;
-    });
-
-    const result: string[] = [];
-    for (const timeStr of allHalfHourSlots) {
-      const slotStartMin = timeStringToMinutes(timeStr);
-      const slotEndMin = slotStartMin + newDurationMin;
-
-      // Evaluar colisión real por solapamiento de intervalos [inicio, fin)
-      const hasCollision = activeBookingsForCourt.some(b => {
-        const bStartStr = b.startTime || (b.start_time && b.start_time.includes('T') ? b.start_time.split('T')[1].substring(0, 5) : '');
-        const bEndStr = b.endTime || (b.end_time && b.end_time.includes('T') ? b.end_time.split('T')[1].substring(0, 5) : '');
-        if (!bStartStr) return false;
-
-        const bStartMin = timeStringToMinutes(bStartStr);
-        let bEndMin = bEndStr ? timeStringToMinutes(bEndStr) : bStartMin + 60;
-        return intervalsOverlap(slotStartMin, slotEndMin, bStartMin, bEndMin);
-      });
-
-      if (!hasCollision && !result.includes(timeStr)) {
-        result.push(timeStr);
-      }
-    }
-
-    return result;
-  }, [allHalfHourSlots, selectedDuration, data.date, data.court_id, data.id, existingBookings, selectedCourt, courts]);
-
-  const availableHours = getAvailableHours();
-  const displayHours = availableHours;
-
-  // Evalúa si una cancha específica está ocupada para el día (data.date) y horario (data.time) actual (incluyendo bloqueo mutuo)
-  const isCourtOccupiedForTime = useCallback((courtId: string | number) => {
-    if (!data.date || !data.time) return false;
-    const [h, m] = data.time.split(':').map(Number);
-    const slotStartMin = (isNaN(h) ? 0 : h) * 60 + (isNaN(m) ? 0 : m);
-    const slotEndMin = slotStartMin + selectedDuration;
-
-    return (existingBookings || []).some(b => {
-      if (!b) return false;
-      if (data.id && String(b.id) === String(data.id)) return false;
-
-      const bStatus = String(b.status || '').toLowerCase();
-      if (bStatus === 'cancelado' || bStatus === 'cancelled') return false;
-
-      const currentCourtObj = courts.find(c => String(c.id) === String(courtId));
-      const bookingCourtId = b.court_id ?? b.courtId;
-      const sameCourt = String(bookingCourtId) === String(courtId) || 
-                        (currentCourtObj && (b.court_name === currentCourtObj.name || b.courtName === currentCourtObj.name));
-      const isOverlapBlocked = areCourtsMutuallyBlocked(courtId, bookingCourtId, courts);
-      if (!sameCourt && !isOverlapBlocked) return false;
-
-      const bDate = b.date || (b.start_time ? String(b.start_time).split('T')[0] : '');
-      if (bDate !== data.date) return false;
-
-      const bStartStr = b.startTime || (b.start_time && b.start_time.includes('T') ? b.start_time.split('T')[1].substring(0, 5) : '');
-      const bEndStr = b.endTime || (b.end_time && b.end_time.includes('T') ? b.end_time.split('T')[1].substring(0, 5) : '');
-      if (!bStartStr) return false;
-
-      const bStartMin = timeStringToMinutes(bStartStr);
-      let bEndMin = bEndStr ? timeStringToMinutes(bEndStr) : bStartMin + 60;
-      return intervalsOverlap(slotStartMin, slotEndMin, bStartMin, bEndMin);
-    });
-  }, [data.date, data.time, data.id, existingBookings, courts, selectedDuration]);
-
-  // Si cambia la cancha o la fecha y el horario previo quedó ocupado, actualizar al primer disponible
-  useEffect(() => {
-    if (data.date && data.court_id) {
-      const avail = getAvailableHours();
-      if (avail.length > 0 && data.time && !avail.includes(data.time)) {
-        if (!(data.id && initialData?.time === data.time)) {
-          setData((prev: any) => ({ ...prev, time: avail[0] }));
-        }
-      }
-    }
-  }, [data.date, data.court_id, getAvailableHours]);
-
-  // Cálculos reactivos de pagos mixtos para la reserva (Paso 2)
-  const totalAssignedBookingPayments = useMemo(() => {
-    return bookingPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-  }, [bookingPayments]);
-
-  const bookingDiff = totalAssignedBookingPayments - priceTotal;
-  const isBookingSobra = priceTotal > 0 && bookingDiff > 0.01;
-  const isBookingFalta = priceTotal > 0 && bookingDiff < -0.01;
-  const bookingSobrante = Math.max(0, bookingDiff);
-  const bookingFaltante = Math.max(0, -bookingDiff);
-  const isBookingMathExact = priceTotal > 0 && Math.abs(bookingDiff) < 0.01;
-
-  const handleAddNewBookingPaymentMethod = (methodToUse?: 'Efectivo' | 'Transferencia' | 'Crédito' | 'Pendiente') => {
-    const available: Array<'Efectivo' | 'Transferencia' | 'Crédito' | 'Pendiente'> = ['Efectivo', 'Transferencia', 'Crédito', 'Pendiente'];
-    let selMethod = methodToUse;
-    if (!selMethod) {
-      selMethod = available.find(m => !bookingPayments.some(p => p.method === m)) || 'Transferencia';
-    }
-    const newAmt = bookingFaltante > 0 ? bookingFaltante : 0;
-    setBookingPayments(prev => [
-      ...prev,
-      { id: `bpay_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`, method: selMethod!, amount: newAmt }
-    ]);
-  };
-
-  const handleChangeBookingBlockMethod = (index: number, newMethod: 'Efectivo' | 'Transferencia' | 'Crédito' | 'Pendiente') => {
-    setBookingPayments(prev => {
-      const copy = [...prev];
-      if (copy[index]) {
-        copy[index] = { ...copy[index], method: newMethod };
-      }
-      return copy;
-    });
-  };
-
-  const handleRemoveBookingPaymentBlock = (id: string) => {
-    if (bookingPayments.length <= 1) return;
-    setBookingPayments(prev => prev.filter(p => p.id !== id));
-  };
-
-  const handleAutocorrectBookingSobrante = () => {
-    if (bookingPayments.length === 1) {
-      setBookingPayments([{ ...bookingPayments[0], amount: priceTotal }]);
-    } else {
-      setBookingPayments(prev => {
-        const copy = [...prev];
-        const last = copy[copy.length - 1];
-        const curAmt = Number(last.amount) || 0;
-        copy[copy.length - 1] = { ...last, amount: Math.max(0, curAmt - bookingSobrante) };
-        return copy;
-      });
-    }
-  };
-
-  const handleProceedToPayment = () => {
-    setErrorMessage(null);
-    if (!data.host_id && !data.clientName) {
-      setErrorMessage('Por favor elegí o creá un cliente.');
-      return;
-    }
-    if (!data.date) {
-      setErrorMessage('Por favor seleccioná una fecha.');
-      return;
-    }
-    if (!data.time) {
-      setErrorMessage('Por favor seleccioná un horario.');
-      return;
-    }
-    if (!data.court_id) {
-      setErrorMessage('Por favor seleccioná una cancha.');
-      return;
-    }
-    if (isCourtOccupiedForTime(data.court_id)) {
-      setErrorMessage('La cancha seleccionada ya está ocupada en ese horario. Por favor elegí otra cancha.');
-      return;
-    }
-    const avail = getAvailableHours();
-    if (!avail.includes(data.time) && !(data.id && initialData?.time === data.time)) {
-      setErrorMessage('Este horario ya no está disponible. Elegí otro.');
-      return;
-    }
-
-    const defaultMethod = toBookingMethod(orderedBookingMethods[0]);
-    if (!data.id) {
-      // Para nueva reserva: forzar el bloque de pago inicial con el primer método predeterminado y monto vacío ''
-      if (bookingPayments.length <= 1 && (bookingPayments[0]?.amount === '' || Number(bookingPayments[0]?.amount) === 0)) {
-        setBookingPayments([
-          { id: bookingPayments[0]?.id || `bpay_${Date.now()}`, method: defaultMethod, amount: '' }
-        ]);
-      }
-    } else {
-      if (bookingPayments.length <= 1 && (bookingPayments[0]?.amount === '' || Number(bookingPayments[0]?.amount) === 0)) {
-        setBookingPayments([
-          { id: `bpay_${Date.now()}`, method: toBookingMethod(bookingPayments[0]?.method) || defaultMethod, amount: priceTotal }
-        ]);
-      }
-    }
-    setStep(2);
-  };
-
-  // Guardado de la reserva con validación robusta y mensaje claro ante colisiones
-  const handleSubmit = async () => {
-    setErrorMessage(null);
-    if (!data.time) {
-      setErrorMessage('Por favor elegí un horario.');
-      return;
-    }
-    if (!data.court_id) {
-      setErrorMessage('Por favor seleccioná una cancha.');
-      return;
-    }
-
-    const isCancelled = data.status === 'cancelado' || data.status === 'cancelled';
-
-    if (!isCancelled && isCourtOccupiedForTime(data.court_id)) {
-      setErrorMessage('La cancha seleccionada ya está ocupada en ese horario. Por favor elegí otra cancha.');
-      return;
-    }
-
-    const avail = getAvailableHours();
-    if (!isCancelled && !avail.includes(data.time) && !(data.id && initialData?.time === data.time)) {
-      setErrorMessage('Este horario ya no está disponible. Elegí otro.');
-      return;
-    }
-
-    const finalPayments = [...bookingPayments];
-    if (!isCancelled && priceTotal > 0) {
-      if (isBookingFalta) {
-        setErrorMessage(
-          `Faltan $${bookingFaltante.toLocaleString()} por asignar para completar el total de la reserva ($${priceTotal.toLocaleString()}).`
-        );
-        return;
-      }
-      if (isBookingSobra) {
-        // Autocorregir excedente de efectivo antes de guardar
-        const cashIdx = finalPayments.map(p => p.method).lastIndexOf('Efectivo');
-        const targetIdx = cashIdx >= 0 ? cashIdx : finalPayments.length - 1;
-        const curAmt = Number(finalPayments[targetIdx]?.amount) || 0;
-        finalPayments[targetIdx] = {
-          ...finalPayments[targetIdx],
-          amount: Math.max(0, curAmt - bookingSobrante)
-        };
-      }
-    }
-
-    const selectedHost = users.find(u => String(u.id) === String(data.host_id));
-    const hasClient = Boolean((selectedHost && selectedHost.id) || (data.clientName && String(data.clientName).trim()));
-    const hasPendingPayment = finalPayments.some(p => p.method === 'Pendiente' && (Number(p.amount) || 0) > 0);
-    if (!isCancelled && hasPendingPayment && !hasClient) {
-      setErrorMessage('Es obligatorio seleccionar o ingresar un cliente cuando hay saldo pendiente.');
-      return;
-    }
-
-    const clientName = selectedHost?.name || data.clientName || 'Cliente';
-    const clientPhone = selectedHost?.phone || data.clientPhone || '';
-    const clientEmail = selectedHost?.email || data.clientEmail || '';
-
-    const [y, m, d] = (data.date || '').split('-').map(Number);
-    const [hh, mm] = (data.time || '18:00').split(':').map(Number);
-    const startDateTime = (!isNaN(y) && !isNaN(m) && !isNaN(d)) 
-      ? new Date(y, m - 1, d, isNaN(hh) ? 18 : hh, isNaN(mm) ? 0 : mm)
-      : new Date();
-    const endDateTime = new Date(startDateTime.getTime() + selectedDuration * 60 * 1000);
-    const endTimeStr = `${String(endDateTime.getHours()).padStart(2, '0')}:${String(endDateTime.getMinutes()).padStart(2, '0')}`;
-    const courtName = selectedCourt?.name || 'Cancha';
-
-    const paidAmount = finalPayments
-      .filter(p => p.method !== 'Pendiente')
-      .reduce((s, p) => s + (Number(p.amount) || 0), 0);
-    const pendingAmount = finalPayments
-      .filter(p => p.method === 'Pendiente')
-      .reduce((s, p) => s + (Number(p.amount) || 0), 0);
-
-    const mapMethod = (m: string): FinancialPaymentMethod => {
-      const lower = m.toLowerCase();
-      if (lower.includes('transf') || lower === 'transfer') return 'transfer';
-      if (lower.includes('crédito') || lower.includes('tarjeta') || lower === 'credit') return 'credit';
-      return 'cash';
-    };
-
-    const paidPayments = finalPayments
-      .filter(p => p.method !== 'Pendiente' && (Number(p.amount) || 0) > 0)
-      .map(p => ({
-        amount: Number(p.amount),
-        paymentMethod: mapMethod(p.method),
-        notes: `Cobro reserva (${p.method}) · ${clientName}`
-      }));
-
-    const isEditing = Boolean(data.id);
-    const previousDeposit = isEditing ? initialPaidOnOpenRef.current : 0;
-    const deltaPaid = isEditing ? Math.max(0, Number((paidAmount - previousDeposit).toFixed(2))) : paidAmount;
-
-    let deltaPayments = paidPayments;
-    if (isEditing) {
-      let remainingToSkip = previousDeposit;
-      deltaPayments = [];
-      for (const p of paidPayments) {
-        if (remainingToSkip >= p.amount) {
-          remainingToSkip -= p.amount;
-        } else if (remainingToSkip > 0) {
-          deltaPayments.push({
-            ...p,
-            amount: Number((p.amount - remainingToSkip).toFixed(2))
-          });
-          remainingToSkip = 0;
-        } else {
-          deltaPayments.push(p);
-        }
-      }
-    }
-
-    const effectiveTotalPaid = isEditing ? Math.max(previousDeposit, paidAmount) : paidAmount;
-    const paymentStatus = isCancelled ? 'cancelled' : (effectiveTotalPaid >= priceTotal && priceTotal > 0 ? 'pagado' : (effectiveTotalPaid > 0 ? 'seña' : 'pendiente'));
-
-    setIsSubmitting(true);
-    try {
-      const resolvedCanonId = selectedHost?.canonicalId || data.canonicalId;
-      const resolvedCanonName = selectedHost?.canonicalName || data.canonicalName;
-      const resolvedHistId = selectedHost?.historicalId || data.historicalId;
-      const resolvedHistIds = selectedHost?.historicalIds || data.historicalIds;
-
-      await onCreate({
-        ...data,
-        courtId: data.court_id,
-        courtName,
-        clientName,
-        userName: clientName,
-        clientPhone,
-        userPhone: clientPhone,
-        clientEmail,
-        userEmail: clientEmail,
-        userId: selectedHost?.id ? String(selectedHost.id) : '0',
-        date: data.date,
-        startTime: data.time,
-        endTime: endTimeStr,
-        start_time: startDateTime.toISOString(),
-        end_time: endDateTime.toISOString(),
-        durationMinutes: selectedDuration,
-        price: priceTotal,
-        price_total: priceTotal,
-        deposit: effectiveTotalPaid,
-        amount_paid: effectiveTotalPaid,
-        hostAmountPaid: effectiveTotalPaid,
-        host_amount_paid: effectiveTotalPaid,
-        amountPending: pendingAmount,
-        ...(isEditing ? {
-          previousDeposit,
-          deltaPaid,
-          deltaPayments,
-          ...(deltaPaid > 0 ? { idempotencyKey: `booking_edit_${data.id}_${Date.now()}` } : {})
-        } : {
-          payments: paidPayments
-        }),
-        status: isCancelled ? 'cancelado' : (() => {
-          const now = new Date();
-          return endDateTime < now ? 'jugado' : 'confirmado';
-        })(),
-        paymentStatus,
-        payment_status: paymentStatus,
-        notes: data.notes || '',
-        ...(resolvedCanonId ? { canonicalId: resolvedCanonId } : {}),
-        ...(resolvedCanonName ? { canonicalName: resolvedCanonName } : {}),
-        ...(resolvedHistId ? { historicalId: resolvedHistId } : {}),
-        ...(Array.isArray(resolvedHistIds) && resolvedHistIds.length > 0 ? { historicalIds: resolvedHistIds } : {})
-      });
-      onClose();
-    } catch (err: any) {
-      console.error('Error al guardar la reserva:', err);
-      setErrorMessage(err?.message || 'Este horario ya no está disponible. Elegí otro.');
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  // Alta anidada de usuario usando NewUserModal sin desmontar el modal de reserva
-  const handleSaveFromNewUserModal = async (userData: any) => {
-    let realUserId = '';
-    if (onQuickAddUser) {
-      try {
-        const res = await onQuickAddUser({
-          name: userData.name,
-          phone: userData.phone,
-          email: userData.email,
-          address: userData.address,
-          city: userData.address,
-          gender: userData.gender,
-          acquisitionChannel: userData.acquisitionChannel || 'WhatsApp',
-          category: userData.category || 'jugador',
-          birthDate: userData.birthDate || '',
-          notes: '',
-          preferredFoot: '',
-          status: 'activo'
-        });
-        if (res && typeof res === 'string') {
-          realUserId = res;
-        }
-      } catch (err) {
-        console.warn('Error al crear usuario rápido:', err);
-      }
-    }
-
-    const assignedId = realUserId || `temp_${Date.now()}`;
-
-    // Auto-seleccionar el usuario creado y conservar intactos los demás campos
-    setData((prev: any) => ({
-      ...prev,
-      host_id: assignedId,
-      userId: assignedId,
-      clientName: userData.name,
-      clientPhone: userData.phone,
-      clientEmail: userData.email || ''
-    }));
-
-    setIsAddingNewUser(false);
-  };
-
-  const selectedHost = users.find(u => String(u.id) === String(data.host_id));
-  const hasClient = Boolean((selectedHost && selectedHost.id) || (data.clientName && String(data.clientName).trim()));
-  const clientDisplayName = selectedHost?.name || data.clientName || '';
-  const clientDisplayPhone = selectedHost?.phone || data.clientPhone || '';
-  const hasPendingBookingPayment = bookingPayments.some(p => p.method === 'Pendiente' && (Number(p.amount) || 0) > 0);
-  const isBookingClientBlocked = hasPendingBookingPayment && !hasClient;
-  const canConfirmBooking = (isBookingMathExact || isBookingSobra) && !isBookingClientBlocked && !isSubmitting && priceTotal > 0;
-
-  const endTimeStr = computeEndTime(data.time || '18:00', selectedDuration);
-
-  const selectedUserName = clientDisplayName;
-  const filteredUsers = users.filter(u => {
-    if (!u || isUserHiddenForComplex(u, complexId)) return false;
-    if (!userSearch) return true;
-    const term = userSearch.toLowerCase();
-    return (
-      u.name.toLowerCase().includes(term) ||
-      (u.canonicalName && u.canonicalName.toLowerCase().includes(term)) ||
-      (u.phone && u.phone.includes(term))
-    );
-  });
-
-  return (
-    <>
-      <div 
-        className="fixed inset-0 z-[70] flex flex-col justify-end bg-black/60 backdrop-blur-xs p-0 sm:p-4"
-        onClick={onClose}
-      >
-        <motion.div 
-          initial={{ y: '100%' }}
-          animate={{ y: 0 }}
-          exit={{ y: '100%' }}
-          transition={{ type: 'spring', damping: 28, stiffness: 300 }}
-          onClick={(e) => e.stopPropagation()}
-          className="w-full max-w-lg rounded-t-[32px] sm:rounded-3xl bg-[#f4f6f7] dark:bg-slate-900 border-t border-x border-gray-100 dark:border-slate-800 shadow-2xl overflow-hidden mx-auto flex flex-col max-h-[92vh]"
-        >
-          {/* Barra gris de arrastre */}
-          <div className="w-12 h-1.5 bg-gray-300 dark:bg-slate-700 rounded-full mx-auto mt-3 mb-2 shrink-0" />
-
-          {/* En Paso 1: Cabecera con pestañas. En Paso 2: Cabecera estandarizada con botón volver */}
-          {step === 1 ? (
-            <div className="px-4 sm:px-5 pb-3 border-b border-gray-100 dark:border-slate-800 shrink-0 space-y-2.5 bg-[#f4f6f7] dark:bg-slate-900">
-              <div className="relative flex items-center justify-center min-h-[28px]">
-                <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white text-center">
-                  {data.id ? 'Editar reserva' : 'Crear reserva'}
-                </h2>
-
-                <div className="absolute right-0 flex items-center gap-1">
-                  {data.id && onDeleteBooking && !isStaff && !isJogoCreated && (
-                    <button 
-                      type="button" 
-                      onClick={() => onDeleteBooking(initialData || data)}
-                      className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors cursor-pointer"
-                      title="Eliminar reserva definitivamente"
-                    >
-                      <Trash2 size={18} />
-                    </button>
-                  )}
-                  <button 
-                    type="button" 
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onClose();
-                    }}
-                    className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 p-1 cursor-pointer"
-                    aria-label="Cerrar"
-                  >
-                    <X size={18} />
-                  </button>
-                </div>
-              </div>
-
-              {/* Selector de pasos visual plano sin fondo de caja */}
-              <div className="grid grid-cols-2 gap-4 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => setStep(1)}
-                  className="cursor-pointer text-left flex flex-col items-center"
-                >
-                  <span className={cn(
-                    "text-xs sm:text-sm pb-1.5 block text-center transition-colors",
-                    step === 1 ? "font-bold text-slate-900 dark:text-white" : "font-semibold text-slate-400"
-                  )}>
-                    Datos de la reserva
-                  </span>
-                  <div className={cn(
-                    "h-1 rounded-full w-full transition-all",
-                    step === 1 ? "bg-[#0f9d42]" : "bg-slate-200 dark:bg-slate-700"
-                  )} />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleProceedToPayment}
-                  className="cursor-pointer text-left flex flex-col items-center"
-                >
-                  <span className="text-xs sm:text-sm pb-1.5 block text-center transition-colors font-semibold text-slate-400">
-                    Registrar cobro
-                  </span>
-                  <div className="h-1 rounded-full w-full transition-all bg-slate-200 dark:bg-slate-700" />
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="shrink-0 px-4 py-3 sm:px-5 sm:py-3.5 border-b border-gray-100 dark:border-slate-800 flex items-center justify-between bg-white dark:bg-slate-900 z-20">
-              <button
-                type="button"
-                onClick={() => {
-                  setErrorMessage(null);
-                  setStep(1);
-                }}
-                className="p-1 rounded-xl hover:bg-gray-100 dark:hover:bg-slate-800 text-gray-800 dark:text-white transition-colors cursor-pointer"
-                title="Volver al Paso 1"
-              >
-                <ChevronLeft size={24} />
-              </button>
-              <h3 className="text-base sm:text-lg font-black text-gray-900 dark:text-white flex-1 text-center pr-6">
-                Cobro de reservas
-              </h3>
-            </div>
-          )}
-
-          {/* CUERPO DEL PASO 1: DATOS DEL TURNO */}
-          {step === 1 ? (
-            <>
-              <BookingStepOneForm
-                data={data}
-                setData={setData}
-                courts={courts}
-                selectedCourt={selectedCourt}
-                priceTotal={priceTotal}
-                selectedDuration={selectedDuration}
-                selectedUserName={selectedUserName}
-                isSelectUserOpen={isSelectUserOpen}
-                setIsSelectUserOpen={setIsSelectUserOpen}
-                userSearch={userSearch}
-                setUserSearch={setUserSearch}
-                userSearchInputRef={userSearchInputRef}
-                filteredUsers={filteredUsers}
-                onOpenNewUser={() => setIsAddingNewUser(true)}
-                allHalfHourSlots={allHalfHourSlots}
-                displayHours={displayHours}
-                isCourtOccupiedForTime={isCourtOccupiedForTime}
-                onCourtChange={(newCourtId) => {
-                  if (isCourtOccupiedForTime(newCourtId)) return;
-                  const court = courts.find((c) => String(c.id) === String(newCourtId));
-                  const nextDuration = !data.id ? getCourtDefaultDuration(court) : selectedDuration;
-                  const newPrice = getCourtPriceForDuration(court, nextDuration);
-                  setData((prev: any) => ({
-                    ...prev,
-                    court_id: newCourtId,
-                    ...(!prev.id ? { durationMinutes: nextDuration } : {}),
-                  }));
-                  if (data.id && initialPaidOnOpenRef.current <= 0 && bookingPayments.length <= 1) {
-                    setBookingPayments([
-                      { id: `bpay_${Date.now()}`, method: 'Pendiente', amount: newPrice },
-                    ]);
-                  }
-                }}
-                errorMessage={errorMessage}
-              />
-
-              {/* Botón de Acción al Pie para Paso 1 */}
-              {(() => {
-                const isStepOneDisabled =
-                  isSubmitting ||
-                  (!data.host_id && !data.clientName) ||
-                  !data.date ||
-                  !data.time ||
-                  !data.court_id;
-                return (
-                  <div className="flex flex-col gap-2 px-4 sm:px-5 py-3.5 shrink-0 bg-[#f4f6f7] dark:bg-slate-900">
-                    <button
-                      type="button"
-                      onClick={(data.id && isBookingMathExact) ? handleSubmit : handleProceedToPayment}
-                      disabled={isStepOneDisabled}
-                      className={cn(
-                        'w-full py-3.5 rounded-2xl font-bold text-sm sm:text-base transition-colors cursor-pointer',
-                        isStepOneDisabled
-                          ? 'bg-slate-300 dark:bg-slate-700 text-white cursor-not-allowed'
-                          : 'bg-[#0f9d42] hover:bg-emerald-700 text-white shadow-sm'
-                      )}
-                    >
-                      {data.id && isBookingMathExact ? 'Guardar cambios' : 'Continuar'}
-                    </button>
-
-                    {data.id && (data.status !== 'cancelado' && data.status !== 'cancelled') && onCancelBooking && !isJogoCreated && (
-                      <button
-                        type="button"
-                        onClick={() => onCancelBooking(initialData || data)}
-                        disabled={isSubmitting}
-                        className="w-full py-2 rounded-xl font-bold text-xs sm:text-sm text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        Cancelar reserva
-                      </button>
-                    )}
-                  </div>
-                );
-              })()}
-            </>
-        ) : (
-          /* CUERPO DEL PASO 2: REGISTRAR EL PAGO (IDÉNTICO A MOSTRADOR Y GASTOS) */
-          <div 
-            className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4"
-            onClick={() => {
-              setIsBookingClientSearchOpen(false);
-              setDeleteBookingMenuRowId(null);
-            }}
-          >
-            {/* Resumen centrado */}
-            <div className="text-center pt-2 pb-1 space-y-1">
-              <span className="text-xs text-gray-400 font-medium lowercase block">
-                total a cobrar
-              </span>
-              <span className="text-4xl font-black text-gray-900 dark:text-white font-mono tracking-tight block">
-                ${priceTotal.toLocaleString()}
-              </span>
-              <div className="max-w-[240px] sm:max-w-[260px] mx-auto pt-1.5 flex items-center justify-between gap-4 text-left">
-                <span className="text-xs font-medium text-gray-500 dark:text-slate-400 truncate">
-                  {selectedCourt?.name || 'Cancha'}
-                </span>
-                <span className="text-xs font-medium text-gray-500 dark:text-slate-400 shrink-0">
-                  {data.time} a {endTimeStr} hs
-                </span>
-              </div>
-            </div>
-
-            {/* Fila Cliente: Título cliqueable sin caja (o info del cliente seleccionado) */}
-            <div ref={bookingClientBoxRef} className="space-y-1.5" onClick={(e) => e.stopPropagation()}>
-              {!hasClient ? (
-                <div>
-                  <button
-                    type="button"
-                    onClick={() => setIsBookingClientSearchOpen(!isBookingClientSearchOpen)}
-                    className={`text-left font-bold text-sm cursor-pointer block ${
-                      isBookingClientBlocked 
-                        ? 'text-red-600' 
-                        : 'text-gray-600 dark:text-slate-300 hover:text-gray-900 dark:hover:text-white'
-                    }`}
-                  >
-                    {isBookingClientBlocked 
-                      ? '+ Añadir cliente (Obligatorio) *' 
-                      : '+ Añadir cliente (opcional)'}
-                  </button>
-
-                  {isBookingClientSearchOpen && (
-                    <div className="mt-2 p-3 bg-white dark:bg-slate-800 rounded-2xl border border-gray-100 dark:border-slate-700 shadow-lg space-y-2">
-                      <div className="relative">
-                        <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-                        <input
-                          type="text"
-                          placeholder="Buscar por nombre o teléfono..."
-                          value={userSearch}
-                          onChange={(e) => setUserSearch(e.target.value)}
-                          className="w-full h-8 pl-8 pr-3 rounded-xl bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-xs font-medium text-gray-900 dark:text-white outline-none focus:ring-1 focus:ring-[#129D44]"
-                          autoFocus
-                        />
-                      </div>
-
-                      <div className="max-h-28 overflow-y-auto divide-y divide-gray-100 dark:divide-slate-700 text-xs">
-                        {filteredUsers.length === 0 ? (
-                          <p className="p-2 text-gray-400 text-center">No hay clientes disponibles</p>
-                        ) : (
-                          filteredUsers.map((u, uIdx) => (
-                            <div
-                              key={`booking-client-opt-${u.id || uIdx}-${uIdx}`}
-                              onClick={() => {
-                                setData((prev: any) => ({
-                                  ...prev,
-                                  host_id: u.id,
-                                  userId: u.id,
-                                  clientName: u.name,
-                                  clientPhone: u.phone || '',
-                                  clientEmail: u.email || '',
-                                  canonicalId: u.canonicalId,
-                                  canonicalName: u.canonicalName,
-                                  historicalId: u.historicalId,
-                                  historicalIds: u.historicalIds
-                                }));
-                                setIsBookingClientSearchOpen(false);
-                                setUserSearch('');
-                              }}
-                              className="p-2 hover:bg-emerald-50 dark:hover:bg-slate-700/60 rounded-lg flex items-center justify-between cursor-pointer transition-colors"
-                            >
-                              <div>
-                                <p className="font-bold text-gray-900 dark:text-white">{u.name}</p>
-                                <p className="text-[11px] text-[#129D44] font-mono">{u.phone || '-'}</p>
-                              </div>
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="flex items-center justify-between py-1">
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-gray-900 dark:text-white truncate">
-                      {clientDisplayName}
-                    </p>
-                    {clientDisplayPhone ? (
-                      <p
-                        onClick={() => {
-                          const cleanPhone = clientDisplayPhone.replace(/\D/g, '');
-                          if (cleanPhone) window.open(`https://wa.me/${cleanPhone}`, '_blank');
-                        }}
-                        className="text-xs font-mono text-[#129D44] hover:underline cursor-pointer"
-                        title="Enviar WhatsApp"
-                      >
-                        {clientDisplayPhone}
-                      </p>
-                    ) : (
-                      <p className="text-xs text-gray-400 font-mono">Sin teléfono</p>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setData((prev: any) => ({
-                        ...prev,
-                        host_id: '',
-                        clientName: '',
-                        clientPhone: '',
-                        clientEmail: '',
-                        canonicalId: undefined,
-                        canonicalName: undefined,
-                        historicalId: undefined,
-                        historicalIds: undefined
-                      }));
-                    }}
-                    className="p-1.5 text-gray-400 hover:text-rose-500 rounded-lg cursor-pointer transition-colors"
-                    title="Quitar cliente"
-                  >
-                    <Trash2 size={16} />
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Filas de Métodos de Pago */}
-            <div className="space-y-2 pt-1">
-              <div className="text-sm font-bold text-gray-600 dark:text-slate-300 text-left">
-                Método de pago
-              </div>
-
-              <div className="space-y-1.5">
-                {bookingPayments.map((p, idx) => {
-                  const isDeleteOpen = deleteBookingMenuRowId === p.id;
-
-                  return (
-                    <div
-                      key={`bpay-row-${p.id}-${idx}`}
-                      className="bg-transparent border-none shadow-none py-1.5 relative"
-                    >
-                      {/* Fila principal en una sola línea horizontal */}
-                      <div className="flex items-center justify-between w-full">
-                        {/* Zona 1: Icono + Nombre del método */}
-                        <div 
-                          onClick={() => {
-                            setEditingBookingPaymentIndex(idx);
-                            setIsBookingPaymentSheetOpen(true);
-                          }}
-                          className="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer py-1"
-                        >
-                          {renderBookingMethodIcon(p.method)}
-                          <span className="font-black text-sm text-gray-900 dark:text-white truncate">
-                            {p.method}
-                          </span>
-                        </div>
-
-                        {/* Zona 2: Badge de Monto SIN BORDE */}
-                        <div className="flex items-center gap-2 shrink-0">
-                          <input
-                            type="number"
-                            min={0}
-                            placeholder="0"
-                            value={p.amount}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setBookingPayments((prev) => {
-                                const copy = [...prev];
-                                copy[idx] = { ...copy[idx], amount: val === '' ? '' : Number(val) };
-                                return copy;
-                              });
-                            }}
-                            className={`border-0 border-none ring-0 focus:ring-0 outline-none rounded-lg px-3 py-1.5 w-24 text-center font-bold text-xs sm:text-sm transition-colors ${
-                              isBookingFalta 
-                                ? 'bg-[#fce8e8] text-gray-900 dark:bg-red-950/50 dark:text-white' 
-                                : 'bg-emerald-100 text-[#129D44] dark:bg-emerald-950/60 dark:text-emerald-400 font-black'
-                            }`}
-                          />
-
-                          {/* Zona 3: Flecha > con Popover de Borrado */}
-                          <div className="relative shrink-0">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setDeleteBookingMenuRowId(isDeleteOpen ? null : p.id);
-                              }}
-                              className="p-1 text-gray-400 hover:text-gray-600 rounded-lg cursor-pointer transition-colors"
-                            >
-                              <ChevronRight size={18} />
-                            </button>
-
-                            {isDeleteOpen && (
-                              <div className="absolute right-0 top-full mt-1 z-30 animate-in fade-in zoom-in-95 duration-150">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleRemoveBookingPaymentBlock(p.id);
-                                    setDeleteBookingMenuRowId(null);
-                                  }}
-                                  className="px-3 py-1.5 bg-white dark:bg-slate-800 rounded-xl shadow-xl border border-gray-200 dark:border-slate-700 text-gray-500 dark:text-slate-300 hover:text-gray-700 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                                >
-                                  <Trash2 size={13} />
-                                  <span>Borrar método de pago</span>
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Renglón inferior alineado bajo el badge */}
-                      {bookingFaltante > 0 && (
-                        <div className="text-right pr-7 mt-0.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBookingPayments((prev) => {
-                                const copy = [...prev];
-                                const cur = Number(copy[idx].amount) || 0;
-                                copy[idx] = { ...copy[idx], amount: cur + bookingFaltante };
-                                return copy;
-                              });
-                            }}
-                            className="text-[11px] font-bold text-rose-600 underline cursor-pointer"
-                          >
-                            Faltan ${bookingFaltante.toLocaleString()}
-                          </button>
-                        </div>
-                      )}
-
-                      {bookingSobrante > 0 && (
-                        <div className="text-right pr-7 mt-0.5">
-                          <button
-                            type="button"
-                            onClick={handleAutocorrectBookingSobrante}
-                            className="text-[11px] font-bold text-[#129D44] underline cursor-pointer"
-                          >
-                            Sobran ${bookingSobrante.toLocaleString()}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Botón "+ agregar método de pago" con fondo transparente */}
-              {bookingFaltante > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingBookingPaymentIndex(null);
-                    setIsBookingPaymentSheetOpen(true);
-                  }}
-                  className="w-full py-2.5 rounded-xl bg-transparent border border-gray-200 dark:border-slate-700 text-center font-bold text-xs sm:text-sm text-gray-700 dark:text-slate-100 hover:bg-gray-50/50 transition-colors cursor-pointer"
-                >
-                  + agregar método de pago
-                </button>
-              )}
-            </div>
-
-            {errorMessage && (
-              <div className="p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
-                <AlertCircle size={16} className="shrink-0" />
-                <span>{errorMessage}</span>
-              </div>
-            )}
-
-            {/* Botón Principal Inferior en Paso 2 de Reservas */}
-            <div className="pt-2">
-              <button
-                type="button"
-                onClick={handleSubmit}
-                disabled={!canConfirmBooking}
-                className="w-full py-3.5 bg-[#129D44] hover:bg-[#099609] text-white font-black text-sm rounded-2xl shadow-lg shadow-[#129D44]/25 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {isSubmitting ? 'Guardando...' : (data.id ? 'Guardar Cambios' : 'Confirmar Reserva')}
-              </button>
-            </div>
-          </div>
-        )}
-      </motion.div>
-    </div>
-
-    {/* Sub-Bottom Sheet para selección de método de pago de reservas */}
-    <AnimatePresence>
-      {isBookingPaymentSheetOpen && (
-        <div 
-          className="fixed inset-0 z-[80] flex flex-col justify-end bg-black/60 backdrop-blur-xs select-none"
-          onClick={() => {
-            setIsBookingPaymentSheetOpen(false);
-            setEditingBookingPaymentIndex(null);
-          }}
-        >
-          <motion.div
-            drag="y"
-            dragConstraints={{ top: 0, bottom: 0 }}
-            dragElastic={{ top: 0, bottom: 0.8 }}
-            onDragEnd={(_, info) => {
-              if (info.offset.y > 100 || info.velocity.y > 500) {
-                setIsBookingPaymentSheetOpen(false);
-                setEditingBookingPaymentIndex(null);
-              }
-            }}
-            dragControls={bookingSheetDragControls}
-            dragListener={false}
-            initial={{ y: '100%' }}
-            animate={{ y: 0 }}
-            exit={{ y: '100%' }}
-            transition={{ type: 'spring', damping: 28, stiffness: 300 }}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg mx-auto bg-white dark:bg-slate-900 rounded-t-[32px] p-5 shadow-2xl border-t border-x border-gray-100 dark:border-slate-800"
-          >
-            <div 
-              onPointerDown={(e) => bookingSheetDragControls.start(e)}
-              className="touch-none cursor-grab active:cursor-grabbing text-center space-y-1 -mt-1 mb-2"
-            >
-              <div className="w-12 h-1.5 bg-gray-300 dark:bg-slate-700 rounded-full mx-auto mb-2 shrink-0" />
-              <h4 className="font-black text-base text-gray-900 dark:text-white">
-                {editingBookingPaymentIndex !== null ? 'Cambiar método de pago' : 'Agregar método de pago'}
-              </h4>
-              <p className="text-xs text-gray-400">
-                mantené presionado para ordenar los métodos de pago según tu preferencia
-              </p>
-            </div>
-
-            <Reorder.Group
-              axis="y"
-              values={orderedBookingMethods}
-              onReorder={handleSaveBookingMethodsOrder}
-              className="space-y-2 py-2"
-            >
-              {orderedBookingMethods.map((m) => (
-                <Reorder.Item
-                  key={`reorder-booking-sheet-${m}`}
-                  value={m}
-                  className="p-3.5 bg-gray-50 dark:bg-slate-800 rounded-2xl border border-gray-200/80 dark:border-slate-700 flex items-center justify-between cursor-pointer hover:border-gray-400 transition-colors shadow-2xs"
-                  onClick={() => {
-                    if (editingBookingPaymentIndex !== null) {
-                      handleChangeBookingBlockMethod(editingBookingPaymentIndex, toBookingMethod(m));
-                    } else {
-                      handleAddNewBookingPaymentMethod(toBookingMethod(m));
-                    }
-                    setIsBookingPaymentSheetOpen(false);
-                    setEditingBookingPaymentIndex(null);
-                  }}
-                >
-                  <div className="flex items-center gap-3">
-                    {renderBookingMethodIcon(m)}
-                    <span className="font-black text-sm text-gray-900 dark:text-white">
-                      {m}
-                    </span>
-                  </div>
-                  <div
-                    className="p-2 text-gray-400 cursor-grab active:cursor-grabbing hover:text-gray-600"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <GripVertical size={18} />
-                  </div>
-                </Reorder.Item>
-              ))}
-            </Reorder.Group>
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
-
-      {/* 2.2. Modal Anidado '+ Nuevo Cliente' usando NewUserModal sobre la pantalla actual */}
-      {isAddingNewUser && (
-        <NewUserModal 
-          isOpen={isAddingNewUser}
-          existingUsers={users}
-          onClose={() => setIsAddingNewUser(false)}
-          onSave={handleSaveFromNewUserModal}
-        />
-      )}
-    </>
   );
 };
 
@@ -5220,975 +3424,13 @@ const RetentionStats = ({ onClose, complexId = '' }: { onClose: () => void, comp
   );
 };
 
-// Helper: Local date in format YYYY-MM-DD without timezone shifts
-function getTodayLocalYMD(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-// Helper: Safely add/subtract days without timezone drift
-function shiftDateYMD(dateStr: string, deltaDays: number): string {
-  if (!dateStr || !dateStr.includes('-')) return getTodayLocalYMD();
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(y, m - 1, d + deltaDays);
-  const curY = dt.getFullYear();
-  const curM = String(dt.getMonth() + 1).padStart(2, '0');
-  const curD = String(dt.getDate()).padStart(2, '0');
-  return `${curY}-${curM}-${curD}`;
-}
-
-// Helper: Get array of 7 days (Monday to Sunday) containing dateStr
-function getWeekDaysArray(dateStr: string) {
-  if (!dateStr || !dateStr.includes('-')) dateStr = getTodayLocalYMD();
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const ref = new Date(y, m - 1, d);
-  const dayOfWeek = ref.getDay(); // 0 is Sunday, 1 is Monday ... 6 is Saturday
-  // Monday is index 1. If Sunday (0), offset is -6. Otherwise 1 - dayOfWeek.
-  const mondayOffset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-  const monday = new Date(y, m - 1, d + mondayOffset);
-
-  const labels = ['Lun', 'Mar', 'Mie', 'Jue', 'Vie', 'Sab', 'Dom'];
-  const todayStr = getTodayLocalYMD();
-
-  return Array.from({ length: 7 }, (_, i) => {
-    const cur = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i);
-    const curY = cur.getFullYear();
-    const curM = String(cur.getMonth() + 1).padStart(2, '0');
-    const curD = String(cur.getDate()).padStart(2, '0');
-    const curStr = `${curY}-${curM}-${curD}`;
-    return {
-      dateStr: curStr,
-      dayLabel: labels[i],
-      dayNumber: curD,
-      isToday: curStr === todayStr,
-      isSelected: curStr === dateStr
-    };
-  });
-}
-
-function formatMonthYearHeading(dateStr: string): string {
-  if (!dateStr || !dateStr.includes('-')) return '';
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(y, m - 1, d);
-  const monthName = dt.toLocaleString('es-ES', { month: 'long' });
-  return `${monthName.charAt(0).toUpperCase() + monthName.slice(1)} ${y}`;
-}
-
-function formatListCardDateTime(dateStr?: string, timeStr?: string): string {
-  if (!dateStr) return timeStr ? `${timeStr}hs` : '-';
-  const parts = dateStr.split('-');
-  const cleanTime = timeStr ? timeStr.substring(0, 5) : '00:00';
-  if (parts.length === 3) {
-    const y = parseInt(parts[0], 10);
-    const m = parseInt(parts[1], 10);
-    const d = parseInt(parts[2], 10);
-    const months = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sept', 'oct', 'nov', 'dic'];
-    const monthName = months[m - 1] || '';
-    return `${d} de ${monthName}, ${cleanTime}hs`;
-  }
-  return `${dateStr}, ${cleanTime}hs`;
-}
-
-// 4.2. Componente de Tarjeta de Turno en Lista (Grilla de Alineación 2 Columnas x 3 Filas)
-const MatchListCard = ({ 
-  match, 
-  category, 
-  courtsCount, 
-  onClick,
-  displayClientName
-}: { 
-  match: Match, 
-  category: 'en_juego' | 'proximos' | 'jugados' | 'cancelados', 
-  courtsCount: number, 
-  onClick: () => void,
-  displayClientName?: string
-}) => {
-  const deposit = Number(match.deposit ?? match.amount_paid ?? 0);
-  const totalPrice = Number(match.price_total ?? match.price ?? 0);
-  const clientName = displayClientName || match.host_name || match.userName || (match as any).user_name || (match as any).clientName || 'Cliente';
-  const courtName = match.courtName || match.court_name || 'Cancha';
-  const showCourt = courtsCount > 1;
-
-  const matchDate = match.date || (match.start_time ? String(match.start_time).split('T')[0] : '');
-  const matchTime = match.startTime || (match.start_time && match.start_time.includes('T') ? match.start_time.split('T')[1].substring(0, 5) : '');
-
-  return (
-    <div
-      onClick={onClick}
-      className="p-3 sm:p-3.5 hover:bg-gray-50/70 dark:hover:bg-slate-800/40 transition-colors cursor-pointer flex flex-col justify-between gap-1 border-b border-gray-100 dark:border-slate-800 last:border-b-0"
-    >
-      {/* Grilla de Alineación (2 Columnas x 3 Filas) */}
-
-      {/* Fila 1 (Superior): Fecha y hora legible (izq.) <---> Badge de Estado (der.) */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-gray-500 dark:text-slate-400 text-xs sm:text-sm lg:text-base font-medium truncate">
-          <Clock size={13} className="text-gray-400 shrink-0" />
-          <span className="truncate">{formatListCardDateTime(matchDate, matchTime)}</span>
-        </div>
-        <div className="shrink-0">
-          {category === 'en_juego' && (
-            <div className="flex items-center gap-1.5 text-red-600 dark:text-red-400 font-bold text-xs lg:text-sm lg:px-2.5 lg:py-0.5 rounded-full animate-pulse">
-              <span className="w-2 h-2 rounded-full bg-red-500" />
-              <span>En juego</span>
-            </div>
-          )}
-          {category === 'proximos' && (
-            <span className="text-[#062EFC] dark:text-[#6680FF] font-bold text-xs lg:text-sm lg:px-2.5 lg:py-0.5 rounded-full">
-              Próximo
-            </span>
-          )}
-          {category === 'jugados' && (
-            <span className="text-emerald-600 dark:text-emerald-400 font-bold text-xs lg:text-sm lg:px-2.5 lg:py-0.5 rounded-full">
-              Jugado
-            </span>
-          )}
-          {category === 'cancelados' && (
-            <span className="text-gray-500 dark:text-slate-400 font-bold text-xs lg:text-sm lg:px-2.5 lg:py-0.5 rounded-full">
-              Cancelado
-            </span>
-          )}
-        </div>
-      </div>
-
-      {/* Fila 2 (Media): Nombre del cliente en negrita (izq.) <---> Monto total del turno (der.) */}
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-extrabold text-gray-900 dark:text-white text-sm sm:text-base lg:text-lg truncate">
-          {clientName}
-        </span>
-        <span className="font-extrabold text-gray-900 dark:text-white text-sm sm:text-base lg:text-lg font-mono shrink-0">
-          ${totalPrice.toLocaleString()}
-        </span>
-      </div>
-
-      {/* Fila 3 (Inferior): Nombre de la cancha (izq., visible solo si hay >1 cancha registrada) <---> Seña abonada (der.) */}
-      <div className="flex items-center justify-between gap-2 min-h-[1.25rem]">
-        <div className="text-xs lg:text-sm text-gray-500 dark:text-slate-400 font-semibold truncate">
-          {showCourt ? courtName : ''}
-        </div>
-        <div className="text-xs lg:text-sm font-semibold shrink-0">
-          {deposit > 0 ? (
-            <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-              Seña: ${deposit.toLocaleString()}
-            </span>
-          ) : (
-            <span className="text-gray-400 dark:text-slate-500">
-              Seña: $0
-            </span>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-};
-
-const ScheduleView = ({ 
-  onMatchClick, 
-  onNewBooking, 
-  onUpdateStatus, 
-  refreshKey,
-  complexId = '',
-  onNavigate,
-  users,
-  onDayBookingsCountChange,
-  initialCourts,
-  initialBookings
-}: { 
-  onMatchClick: (match: Match) => void, 
-  onNewBooking: (prefillData?: any) => void, 
-  onUpdateStatus?: (id: number | string, status: string) => void, 
-  refreshKey?: number,
-  complexId?: string,
-  onNavigate?: (tab: NavTabId | string) => void,
-  users?: User[],
-  onDayBookingsCountChange?: (count: number) => void,
-  initialCourts?: Court[],
-  initialBookings?: Match[]
-}) => {
-  // 1. Selector Dual de Vista: Calendario vs. Lista
-  const [viewMode, setViewMode] = useState<'calendar' | 'list'>('calendar');
-
-  const getMatchHostDisplayName = useCallback((m: Match) => {
-    if (users && users.length > 0) {
-      const matched = findMatchingLocalUser(users, {
-        id: m.userId || m.host_id,
-        canonicalId: m.canonicalId || m.canonicalUserId,
-        canonicalUserId: m.canonicalUserId || m.canonicalId,
-        historicalId: m.historicalId,
-        historicalIds: m.historicalIds,
-        phone: m.host_phone || m.userPhone || m.clientPhone,
-        email: m.userEmail || m.clientEmail
-      });
-      if (matched && matched.name && !isGenericPlaceholderName(matched.name)) {
-        return matched.name;
-      }
-    }
-    return m.host_name || m.userName || m.clientName || 'Cliente';
-  }, [users]);
-
-  // 2. Navegación Temporal Semanal: Fecha seleccionada manejada estrictamente como string YYYY-MM-DD local
-  const [selectedDateStr, setSelectedDateStr] = useState<string>(() => getTodayLocalYMD());
-
-  // Firestore snapshots in memory - Inicializados con props para eliminar parpadeo
-  const [matches, setMatches] = useState<Match[]>(() => Array.isArray(initialBookings) ? initialBookings : []);
-  const [courts, setCourts] = useState<Court[]>(() => Array.isArray(initialCourts) ? initialCourts : []);
-  const [isCourtsLoaded, setIsCourtsLoaded] = useState<boolean>(() => Array.isArray(initialCourts) && initialCourts.length > 0);
-
-  // Sincronizar en memoria si llegan initialCourts/initialBookings
-  useEffect(() => {
-    if (Array.isArray(initialCourts) && initialCourts.length > 0 && courts.length === 0) {
-      setCourts(initialCourts);
-      setIsCourtsLoaded(true);
-    }
-    if (Array.isArray(initialBookings) && initialBookings.length > 0 && matches.length === 0) {
-      setMatches(initialBookings);
-    }
-  }, [initialCourts, initialBookings]);
-  
-  // 1.3. Multiselección de Canchas en Grilla persistida en localStorage
-  const [selectedCourtIds, setSelectedCourtIds] = useState<(string | number)[]>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const saved = localStorage.getItem('jogo_agenda_selected_courts');
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-        }
-      } catch (e) {}
-    }
-    if (Array.isArray(initialCourts) && initialCourts.length > 0) {
-      return [initialCourts[0].id];
-    }
-    return [];
-  });
-
-  const [venueHours, setVenueHours] = useState<any[]>([]);
-  const [currentTime, setCurrentTime] = useState<Date>(new Date());
-
-  // 3.4. Zoom persistido en localStorage (default: 64px, rango 32px a 120px)
-  const [slotHeight, setSlotHeight] = useState<number>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const saved = localStorage.getItem('jogo_agenda_zoom');
-        if (saved) {
-          const val = parseInt(saved, 10);
-          if (!isNaN(val) && val >= 32 && val <= 120) return val;
-        }
-      } catch (e) {}
-    }
-    return 64;
-  });
-
-  // Collapsible state for the 4 list sections (cancelados colapsado por defecto)
-  const [collapsedSections, setCollapsedSections] = useState<{ [key: string]: boolean }>({
-    cancelados: true
-  });
-
-  const toggleSection = (sectionKey: string) => {
-    setCollapsedSections(prev => ({ ...prev, [sectionKey]: !prev[sectionKey] }));
-  };
-
-  // Pinch-to-zoom gesture refs and handlers
-  const viewportRef = useRef<HTMLDivElement>(null);
-  const initialPinchDist = useRef<number | null>(null);
-  const initialSlotHeight = useRef<number | null>(null);
-
-  const handleTouchStart = (e: React.TouchEvent) => {
-    if (e.touches.length === 2) {
-      const dist = Math.hypot(
-        e.touches[0].clientX - e.touches[1].clientX,
-        e.touches[0].clientY - e.touches[1].clientY
-      );
-      initialPinchDist.current = dist;
-      initialSlotHeight.current = slotHeight;
-    }
-  };
-
-  const handleTouchMove = (e: React.TouchEvent) => {
-    if (e.touches.length === 2 && initialPinchDist.current !== null && initialSlotHeight.current !== null) {
-      if (e.cancelable) e.preventDefault();
-      const dist = Math.hypot(
-        e.touches[0].clientX - e.touches[1].clientX,
-        e.touches[0].clientY - e.touches[1].clientY
-      );
-      const scale = dist / initialPinchDist.current;
-      const newHeight = Math.round(Math.max(32, Math.min(120, initialSlotHeight.current * scale)));
-      setSlotHeight(newHeight);
-    }
-  };
-
-  const handleTouchEnd = () => {
-    if (initialPinchDist.current !== null) {
-      initialPinchDist.current = null;
-      initialSlotHeight.current = null;
-      try {
-        localStorage.setItem('jogo_agenda_zoom', String(slotHeight));
-      } catch (e) {}
-    }
-  };
-
-  const updateZoomStep = (delta: number) => {
-    setSlotHeight(prev => {
-      const next = Math.max(32, Math.min(120, prev + delta));
-      try {
-        localStorage.setItem('jogo_agenda_zoom', String(next));
-      } catch (e) {}
-      return next;
-    });
-  };
-
-  // Firestore reactive subscriptions (Multi-tenant scoped to complexId)
-  useEffect(() => {
-    if (!complexId) return;
-
-    // Escucha todos los turnos del complejo activo en tiempo real
-    const unsubBookings = subscribeToBookings(complexId, (bookingsList) => {
-      setMatches(Array.isArray(bookingsList) ? bookingsList : []);
-    });
-
-    // Escucha las canchas del complejo activo
-    const unsubCourts = subscribeToCourts(complexId, (courtsList) => {
-      const validCourts = Array.isArray(courtsList) ? courtsList : [];
-      setCourts(validCourts);
-      setIsCourtsLoaded(true);
-      if (validCourts.length > 0) {
-        setSelectedCourtIds(prev => {
-          const valid = prev.filter(id => validCourts.some(c => String(c.id) === String(id)));
-          if (valid.length > 0) return valid;
-          return [validCourts[0].id];
-        });
-      } else {
-        setSelectedCourtIds([]);
-      }
-    });
-
-    // Escucha horarios de operación del complejo
-    const unsubVenue = subscribeToVenueProfile(complexId, (venueData) => {
-      if (venueData && Array.isArray(venueData.hours)) {
-        setVenueHours(venueData.hours);
-      }
-    });
-
-    return () => {
-      unsubBookings();
-      unsubCourts();
-      unsubVenue();
-    };
-  }, [complexId, refreshKey]);
-
-  // Persistir selección de canchas al cambiar
-  useEffect(() => {
-    if (selectedCourtIds.length > 0) {
-      try {
-        localStorage.setItem('jogo_agenda_selected_courts', JSON.stringify(selectedCourtIds));
-      } catch (e) {}
-    }
-  }, [selectedCourtIds]);
-
-  const toggleCourtSelection = (courtId: string | number) => {
-    setSelectedCourtIds(prev => {
-      const isSelected = prev.some(id => String(id) === String(courtId));
-      if (isSelected) {
-        if (prev.length <= 1) return prev; // Mantener al menos una cancha activa
-        return prev.filter(id => String(id) !== String(courtId));
-      } else {
-        return [...prev, courtId];
-      }
-    });
-  };
-
-  useEffect(() => {
-    const timer = setInterval(() => setCurrentTime(new Date()), 60000);
-    return () => clearInterval(timer);
-  }, []);
-
-  // Canchas activas filtradas para la proyección en paralelo
-  const displayedCourts = useMemo(() => {
-    const selected = courts.filter(c => selectedCourtIds.some(id => String(id) === String(c.id)));
-    if (selected.length > 0) return selected;
-    return courts.length > 0 ? [courts[0]] : [];
-  }, [courts, selectedCourtIds]);
-
-  const weekDays = useMemo(() => getWeekDaysArray(selectedDateStr), [selectedDateStr]);
-
-  // 3.1. Rango Horario Dinámico y Resolución de Cierre (Regla Opción B)
-  const { isOpenDay, timeSlots } = useMemo(() => {
-    const [y, m, d] = selectedDateStr.split('-').map(Number);
-    const dt = new Date(y, m - 1, d);
-    const dayIndex = dt.getDay(); // 0 es Domingo
-    const dayNames = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
-    const targetDayName = dayNames[dayIndex];
-
-    const dayConfig = Array.isArray(venueHours) && venueHours.length > 0 ? venueHours.find(h => {
-      const dName = String(h?.day || '').toLowerCase().replace('é', 'e').replace('á', 'a');
-      return dName === targetDayName.replace('é', 'e').replace('á', 'a');
-    }) : null;
-
-    if (dayConfig && dayConfig.open === false) {
-      return { isOpenDay: false, timeSlots: [] };
-    }
-
-    const startStr = dayConfig?.start || dayConfig?.openTime || '14:00';
-    const endStr = dayConfig?.end || dayConfig?.closeTime || '00:00';
-
-    const startH = parseInt(startStr.split(':')[0], 10) || 14;
-    let endH = parseInt(endStr.split(':')[0], 10);
-    if (isNaN(endH)) endH = 0;
-
-    const slots: number[] = [];
-    // Regla Opción B: Si el horario de cierre indica 00:00 (o crossesMidnight: true), el negocio finaliza su operación a la 01:00 am.
-    // Por lo tanto, la grilla debe generar e incluir obligatoriamente el slot que inicia a las 00:00 y finaliza a las 01:00 (slot 24, mostrado como 00:00).
-    if (endH === 0 || endStr === '00:00' || dayConfig?.crossesMidnight) {
-      for (let h = startH; h <= 24; h++) {
-        slots.push(h);
-      }
-    } else if (endH < startH) {
-      for (let h = startH; h <= 24 + endH; h++) {
-        slots.push(h);
-      }
-    } else {
-      for (let h = startH; h <= endH; h++) {
-        slots.push(h);
-      }
-    }
-
-    return { isOpenDay: true, timeSlots: slots };
-  }, [selectedDateStr, venueHours]);
-
-  // Posición de la línea de hora actual
-  const getCurrentTimePosition = () => {
-    const todayYMD = getTodayLocalYMD();
-    if (selectedDateStr !== todayYMD) return null;
-    if (timeSlots.length === 0) return null;
-
-    const startH = timeSlots[0];
-    const endH = timeSlots[timeSlots.length - 1];
-
-    let curH = currentTime.getHours();
-    const curM = currentTime.getMinutes();
-
-    if (curH === 0 && endH >= 24) {
-      curH = 24;
-    }
-
-    if (curH < startH || curH > endH) return null;
-
-    const hourFraction = (curH - startH) + (curM / 60);
-    return hourFraction * slotHeight;
-  };
-
-  const currentTimePos = getCurrentTimePosition();
-
-  // Partidos confirmados para el día seleccionado (excluye cancelados)
-  const dayBookingsCount = useMemo(() => {
-    return matches.filter(m => {
-      const st = String(m.status || '').toLowerCase();
-      if (st === 'cancelado' || st === 'cancelled') return false;
-      return (m.date === selectedDateStr || (m.start_time && m.start_time.startsWith(selectedDateStr)));
-    }).length;
-  }, [matches, selectedDateStr]);
-
-  useEffect(() => {
-    onDayBookingsCountChange?.(dayBookingsCount);
-  }, [dayBookingsCount, onDayBookingsCountChange]);
-
-  // 4.1. Clasificación estricta de partidos para la Vista Lista
-  const { enJuego, proximos, jugados, cancelados } = useMemo(() => {
-    const nowMs = currentTime.getTime();
-    const ej: Match[] = [];
-    const prox: Match[] = [];
-    const jug: Match[] = [];
-    const canc: Match[] = [];
-
-    for (const m of matches) {
-      if (!m) continue;
-      const status = String(m.status || '').toLowerCase();
-      if (status === 'cancelado' || status === 'cancelled') {
-        canc.push(m);
-        continue;
-      }
-
-      const dateStr = m.date || (m.start_time ? String(m.start_time).split('T')[0] : '');
-      const startTimeStr = m.startTime || (m.start_time && m.start_time.includes('T') ? m.start_time.split('T')[1].substring(0, 5) : '18:00');
-      const endTimeStr = m.endTime || (m.end_time && m.end_time.includes('T') ? m.end_time.split('T')[1].substring(0, 5) : '19:00');
-
-      let startMs = 0;
-      let endMs = 0;
-      if (dateStr && startTimeStr) {
-        const [y, mo, d] = dateStr.split('-').map(Number);
-        const [sh, sm] = startTimeStr.split(':').map(Number);
-        const [eh, em] = endTimeStr.split(':').map(Number);
-        const sDate = new Date(y, mo - 1, d, sh, sm || 0);
-        let eDate = new Date(y, mo - 1, d, eh, em || 0);
-        if (eDate <= sDate) {
-          eDate = new Date(y, mo - 1, d + 1, eh, em || 0);
-        }
-        startMs = sDate.getTime();
-        endMs = eDate.getTime();
-      } else if (m.start_time) {
-        startMs = new Date(m.start_time).getTime();
-        endMs = m.end_time ? new Date(m.end_time).getTime() : startMs + 3600000;
-      }
-
-      if (status === 'jugado' || status === 'completed') {
-        jug.push(m);
-      } else if (startMs <= nowMs && nowMs < endMs) {
-        ej.push(m);
-      } else if (startMs > nowMs) {
-        prox.push(m);
-      } else {
-        jug.push(m);
-      }
-    }
-
-    // Próximos: de menor a mayor distancia temporal (ascendente)
-    prox.sort((a, b) => {
-      const tA = new Date((a.date || '2000-01-01') + 'T' + (a.startTime || '00:00')).getTime();
-      const tB = new Date((b.date || '2000-01-01') + 'T' + (b.startTime || '00:00')).getTime();
-      return tA - tB;
-    });
-
-    // En juego: ascendente
-    ej.sort((a, b) => {
-      const tA = new Date((a.date || '2000-01-01') + 'T' + (a.startTime || '00:00')).getTime();
-      const tB = new Date((b.date || '2000-01-01') + 'T' + (b.startTime || '00:00')).getTime();
-      return tA - tB;
-    });
-
-    // Jugados: de más reciente a más antiguo (descendente)
-    jug.sort((a, b) => {
-      const tA = new Date((a.date || '2000-01-01') + 'T' + (a.startTime || '00:00')).getTime();
-      const tB = new Date((b.date || '2000-01-01') + 'T' + (b.startTime || '00:00')).getTime();
-      return tB - tA;
-    });
-
-    // Cancelados: de más reciente a más antiguo (descendente)
-    canc.sort((a, b) => {
-      const tA = new Date((a.date || '2000-01-01') + 'T' + (a.startTime || '00:00')).getTime();
-      const tB = new Date((b.date || '2000-01-01') + 'T' + (b.startTime || '00:00')).getTime();
-      return tB - tA;
-    });
-
-    return { enJuego: ej, proximos: prox, jugados: jug, cancelados: canc };
-  }, [matches, currentTime]);
-
-  return (
-    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col space-y-3.5 relative pb-0">
-      {/* 1.2. Selector de Vista: Montado directamente sobre el fondo general, alineado a la izquierda */}
-      <div className="flex items-center justify-between px-1 relative lg:hidden">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setViewMode('calendar')}
-            className={cn(
-              "transition-all cursor-pointer",
-              viewMode === 'calendar'
-                ? "bg-gray-200/90 dark:bg-slate-800 text-gray-700 dark:text-white font-bold rounded-full px-5 py-1.5 text-xs sm:text-sm shadow-2xs"
-                : "bg-transparent text-gray-400 hover:text-gray-600 dark:text-slate-400 font-semibold px-4 py-1.5 text-xs sm:text-sm"
-            )}
-          >
-            Calendario
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('list')}
-            className={cn(
-              "transition-all cursor-pointer",
-              viewMode === 'list'
-                ? "bg-gray-200/90 dark:bg-slate-800 text-gray-700 dark:text-white font-bold rounded-full px-5 py-1.5 text-xs sm:text-sm shadow-2xs"
-                : "bg-transparent text-gray-400 hover:text-gray-600 dark:text-slate-400 font-semibold px-4 py-1.5 text-xs sm:text-sm"
-            )}
-          >
-            Lista
-          </button>
-        </div>
-
-        {/* Zoom Controls (para escritorio / accesibilidad en vista Calendario) */}
-        {viewMode === 'calendar' && (
-          <div className="hidden sm:flex items-center gap-1 bg-white dark:bg-slate-800 rounded-xl px-2 py-1 border border-gray-200/60 dark:border-slate-700 shadow-xs">
-            <button 
-              type="button" 
-              onClick={() => updateZoomStep(-8)}
-              className="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-gray-100 dark:hover:bg-slate-700 text-gray-600 dark:text-slate-300 text-sm font-bold cursor-pointer transition-colors"
-              title="Reducir altura (Zoom Out)"
-            >
-              -
-            </button>
-            <span className="text-[11px] font-mono text-gray-400 dark:text-slate-500 px-1 font-semibold">
-              {slotHeight}px
-            </span>
-            <button 
-              type="button" 
-              onClick={() => updateZoomStep(8)}
-              className="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-gray-100 dark:hover:bg-slate-700 text-gray-600 dark:text-slate-300 text-sm font-bold cursor-pointer transition-colors"
-              title="Aumentar altura (Zoom In)"
-            >
-              +
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Manejo de Canchas Vacías */}
-      {isCourtsLoaded && courts.length === 0 ? (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 md:p-12 text-center my-4 shadow-sm">
-          <div className="w-16 h-16 rounded-3xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto mb-4 border border-amber-200/60 dark:border-amber-800/40">
-            <AlertCircle size={32} />
-          </div>
-          <h3 className="text-lg font-bold text-gray-900 dark:text-white mb-2">No hay canchas configuradas</h3>
-          <p className="text-sm text-gray-500 dark:text-slate-400 max-w-md mx-auto mb-6">
-            Este complejo deportivo aún no tiene canchas registradas en su sede. Para habilitar la grilla horaria y poder recibir reservas, agrega tu primera cancha desde la sección de Perfil.
-          </p>
-          {onNavigate && (
-            <button
-              type="button"
-              onClick={() => onNavigate('profile')}
-              className="inline-flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2.5 rounded-xl font-bold text-sm shadow-md transition-all active:scale-95 cursor-pointer"
-            >
-              <Plus size={16} /> Configurar Canchas en Perfil
-            </button>
-          )}
-        </div>
-      ) : (
-      <div className="lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start flex-1">
-        
-        {/* =================================================================== */}
-        {/* COLUMNA IZQUIERDA: CALENDARIO (Mobile: si viewMode==='calendar' | PC: siempre visible col-span-7) */}
-        {/* =================================================================== */}
-        <div className={cn("space-y-3.5 lg:col-span-7", viewMode === 'calendar' ? "flex flex-col flex-1" : "hidden lg:flex lg:flex-col")}>
-          {/* Tarjeta de Calendario Semanal */}
-          <div className="shrink-0 bg-white dark:bg-slate-900 p-4 lg:p-5 rounded-3xl border border-gray-100 dark:border-slate-800 shadow-sm space-y-3">
-            <div className="flex items-center justify-between px-1">
-              <button
-                type="button"
-                onClick={() => setSelectedDateStr(prev => shiftDateYMD(prev, -7))}
-                className="p-2 text-gray-400 hover:text-gray-600 dark:text-slate-500 dark:hover:text-slate-300 rounded-full transition-colors cursor-pointer"
-                title="Semana anterior"
-                aria-label="Semana anterior"
-              >
-                <ChevronLeft size={20} />
-              </button>
-
-              <div className="text-center">
-                <h3 className="font-bold text-base sm:text-lg lg:text-xl text-gray-700 dark:text-white capitalize">
-                  {formatMonthYearHeading(selectedDateStr)}
-                </h3>
-                <p className="text-xs lg:text-sm text-gray-500 dark:text-slate-400 mt-0.5">
-                  {dayBookingsCount === 0 
-                    ? 'Sin reservas confirmadas' 
-                    : `${dayBookingsCount} ${dayBookingsCount === 1 ? 'reserva confirmada' : 'reservas confirmadas'}`}
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setSelectedDateStr(prev => shiftDateYMD(prev, 7))}
-                className="p-2 text-gray-400 hover:text-gray-600 dark:text-slate-500 dark:hover:text-slate-300 rounded-full transition-colors cursor-pointer"
-                title="Semana siguiente"
-                aria-label="Semana siguiente"
-              >
-                <ChevronRight size={20} />
-              </button>
-            </div>
-
-            {/* 7 Columnas: Lun a Dom */}
-            <div className="grid grid-cols-7 gap-1 sm:gap-2">
-              {weekDays.map((day, dIdx) => {
-                const isSelected = day.dateStr === selectedDateStr;
-                return (
-                  <button
-                    type="button"
-                    key={`weekday-${day.dateStr}-${dIdx}`}
-                    onClick={() => setSelectedDateStr(day.dateStr)}
-                    className={cn(
-                      "flex flex-col items-center justify-center rounded-2xl transition-all cursor-pointer relative py-2 lg:py-3",
-                      isSelected
-                        ? "bg-[#129D44] text-white shadow-sm"
-                        : "hover:bg-gray-50 dark:hover:bg-slate-800/80"
-                    )}
-                  >
-                    <span className={cn(
-                      "text-xs lg:text-sm font-medium mb-0.5",
-                      isSelected ? "text-white" : "text-gray-400 dark:text-slate-400"
-                    )}>
-                      {day.dayLabel}
-                    </span>
-                    <span className={cn(
-                      "text-xl sm:text-2xl lg:text-3xl font-semibold leading-tight",
-                      isSelected ? "text-white font-bold" : "text-gray-300 dark:text-slate-500"
-                    )}>
-                      {day.dayNumber}
-                    </span>
-                    {day.isToday ? (
-                      <span className={cn(
-                        "w-1.5 h-1.5 lg:w-2 lg:h-2 rounded-full mt-1 animate-pulse",
-                        isSelected ? "bg-white" : "bg-[#129D44]"
-                      )} />
-                    ) : (
-                      <span className="w-1.5 h-1.5 lg:w-2 lg:h-2 mt-1" />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Barra de Canchas con tipografía expandida en desktop */}
-          <div className="shrink-0 bg-white dark:bg-slate-900 rounded-full border border-gray-100 dark:border-slate-800 shadow-sm p-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-            {courts.map((court, cIdx) => {
-              const isSelected = selectedCourtIds.some(id => String(id) === String(court.id));
-              return (
-                <button
-                  type="button"
-                  key={`sched-court-tab-${court.id || cIdx}-${cIdx}`}
-                  onClick={() => toggleCourtSelection(court.id)}
-                  className={cn(
-                    "flex-1 py-2 px-4 lg:py-2.5 lg:px-5 rounded-full text-xs sm:text-sm lg:text-base whitespace-nowrap flex items-center justify-center cursor-pointer transition-colors",
-                    isSelected
-                      ? "bg-[#129D44] text-white font-bold shadow-xs"
-                      : "bg-transparent text-gray-400 hover:text-gray-600 dark:text-slate-400 font-semibold"
-                  )}
-                  title={isSelected ? "Toca para ocultar columna" : "Toca para comparar columna"}
-                >
-                  <span className="truncate">{court.name}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Grilla Horaria */}
-          <div
-            id="reservations-grid-viewport"
-            ref={viewportRef}
-            onTouchStart={handleTouchStart}
-            onTouchMove={handleTouchMove}
-            onTouchEnd={handleTouchEnd}
-            style={{ touchAction: 'pan-x pan-y' }}
-            className="flex-1 bg-white dark:bg-slate-900 rounded-3xl border border-gray-100 dark:border-slate-800 shadow-sm p-3 sm:p-4 lg:p-5 pb-36 overflow-hidden select-none relative flex flex-col"
-          >
-            {/* Bordes con degradado sutil difuminado */}
-            <div className="pointer-events-none absolute top-0 left-0 right-0 h-4 bg-gradient-to-b from-white dark:from-slate-900 to-transparent z-10 opacity-70" />
-            <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-6 bg-gradient-to-t from-white dark:from-slate-900 to-transparent z-10 opacity-80" />
-
-            {!isOpenDay || timeSlots.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-20 text-gray-400">
-                <Moon size={48} className="mb-4 opacity-50 text-gray-300 dark:text-slate-600" />
-                <p className="font-bold text-lg text-gray-700 dark:text-slate-300">Cerrado este día</p>
-                <p className="text-xs text-gray-500 dark:text-slate-400 mt-1">Configura los horarios en la sección de Perfil.</p>
-              </div>
-            ) : (
-              <AgendaGrid
-                timeSlots={timeSlots}
-                slotHeight={slotHeight}
-                displayedCourts={displayedCourts}
-                courts={courts}
-                matches={matches}
-                selectedDateStr={selectedDateStr}
-                currentTime={currentTime}
-                currentTimePos={currentTimePos}
-                getMatchHostDisplayName={getMatchHostDisplayName}
-                onMatchClick={onMatchClick}
-                onNewBooking={onNewBooking}
-              />
-            )}
-          </div>
-        </div>
-
-        {/* =================================================================== */}
-        {/* COLUMNA DERECHA: LISTA DE PARTIDOS (Mobile: si viewMode==='list' | PC: siempre visible col-span-5) */}
-        {/* =================================================================== */}
-        <div className={cn("space-y-4 pb-28 lg:pb-0 lg:col-span-5", viewMode === 'list' ? "block" : "hidden lg:block")}>
-          {/* 2.2. Sección 1: En juego - Título plano sin pastillas ni punto titilante */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-gray-100 dark:border-slate-800 shadow-sm overflow-hidden">
-            <button
-              type="button"
-              onClick={() => toggleSection('en_juego')}
-              className="w-full p-4 flex items-center justify-between hover:bg-gray-50/60 dark:hover:bg-slate-800/50 transition-colors text-left cursor-pointer"
-            >
-              <h3 className="font-bold text-sm sm:text-base text-gray-900 dark:text-white">
-                En juego ({enJuego.length})
-              </h3>
-              <ChevronDown 
-                size={18} 
-                className={cn("text-gray-400 transition-transform duration-200", collapsedSections.en_juego ? "-rotate-90" : "rotate-0")} 
-              />
-            </button>
-
-            {!collapsedSections.en_juego && (
-              <div className="border-t border-gray-100 dark:border-slate-800 divide-y divide-gray-100 dark:divide-slate-800">
-                {enJuego.length === 0 ? (
-                  <p className="text-xs text-gray-400 dark:text-slate-500 py-3 text-center italic">
-                    No hay partidos en juego en este momento.
-                  </p>
-                ) : (
-                  enJuego.map((m, idx) => (
-                    <MatchListCard 
-                      key={`list-ej-${m.id || idx}-${idx}`} 
-                      match={m} 
-                      category="en_juego" 
-                      courtsCount={courts.length} 
-                      displayClientName={getMatchHostDisplayName(m)}
-                      onClick={() => onMatchClick(m)} 
-                    />
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* 2.2. Sección 2: Próximos - Título plano sin pastillas */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-gray-100 dark:border-slate-800 shadow-sm overflow-hidden">
-            <button
-              type="button"
-              onClick={() => toggleSection('proximos')}
-              className="w-full p-4 flex items-center justify-between hover:bg-gray-50/60 dark:hover:bg-slate-800/50 transition-colors text-left cursor-pointer"
-            >
-              <h3 className="font-bold text-sm sm:text-base text-gray-900 dark:text-white">
-                Próximos ({proximos.length})
-              </h3>
-              <ChevronDown 
-                size={18} 
-                className={cn("text-gray-400 transition-transform duration-200", collapsedSections.proximos ? "-rotate-90" : "rotate-0")} 
-              />
-            </button>
-
-            {!collapsedSections.proximos && (
-              <div className="border-t border-gray-100 dark:border-slate-800 divide-y divide-gray-100 dark:border-slate-800">
-                {proximos.length === 0 ? (
-                  <p className="text-xs text-gray-400 dark:text-slate-500 py-3 text-center italic">
-                    No hay próximos partidos programados.
-                  </p>
-                ) : (
-                  proximos.map((m, idx) => (
-                    <MatchListCard 
-                      key={`list-prox-${m.id || idx}-${idx}`} 
-                      match={m} 
-                      category="proximos" 
-                      courtsCount={courts.length} 
-                      displayClientName={getMatchHostDisplayName(m)}
-                      onClick={() => onMatchClick(m)} 
-                    />
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* 2.2. Sección 3: Jugados - Título plano sin pastillas */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-gray-100 dark:border-slate-800 shadow-sm overflow-hidden">
-            <button
-              type="button"
-              onClick={() => toggleSection('jugados')}
-              className="w-full p-4 flex items-center justify-between hover:bg-gray-50/60 dark:hover:bg-slate-800/50 transition-colors text-left cursor-pointer"
-            >
-              <h3 className="font-bold text-sm sm:text-base text-gray-900 dark:text-white">
-                Jugados ({jugados.length})
-              </h3>
-              <ChevronDown 
-                size={18} 
-                className={cn("text-gray-400 transition-transform duration-200", collapsedSections.jugados ? "-rotate-90" : "rotate-0")} 
-              />
-            </button>
-
-            {!collapsedSections.jugados && (
-              <div className="border-t border-gray-100 dark:border-slate-800 divide-y divide-gray-100 dark:divide-slate-800">
-                {jugados.length === 0 ? (
-                  <p className="text-xs text-gray-400 dark:text-slate-500 py-3 text-center italic">
-                    No hay partidos disputados registrados.
-                  </p>
-                ) : (
-                  jugados.map((m, idx) => (
-                    <MatchListCard 
-                      key={`list-jug-${m.id || idx}-${idx}`} 
-                      match={m} 
-                      category="jugados" 
-                      courtsCount={courts.length} 
-                      displayClientName={getMatchHostDisplayName(m)}
-                      onClick={() => onMatchClick(m)} 
-                    />
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* 2.2. Sección 4: Cancelados - Título plano sin pastillas */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-gray-100 dark:border-slate-800 shadow-sm overflow-hidden">
-            <button
-              type="button"
-              onClick={() => toggleSection('cancelados')}
-              className="w-full p-4 flex items-center justify-between hover:bg-gray-50/60 dark:hover:bg-slate-800/50 transition-colors text-left cursor-pointer"
-            >
-              <h3 className="font-bold text-sm sm:text-base text-gray-700 dark:text-slate-300">
-                Cancelados ({cancelados.length})
-              </h3>
-              <ChevronDown 
-                size={18} 
-                className={cn("text-gray-400 transition-transform duration-200", collapsedSections.cancelados ? "-rotate-90" : "rotate-0")} 
-              />
-            </button>
-
-            {!collapsedSections.cancelados && (
-              <div className="border-t border-gray-100 dark:border-slate-800 divide-y divide-gray-100 dark:divide-slate-800">
-                {cancelados.length === 0 ? (
-                  <p className="text-xs text-gray-400 dark:text-slate-500 py-3 text-center italic">
-                    No hay reservas canceladas.
-                  </p>
-                ) : (
-                  cancelados.map((m, idx) => (
-                    <MatchListCard 
-                      key={`list-canc-${m.id || idx}-${idx}`} 
-                      match={m} 
-                      category="cancelados" 
-                      courtsCount={courts.length} 
-                      displayClientName={getMatchHostDisplayName(m)}
-                      onClick={() => onMatchClick(m)} 
-                    />
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-      )}
-
-      {/* 3. Botón Flotante de Acción (FAB +) - Coordenadas y diseño homologados idénticos con Usuarios */}
-      <button
-        type="button"
-        onClick={() => {
-          const firstCourt = displayedCourts[0] || courts[0];
-          onNewBooking({
-            date: selectedDateStr,
-            courtId: firstCourt?.id,
-            court_id: firstCourt?.id,
-            courtName: firstCourt?.name,
-            isPrefilledFromSlot: false
-          });
-        }}
-        aria-label="Crear Nueva Reserva"
-        title="Crear Nueva Reserva"
-        className="fixed bottom-20 right-4 sm:right-6 lg:bottom-8 lg:right-8 z-30 w-13 h-13 sm:w-14 sm:h-14 bg-[#129D44] hover:bg-[#099309] active:scale-95 text-white rounded-2xl shadow-lg shadow-emerald-950/20 flex items-center justify-center transition-all cursor-pointer"
-      >
-        <CalendarPlus size={26} strokeWidth={2.4} />
-      </button>
-    </div>
-  );
-};
-
 const UsersView = ({ 
   onUserClick, 
-  refreshKey, 
-  onDataChange, 
   complexId = '',
   unifiedUsers,
   userMetrics
 }: { 
   onUserClick: (id: number | string, user?: User) => void, 
-  refreshKey?: number, 
-  onDataChange?: () => void, 
   complexId?: string,
   unifiedUsers?: User[],
   userMetrics?: Map<string, UserLifecycleMetrics>
@@ -6205,7 +3447,7 @@ const UsersView = ({
 
   useEffect(() => {
     let isMounted = true;
-    if (!complexId || (unifiedUsers && unifiedUsers.length > 0)) return;
+    if (!complexId || unifiedUsers !== undefined) return;
 
     // Real-time Firestore sync for users
     const unsubUsers = subscribeToClients(complexId, (clientsList) => {
@@ -6226,7 +3468,7 @@ const UsersView = ({
       unsubUsers();
       unsubBookings();
     };
-  }, [complexId, refreshKey, unifiedUsers]);
+  }, [complexId, unifiedUsers]);
 
   // Construir el índice de actividad unificado del CRM con organizadores, participantes y clientes registrados
   const computedIndex = useMemo(() => {
@@ -6242,7 +3484,6 @@ const UsersView = ({
     try {
       await saveClientInFirestore(complexId, userData);
       setShowNewUserModal(false);
-      if (onDataChange) onDataChange();
     } catch (error) {
       console.error('Error creating user in Firestore:', error);
     }
@@ -6634,7 +3875,7 @@ const AnalyticsView = ({ complexId = '' }: { complexId?: string }) => {
   );
 };
 
-const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '' }: { onDataChange?: () => void, isDarkMode?: boolean, onToggleDarkMode?: () => void, complexId?: string }) => {
+const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkMode?: boolean, onToggleDarkMode?: () => void, complexId?: string }) => {
   const { user, activeComplex, collaboratorData, logout, isStaff, isOwner } = useFirebase();
   const targetId = String(complexId || '').trim();
   const [isLoading, setIsLoading] = useState(false);
@@ -6642,15 +3883,7 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
   const [isEditing, setIsEditing] = useState(false);
   const [hasChanges, setHasChanges] = useState(false);
 
-  const defaultHours = [
-    { day: 'lunes', open: true, start: '08:00', end: '23:00' },
-    { day: 'martes', open: true, start: '08:00', end: '23:00' },
-    { day: 'miércoles', open: true, start: '08:00', end: '23:00' },
-    { day: 'jueves', open: true, start: '08:00', end: '23:00' },
-    { day: 'viernes', open: true, start: '08:00', end: '23:00' },
-    { day: 'sábado', open: true, start: '08:00', end: '23:00' },
-    { day: 'domingo', open: true, start: '08:00', end: '23:00' }
-  ];
+  const defaultHours = DEFAULT_WEEKLY_HOURS.map((h) => ({ ...h }));
 
   const initialProfile = {
     name: activeComplex?.name || activeComplex?.company || '',
@@ -6665,13 +3898,15 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
     ownerPhone: activeComplex?.ownerPhone || '',
     managerName: activeComplex?.managerName || '',
     managerPhone: activeComplex?.managerPhone || '',
-    hours: Array.isArray(activeComplex?.hours) ? activeComplex.hours : defaultHours,
+    hours: Array.isArray(activeComplex?.hours) && activeComplex.hours.length > 0 ? activeComplex.hours : defaultHours,
+    timeZone: resolveComplexTimeZone(activeComplex?.timeZone),
     services: activeComplex?.services || {},
     photos: Array.isArray(activeComplex?.photos) ? activeComplex.photos : []
   };
 
   const [profile, setProfile] = useState<any>(initialProfile);
-  const safeHours: any[] = Array.isArray(profile?.hours) ? profile.hours : defaultHours;
+  const safeHours: any[] = Array.isArray(profile?.hours) && profile.hours.length > 0 ? profile.hours : defaultHours;
+  const [hoursValidationError, setHoursValidationError] = useState<string | null>(null);
   const [courts, setCourts] = useState<Court[]>([]);
   const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
   
@@ -6788,7 +4023,8 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
           phone: vData.phone || activeComplex?.phone || prev?.phone || '',
           instagram: vData.instagram || activeComplex?.instagram || prev?.instagram || '',
           description: vData.description || activeComplex?.description || prev?.description || '',
-          hours: Array.isArray(vData.hours) ? vData.hours : (Array.isArray(prev?.hours) ? prev.hours : defaultHours),
+          hours: Array.isArray(vData.hours) && vData.hours.length > 0 ? vData.hours : (Array.isArray(prev?.hours) && prev.hours.length > 0 ? prev.hours : defaultHours),
+          timeZone: resolveComplexTimeZone(vData.timeZone || activeComplex?.timeZone || prev?.timeZone),
           services: vData.services || prev?.services || ['Estacionamiento', 'Vestuarios', 'Buffet', 'Césped Sintético']
         }));
         if (Array.isArray(vData.photos)) {
@@ -6837,8 +4073,25 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
   };
 
   const handleSaveProfile = async () => {
+    if (editSection === 'hours') {
+      const validation = validateComplexSchedule({
+        hours: safeHours,
+        timeZone: profile?.timeZone || DEFAULT_COMPLEX_TIMEZONE,
+      });
+      if (!validation.valid) {
+        setHoursValidationError(validation.issues[0]?.message || 'Horario inválido.');
+        return;
+      }
+      setHoursValidationError(null);
+    }
+
     setIsSaving(true);
-    const profileToSave = { ...profile, hours: safeHours, photos };
+    const profileToSave = {
+      ...profile,
+      hours: safeHours,
+      timeZone: resolveComplexTimeZone(profile?.timeZone),
+      photos,
+    };
     try {
       await saveVenueProfileInFirestore(complexId, profileToSave);
     } catch (e) {
@@ -6847,7 +4100,6 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
     setIsSaving(false);
     setHasChanges(false);
     setEditSection(null);
-    if (onDataChange) onDataChange();
   };
 
   const handleSaveCourt = async (court: any) => {
@@ -6888,7 +4140,6 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
     setIsSaving(false);
     setEditingCourt(null);
     setEditSection(null);
-    if (onDataChange) onDataChange();
   };
 
   const handleDeleteCourt = async (id: number | string) => {
@@ -6899,7 +4150,6 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
     }
     setEditingCourt(null);
     setEditSection(null);
-    if (onDataChange) onDataChange();
   };
 
   return (
@@ -6985,6 +4235,7 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
                     type="button"
                     onClick={() => {
                       setCourtMenuOpen(false);
+                      setHoursValidationError(null);
                       setEditSection('hours');
                     }}
                     className="w-full text-left px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
@@ -7241,7 +4492,10 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
       {editSection === 'hours' && !isStaff && (
         <div 
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs"
-          onClick={() => setEditSection(null)}
+          onClick={() => {
+            setHoursValidationError(null);
+            setEditSection(null);
+          }}
         >
           <div 
             className="bg-white dark:bg-slate-900 w-full max-w-md rounded-[28px] border border-gray-100 dark:border-slate-800 p-6 shadow-2xl relative space-y-5"
@@ -7254,62 +4508,78 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
               </div>
               <button 
                 type="button" 
-                onClick={() => setEditSection(null)} 
+                onClick={() => {
+                  setHoursValidationError(null);
+                  setEditSection(null);
+                }} 
                 className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
               >
                 <X size={20} />
               </button>
             </div>
 
-            <div className="space-y-3.5 max-h-[60vh] overflow-y-auto pr-1">
+            <div className="space-y-3.5 max-h-[55vh] overflow-y-auto pr-1">
               {safeHours.map((h: any, i: number) => {
                 const isOpen = Boolean(h.open);
+                const startVal = h.start || '14:00';
+                const endVal = h.end || '00:00';
+                const crossesNextDay = isOpen && doesCrossMidnightReal(startVal, endVal);
                 return (
-                  <div key={`edit-hour-row-${h.day || i}-${i}`} className="flex items-center justify-between py-1">
+                  <div key={`edit-hour-row-${h.day || i}-${i}`} className="flex items-center justify-between py-1 gap-2">
                     {/* Botón circular verde/rojo + Nombre del día */}
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
                       <button
                         type="button"
                         onClick={() => {
                           const newHours = [...safeHours];
                           newHours[i] = { ...newHours[i], open: !isOpen };
+                          setHoursValidationError(null);
                           setProfile({ ...profile, hours: newHours });
                         }}
                         className={cn(
-                          "w-4.5 h-4.5 rounded-full cursor-pointer transition-transform active:scale-90 shadow-2xs",
+                          "w-4.5 h-4.5 rounded-full cursor-pointer transition-transform active:scale-90 shadow-2xs shrink-0",
                           isOpen ? "bg-[#129D44]" : "bg-[#e41e26]"
                         )}
                         title={isOpen ? "Abierto (tocar para cerrar)" : "Cerrado (tocar para abrir)"}
                       />
-                      <span className="text-sm font-semibold text-slate-700 dark:text-slate-200 capitalize">
+                      <span className="text-sm font-semibold text-slate-700 dark:text-slate-200 capitalize truncate">
                         {h.day}
                       </span>
                     </div>
 
                     {/* Horario o Cerrado */}
                     {isOpen ? (
-                      <div className="flex items-center gap-1.5 border-b border-slate-400 dark:border-slate-500 pb-0.5 text-sm font-semibold text-slate-800 dark:text-slate-100">
-                        <input
-                          type="time"
-                          value={h.start || '18:00'}
-                          onChange={e => {
-                            const newHours = [...safeHours];
-                            newHours[i] = { ...newHours[i], start: e.target.value };
-                            setProfile({ ...profile, hours: newHours });
-                          }}
-                          className="bg-transparent text-xs sm:text-sm font-semibold outline-none w-16 text-center cursor-pointer text-slate-800 dark:text-slate-100"
-                        />
-                        <span className="text-slate-400">-</span>
-                        <input
-                          type="time"
-                          value={h.end || '01:00'}
-                          onChange={e => {
-                            const newHours = [...safeHours];
-                            newHours[i] = { ...newHours[i], end: e.target.value };
-                            setProfile({ ...profile, hours: newHours });
-                          }}
-                          className="bg-transparent text-xs sm:text-sm font-semibold outline-none w-16 text-center cursor-pointer text-slate-800 dark:text-slate-100"
-                        />
+                      <div className="flex flex-col items-end">
+                        <div className="flex items-center gap-1.5 border-b border-slate-400 dark:border-slate-500 pb-0.5 text-sm font-semibold text-slate-800 dark:text-slate-100">
+                          <input
+                            type="time"
+                            value={startVal}
+                            onChange={e => {
+                              const newHours = [...safeHours];
+                              newHours[i] = { ...newHours[i], start: e.target.value };
+                              setHoursValidationError(null);
+                              setProfile({ ...profile, hours: newHours });
+                            }}
+                            className="bg-transparent text-xs sm:text-sm font-semibold outline-none w-16 text-center cursor-pointer text-slate-800 dark:text-slate-100"
+                          />
+                          <span className="text-slate-400">-</span>
+                          <input
+                            type="time"
+                            value={endVal}
+                            onChange={e => {
+                              const newHours = [...safeHours];
+                              newHours[i] = { ...newHours[i], end: e.target.value };
+                              setHoursValidationError(null);
+                              setProfile({ ...profile, hours: newHours });
+                            }}
+                            className="bg-transparent text-xs sm:text-sm font-semibold outline-none w-16 text-center cursor-pointer text-slate-800 dark:text-slate-100"
+                          />
+                        </div>
+                        {crossesNextDay && (
+                          <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400 mt-0.5">
+                            Cierra día siguiente
+                          </span>
+                        )}
                       </div>
                     ) : (
                       <span className="text-sm font-medium text-slate-400">
@@ -7320,6 +4590,46 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
                 );
               })}
             </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
+                Zona horaria del complejo
+              </label>
+              <select
+                value={resolveComplexTimeZone(profile?.timeZone)}
+                onChange={e => {
+                  setHoursValidationError(null);
+                  setProfile({ ...profile, timeZone: e.target.value });
+                }}
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#129D44] text-xs text-slate-800 dark:text-white"
+              >
+                {Array.from(new Set([
+                  DEFAULT_COMPLEX_TIMEZONE,
+                  'America/Argentina/Cordoba',
+                  'America/Argentina/Mendoza',
+                  'America/Montevideo',
+                  'America/Santiago',
+                  'America/Asuncion',
+                  'America/Sao_Paulo',
+                  'America/Mexico_City',
+                  'America/Bogota',
+                  'America/Lima',
+                  'Europe/Madrid',
+                  'America/New_York',
+                  resolveComplexTimeZone(profile?.timeZone),
+                ])).map((tz) => (
+                  <option key={tz} value={tz}>
+                    {tz}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {hoursValidationError && (
+              <div className="px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs font-semibold text-red-600 dark:text-red-400">
+                {hoursValidationError}
+              </div>
+            )}
 
             <div className="pt-2 flex flex-col gap-2">
               <button
@@ -7332,7 +4642,10 @@ const ProfileView = ({ onDataChange, isDarkMode, onToggleDarkMode, complexId = '
               </button>
               <button
                 type="button"
-                onClick={() => setEditSection(null)}
+                onClick={() => {
+                  setHoursValidationError(null);
+                  setEditSection(null);
+                }}
                 className="w-full py-2.5 rounded-xl text-slate-500 hover:text-slate-700 dark:text-slate-400 font-semibold text-sm cursor-pointer"
               >
                 Cancelar
@@ -7597,7 +4910,6 @@ export default function App() {
   const [isNotificationsOpen, setNotificationsOpen] = useState(false);
   const [cancelModalBooking, setCancelModalBooking] = useState<any | null>(null);
   const [deleteModalBooking, setDeleteModalBooking] = useState<any | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
 
   // Estados de modales para soporte, reportes y facturación (control global y retroceso)
   const [showReportsModal, setShowReportsModal] = useState(false);
@@ -7723,7 +5035,7 @@ export default function App() {
     signInWithGoogle, 
     logout, 
     activeComplexId, 
-    activeComplejoName,
+    activeComplexName,
     activeComplex, 
     collaboratorData,
     billingConfig,
@@ -7831,7 +5143,7 @@ export default function App() {
 
     return {
       id: `${bId}-booking`,
-      complexId: (liveBooking as any).complexId || (liveBooking as any).complejoId || activeComplexId || '',
+      complexId: (liveBooking as any).complexId || activeComplexId || '',
       ticketCode: (liveBooking as any).ticketCode || `RES-${bId.slice(0, 6).toUpperCase()}`,
       operationType: 'court_booking',
       bookingId: bId,
@@ -7894,7 +5206,7 @@ export default function App() {
       unsubBookings();
       unsubObligations();
     };
-  }, [activeComplexId, user, refreshKey]);
+  }, [activeComplexId, user]);
 
   // ---------------------------------------------------------------------------
   // Notificaciones Push Web (FCM): registro de token y listener foreground
@@ -8020,7 +5332,7 @@ export default function App() {
     const strId = idOrIdentifier !== undefined && idOrIdentifier !== null ? String(idOrIdentifier).trim() : '';
 
     // 1. Si candidateObj ya pertenece explícitamente a la lista unificada local de la sede activa
-    if (candidateObj && candidateObj.id && candidateObj.originComplejoId === activeComplexId) {
+    if (candidateObj && candidateObj.id && candidateObj.complexId === activeComplexId) {
       const exactInList = unifiedCrmUsers.find(u => String(u.id) === String(candidateObj.id));
       if (exactInList) {
         setSelectedUser(exactInList);
@@ -8094,7 +5406,7 @@ export default function App() {
       name: validName,
       phone: validPhone,
       email: validEmail || (normPhone ? `${normPhone}@sin-correo.com` : ''),
-      originComplejoId: activeComplexId,
+      complexId: activeComplexId,
       isDerived: true,
       isActivated: true,
       category: candidateObj?.category || 'invitado',
@@ -8152,7 +5464,6 @@ export default function App() {
       }
       await deleteClientInFirestore(id, activeComplexId);
       setSelectedUser(null);
-      setRefreshKey(prev => prev + 1);
     } catch (e) {
       console.error(e);
       throw e;
@@ -8170,7 +5481,6 @@ export default function App() {
       }
       return [...prev, updatedUser];
     });
-    setRefreshKey(prev => prev + 1);
   };
 
   const handleCreateMatch = async (bookingData: any) => {
@@ -8182,8 +5492,8 @@ export default function App() {
       }
 
       const payload = {
-        complejoId: activeComplexId,
-        complejoName: activeComplejoName || '',
+        complexId: activeComplexId,
+        complexName: activeComplexName || '',
         courtId: resolvedCourtId,
         court_id: resolvedCourtId,
         courtName: bookingData.courtName || selectedCourt?.name || 'Cancha 1',
@@ -8214,7 +5524,6 @@ export default function App() {
 
       // Direct write to canonical Firestore 'bookings' collection
       await createBookingInFirestore(payload);
-      setRefreshKey(prev => prev + 1);
     } catch (err) {
       console.error('[Firestore] Error creating booking:', err);
       throw err;
@@ -8238,8 +5547,8 @@ export default function App() {
         acquisitionTime: data.acquisitionTime || safeFormatDate(now, 'HH:mm'),
         activationDate: null,
         activationTime: null,
-        originComplejoId: activeComplexId,
-        originComplejoName: activeComplejoName || '',
+        complexId: activeComplexId,
+        complexName: activeComplexName || '',
         totalBookings: 0,
         totalMatchesPlayed: 0,
         participatedMatches: 0,
@@ -8250,7 +5559,6 @@ export default function App() {
         adminId: ''
       };
       const createdId = await saveClientInFirestore(activeComplexId, userPayload);
-      setRefreshKey(prev => prev + 1);
       return createdId;
     } catch (e) {
       console.error('[Firestore] Error creating user:', e);
@@ -8267,7 +5575,6 @@ export default function App() {
     } catch (e) {
       console.warn('Error updating booking in Firestore:', e);
     }
-    setRefreshKey(prev => prev + 1);
   };
 
   // 1. Pantalla de carga mientras se verifica el estado de autenticación de Firebase
@@ -8299,7 +5606,6 @@ export default function App() {
           setCurrentPath('/');
           setSearchParams(new URLSearchParams());
           setActiveTab('schedule');
-          setRefreshKey(prev => prev + 1);
           setActivationSuccessBanner(`¡Bienvenido! Has tomado el control del complejo "${complexName}".`);
           setWelcomeCelebration({
             userName: user?.displayName || user?.email?.split('@')[0] || 'Administrador',
@@ -8344,7 +5650,7 @@ export default function App() {
           unpaidObligations={billingNoticeState.unpaidObligations}
           totalDebt={billingNoticeState.totalDebt}
           billingConfig={billingConfig}
-          complexName={activeComplejoName}
+          complexName={activeComplexName}
           onOpenPayModal={() => {
             setPayTargetObligation(billingNoticeState.blockingObligation);
             setIsPayModalOpen(true);
@@ -8358,7 +5664,7 @@ export default function App() {
             unpaidObligations={billingNoticeState.overdueObligations.length > 0 ? billingNoticeState.overdueObligations : billingNoticeState.unpaidObligations}
             totalDebt={billingNoticeState.totalOverdueDebt > 0 ? billingNoticeState.totalOverdueDebt : billingNoticeState.totalDebt}
             billingConfig={billingConfig}
-            complexName={activeComplejoName}
+            complexName={activeComplexName}
           />
         )}
       </>
@@ -8626,7 +5932,6 @@ export default function App() {
                     setCreateMatchOpen(true);
                   }}
                   onUpdateStatus={handleUpdateStatus}
-                  refreshKey={refreshKey}
                   onNavigate={handleNavigate}
                   onDayBookingsCountChange={setDayBookingsCount}
                 />
@@ -8638,8 +5943,6 @@ export default function App() {
                   unifiedUsers={unifiedCrmUsers}
                   userMetrics={unifiedUserMetricsMap}
                   onUserClick={handleUserClick} 
-                  refreshKey={refreshKey}
-                  onDataChange={() => setRefreshKey(prev => prev + 1)}
                 />
               )}
               {activeTab === 'analytics' && <AnalyticsView key="view-analytics" complexId={activeComplexId} />}
@@ -8664,7 +5967,6 @@ export default function App() {
                 <ProfileView 
                   key="view-profile"
                   complexId={activeComplexId}
-                  onDataChange={() => setRefreshKey(prev => prev + 1)} 
                   isDarkMode={isDarkMode}
                   onToggleDarkMode={toggleDarkMode}
                 />
@@ -8734,7 +6036,6 @@ export default function App() {
               setSelectedMatch(null);
             }) : undefined}
             onDeleted={() => {
-              setRefreshKey(prev => prev + 1);
               setSelectedMatch(null);
             }}
             onNavigateToUserProfile={handleUserClick}
@@ -8787,7 +6088,6 @@ export default function App() {
             users={unifiedCrmUsers}
             bookings={activeBookings}
             onSuccess={() => {
-              setRefreshKey(prev => prev + 1);
               setAgendaSettleTarget(null);
             }}
           />
@@ -8817,7 +6117,6 @@ export default function App() {
                 paymentStatus: resolvedPaymentStatus,
                 complexId: activeComplexId
               });
-              setRefreshKey(prev => prev + 1);
               setCreateMatchOpen(false);
               setSelectedMatch(prev => prev ? ({ ...prev, ...data, status: isCancelled ? 'cancelado' : (data.status || 'confirmado') }) : null);
             } : handleCreateMatch}
@@ -8833,7 +6132,6 @@ export default function App() {
             complexId={activeComplexId}
             operatorId={auth.currentUser?.uid || 'pos_operator'}
             onSuccess={() => {
-              setRefreshKey(prev => prev + 1);
               setCreateMatchOpen(false);
               setCancelModalBooking(null);
               setSelectedMatch(prev => prev ? ({ ...prev, status: 'cancelado', paymentStatus: 'cancelled', payment_status: 'cancelled', amountPending: 0 }) : null);
@@ -8847,7 +6145,6 @@ export default function App() {
             onClose={() => setDeleteModalBooking(null)}
             booking={deleteModalBooking}
             onSuccess={() => {
-              setRefreshKey(prev => prev + 1);
               setSelectedMatch(null);
               setCreateMatchOpen(false);
               setDeleteModalBooking(null);
@@ -8872,10 +6169,10 @@ export default function App() {
             isDarkMode={isDarkMode} 
           />
         )}
-        {showDemandStats && <DemandHeatmapModal key="modal-demand-stats" onClose={() => setShowDemandStats(false)} complexId={activeComplexId} complexName={activeComplejoName || activeComplex?.name || 'Complejo'} bookings={activeBookings} courts={courts} />}
+        {showDemandStats && <DemandHeatmapModal key="modal-demand-stats" onClose={() => setShowDemandStats(false)} complexId={activeComplexId} complexName={activeComplexName || activeComplex?.name || 'Complejo'} bookings={activeBookings} courts={courts} />}
         {showRetentionStats && <RetentionStats key="modal-retention-stats" onClose={() => setShowRetentionStats(false)} complexId={activeComplexId} />}
         {showFinanceChart && <FinanceChartModal key="modal-finance-chart" isOpen={showFinanceChart} onClose={() => setShowFinanceChart(false)} complexId={activeComplexId} />}
-        {showReportsModal && <ReportsModal key="modal-reports" isOpen={showReportsModal} onClose={() => setShowReportsModal(false)} complexId={activeComplexId} complexName={activeComplejoName} bookings={activeBookings} courts={courts} venueProfile={activeComplex ?? undefined} />}
+        {showReportsModal && <ReportsModal key="modal-reports" isOpen={showReportsModal} onClose={() => setShowReportsModal(false)} complexId={activeComplexId} complexName={activeComplexName} bookings={activeBookings} courts={courts} venueProfile={activeComplex ?? undefined} />}
         {showGlobalSupportModal && (
           <ContactSupportModal
             key="modal-global-support"
@@ -8914,7 +6211,7 @@ export default function App() {
         trialDaysRemaining={billingNoticeState.trialDaysRemaining}
         billingConfig={billingConfig}
         complexId={activeComplexId}
-        complexName={activeComplejoName}
+        complexName={activeComplexName}
         onOpenPayModal={() => {
           if (billingNoticeState.obligation) {
             setPayTargetObligation(billingNoticeState.obligation);
@@ -8931,7 +6228,7 @@ export default function App() {
         unpaidObligations={billingNoticeState.unpaidObligations}
         totalDebt={billingNoticeState.totalDebt}
         billingConfig={billingConfig}
-        complexName={activeComplejoName}
+        complexName={activeComplexName}
       />
 
       {/* Modal de Gestión de Miembros y Enlaces */}
@@ -8939,7 +6236,7 @@ export default function App() {
         isOpen={isMembersModalOpen}
         onClose={() => setIsMembersModalOpen(false)}
         complexId={activeComplexId || ''}
-        complexName={activeComplejoName}
+        complexName={activeComplexName}
         isOwner={isOwner}
         currentUserId={user?.uid}
       />

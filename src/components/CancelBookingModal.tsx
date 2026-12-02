@@ -13,7 +13,7 @@ import {
 import type { Match } from '../types';
 import { cancelBookingWithPolicy } from '../lib/firestoreSync';
 
-interface CancelBookingModalProps {
+export interface CancelBookingModalProps {
   isOpen: boolean;
   onClose: () => void;
   booking: Match | any | null;

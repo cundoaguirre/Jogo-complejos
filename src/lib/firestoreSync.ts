@@ -17,7 +17,8 @@ import {
   runTransaction,
   limit,
   arrayUnion,
-  arrayRemove 
+  arrayRemove,
+  Timestamp
 } from 'firebase/firestore';
 import { db, auth, handleFirestoreError, OperationType as FirestoreOpType } from './firebase';
 import type { 
@@ -45,9 +46,7 @@ import { isBookingPlayed } from './userMetrics';
 import { consumeProductBatchesFifo, restoreProductBatches, type FifoConsumeResult } from './inventoryFifo';
 import { 
   normalizeUnifiedCourt, 
-  resolveUnifiedSchedule, 
-  hoursToWeeklySchedule, 
-  doesCrossMidnight 
+  resolveUnifiedSchedule
 } from './complexProfileSync';
 import {
   findMatchingLocalUser,
@@ -58,6 +57,29 @@ import {
   isUserHiddenForComplex
 } from './crmActivityIndex';
 import { getCourtPriceForDuration, sanitizePricesByDuration } from './scheduleUtils';
+import {
+  DEFAULT_WEEKLY_HOURS,
+  normalizeComplexSchedule,
+  resolveComplexTimeZone,
+} from '../shared/temporal';
+import {
+  BOOKING_LOCK_PROTOCOL_VERSION,
+  buildBookingLockEntry,
+  buildLockDescriptors,
+  buildPersistedBookingTemporalFields,
+  buildUpdateBookingCandidateInput,
+  computeBoundedLegacySeedDates,
+  hasScheduleOrCourtOrStatusChange,
+  isBookingCancelledStatus,
+  isResolvedBookingPersistence,
+  planBookingLockMutations,
+  resolveBookingForPersistence,
+  resolveBookingMatchTemporalFields,
+  resolveExistingBookingTemporal,
+  resolveLockCalendarDatesForBooking,
+  type LockKeyDescriptor,
+  type ResolvedBookingPersistence,
+} from './bookingLockProtocol';
 
 export const COMPLEJOS_COLLECTION = 'complejos';
 export const BOOKINGS_COLLECTION = 'bookings';
@@ -172,7 +194,7 @@ export function createSharedSubscription<T>(
   return subscribe;
 }
 
-const subscribeToComplejoDoc = createSharedSubscription<{ exists: boolean; id: string; data: any }>(
+export const subscribeToComplejoDoc = createSharedSubscription<{ exists: boolean; id: string; data: any }>(
   (targetId, emit) => {
     const cleanId = String(targetId || '').trim();
     if (!cleanId) {
@@ -305,7 +327,6 @@ function buildSingleMovementPayload(params: {
   const movDocData: FinancialMovementDocument = {
     id: movId,
     complexId: params.complexId,
-    complejoId: params.complexId,
     operationId: params.operationId ?? null,
     ...(params.bookingId ? { bookingId: String(params.bookingId) } : {}),
     ticketCode: params.ticketCode,
@@ -585,9 +606,22 @@ export function resolveClientPhone(
  * Normalizes a booking from Firestore into the Match structure required by UI
  */
 export function formatBookingToMatch(b: any, users?: User[]): Match {
-  const startHour = b.startTime || (b.start_time && b.start_time.includes('T') ? b.start_time.split('T')[1].substring(0, 5) : '18:00');
-  const endHour = b.endTime || (b.end_time && b.end_time.includes('T') ? b.end_time.split('T')[1].substring(0, 5) : '19:00');
-  const dateStr = b.date || (b.start_time && b.start_time.includes('T') ? b.start_time.split('T')[0] : new Date().toISOString().split('T')[0]);
+  const targetComplexId = String(b.complexId || '').trim();
+  const cachedComp = targetComplexId ? subscribeToComplejoDoc.getCached(targetComplexId) : undefined;
+  const complexSchedule = cachedComp?.exists && cachedComp.data
+    ? normalizeComplexSchedule(cachedComp.data)
+    : normalizeComplexSchedule({ timeZone: b.timeZone });
+
+  const {
+    dateStr,
+    startHour,
+    endHour,
+    durationMinutes,
+    startIsoDate,
+    endIsoDate,
+    startAtMs,
+    endAtMs,
+  } = resolveBookingMatchTemporalFields(b, complexSchedule);
 
   const price = Number(b.price ?? b.price_total ?? 0);
   const deposit = Number(b.deposit ?? b.amount_paid ?? 0);
@@ -611,15 +645,18 @@ export function formatBookingToMatch(b: any, users?: User[]): Match {
     id: b.id,
     court_id: b.courtId || b.court_id || (b.courtName ? b.courtName : '1'),
     courtId: b.courtId || b.court_id || (b.courtName ? b.courtName : '1'),
-    complexId: b.complejoId || b.complexId || '',
-    complejoId: b.complejoId || b.complexId || '',
-    complejoName: b.complejoName || '',
+    complexId: b.complexId || '',
+    complexName: b.complexName || '',
     date: dateStr,
     startTime: startHour,
     endTime: endHour,
-    start_time: `${dateStr}T${startHour.length === 5 ? `${startHour}:00` : startHour}`,
-    end_time: `${dateStr}T${endHour.length === 5 ? `${endHour}:00` : endHour}`,
-    durationMinutes: Number(b.durationMinutes) || calculateDurationMinutes(startHour, endHour),
+    start_time: `${startIsoDate}T${startHour.length === 5 ? `${startHour}:00` : startHour}`,
+    end_time: `${endIsoDate}T${endHour.length === 5 ? `${endHour}:00` : endHour}`,
+    ...(b.startAt !== undefined ? { startAt: b.startAt } : {}),
+    ...(b.endAt !== undefined ? { endAt: b.endAt } : {}),
+    ...(startAtMs !== undefined ? { startAtMs } : {}),
+    ...(endAtMs !== undefined ? { endAtMs } : {}),
+    durationMinutes,
     host_id: resolvedUserId || resolvedPhone || (resolvedName !== 'NN' ? resolvedName : '0'),
     userId: resolvedUserId,
     host_name: resolvedName,
@@ -667,15 +704,7 @@ export function formatBookingToMatch(b: any, users?: User[]): Match {
 // 2.1. Colección Canónica: complejos & Manejo de Canchas (courts array)
 // =========================================================================
 
-export const defaultComplexHours = [
-  { day: 'Lunes', open: true, start: '14:00', end: '00:00' },
-  { day: 'Martes', open: true, start: '14:00', end: '00:00' },
-  { day: 'Miércoles', open: true, start: '14:00', end: '00:00' },
-  { day: 'Jueves', open: true, start: '14:00', end: '00:00' },
-  { day: 'Viernes', open: true, start: '14:00', end: '00:00' },
-  { day: 'Sábado', open: true, start: '14:00', end: '00:00' },
-  { day: 'Domingo', open: true, start: '14:00', end: '00:00' }
-];
+export const defaultComplexHours = DEFAULT_WEEKLY_HOURS.map((h) => ({ ...h }));
 
 /**
  * Escucha las canchas del complejo activo leyendo EXCLUSIVAMENTE
@@ -841,7 +870,7 @@ export function subscribeToVenueProfile(
   }
   return subscribeToComplejoDoc(targetId, ({ exists, id, data }) => {
     if (exists && data) {
-      const { hours, weeklySchedule, openTime, closeTime, crossesMidnight } = resolveUnifiedSchedule(data);
+      const { hours, weeklySchedule, openTime, closeTime, crossesMidnight, timeZone } = resolveUnifiedSchedule(data);
       const profile = {
         id,
         name: data.name || data.company || '',
@@ -864,6 +893,7 @@ export function subscribeToVenueProfile(
         openTime,
         closeTime,
         crossesMidnight,
+        timeZone,
         services: data.services || {},
         photos: Array.isArray(data.photos) ? data.photos : [],
         courts: Array.isArray(data.courts) ? data.courts.map(normalizeUnifiedCourt) : []
@@ -885,12 +915,14 @@ export async function saveVenueProfileInFirestore(
     throw new Error('complexId requerido para guardar el perfil del complejo.');
   }
   const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
-  const rawHours = Array.isArray(profile.hours) ? profile.hours : defaultComplexHours;
-  const weeklySchedule = hoursToWeeklySchedule(rawHours);
-  const openDays = rawHours.filter((h: any) => h.open !== false);
-  const openTime = openDays[0]?.start || '14:00';
-  const closeTime = openDays[0]?.end || '00:00';
-  const crossesMidnight = openDays.some((h: any) => doesCrossMidnight(h.start, h.end));
+  const rawHours = Array.isArray(profile.hours) && profile.hours.length > 0
+    ? profile.hours
+    : defaultComplexHours;
+  const resolvedTimeZone = resolveComplexTimeZone(profile.timeZone);
+  const normalizedSchedule = normalizeComplexSchedule({
+    hours: rawHours,
+    timeZone: resolvedTimeZone,
+  });
 
   await setDoc(compRef, {
     name: profile.name || '',
@@ -907,11 +939,12 @@ export async function saveVenueProfileInFirestore(
     managerName: profile.managerName || '',
     managerPhone: profile.managerPhone || '',
     managerEmail: profile.managerEmail || '',
-    hours: rawHours,
-    weeklySchedule,
-    openTime,
-    closeTime,
-    crossesMidnight,
+    hours: normalizedSchedule.hours,
+    weeklySchedule: normalizedSchedule.weeklySchedule,
+    openTime: normalizedSchedule.openTime,
+    closeTime: normalizedSchedule.closeTime,
+    crossesMidnight: normalizedSchedule.crossesMidnight,
+    timeZone: normalizedSchedule.timeZone,
     services: profile.services || {},
     photos: Array.isArray(profile.photos) ? profile.photos : [],
     hoursUpdatedAt: new Date().toISOString(),
@@ -920,12 +953,12 @@ export async function saveVenueProfileInFirestore(
 }
 
 // =========================================================================
-// 2.2. Colección Canónica: bookings (Reservas con complejoId estricto)
+// 2.2. Colección Canónica: bookings (Reservas con complexId estricto)
 // =========================================================================
 
 /**
- * Escucha reservas filtrando por complejoId / complexId == targetId y opcionalmente por date == selectedDate,
- * fusionando ambas consultas para garantizar sincronización 100% en tiempo real en Vercel y entornos locales.
+ * Escucha reservas filtrando canónicamente por complexId == targetId y opcionalmente por date == selectedDate.
+ * Nunca trunca por fecha cuando selectedDate es omitido (Finanzas, Analytics, CRM e historial completo).
  */
 const sharedSubscribeBookings = createSharedSubscription<Match[]>((compositeKey, emit) => {
   const sepIdx = compositeKey.indexOf('::');
@@ -936,73 +969,35 @@ const sharedSubscribeBookings = createSharedSubscription<Match[]>((compositeKey,
     emit([]);
     return () => {};
   }
-  const targetIds = [targetId];
 
   try {
     const colRef = collection(db, BOOKINGS_COLLECTION);
-    const maps = targetIds.flatMap(() => [new Map<string, Match>(), new Map<string, Match>()]);
-    const unsubs: Array<() => void> = [];
+    const constraints: any[] = [where('complexId', '==', targetId)];
+    if (selectedDate) {
+      constraints.push(where('date', '==', selectedDate));
+    }
+    const q = query(colRef, ...constraints);
 
-    const emitMerged = () => {
-      const merged = new Map<string, Match>();
-      maps.forEach(m => {
-        m.forEach((val, key) => merged.set(key, val));
+    return onSnapshot(q, (snap) => {
+      const list: Match[] = [];
+      snap.forEach(d => {
+        list.push(formatBookingToMatch({ id: d.id, ...d.data() }));
       });
-      let list = Array.from(merged.values());
-      if (selectedDate) {
-        list = list.filter(b => b.date === selectedDate || (b.startTime && String(b.startTime).startsWith(selectedDate)));
-      }
       emit(list);
-    };
-
-    let mapIdx = 0;
-    targetIds.forEach(tId => {
-      const idx1 = mapIdx++;
-      const constraints1: any[] = [where('complexId', '==', tId)];
-      if (selectedDate) {
-        constraints1.push(where('date', '==', selectedDate));
-      }
-      const q1 = query(colRef, ...constraints1);
-      unsubs.push(
-        onSnapshot(q1, (snap) => {
-          maps[idx1].clear();
-          snap.forEach(d => {
-            maps[idx1].set(d.id, formatBookingToMatch({ id: d.id, ...d.data() }));
-          });
-          emitMerged();
-        }, (err) => {
-          console.warn(`[Firestore] Error escuchando bookings (q1 complexId: ${tId}):`, err);
-        })
-      );
-
-      const idx2 = mapIdx++;
-      const constraints2: any[] = [where('complejoId', '==', tId)];
-      if (selectedDate) {
-        constraints2.push(where('date', '==', selectedDate));
-      }
-      const q2 = query(colRef, ...constraints2);
-      unsubs.push(
-        onSnapshot(q2, (snap) => {
-          maps[idx2].clear();
-          snap.forEach(d => {
-            maps[idx2].set(d.id, formatBookingToMatch({ id: d.id, ...d.data() }));
-          });
-          emitMerged();
-        }, (err) => {
-          console.warn(`[Firestore] Error escuchando bookings (q2 complejoId: ${tId}):`, err);
-        })
-      );
+    }, (err) => {
+      console.warn(`[Firestore] Error escuchando bookings (complexId: ${targetId}):`, err);
     });
-
-    return () => {
-      unsubs.forEach(u => u());
-    };
   } catch (err) {
     console.error('[Firestore] Error subscribiendo a bookings:', err);
     emit([]);
     return () => {};
   }
 });
+
+export function getCachedBookingsForComplex(complexId: string): Match[] | undefined {
+  const targetId = String(complexId || '').trim();
+  return targetId ? sharedSubscribeBookings.getCached(`${targetId}::*`) : undefined;
+}
 
 export function subscribeToBookings(
   complexId: string, 
@@ -1071,7 +1066,7 @@ export async function syncUserMetricsWithBookings(
             let bestDoc = userSnap.docs[0];
             if (complexId) {
               const matched = userSnap.docs.find(d => {
-                const org = d.data().originComplejoId || d.data().complejoId;
+                const org = d.data().complexId;
                 return org && isSameComplex(org, complexId);
               });
               if (matched) bestDoc = matched;
@@ -1091,7 +1086,7 @@ export async function syncUserMetricsWithBookings(
 
     if (!targetDocRef || !uData) return;
 
-    const effectiveComplexId = complexId || uData.originComplejoId || uData.originComplexId || uData.complejoId || uData.complexId;
+    const effectiveComplexId = complexId || uData.complexId;
     const effectiveCacheKey = effectiveComplexId ? String(effectiveComplexId).trim() : undefined;
     const cachedBookings = effectiveCacheKey ? sharedSubscribeBookings.getCached(`${effectiveCacheKey}::*`) : undefined;
 
@@ -1105,7 +1100,7 @@ export async function syncUserMetricsWithBookings(
     } else {
       if (uId && uId !== '0') {
         const q = effectiveCacheKey
-          ? query(colRef, where('complejoId', '==', effectiveCacheKey), where('userId', '==', uId))
+          ? query(colRef, where('complexId', '==', effectiveCacheKey), where('userId', '==', uId))
           : query(colRef, where('userId', '==', uId));
         const snap = await getDocs(q);
         bookings = snap.docs.map(d => d.data());
@@ -1114,7 +1109,7 @@ export async function syncUserMetricsWithBookings(
       if (bookings.length === 0 && userPhone) {
         const cleanPhone = String(userPhone).trim();
         const qPhone = effectiveCacheKey
-          ? query(colRef, where('complejoId', '==', effectiveCacheKey), where('userPhone', '==', cleanPhone))
+          ? query(colRef, where('complexId', '==', effectiveCacheKey), where('userPhone', '==', cleanPhone))
           : query(colRef, where('userPhone', '==', cleanPhone));
         const snapPhone = await getDocs(qPhone);
         bookings = snapPhone.docs.map(d => d.data());
@@ -1124,7 +1119,7 @@ export async function syncUserMetricsWithBookings(
     // Filtrar estrictamente por complejo para aislar las métricas del jugador
     if (effectiveComplexId) {
       bookings = bookings.filter(b => {
-        const bComp = b.complejoId || b.complexId;
+        const bComp = b.complexId;
         return !bComp || isSameComplex(bComp, effectiveComplexId);
       });
     }
@@ -1145,12 +1140,24 @@ export async function syncUserMetricsWithBookings(
     const existingActivationDate = uData.activationDate || null;
     const activationDate = existingActivationDate || firstDate;
     const lastGameDate = (!uData.lastGameDate || (lastDate && lastDate > uData.lastGameDate)) ? (lastDate || uData.lastGameDate || '') : uData.lastGameDate;
+    const nextIsActivated = Boolean(activationDate);
+
+    // No-op write suppression: omitir updateDoc si las métricas computadas ya coinciden con las almacenadas
+    if (
+      Number(uData.totalBookings ?? -1) === totalBookings &&
+      Number(uData.totalMatchesPlayed ?? uData.matches_played ?? -1) === totalPlayed &&
+      Boolean(uData.isActivated) === nextIsActivated &&
+      (uData.activationDate || null) === activationDate &&
+      String(uData.lastGameDate || '') === String(lastGameDate || '')
+    ) {
+      return;
+    }
 
     await updateDoc(targetDocRef, {
       totalBookings,
       totalMatchesPlayed: totalPlayed,
       matches_played: totalPlayed,
-      isActivated: Boolean(activationDate),
+      isActivated: nextIsActivated,
       activationDate,
       lastGameDate,
       updatedAt: new Date().toISOString()
@@ -1225,14 +1232,87 @@ export async function getOverlappingCourtIds(complexId: string, targetCourtId: s
   }
 }
 
+class LegacyBookingSeedRequiredError extends Error {
+  seedDates: string[];
+  compatibilityDate?: string | null;
+
+  constructor(seedDates: string[], compatibilityDate?: string | null) {
+    super('LEGACY_BOOKING_SEED_REQUIRED');
+    this.seedDates = seedDates;
+    this.compatibilityDate = compatibilityDate;
+  }
+}
+
+async function loadComplexDataForBookingOps(complexId: string): Promise<any | null> {
+  const cacheKey = String(complexId || '').trim();
+  if (!cacheKey) return null;
+  const cached = subscribeToComplejoDoc.getCached(cacheKey);
+  if (cached) {
+    return cached.exists ? cached.data : null;
+  }
+  try {
+    const snap = await getDoc(doc(db, COMPLEJOS_COLLECTION, cacheKey));
+    return snap.exists() ? snap.data() : null;
+  } catch (e) {
+    console.warn('[BookingLock] Error leyendo complejo para normalización:', e);
+    return null;
+  }
+}
+
+async function fetchBoundedLegacyBookingsForDates(
+  complexId: string,
+  calendarDates: string[],
+  compatibilityDate?: string | null
+): Promise<Array<Record<string, any>>> {
+  const seedDates = computeBoundedLegacySeedDates(calendarDates, compatibilityDate);
+  if (seedDates.length === 0) return [];
+
+  const bookingsById = new Map<string, Record<string, any>>();
+  try {
+    const queries = seedDates.map((d) =>
+      getDocs(
+        query(
+          collection(db, BOOKINGS_COLLECTION),
+          where('complexId', '==', complexId),
+          where('date', '==', d)
+        )
+      )
+    );
+    const snaps = await Promise.all(queries);
+    snaps.forEach((snap) => {
+      snap.forEach((docSnap) => {
+        if (!bookingsById.has(docSnap.id)) {
+          bookingsById.set(docSnap.id, { id: docSnap.id, ...docSnap.data() });
+        }
+      });
+    });
+  } catch (seedErr) {
+    console.warn('[BookingLock] Notice pre-reading legacy bookings:', seedErr);
+  }
+  return Array.from(bookingsById.values());
+}
+
+function buildAffectedCourtsByLockCourt(
+  compData: any,
+  descriptors: LockKeyDescriptor[]
+): Record<string, string[]> {
+  const map: Record<string, string[]> = {};
+  for (const desc of descriptors) {
+    if (!map[desc.courtId]) {
+      map[desc.courtId] = getOverlappingCourtIdsFromList(compData, desc.courtId);
+    }
+  }
+  return map;
+}
+
 /**
  * Creates a booking atomically with guaranteed mutual exclusion.
  * Prevents double-booking even under concurrent writes by locking
- * a deterministic schedule lock document per court and date inside runTransaction.
+ * deterministic multi-day schedule lock documents per court and calendar date inside runTransaction.
  */
 export async function createBookingInFirestore(data: {
-  complejoId: string;
-  complejoName?: string;
+  complexId: string;
+  complexName?: string;
   courtName: string;
   courtId?: string | number;
   date: string;
@@ -1252,31 +1332,24 @@ export async function createBookingInFirestore(data: {
   adminId?: string;
   [key: string]: any;
 }): Promise<string> {
-  const targetComplexId = String(data.complejoId || '').trim();
+  const targetComplexId = String(data.complexId || '').trim();
   if (!targetComplexId) {
-    throw new Error('Identificador de complejo (complejoId) inválido o ausente.');
+    throw new Error('Identificador de complejo (complexId) inválido o ausente.');
   }
   const resolvedCourtId = String(data.courtId || data.court_id || '').trim();
   if (!resolvedCourtId) {
     throw new Error('Identificador de cancha (courtId) inválido o ausente.');
   }
   const resolvedCourtName = data.courtName || data.court_name || 'Cancha 1';
-  const startTime = data.startTime || '18:00';
-  const endTime = data.endTime || '19:00';
-  const durationMinutes = Number(data.durationMinutes) || calculateDurationMinutes(startTime, endTime);
-  const startMin = timeStringToMinutes(startTime);
-  const endMin = timeStringToMinutes(endTime);
+  const rawStartTime = data.startTime || '18:00';
   const price = Math.max(0, Number(data.price) || 0);
   const deposit = Math.max(0, Number(data.deposit) || 0);
   if (price > 0 && deposit > price + 0.01) {
     throw new Error(`La seña o pago inicial ($${deposit.toLocaleString()}) no puede superar el precio de la reserva ($${price.toLocaleString()}).`);
   }
 
-  const paymentStatus = data.paymentStatus
-    ? (data.paymentStatus === 'paid' ? 'pagado' : (data.paymentStatus === 'partial' ? 'seña' : data.paymentStatus))
-    : (deposit >= price && price > 0 ? 'pagado' : (deposit > 0 ? 'seña' : 'pendiente'));
-
   const status = data.status === 'confirmed' ? 'confirmado' : (data.status === 'cancelled' ? 'cancelado' : (data.status || 'confirmado'));
+  const isCancelledBooking = isBookingCancelledStatus(status);
   const rawUserIdInput = String(data.userId || data.host_id || '0').trim();
   let resolvedUserId = rawUserIdInput;
   let resolvedUserName = resolveClientName(data);
@@ -1300,52 +1373,10 @@ export async function createBookingInFirestore(data: {
     : null;
 
   if (resolvedUserName === 'NN' && effectiveReactivateUserId) {
-    try {
-      const uSnap = await getDoc(doc(db, USERS_COLLECTION, effectiveReactivateUserId));
-      if (uSnap.exists()) {
-        const uData = uSnap.data();
-        if (uData.name && !isGenericClientPlaceholder(uData.name)) {
-          resolvedUserName = uData.name.trim();
-        }
-      }
-    } catch (e) {
-      console.warn('[Booking] Notice reading user profile:', e);
+    const cachedRawUser = rawClientsByComplexMap.get(targetComplexId)?.get(effectiveReactivateUserId);
+    if (cachedRawUser?.name && !isGenericClientPlaceholder(cachedRawUser.name)) {
+      resolvedUserName = cachedRawUser.name.trim();
     }
-  }
-
-  const affectedCourts = await getOverlappingCourtIds(targetComplexId, resolvedCourtId);
-
-  let initialBookingsSeed: Record<string, any> = {};
-  try {
-    const qExisting = query(
-      collection(db, BOOKINGS_COLLECTION),
-      where('complejoId', '==', targetComplexId),
-      where('date', '==', data.date)
-    );
-    const snapExisting = await getDocs(qExisting);
-    snapExisting.docs.forEach(docSnap => {
-      const b = docSnap.data();
-      const st = String(b.status || '').toLowerCase();
-      if (st === 'cancelado' || st === 'cancelled') return;
-      const bCourtId = String(b.courtId || b.court_id || '');
-      if (affectedCourts.includes(bCourtId)) {
-        const bStart = b.startTime || (b.start_time && b.start_time.includes('T') ? b.start_time.split('T')[1].substring(0, 5) : '18:00');
-        const bEnd = b.endTime || (b.end_time && b.end_time.includes('T') ? b.end_time.split('T')[1].substring(0, 5) : '19:00');
-        initialBookingsSeed[docSnap.id] = {
-          bookingId: docSnap.id,
-          courtId: bCourtId,
-          courtName: b.courtName || b.court_name || 'Cancha',
-          startTime: bStart,
-          endTime: bEnd,
-          startMin: timeStringToMinutes(bStart),
-          endMin: timeStringToMinutes(bEnd),
-          userName: b.userName || b.clientName || 'NN',
-          status: b.status || 'confirmado'
-        };
-      }
-    });
-  } catch (seedErr) {
-    console.warn('[BookingLock] Notice pre-reading existing bookings:', seedErr);
   }
 
   const newBookingRef = doc(collection(db, BOOKINGS_COLLECTION));
@@ -1376,217 +1407,276 @@ export async function createBookingInFirestore(data: {
       : (deposit > 0 ? [{ amount: deposit, paymentMethod: data.paymentMethod !== undefined ? data.paymentMethod : 'cash' }] : []);
 
   const movCategory: FinancialMovementCategory = deposit >= price && price > 0 ? 'booking_settlement' : 'booking_deposit';
-  const built = (price > 0 || deposit > 0)
-    ? buildSingleMovementPayload({
-        payments: rawPayments,
-        complexId: targetComplexId,
-        operationId: `${newBookingId}-booking`,
-        bookingId: newBookingId,
-        ticketCode,
-        flow: 'income',
-        category: movCategory,
-        responsibleName: resolvedUserName,
-        userId: bookingClientId,
-        userPhone: bookingPhone,
-        operatorId: auth.currentUser?.uid || data.ownerId || 'pos_operator',
-        notes: data.notes || `Cobro reserva ${resolvedCourtName} ${data.date} ${startTime}`,
-        idempotencyKey: idemKey
-      })
-    : null;
 
-  const actualCollected = built ? built.totalAmount : (Array.isArray(data.payments) ? 0 : deposit);
-  const trackedKeys = built ? [idemKey] : [];
+  let legacySeedBookings: Array<Record<string, any>> = [];
+  let didFetchSeed = false;
+  let finalPersistedDate = data.date;
+  let finalPersistedStartTime = rawStartTime;
 
-  const payload: Record<string, any> = {
-    id: newBookingId,
-    complejoId: targetComplexId,
-    complexId: targetComplexId,
-    complejoName: data.complejoName || '',
-    courtId: resolvedCourtId,
-    court_id: resolvedCourtId,
-    courtName: resolvedCourtName,
-    court_name: resolvedCourtName,
-    date: data.date,
-    startTime,
-    endTime,
-    durationMinutes,
-    price,
-    deposit: actualCollected,
-    amount_paid: actualCollected,
-    status,
-    paymentStatus: actualCollected >= price && price > 0 ? 'pagado' : (actualCollected > 0 ? 'seña' : 'pendiente'),
-    payment_status: actualCollected >= price && price > 0 ? 'paid' : (actualCollected > 0 ? 'partial' : 'pending'),
-    userId: resolvedUserId,
-    host_id: resolvedUserId,
-    userName: resolvedUserName,
-    clientName: resolvedUserName,
-    host_name: resolvedUserName,
-    userPhone: bookingPhone,
-    clientPhone: bookingPhone,
-    userEmail: (data.userEmail || data.clientEmail || '').trim(),
-    clientEmail: (data.userEmail || data.clientEmail || '').trim(),
-    notes: data.notes || '',
-    createdSource: data.createdSource === 'jogo' ? 'jogo' : 'complejo',
-    retainedAmount: Number(data.retainedAmount ?? 0),
-    totalRefunded: Number(data.totalRefunded ?? 0),
-    ...(trackedKeys.length > 0 ? { idempotencyKey: idemKey, idempotencyKeys: trackedKeys } : {}),
-    ...(validCanonId ? { canonicalId: validCanonId, canonicalUserId: validCanonId } : {}),
-    ...(validCanonName ? { canonicalName: validCanonName } : {}),
-    ...(validHistId ? { historicalId: validHistId } : {}),
-    ...(validHistIds.length > 0 ? { historicalIds: validHistIds } : {}),
-    ownerId: auth.currentUser?.uid || data.ownerId || '',
-    adminId: data.adminId || '',
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
-  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await runTransaction(db, async (transaction) => {
+        const compRef = doc(db, COMPLEJOS_COLLECTION, targetComplexId);
+        const userRef = effectiveReactivateUserId ? doc(db, USERS_COLLECTION, effectiveReactivateUserId) : null;
 
-  await runTransaction(db, async (transaction) => {
-    const lockRefs = affectedCourts.map(cid =>
-      doc(db, BOOKING_LOCKS_COLLECTION, `${targetComplexId}__${cid}__${data.date}`)
-    );
-    const userRef = effectiveReactivateUserId ? doc(db, USERS_COLLECTION, effectiveReactivateUserId) : null;
+        const [compSnap, userSnap] = await Promise.all([
+          transaction.get(compRef),
+          userRef ? transaction.get(userRef) : Promise.resolve(null),
+        ]);
 
-    const [lockSnaps, userSnap] = await Promise.all([
-      Promise.all(lockRefs.map(ref => transaction.get(ref))),
-      userRef ? transaction.get(userRef) : Promise.resolve(null)
-    ]);
-
-    const activeMap: Record<string, any> = { ...initialBookingsSeed };
-
-    lockSnaps.forEach(snap => {
-      if (snap.exists()) {
-        const lockData = snap.data();
-        if (lockData.bookings && typeof lockData.bookings === 'object') {
-          Object.entries(lockData.bookings).forEach(([bId, bData]: [string, any]) => {
-            const st = String(bData.status || '').toLowerCase();
-            if (st !== 'cancelado' && st !== 'cancelled') {
-              activeMap[bId] = bData;
-            } else {
-              delete activeMap[bId];
-            }
-          });
+        // Resolver nombre del jugador desde userSnap de la transacción (evita lectura getDoc duplicada pre-transacción)
+        let txResolvedUserName = resolvedUserName;
+        if (txResolvedUserName === 'NN' && userSnap && userSnap.exists()) {
+          const uData = userSnap.data();
+          if (uData?.name && !isGenericClientPlaceholder(uData.name)) {
+            txResolvedUserName = String(uData.name).trim();
+          }
         }
-      }
-    });
 
-    for (const [existingId, existing] of Object.entries(activeMap)) {
-      if (existingId === newBookingId) continue;
-      const exStartMin = existing.startMin ?? timeStringToMinutes(existing.startTime);
-      const exEndMin = existing.endMin ?? timeStringToMinutes(existing.endTime);
+        const built = (price > 0 || deposit > 0)
+          ? buildSingleMovementPayload({
+              payments: rawPayments,
+              complexId: targetComplexId,
+              operationId: `${newBookingId}-booking`,
+              bookingId: newBookingId,
+              ticketCode,
+              flow: 'income',
+              category: movCategory,
+              responsibleName: txResolvedUserName,
+              userId: bookingClientId,
+              userPhone: bookingPhone,
+              operatorId: auth.currentUser?.uid || data.ownerId || 'pos_operator',
+              notes: data.notes || `Cobro reserva ${resolvedCourtName} ${data.date} ${rawStartTime}`,
+              idempotencyKey: idemKey
+            })
+          : null;
 
-      if (intervalsOverlap(startMin, endMin, exStartMin, exEndMin)) {
-        const cName = existing.courtName || resolvedCourtName;
-        throw new Error(
-          `Conflicto de turno: La cancha "${cName}" ya se encuentra reservada para la fecha ${data.date} entre las ${existing.startTime} y ${existing.endTime} hs (${existing.userName || 'Cliente'}).`
-        );
-      }
-    }
+        const actualCollected = built ? built.totalAmount : (Array.isArray(data.payments) ? 0 : deposit);
+        const trackedKeys = built ? [idemKey] : [];
 
-    const newLockEntry = {
-      bookingId: newBookingId,
-      courtId: resolvedCourtId,
-      courtName: resolvedCourtName,
-      startTime,
-      endTime,
-      startMin,
-      endMin,
-      userName: resolvedUserName,
-      status: 'confirmado'
-    };
-
-    for (let i = 0; i < affectedCourts.length; i++) {
-      const cid = affectedCourts[i];
-      const snap = lockSnaps[i];
-      const existingBookings = snap.exists() ? (snap.data().bookings || {}) : {};
-
-      transaction.set(lockRefs[i], {
-        complexId: targetComplexId,
-        complejoId: targetComplexId,
-        courtId: cid,
-        date: data.date,
-        bookings: {
-          ...existingBookings,
-          [newBookingId]: newLockEntry
-        },
-        updatedAt: serverTimestamp()
-      }, { merge: true });
-    }
-
-    transaction.set(newBookingRef, cleanFirestoreDocument(payload));
-
-    if (price > 0 || actualCollected > 0) {
-      const opRef = doc(db, OPERATIONS_COLLECTION, `${newBookingId}-booking`);
-      const amountPending = Math.max(0, price - actualCollected);
-      const initialPaymentStatus: OperationPaymentStatus =
-        actualCollected >= price && price > 0 ? 'paid' : (actualCollected > 0 ? 'partial' : 'unpaid');
-
-      transaction.set(opRef, {
-        id: `${newBookingId}-booking`,
-        complexId: targetComplexId,
-        complejoId: targetComplexId,
-        ticketCode,
-        operationType: 'court_booking',
-        bookingId: newBookingId,
-        responsibleType: bookingClientId ? 'user' : 'anonymous',
-        userId: bookingClientId,
-        clientId: bookingClientId,
-        userName: resolvedUserName,
-        clientName: resolvedUserName,
-        userPhone: bookingPhone,
-        clientPhone: bookingPhone,
-        contractualAmount: price,
-        totalCollected: actualCollected,
-        totalRefunded: 0,
-        netCollected: actualCollected,
-        retainedAmount: 0,
-        amountPending,
-        paymentStatus: initialPaymentStatus,
-        currentAccountAssigned: false,
-        currentAccountDebtAmount: 0,
-        ...(trackedKeys.length > 0 ? { idempotencyKey: idemKey, idempotencyKeys: trackedKeys } : {}),
-        notes: payload.notes || `Reserva ${resolvedCourtName} ${data.date} ${startTime}`,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        createdBy: auth.currentUser?.uid || payload.ownerId || 'pos_operator'
-      });
-
-      if (built) {
-        const movRef = doc(db, FINANCIAL_MOVEMENTS_COLLECTION, built.movId);
-        transaction.set(movRef, built.movDocData);
-
-        const idemRef = doc(db, IDEMPOTENCY_COLLECTION, idemKey);
-        transaction.set(idemRef, {
-          idempotencyKey: idemKey,
-          complexId: targetComplexId,
-          complejoId: targetComplexId,
-          operationId: `${newBookingId}-booking`,
-          bookingId: newBookingId,
-          amount: built.totalAmount,
-          paymentMethod: built.paymentMethod,
-          flow: 'income',
-          status: 'completed',
-          movementId: built.movId,
-          createdAt: serverTimestamp(),
-          completedAt: serverTimestamp()
+        const compData = compSnap.exists() ? compSnap.data() : null;
+        const schedule = normalizeComplexSchedule(compData);
+        const resolved = resolveBookingForPersistence(data, schedule, {
+          enforceOperationalWindow: !isCancelledBooking,
         });
-      }
-    }
+        if (!isResolvedBookingPersistence(resolved)) {
+          throw new Error('reason' in resolved ? resolved.reason : 'Reserva temporalmente inválida.');
+        }
 
-    // Reactivar usuario si estaba oculto o sin asociar en este complejo (sin alterar su origen ni otros complejos)
-    if (userRef && userSnap && userSnap.exists()) {
-      const reactivatePatch = buildUserReactivationPatch(userSnap.data(), targetComplexId);
-      if (reactivatePatch) {
-        transaction.update(userRef, reactivatePatch);
-      }
-    }
-  });
+        const affectedCourts = getOverlappingCourtIdsFromList(compData, resolvedCourtId);
+        const lockDescriptors = buildLockDescriptors(
+          targetComplexId,
+          affectedCourts,
+          resolved.temporal.calendarDatesSpanned
+        );
+        const lockRefs = lockDescriptors.map((d) =>
+          doc(db, BOOKING_LOCKS_COLLECTION, d.lockKey)
+        );
+        const lockSnaps = await Promise.all(lockRefs.map((ref) => transaction.get(ref)));
 
-  console.log('[Firestore] Reserva creada atómicamente sin colisiones en bookings/', newBookingId);
-  
-  if (payload.userId && payload.userId !== '0') {
-    syncUserMetricsWithBookings(payload.userId, payload.userPhone);
-  } else if (payload.userPhone) {
-    syncUserMetricsWithBookings('', payload.userPhone);
+        const lockSnapshotsByKey: Record<string, { exists: boolean; data: Record<string, any> | null }> = {};
+        let hasUninitializedLock = false;
+        lockDescriptors.forEach((desc, idx) => {
+          const snap = lockSnaps[idx];
+          const snapData = snap.exists() ? snap.data() : null;
+          lockSnapshotsByKey[desc.lockKey] = {
+            exists: snap.exists(),
+            data: snapData,
+          };
+          if (snapData?.lockProtocolVersion !== BOOKING_LOCK_PROTOCOL_VERSION) {
+            hasUninitializedLock = true;
+          }
+        });
+
+        if (!didFetchSeed && !isCancelledBooking && hasUninitializedLock) {
+          throw new LegacyBookingSeedRequiredError(
+            resolved.temporal.calendarDatesSpanned,
+            resolved.persistedDate
+          );
+        }
+
+        const newLockEntry = isCancelledBooking
+          ? null
+          : buildBookingLockEntry({
+              bookingId: newBookingId,
+              courtId: resolvedCourtId,
+              courtName: resolvedCourtName,
+              userName: txResolvedUserName,
+              status,
+              resolved,
+            });
+
+        const affectedCourtsByLockCourtId = buildAffectedCourtsByLockCourt(compData, lockDescriptors);
+        const lockPlan = planBookingLockMutations({
+          bookingId: newBookingId,
+          complexId: targetComplexId,
+          isCancelled: isCancelledBooking,
+          oldDescriptors: [],
+          newDescriptors: lockDescriptors,
+          newLockEntry,
+          targetStartAtMs: resolved.temporal.startAtMs,
+          targetEndAtMs: resolved.temporal.endAtMs,
+          targetCourtName: resolvedCourtName,
+          lockSnapshotsByKey,
+          affectedCourtsByLockCourtId,
+          legacySeedBookings,
+          schedule,
+          checkConflicts: !isCancelledBooking,
+        });
+
+        if (lockPlan.conflictError) {
+          throw new Error(lockPlan.conflictError);
+        }
+
+        const temporalFields = buildPersistedBookingTemporalFields(resolved, (ms) =>
+          Timestamp.fromMillis(ms)
+        );
+        finalPersistedDate = temporalFields.date;
+        finalPersistedStartTime = temporalFields.startTime;
+
+        const payload: Record<string, any> = {
+          id: newBookingId,
+          complexId: targetComplexId,
+          complexName: data.complexName || '',
+          courtId: resolvedCourtId,
+          court_id: resolvedCourtId,
+          courtName: resolvedCourtName,
+          court_name: resolvedCourtName,
+          price,
+          deposit: actualCollected,
+          amount_paid: actualCollected,
+          status,
+          paymentStatus: actualCollected >= price && price > 0 ? 'pagado' : (actualCollected > 0 ? 'seña' : 'pendiente'),
+          payment_status: actualCollected >= price && price > 0 ? 'paid' : (actualCollected > 0 ? 'partial' : 'pending'),
+          userId: resolvedUserId,
+          host_id: resolvedUserId,
+          userName: txResolvedUserName,
+          clientName: txResolvedUserName,
+          host_name: txResolvedUserName,
+          userPhone: bookingPhone,
+          clientPhone: bookingPhone,
+          userEmail: (data.userEmail || data.clientEmail || '').trim(),
+          clientEmail: (data.userEmail || data.clientEmail || '').trim(),
+          notes: data.notes || '',
+          createdSource: data.createdSource === 'jogo' ? 'jogo' : 'complejo',
+          retainedAmount: Number(data.retainedAmount ?? 0),
+          totalRefunded: Number(data.totalRefunded ?? 0),
+          ...(trackedKeys.length > 0 ? { idempotencyKey: idemKey, idempotencyKeys: trackedKeys } : {}),
+          ...(validCanonId ? { canonicalId: validCanonId, canonicalUserId: validCanonId } : {}),
+          ...(validCanonName ? { canonicalName: validCanonName } : {}),
+          ...(validHistId ? { historicalId: validHistId } : {}),
+          ...(validHistIds.length > 0 ? { historicalIds: validHistIds } : {}),
+          ownerId: auth.currentUser?.uid || data.ownerId || '',
+          adminId: data.adminId || '',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          ...temporalFields,
+        };
+
+        for (const mutation of lockPlan.mutations) {
+          if (!mutation.shouldWrite) continue;
+          const lockRef = doc(db, BOOKING_LOCKS_COLLECTION, mutation.descriptor.lockKey);
+          transaction.set(
+            lockRef,
+            {
+              complexId: targetComplexId,
+              courtId: mutation.descriptor.courtId,
+              date: mutation.descriptor.calendarDate,
+              bookings: mutation.bookingsMap,
+              lockProtocolVersion: mutation.lockProtocolVersion,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+
+        transaction.set(newBookingRef, cleanFirestoreDocument(payload));
+
+        if (price > 0 || actualCollected > 0) {
+          const opRef = doc(db, OPERATIONS_COLLECTION, `${newBookingId}-booking`);
+          const amountPending = Math.max(0, price - actualCollected);
+          const initialPaymentStatus: OperationPaymentStatus =
+            actualCollected >= price && price > 0 ? 'paid' : (actualCollected > 0 ? 'partial' : 'unpaid');
+
+          transaction.set(opRef, {
+            id: `${newBookingId}-booking`,
+            complexId: targetComplexId,
+            ticketCode,
+            operationType: 'court_booking',
+            bookingId: newBookingId,
+            responsibleType: bookingClientId ? 'user' : 'anonymous',
+            userId: bookingClientId,
+            clientId: bookingClientId,
+            userName: txResolvedUserName,
+            clientName: txResolvedUserName,
+            userPhone: bookingPhone,
+            clientPhone: bookingPhone,
+            contractualAmount: price,
+            totalCollected: actualCollected,
+            totalRefunded: 0,
+            netCollected: actualCollected,
+            retainedAmount: 0,
+            amountPending,
+            paymentStatus: initialPaymentStatus,
+            currentAccountAssigned: false,
+            currentAccountDebtAmount: 0,
+            ...(trackedKeys.length > 0 ? { idempotencyKey: idemKey, idempotencyKeys: trackedKeys } : {}),
+            notes: payload.notes || `Reserva ${resolvedCourtName} ${temporalFields.date} ${temporalFields.startTime}`,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+            createdBy: auth.currentUser?.uid || payload.ownerId || 'pos_operator'
+          });
+
+          if (built) {
+            const movRef = doc(db, FINANCIAL_MOVEMENTS_COLLECTION, built.movId);
+            transaction.set(movRef, built.movDocData);
+
+            const idemRef = doc(db, IDEMPOTENCY_COLLECTION, idemKey);
+            transaction.set(idemRef, {
+              idempotencyKey: idemKey,
+              complexId: targetComplexId,
+              operationId: `${newBookingId}-booking`,
+              bookingId: newBookingId,
+              amount: built.totalAmount,
+              paymentMethod: built.paymentMethod,
+              flow: 'income',
+              status: 'completed',
+              movementId: built.movId,
+              createdAt: serverTimestamp(),
+              completedAt: serverTimestamp()
+            });
+          }
+        }
+
+        // Reactivar usuario si estaba oculto o sin asociar en este complejo (sin alterar su origen ni otros complejos)
+        if (userRef && userSnap && userSnap.exists()) {
+          const reactivatePatch = buildUserReactivationPatch(userSnap.data(), targetComplexId);
+          if (reactivatePatch) {
+            transaction.update(userRef, reactivatePatch);
+          }
+        }
+      });
+      break;
+    } catch (err) {
+      if (err instanceof LegacyBookingSeedRequiredError && !didFetchSeed) {
+        legacySeedBookings = await fetchBoundedLegacyBookingsForDates(
+          targetComplexId,
+          err.seedDates,
+          err.compatibilityDate
+        );
+        didFetchSeed = true;
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  console.log('[Firestore] Reserva creada atómicamente sin colisiones en bookings/', newBookingId, finalPersistedDate, finalPersistedStartTime);
+
+  if (resolvedUserId && resolvedUserId !== '0') {
+    syncUserMetricsWithBookings(resolvedUserId, bookingPhone, targetComplexId);
+  } else if (bookingPhone) {
+    syncUserMetricsWithBookings('', bookingPhone, targetComplexId);
   }
 
   return newBookingId;
@@ -1594,8 +1684,8 @@ export async function createBookingInFirestore(data: {
 
 /**
  * Actualiza una reserva en la colección canónica 'bookings'.
- * Si se modifica fecha, cancha, horario o estado, actualiza atómicamente
- * el candado de horarios para liberar o reasignar bloques sin colisiones.
+ * Si se modifica fecha, cancha, duración, horario o estado, actualiza atómicamente
+ * el candado multi-día de horarios para liberar o reasignar bloques sin colisiones.
  */
 export async function updateBookingInFirestore(
   bookingId: string | number, 
@@ -1605,425 +1695,504 @@ export async function updateBookingInFirestore(
   const docRef = doc(db, BOOKINGS_COLLECTION, strBookingId);
   const opRef = doc(db, OPERATIONS_COLLECTION, `${strBookingId}-booking`);
 
-  const isScheduleChange = Boolean(
-    patch.date !== undefined ||
-    patch.courtId !== undefined ||
-    patch.court_id !== undefined ||
-    patch.startTime !== undefined ||
-    patch.endTime !== undefined ||
-    patch.status !== undefined
-  );
+  const isScheduleChange = hasScheduleOrCourtOrStatusChange(patch);
 
   const editIdemKey = patch.idempotencyKey ? String(patch.idempotencyKey).trim() : null;
   const idemRef = editIdemKey ? doc(db, IDEMPOTENCY_COLLECTION, editIdemKey) : null;
 
-  await runTransaction(db, async (transaction) => {
-    // --- FASE 1: TODAS LAS LECTURAS ANTES DE CUALQUIER ESCRITURA ---
-    const bSnap = await transaction.get(docRef);
-    if (!bSnap.exists()) {
-      throw new Error('Reserva no encontrada');
-    }
+  let legacySeedBookings: Array<Record<string, any>> = [];
+  let didFetchSeed = false;
+  let resolvedBookingComplexId = '';
 
-    const curr = bSnap.data();
-    const targetComplexId = String(curr.complejoId || curr.complexId || patch.complejoId || patch.complexId || '').trim();
-    if (!targetComplexId) {
-      throw new Error('La reserva no tiene un complejoId válido.');
-    }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await runTransaction(db, async (transaction) => {
+        // --- FASE 1: TODAS LAS LECTURAS ANTES DE CUALQUIER ESCRITURA ---
+        const bSnap = await transaction.get(docRef);
+        if (!bSnap.exists()) {
+          throw new Error('Reserva no encontrada');
+        }
 
-    const opSnap = await transaction.get(opRef);
-    const opData = opSnap.exists() ? opSnap.data() : null;
-    const idemSnap = idemRef ? await transaction.get(idemRef) : null;
-    const compSnap = isScheduleChange
-      ? await transaction.get(doc(db, COMPLEJOS_COLLECTION, targetComplexId))
-      : null;
+        const curr = bSnap.data();
+        const targetComplexId = String(curr.complexId || patch.complexId || '').trim();
+        if (!targetComplexId) {
+          throw new Error('La reserva no tiene un complexId válido.');
+        }
+        resolvedBookingComplexId = targetComplexId;
 
-    let effectiveUserId = String(patch.userId || curr.userId || opData?.userId || '').trim();
-    if (!effectiveUserId || effectiveUserId === '0' || effectiveUserId.startsWith('derived_')) {
-      const cachedMatch = findHiddenOrExistingClientInCache(targetComplexId, {
-        id: effectiveUserId,
-        phone: patch.userPhone || patch.clientPhone || curr.userPhone || curr.clientPhone,
-        canonicalId: patch.canonicalId || curr.canonicalId
-      });
-      if (cachedMatch?.id && !String(cachedMatch.id).startsWith('derived_')) {
-        effectiveUserId = String(cachedMatch.id);
-      }
-    }
-    const userRef = (effectiveUserId && effectiveUserId !== '0' && !effectiveUserId.startsWith('derived_'))
-      ? doc(db, USERS_COLLECTION, effectiveUserId)
-      : null;
-    const userSnap = userRef ? await transaction.get(userRef) : null;
+        const opSnap = await transaction.get(opRef);
+        const opData = opSnap.exists() ? opSnap.data() : null;
+        const idemSnap = idemRef ? await transaction.get(idemRef) : null;
+        const compSnap = isScheduleChange
+          ? await transaction.get(doc(db, COMPLEJOS_COLLECTION, targetComplexId))
+          : null;
 
-    const oldCourtId = String(curr.courtId || curr.court_id || 'c_1');
-    const oldDate = curr.date;
-    const newCourtId = String(patch.courtId || patch.court_id || oldCourtId);
-    const newDate = patch.date || oldDate;
-    const newStart = patch.startTime || curr.startTime || '18:00';
-    const newEnd = patch.endTime || curr.endTime || '19:00';
-    const newStatus = patch.status !== undefined ? patch.status : curr.status;
-    const isCancelled = newStatus === 'cancelado' || newStatus === 'cancelled' ||
-      patch.paymentStatus === 'cancelled' || patch.payment_status === 'cancelled';
+        let effectiveUserId = String(patch.userId || curr.userId || opData?.userId || '').trim();
+        if (!effectiveUserId || effectiveUserId === '0' || effectiveUserId.startsWith('derived_')) {
+          const cachedMatch = findHiddenOrExistingClientInCache(targetComplexId, {
+            id: effectiveUserId,
+            phone: patch.userPhone || patch.clientPhone || curr.userPhone || curr.clientPhone,
+            canonicalId: patch.canonicalId || curr.canonicalId
+          });
+          if (cachedMatch?.id && !String(cachedMatch.id).startsWith('derived_')) {
+            effectiveUserId = String(cachedMatch.id);
+          }
+        }
+        const userRef = (effectiveUserId && effectiveUserId !== '0' && !effectiveUserId.startsWith('derived_'))
+          ? doc(db, USERS_COLLECTION, effectiveUserId)
+          : null;
+        const userSnap = userRef ? await transaction.get(userRef) : null;
 
-    let oldAffectedCourts: string[] = [];
-    let newAffectedCourts: string[] = [];
-    let oldLockRefs: ReturnType<typeof doc>[] = [];
-    let oldLockSnaps: any[] = [];
-    let newLockRefs: ReturnType<typeof doc>[] = [];
-    let newLockSnaps: any[] = [];
+        const oldCourtId = String(curr.courtId || curr.court_id || 'c_1');
+        const oldDate = curr.date;
+        const newCourtId = String(patch.courtId || patch.court_id || oldCourtId);
+        const newDate = patch.date || oldDate;
+        const newStart = patch.startTime || curr.startTime || '18:00';
+        const newStatus = patch.status !== undefined ? patch.status : curr.status;
+        const isCancelled = isBookingCancelledStatus(newStatus) ||
+          isBookingCancelledStatus(patch.paymentStatus) ||
+          isBookingCancelledStatus(patch.payment_status);
 
-    if (isScheduleChange) {
-      const compData = compSnap && compSnap.exists() ? compSnap.data() : null;
-      oldAffectedCourts = getOverlappingCourtIdsFromList(compData, oldCourtId);
-      newAffectedCourts = getOverlappingCourtIdsFromList(compData, newCourtId);
+        let compData: any = null;
+        let schedule = normalizeComplexSchedule(null);
+        let oldDescriptors: LockKeyDescriptor[] = [];
+        let newDescriptors: LockKeyDescriptor[] = [];
+        let resolvedPersistence: ResolvedBookingPersistence | null = null;
+        let shouldCheckSlotAndWindow = false;
+        const lockSnapshotsByKey: Record<string, { exists: boolean; data: Record<string, any> | null }> = {};
+        let affectedCourtsByLockCourtId: Record<string, string[]> = {};
 
-      oldLockRefs = oldAffectedCourts.map(cid =>
-        doc(db, BOOKING_LOCKS_COLLECTION, `${targetComplexId}__${cid}__${oldDate}`)
-      );
-      oldLockSnaps = await Promise.all(oldLockRefs.map(ref => transaction.get(ref)));
+        if (isScheduleChange) {
+          compData = compSnap && compSnap.exists() ? compSnap.data() : null;
+          schedule = normalizeComplexSchedule(compData);
 
-      if (!isCancelled) {
-        newLockRefs = newAffectedCourts.map(cid =>
-          doc(db, BOOKING_LOCKS_COLLECTION, `${targetComplexId}__${cid}__${newDate}`)
-        );
-        newLockSnaps = await Promise.all(newLockRefs.map(ref => transaction.get(ref)));
-      }
-    }
+          const oldDates = resolveLockCalendarDatesForBooking(curr, schedule);
+          const oldAffectedCourts = getOverlappingCourtIdsFromList(compData, oldCourtId);
+          oldDescriptors = buildLockDescriptors(targetComplexId, oldAffectedCourts, oldDates);
 
-    // --- FASE 2: VALIDACIONES Y CÁLCULOS ---
-    if (isCancelled && curr.createdSource === 'jogo') {
-      throw new Error('Las reservas generadas por Jogo no pueden cancelarse ni eliminarse desde el complejo.');
-    }
+          const oldTemporal = resolveExistingBookingTemporal(curr, schedule);
+          const candidateInput = buildUpdateBookingCandidateInput(curr, patch);
+          const candidateResolved = resolveBookingForPersistence(candidateInput, schedule, {
+            enforceOperationalWindow: false,
+          });
 
-    if (isScheduleChange && !isCancelled) {
-      const startMin = timeStringToMinutes(newStart);
-      const endMin = timeStringToMinutes(newEnd);
-      newLockSnaps.forEach(snap => {
-        if (snap.exists()) {
-          const bMap = snap.data().bookings || {};
-          Object.entries(bMap).forEach(([bId, bData]: [string, any]) => {
-            if (bId === strBookingId) return;
-            const st = String(bData.status || '').toLowerCase();
-            if (st === 'cancelado' || st === 'cancelled') return;
-            const exStartMin = bData.startMin ?? timeStringToMinutes(bData.startTime);
-            const exEndMin = bData.endMin ?? timeStringToMinutes(bData.endTime);
-            if (intervalsOverlap(startMin, endMin, exStartMin, exEndMin)) {
-              throw new Error(
-                `Conflicto de turno: El nuevo horario ${newStart} - ${newEnd} hs para la fecha ${newDate} ya está ocupado (${bData.userName || 'Cliente'}).`
-              );
+          const wasCancelled = isBookingCancelledStatus(curr.status);
+          const slotChanged =
+            !oldTemporal.valid ||
+            !isResolvedBookingPersistence(candidateResolved) ||
+            oldTemporal.startAtMs !== candidateResolved.temporal.startAtMs ||
+            oldTemporal.endAtMs !== candidateResolved.temporal.endAtMs;
+          const courtChanged = oldCourtId !== newCourtId;
+          const wasReactivated = wasCancelled && !isCancelled;
+          shouldCheckSlotAndWindow = !isCancelled && (slotChanged || courtChanged || wasReactivated);
+
+          if (shouldCheckSlotAndWindow) {
+            const strictResolved = resolveBookingForPersistence(candidateInput, schedule, {
+              enforceOperationalWindow: true,
+            });
+            if (!isResolvedBookingPersistence(strictResolved)) {
+              throw new Error('reason' in strictResolved ? strictResolved.reason : 'Reserva temporalmente inválida.');
             }
+            resolvedPersistence = strictResolved;
+          } else if (isResolvedBookingPersistence(candidateResolved)) {
+            resolvedPersistence = candidateResolved;
+          }
+
+          const newAffectedCourts = !isCancelled
+            ? getOverlappingCourtIdsFromList(compData, newCourtId)
+            : [];
+          newDescriptors =
+            !isCancelled && resolvedPersistence
+              ? buildLockDescriptors(
+                  targetComplexId,
+                  newAffectedCourts,
+                  resolvedPersistence.temporal.calendarDatesSpanned
+                )
+              : [];
+
+          // Deduplicar lecturas de locks entre viejos y nuevos
+          const uniqueDescriptors = new Map<string, LockKeyDescriptor>();
+          oldDescriptors.forEach((d) => uniqueDescriptors.set(d.lockKey, d));
+          newDescriptors.forEach((d) => uniqueDescriptors.set(d.lockKey, d));
+
+          const descriptorList = Array.from(uniqueDescriptors.values());
+          const lockRefs = descriptorList.map((d) =>
+            doc(db, BOOKING_LOCKS_COLLECTION, d.lockKey)
+          );
+          const lockSnaps = await Promise.all(lockRefs.map((ref) => transaction.get(ref)));
+
+          descriptorList.forEach((desc, idx) => {
+            const snap = lockSnaps[idx];
+            lockSnapshotsByKey[desc.lockKey] = {
+              exists: snap.exists(),
+              data: snap.exists() ? snap.data() : null,
+            };
+          });
+
+          if (
+            !didFetchSeed &&
+            shouldCheckSlotAndWindow &&
+            resolvedPersistence &&
+            newDescriptors.some(
+              (d) => lockSnapshotsByKey[d.lockKey]?.data?.lockProtocolVersion !== BOOKING_LOCK_PROTOCOL_VERSION
+            )
+          ) {
+            throw new LegacyBookingSeedRequiredError(
+              resolvedPersistence.temporal.calendarDatesSpanned,
+              resolvedPersistence.persistedDate
+            );
+          }
+
+          affectedCourtsByLockCourtId = buildAffectedCourtsByLockCourt(compData, descriptorList);
+        }
+
+        // --- FASE 2: VALIDACIONES Y CÁLCULOS ---
+        if (isCancelled && curr.createdSource === 'jogo') {
+          throw new Error('Las reservas generadas por Jogo no pueden cancelarse ni eliminarse desde el complejo.');
+        }
+
+        const resolvedClientName = resolveClientName({ ...curr, ...patch }, null, opData);
+        const resolvedClientPhone = resolveClientPhone({ ...curr, ...patch }, null, opData);
+
+        let lockMutationsToApply: ReturnType<typeof planBookingLockMutations>['mutations'] = [];
+        if (isScheduleChange) {
+          const newLockEntry =
+            !isCancelled && resolvedPersistence
+              ? buildBookingLockEntry({
+                  bookingId: strBookingId,
+                  courtId: newCourtId,
+                  courtName: patch.courtName || curr.courtName || 'Cancha',
+                  userName: resolvedClientName,
+                  status: newStatus || 'confirmado',
+                  resolved: resolvedPersistence,
+                })
+              : null;
+
+          const lockPlan = planBookingLockMutations({
+            bookingId: strBookingId,
+            complexId: targetComplexId,
+            isCancelled,
+            oldDescriptors,
+            newDescriptors,
+            newLockEntry,
+            targetStartAtMs: resolvedPersistence ? resolvedPersistence.temporal.startAtMs : null,
+            targetEndAtMs: resolvedPersistence ? resolvedPersistence.temporal.endAtMs : null,
+            targetCourtName: patch.courtName || curr.courtName || 'Cancha',
+            lockSnapshotsByKey,
+            affectedCourtsByLockCourtId,
+            legacySeedBookings,
+            schedule,
+            checkConflicts: shouldCheckSlotAndWindow,
+          });
+
+          if (lockPlan.conflictError) {
+            throw new Error(lockPlan.conflictError);
+          }
+          lockMutationsToApply = lockPlan.mutations;
+        }
+
+        // Saneamiento de campos transitorios antes de persistir en /bookings
+        const sanitizedPatch: Record<string, any> = { ...patch };
+        delete sanitizedPatch.payments;
+        delete sanitizedPatch.deltaPaid;
+        delete sanitizedPatch.deltaPayments;
+        delete sanitizedPatch.previousDeposit;
+        delete sanitizedPatch.idempotencyKey;
+        delete sanitizedPatch.paymentMethod;
+        delete sanitizedPatch.operationalDate;
+        delete sanitizedPatch.start_time;
+        delete sanitizedPatch.end_time;
+
+        if (!isCancelled && isScheduleChange && resolvedPersistence) {
+          Object.assign(
+            sanitizedPatch,
+            buildPersistedBookingTemporalFields(resolvedPersistence, (ms) =>
+              Timestamp.fromMillis(ms)
+            )
+          );
+        }
+
+        if (curr.createdSource === 'jogo') {
+          sanitizedPatch.createdSource = 'jogo';
+        } else if (sanitizedPatch.createdSource !== undefined && sanitizedPatch.createdSource !== 'jogo') {
+          sanitizedPatch.createdSource = 'complejo';
+        }
+
+        const currPrice = Math.max(0, Number(curr.price ?? curr.price_total ?? opData?.contractualAmount ?? 0));
+        const currPaid = Math.max(0, Number(opData?.totalCollected ?? curr.deposit ?? curr.amount_paid ?? 0));
+        const nextPrice = patch.price !== undefined
+          ? Math.max(0, Number(patch.price) || 0)
+          : (patch.price_total !== undefined ? Math.max(0, Number(patch.price_total) || 0) : currPrice);
+
+        const hasExplicitDelta = patch.deltaPaid !== undefined || patch.deltaPayments !== undefined;
+        const isIdemCompleted = Boolean(idemSnap && idemSnap.exists() && idemSnap.data()?.status === 'completed');
+
+        const deltaPaymentsList: Array<{ amount: number; paymentMethod?: FinancialPaymentMethod | string; method?: string; notes?: string }> =
+          Array.isArray(patch.deltaPayments) && patch.deltaPayments.length > 0
+            ? patch.deltaPayments
+            : (Number(patch.deltaPaid || 0) > 0
+                ? [{ amount: Number(patch.deltaPaid), paymentMethod: normalizeMonetaryPaymentMethod(patch.paymentMethod) || 'cash' }]
+                : []);
+
+        const ticketCode = opData?.ticketCode || `B-${strBookingId.slice(0, 6).toUpperCase()}`;
+        const bookingClientId = (effectiveUserId && effectiveUserId !== '0') ? effectiveUserId : null;
+
+        const movementIdemKey = editIdemKey || `booking_edit_${strBookingId}_${Date.now()}`;
+        const provisionalNextPaid = currPaid + deltaPaymentsList.reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0);
+        const deltaCategory: FinancialMovementCategory =
+          (provisionalNextPaid >= nextPrice && nextPrice > 0) ? 'booking_settlement' : 'booking_deposit';
+
+        const effectiveNotesDate = resolvedPersistence?.persistedDate || newDate;
+        const effectiveNotesStart = resolvedPersistence?.persistedStartTime || newStart;
+
+        const builtDeltaMov = (!isCancelled && !isIdemCompleted && deltaPaymentsList.length > 0)
+          ? buildSingleMovementPayload({
+              payments: deltaPaymentsList,
+              complexId: targetComplexId,
+              operationId: `${strBookingId}-booking`,
+              bookingId: strBookingId,
+              ticketCode,
+              flow: 'income',
+              category: deltaCategory,
+              responsibleName: resolvedClientName,
+              userId: bookingClientId,
+              userPhone: resolvedClientPhone,
+              operatorId: auth.currentUser?.uid || curr.ownerId || 'pos_operator',
+              notes: patch.notes || `Cobro reserva ${patch.courtName || curr.courtName || 'Cancha'} ${effectiveNotesDate} ${effectiveNotesStart}`,
+              idempotencyKey: movementIdemKey
+            })
+          : null;
+
+        const deltaPaidAmount = builtDeltaMov ? builtDeltaMov.totalAmount : 0;
+        const nextTotalPaid = isCancelled
+          ? currPaid
+          : (hasExplicitDelta
+              ? Math.max(0, currPaid + deltaPaidAmount)
+              : (patch.deposit !== undefined
+                  ? Math.max(0, Number(patch.deposit) || 0)
+                  : (patch.amount_paid !== undefined ? Math.max(0, Number(patch.amount_paid) || 0) : currPaid)));
+
+        if (!isCancelled && nextPrice > 0 && nextTotalPaid > nextPrice + 0.01) {
+          throw new Error(`El monto cobrado ($${nextTotalPaid.toLocaleString()}) no puede superar el precio total de la reserva ($${nextPrice.toLocaleString()}).`);
+        }
+
+        const totalRefunded = Number(opData?.totalRefunded ?? curr.totalRefunded ?? 0);
+        const opBalances = calculateFinancialBalances({
+          contractualAmount: nextPrice,
+          totalCollected: nextTotalPaid,
+          totalRefunded,
+          isCancelled,
+          retainDepositOnCancel: true
+        });
+
+        const bookingPayStatusEs = isCancelled
+          ? 'cancelled'
+          : (nextTotalPaid >= nextPrice && nextPrice > 0 ? 'pagado' : (nextTotalPaid > 0 ? 'seña' : 'pendiente'));
+        const bookingPayStatusEn = isCancelled
+          ? 'cancelled'
+          : (nextTotalPaid >= nextPrice && nextPrice > 0 ? 'paid' : (nextTotalPaid > 0 ? 'partial' : 'pending'));
+
+        if (hasExplicitDelta || patch.price !== undefined || patch.price_total !== undefined) {
+          sanitizedPatch.deposit = nextTotalPaid;
+          sanitizedPatch.amount_paid = nextTotalPaid;
+          sanitizedPatch.hostAmountPaid = nextTotalPaid;
+          sanitizedPatch.host_amount_paid = nextTotalPaid;
+          sanitizedPatch.amountPending = opBalances.amountPending;
+          sanitizedPatch.paymentStatus = bookingPayStatusEs;
+          sanitizedPatch.payment_status = bookingPayStatusEn;
+        }
+
+        if (builtDeltaMov && deltaPaidAmount > 0) {
+          sanitizedPatch.idempotencyKeys = arrayUnion(movementIdemKey);
+        }
+
+        let clearedDebt = 0;
+        let remainingOpDebt = Number(opData?.currentAccountDebtAmount || 0);
+        if (deltaPaidAmount > 0 && remainingOpDebt > 0) {
+          const clearing = calculateCurrentAccountClearing(remainingOpDebt, deltaPaidAmount);
+          clearedDebt = clearing.clearedDebtAmount;
+          remainingOpDebt = clearing.remainingOperationDebt;
+        }
+
+        // --- FASE 3: TODAS LAS ESCRITURAS ATÓMICAS ---
+        if (isScheduleChange && lockMutationsToApply.length > 0) {
+          for (const mutation of lockMutationsToApply) {
+            if (!mutation.shouldWrite) continue;
+            const lockRef = doc(db, BOOKING_LOCKS_COLLECTION, mutation.descriptor.lockKey);
+            transaction.set(
+              lockRef,
+              {
+                complexId: targetComplexId,
+                courtId: mutation.descriptor.courtId,
+                date: mutation.descriptor.calendarDate,
+                bookings: mutation.bookingsMap,
+                lockProtocolVersion: mutation.lockProtocolVersion,
+                updatedAt: serverTimestamp(),
+              },
+              { merge: true }
+            );
+          }
+        }
+
+        if (isCancelled) {
+          transaction.update(docRef, cleanFirestoreDocument({
+            ...sanitizedPatch,
+            status: 'cancelado',
+            cancelledSource: 'complejo',
+            cancelledAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }));
+        } else {
+          transaction.update(docRef, cleanFirestoreDocument({
+            ...sanitizedPatch,
+            updatedAt: new Date().toISOString()
+          }));
+        }
+
+        if (opSnap.exists()) {
+          const opPatch: Record<string, any> = {
+            updatedAt: serverTimestamp()
+          };
+          if (isCancelled) {
+            opPatch.paymentStatus = 'cancelled';
+            opPatch.status = 'cancelado';
+            opPatch.amountPending = 0;
+          } else {
+            if (patch.status) {
+              opPatch.status = patch.status;
+            }
+            if (hasExplicitDelta || patch.price !== undefined || patch.price_total !== undefined) {
+              opPatch.contractualAmount = nextPrice;
+              opPatch.totalCollected = nextTotalPaid;
+              opPatch.netCollected = opBalances.netCollected;
+              opPatch.amountPending = opBalances.amountPending;
+              opPatch.paymentStatus = opBalances.paymentStatus;
+              if (deltaPaidAmount > 0 && opData?.currentAccountDebtAmount > 0) {
+                opPatch.currentAccountDebtAmount = remainingOpDebt;
+              }
+            } else if (patch.payment_status || patch.paymentStatus) {
+              const ps = patch.payment_status || patch.paymentStatus;
+              opPatch.paymentStatus = ps === 'pagado' ? 'paid' : (ps === 'seña' ? 'partial' : (ps === 'pendiente' ? 'unpaid' : ps));
+            }
+          }
+          if (patch.userName || patch.clientName) {
+            opPatch.userName = patch.userName || patch.clientName;
+            opPatch.clientName = patch.userName || patch.clientName;
+          }
+          if (patch.userPhone || patch.clientPhone) {
+            opPatch.userPhone = patch.userPhone || patch.clientPhone;
+            opPatch.clientPhone = patch.userPhone || patch.clientPhone;
+          }
+          if (builtDeltaMov && deltaPaidAmount > 0) {
+            opPatch.idempotencyKeys = arrayUnion(movementIdemKey);
+          }
+          transaction.update(opRef, cleanFirestoreDocument(opPatch));
+        } else if (!isCancelled && (nextPrice > 0 || nextTotalPaid > 0)) {
+          transaction.set(opRef, {
+            id: `${strBookingId}-booking`,
+            complexId: targetComplexId,
+            ticketCode,
+            operationType: 'court_booking',
+            bookingId: strBookingId,
+            responsibleType: bookingClientId ? 'user' : 'anonymous',
+            userId: bookingClientId,
+            clientId: bookingClientId,
+            userName: resolvedClientName,
+            clientName: resolvedClientName,
+            userPhone: resolvedClientPhone,
+            clientPhone: resolvedClientPhone,
+            contractualAmount: nextPrice,
+            totalCollected: nextTotalPaid,
+            totalRefunded: 0,
+            netCollected: opBalances.netCollected,
+            retainedAmount: 0,
+            amountPending: opBalances.amountPending,
+            paymentStatus: opBalances.paymentStatus,
+            currentAccountAssigned: false,
+            currentAccountDebtAmount: 0,
+            ...(builtDeltaMov ? { idempotencyKey: movementIdemKey, idempotencyKeys: [movementIdemKey] } : {}),
+            notes: patch.notes || curr.notes || `Reserva ${patch.courtName || curr.courtName || 'Cancha'} ${effectiveNotesDate} ${effectiveNotesStart}`,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+            createdBy: auth.currentUser?.uid || curr.ownerId || 'pos_operator'
           });
         }
-      });
-    }
 
-    // Saneamiento de campos transitorios antes de persistir en /bookings
-    const sanitizedPatch: Record<string, any> = { ...patch };
-    delete sanitizedPatch.payments;
-    delete sanitizedPatch.deltaPaid;
-    delete sanitizedPatch.deltaPayments;
-    delete sanitizedPatch.previousDeposit;
-    delete sanitizedPatch.idempotencyKey;
-    delete sanitizedPatch.paymentMethod;
+        if (builtDeltaMov && deltaPaidAmount > 0) {
+          const movRef = doc(db, FINANCIAL_MOVEMENTS_COLLECTION, builtDeltaMov.movId);
+          transaction.set(movRef, builtDeltaMov.movDocData);
 
-    if (curr.createdSource === 'jogo') {
-      sanitizedPatch.createdSource = 'jogo';
-    } else if (sanitizedPatch.createdSource !== undefined && sanitizedPatch.createdSource !== 'jogo') {
-      sanitizedPatch.createdSource = 'complejo';
-    }
-
-    const currPrice = Math.max(0, Number(curr.price ?? curr.price_total ?? opData?.contractualAmount ?? 0));
-    const currPaid = Math.max(0, Number(opData?.totalCollected ?? curr.deposit ?? curr.amount_paid ?? 0));
-    const nextPrice = patch.price !== undefined
-      ? Math.max(0, Number(patch.price) || 0)
-      : (patch.price_total !== undefined ? Math.max(0, Number(patch.price_total) || 0) : currPrice);
-
-    const hasExplicitDelta = patch.deltaPaid !== undefined || patch.deltaPayments !== undefined;
-    const isIdemCompleted = Boolean(idemSnap && idemSnap.exists() && idemSnap.data()?.status === 'completed');
-
-    const deltaPaymentsList: Array<{ amount: number; paymentMethod?: FinancialPaymentMethod | string; method?: string; notes?: string }> =
-      Array.isArray(patch.deltaPayments) && patch.deltaPayments.length > 0
-        ? patch.deltaPayments
-        : (Number(patch.deltaPaid || 0) > 0
-            ? [{ amount: Number(patch.deltaPaid), paymentMethod: normalizeMonetaryPaymentMethod(patch.paymentMethod) || 'cash' }]
-            : []);
-
-    const ticketCode = opData?.ticketCode || `B-${strBookingId.slice(0, 6).toUpperCase()}`;
-    const resolvedClientName = resolveClientName({ ...curr, ...patch }, null, opData);
-    const resolvedClientPhone = resolveClientPhone({ ...curr, ...patch }, null, opData);
-    const bookingClientId = (effectiveUserId && effectiveUserId !== '0') ? effectiveUserId : null;
-
-    const movementIdemKey = editIdemKey || `booking_edit_${strBookingId}_${Date.now()}`;
-    const provisionalNextPaid = currPaid + deltaPaymentsList.reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0);
-    const deltaCategory: FinancialMovementCategory =
-      (provisionalNextPaid >= nextPrice && nextPrice > 0) ? 'booking_settlement' : 'booking_deposit';
-
-    const builtDeltaMov = (!isCancelled && !isIdemCompleted && deltaPaymentsList.length > 0)
-      ? buildSingleMovementPayload({
-          payments: deltaPaymentsList,
-          complexId: targetComplexId,
-          operationId: `${strBookingId}-booking`,
-          bookingId: strBookingId,
-          ticketCode,
-          flow: 'income',
-          category: deltaCategory,
-          responsibleName: resolvedClientName,
-          userId: bookingClientId,
-          userPhone: resolvedClientPhone,
-          operatorId: auth.currentUser?.uid || curr.ownerId || 'pos_operator',
-          notes: patch.notes || `Cobro reserva ${patch.courtName || curr.courtName || 'Cancha'} ${newDate} ${newStart}`,
-          idempotencyKey: movementIdemKey
-        })
-      : null;
-
-    const deltaPaidAmount = builtDeltaMov ? builtDeltaMov.totalAmount : 0;
-    const nextTotalPaid = isCancelled
-      ? currPaid
-      : (hasExplicitDelta
-          ? Math.max(0, currPaid + deltaPaidAmount)
-          : (patch.deposit !== undefined
-              ? Math.max(0, Number(patch.deposit) || 0)
-              : (patch.amount_paid !== undefined ? Math.max(0, Number(patch.amount_paid) || 0) : currPaid)));
-
-    if (!isCancelled && nextPrice > 0 && nextTotalPaid > nextPrice + 0.01) {
-      throw new Error(`El monto cobrado ($${nextTotalPaid.toLocaleString()}) no puede superar el precio total de la reserva ($${nextPrice.toLocaleString()}).`);
-    }
-
-    const totalRefunded = Number(opData?.totalRefunded ?? curr.totalRefunded ?? 0);
-    const opBalances = calculateFinancialBalances({
-      contractualAmount: nextPrice,
-      totalCollected: nextTotalPaid,
-      totalRefunded,
-      isCancelled,
-      retainDepositOnCancel: true
-    });
-
-    const bookingPayStatusEs = isCancelled
-      ? 'cancelled'
-      : (nextTotalPaid >= nextPrice && nextPrice > 0 ? 'pagado' : (nextTotalPaid > 0 ? 'seña' : 'pendiente'));
-    const bookingPayStatusEn = isCancelled
-      ? 'cancelled'
-      : (nextTotalPaid >= nextPrice && nextPrice > 0 ? 'paid' : (nextTotalPaid > 0 ? 'partial' : 'pending'));
-
-    if (hasExplicitDelta || patch.price !== undefined || patch.price_total !== undefined) {
-      sanitizedPatch.deposit = nextTotalPaid;
-      sanitizedPatch.amount_paid = nextTotalPaid;
-      sanitizedPatch.hostAmountPaid = nextTotalPaid;
-      sanitizedPatch.host_amount_paid = nextTotalPaid;
-      sanitizedPatch.amountPending = opBalances.amountPending;
-      sanitizedPatch.paymentStatus = bookingPayStatusEs;
-      sanitizedPatch.payment_status = bookingPayStatusEn;
-    }
-
-    if (builtDeltaMov && deltaPaidAmount > 0) {
-      sanitizedPatch.idempotencyKeys = arrayUnion(movementIdemKey);
-    }
-
-    let clearedDebt = 0;
-    let remainingOpDebt = Number(opData?.currentAccountDebtAmount || 0);
-    if (deltaPaidAmount > 0 && remainingOpDebt > 0) {
-      const clearing = calculateCurrentAccountClearing(remainingOpDebt, deltaPaidAmount);
-      clearedDebt = clearing.clearedDebtAmount;
-      remainingOpDebt = clearing.remainingOperationDebt;
-    }
-
-    // --- FASE 3: TODAS LAS ESCRITURAS ATÓMICAS ---
-    if (isScheduleChange) {
-      if (isCancelled) {
-        for (let i = 0; i < oldAffectedCourts.length; i++) {
-          const snap = oldLockSnaps[i];
-          if (snap.exists()) {
-            const bMap = { ...(snap.data().bookings || {}) };
-            delete bMap[strBookingId];
-            transaction.set(oldLockRefs[i], {
-              bookings: bMap,
-              updatedAt: serverTimestamp()
-            }, { merge: true });
-          }
-        }
-      } else {
-        if (oldCourtId !== newCourtId || oldDate !== newDate) {
-          for (let i = 0; i < oldAffectedCourts.length; i++) {
-            const snap = oldLockSnaps[i];
-            if (snap.exists()) {
-              const bMap = { ...(snap.data().bookings || {}) };
-              delete bMap[strBookingId];
-              transaction.set(oldLockRefs[i], {
-                bookings: bMap,
-                updatedAt: serverTimestamp()
-              }, { merge: true });
-            }
-          }
-        }
-
-        const startMin = timeStringToMinutes(newStart);
-        const endMin = timeStringToMinutes(newEnd);
-        const newLockEntry = {
-          bookingId: strBookingId,
-          courtId: newCourtId,
-          courtName: patch.courtName || curr.courtName || 'Cancha',
-          startTime: newStart,
-          endTime: newEnd,
-          startMin,
-          endMin,
-          userName: resolvedClientName,
-          status: newStatus || 'confirmado'
-        };
-
-        for (let i = 0; i < newAffectedCourts.length; i++) {
-          const snap = newLockSnaps[i];
-          const existingBookings = snap.exists() ? (snap.data().bookings || {}) : {};
-          transaction.set(newLockRefs[i], {
+          const targetIdemRef = idemRef || doc(db, IDEMPOTENCY_COLLECTION, movementIdemKey);
+          transaction.set(targetIdemRef, {
+            idempotencyKey: movementIdemKey,
             complexId: targetComplexId,
-            complejoId: targetComplexId,
-            courtId: newAffectedCourts[i],
-            date: newDate,
-            bookings: {
-              ...existingBookings,
-              [strBookingId]: newLockEntry
-            },
-            updatedAt: serverTimestamp()
-          }, { merge: true });
+            operationId: `${strBookingId}-booking`,
+            bookingId: strBookingId,
+            amount: builtDeltaMov.totalAmount,
+            paymentMethod: builtDeltaMov.paymentMethod,
+            flow: 'income',
+            status: 'completed',
+            movementId: builtDeltaMov.movId,
+            createdAt: serverTimestamp(),
+            completedAt: serverTimestamp()
+          });
         }
-      }
-    }
 
-    if (isCancelled) {
-      transaction.update(docRef, cleanFirestoreDocument({
-        ...sanitizedPatch,
-        status: 'cancelado',
-        cancelledSource: 'complejo',
-        cancelledAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      }));
-    } else {
-      transaction.update(docRef, cleanFirestoreDocument({
-        ...sanitizedPatch,
-        updatedAt: new Date().toISOString()
-      }));
-    }
+        if (userRef && userSnap && userSnap.exists()) {
+          const uData = userSnap.data();
+          const uOrigin = uData?.complexId;
+          const isOwnOrigin = !uOrigin || isSameComplex(uOrigin, targetComplexId);
+          const userPatch: Record<string, any> = !isCancelled
+            ? (buildUserReactivationPatch(uData, targetComplexId) || {})
+            : {};
 
-    if (opSnap.exists()) {
-      const opPatch: Record<string, any> = {
-        updatedAt: serverTimestamp()
-      };
-      if (isCancelled) {
-        opPatch.paymentStatus = 'cancelled';
-        opPatch.status = 'cancelado';
-        opPatch.amountPending = 0;
-      } else {
-        if (patch.status) {
-          opPatch.status = patch.status;
-        }
-        if (hasExplicitDelta || patch.price !== undefined || patch.price_total !== undefined) {
-          opPatch.contractualAmount = nextPrice;
-          opPatch.totalCollected = nextTotalPaid;
-          opPatch.netCollected = opBalances.netCollected;
-          opPatch.amountPending = opBalances.amountPending;
-          opPatch.paymentStatus = opBalances.paymentStatus;
-          if (deltaPaidAmount > 0 && opData?.currentAccountDebtAmount > 0) {
-            opPatch.currentAccountDebtAmount = remainingOpDebt;
+          if (clearedDebt > 0 && isOwnOrigin) {
+            const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
+            userPatch.debt = Math.max(0, currentUserDebt - clearedDebt);
+            userPatch.updatedAt = serverTimestamp();
           }
-        } else if (patch.payment_status || patch.paymentStatus) {
-          const ps = patch.payment_status || patch.paymentStatus;
-          opPatch.paymentStatus = ps === 'pagado' ? 'paid' : (ps === 'seña' ? 'partial' : (ps === 'pendiente' ? 'unpaid' : ps));
+
+          if (Object.keys(userPatch).length > 0) {
+            transaction.update(userRef, userPatch);
+          }
+        }
+      });
+      break;
+    } catch (err) {
+      if (err instanceof LegacyBookingSeedRequiredError && !didFetchSeed) {
+        const targetComplexId = String(patch.complexId || '').trim();
+        let resolvedCompId = targetComplexId;
+        if (!resolvedCompId) {
+          const fallbackSnap = await getDoc(docRef).catch(() => null);
+          const fData = fallbackSnap && fallbackSnap.exists() ? fallbackSnap.data() : null;
+          resolvedCompId = String(fData?.complexId || '').trim();
+        }
+        if (resolvedCompId) {
+          legacySeedBookings = await fetchBoundedLegacyBookingsForDates(
+            resolvedCompId,
+            err.seedDates,
+            err.compatibilityDate
+          );
+          didFetchSeed = true;
+          continue;
         }
       }
-      if (patch.userName || patch.clientName) {
-        opPatch.userName = patch.userName || patch.clientName;
-        opPatch.clientName = patch.userName || patch.clientName;
-      }
-      if (patch.userPhone || patch.clientPhone) {
-        opPatch.userPhone = patch.userPhone || patch.clientPhone;
-        opPatch.clientPhone = patch.userPhone || patch.clientPhone;
-      }
-      if (builtDeltaMov && deltaPaidAmount > 0) {
-        opPatch.idempotencyKeys = arrayUnion(movementIdemKey);
-      }
-      transaction.update(opRef, cleanFirestoreDocument(opPatch));
-    } else if (!isCancelled && (nextPrice > 0 || nextTotalPaid > 0)) {
-      transaction.set(opRef, {
-        id: `${strBookingId}-booking`,
-        complexId: targetComplexId,
-        complejoId: targetComplexId,
-        ticketCode,
-        operationType: 'court_booking',
-        bookingId: strBookingId,
-        responsibleType: bookingClientId ? 'user' : 'anonymous',
-        userId: bookingClientId,
-        clientId: bookingClientId,
-        userName: resolvedClientName,
-        clientName: resolvedClientName,
-        userPhone: resolvedClientPhone,
-        clientPhone: resolvedClientPhone,
-        contractualAmount: nextPrice,
-        totalCollected: nextTotalPaid,
-        totalRefunded: 0,
-        netCollected: opBalances.netCollected,
-        retainedAmount: 0,
-        amountPending: opBalances.amountPending,
-        paymentStatus: opBalances.paymentStatus,
-        currentAccountAssigned: false,
-        currentAccountDebtAmount: 0,
-        ...(builtDeltaMov ? { idempotencyKey: movementIdemKey, idempotencyKeys: [movementIdemKey] } : {}),
-        notes: patch.notes || curr.notes || `Reserva ${patch.courtName || curr.courtName || 'Cancha'} ${newDate} ${newStart}`,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        createdBy: auth.currentUser?.uid || curr.ownerId || 'pos_operator'
-      });
+      throw err;
     }
-
-    if (builtDeltaMov && deltaPaidAmount > 0) {
-      const movRef = doc(db, FINANCIAL_MOVEMENTS_COLLECTION, builtDeltaMov.movId);
-      transaction.set(movRef, builtDeltaMov.movDocData);
-
-      const targetIdemRef = idemRef || doc(db, IDEMPOTENCY_COLLECTION, movementIdemKey);
-      transaction.set(targetIdemRef, {
-        idempotencyKey: movementIdemKey,
-        complexId: targetComplexId,
-        complejoId: targetComplexId,
-        operationId: `${strBookingId}-booking`,
-        bookingId: strBookingId,
-        amount: builtDeltaMov.totalAmount,
-        paymentMethod: builtDeltaMov.paymentMethod,
-        flow: 'income',
-        status: 'completed',
-        movementId: builtDeltaMov.movId,
-        createdAt: serverTimestamp(),
-        completedAt: serverTimestamp()
-      });
-    }
-
-    if (userRef && userSnap && userSnap.exists()) {
-      const uData = userSnap.data();
-      const uOrigin = uData?.originComplejoId || uData?.originComplexId || uData?.complejoId || uData?.complexId;
-      const isOwnOrigin = !uOrigin || isSameComplex(uOrigin, targetComplexId);
-      const userPatch: Record<string, any> = !isCancelled
-        ? (buildUserReactivationPatch(uData, targetComplexId) || {})
-        : {};
-
-      if (clearedDebt > 0 && isOwnOrigin) {
-        const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
-        userPatch.debt = Math.max(0, currentUserDebt - clearedDebt);
-        userPatch.updatedAt = serverTimestamp();
-      }
-
-      if (Object.keys(userPatch).length > 0) {
-        transaction.update(userRef, userPatch);
-      }
-    }
-  });
+  }
 
   // Lifecycle metrics synchronization
   const finalUserId = patch.userId;
   const finalPhone = patch.userPhone || patch.clientPhone;
   if ((finalUserId && finalUserId !== '0') || finalPhone) {
-    syncUserMetricsWithBookings(finalUserId || '', finalPhone);
+    syncUserMetricsWithBookings(finalUserId || '', finalPhone, resolvedBookingComplexId || patch.complexId);
   }
 }
 
 /**
  * Elimina DEFINITIVAMENTE una reserva y TODOS sus datos asociados exclusivamente a ella:
  * - Documento de la reserva en 'bookings'
- * - Liberación del bloqueo de horario en 'booking_locks'
+ * - Liberación del bloqueo de horario multi-día en 'booking_locks'
  * - Operaciones comerciales generadas exclusivamente por ella en 'operations'
  * - Movimientos financieros generados exclusivamente por ella en 'financial_movements'
  * - Transacciones históricas vinculadas en 'transactions'
@@ -2045,45 +2214,48 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
     throw new Error('Las reservas generadas por Jogo no pueden cancelarse ni eliminarse desde el complejo.');
   }
   const userId = bData.userId || bData.host_id || null;
-  const targetComplexId = String(bData.complejoId || bData.complexId || '').trim();
+  const targetComplexId = String(bData.complexId || '').trim();
   const complexCandidates = targetComplexId ? [targetComplexId] : [];
   const courtId = String(bData.courtId || bData.court_id || 'c_1');
-  const date = bData.date;
 
-  // 2. Liberar el bloqueo en booking_locks sin getDoc previo (0 lecturas; ignora 'not-found')
+  // 2. Liberar todos los bloqueos multi-día y de canchas solapadas en booking_locks
   if (targetComplexId) {
-  try {
-    const affectedCourts = await getOverlappingCourtIds(targetComplexId, courtId);
-    const lockRefs = affectedCourts.map(cid =>
-      doc(db, BOOKING_LOCKS_COLLECTION, `${targetComplexId}__${cid}__${date}`)
-    );
+    try {
+      const compData = await loadComplexDataForBookingOps(targetComplexId);
+      const schedule = normalizeComplexSchedule(compData);
+      const affectedCourts = getOverlappingCourtIdsFromList(compData, courtId);
+      const calendarDates = resolveLockCalendarDatesForBooking(bData, schedule);
+      const descriptors = buildLockDescriptors(targetComplexId, affectedCourts, calendarDates);
+      const lockRefs = descriptors.map((d) =>
+        doc(db, BOOKING_LOCKS_COLLECTION, d.lockKey)
+      );
 
-    await Promise.all(
-      lockRefs.map(async (lockRef) => {
-        try {
-          await updateDoc(lockRef, {
-            [`bookings.${strId}`]: deleteField(),
-            updatedAt: serverTimestamp()
-          });
-        } catch (lockErr: any) {
-          if (lockErr?.code === 'not-found') return;
-          const lSnap = await getDoc(lockRef).catch(() => null);
-          if (lSnap && lSnap.exists()) {
-            const bMap = { ...(lSnap.data().bookings || {}) };
-            if (bMap[strId]) {
-              delete bMap[strId];
-              await setDoc(lockRef, {
-                bookings: bMap,
-                updatedAt: serverTimestamp()
-              }, { merge: true });
+      await Promise.all(
+        lockRefs.map(async (lockRef) => {
+          try {
+            await updateDoc(lockRef, {
+              [`bookings.${strId}`]: deleteField(),
+              updatedAt: serverTimestamp()
+            });
+          } catch (lockErr: any) {
+            if (lockErr?.code === 'not-found') return;
+            const lSnap = await getDoc(lockRef).catch(() => null);
+            if (lSnap && lSnap.exists()) {
+              const bMap = { ...(lSnap.data().bookings || {}) };
+              if (bMap[strId]) {
+                delete bMap[strId];
+                await setDoc(lockRef, {
+                  bookings: bMap,
+                  updatedAt: serverTimestamp()
+                }, { merge: true });
+              }
             }
           }
-        }
-      })
-    );
-  } catch (err) {
-    console.warn('[Firestore] Error releasing booking lock during permanent delete:', err);
-  }
+        })
+      );
+    } catch (err) {
+      console.warn('[Firestore] Error releasing booking lock during permanent delete:', err);
+    }
   }
 
   // 3. Recolectar documentos existentes priorizando caché en memoria (0 lecturas) y queries acotadas
@@ -2127,29 +2299,24 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
     }
 
     try {
-      const runOpsQuery = async (field: 'complexId' | 'complejoId', cid: string) => {
+      const runOpsQuery = async (cid: string) => {
         try {
           return await getDocs(
             query(
               collection(db, OPERATIONS_COLLECTION),
-              where(field, '==', cid),
+              where('complexId', '==', cid),
               where('bookingId', '==', strId)
             )
           );
         } catch (qErr: any) {
           if (qErr?.code === 'failed-precondition') {
-            return await getDocs(query(collection(db, OPERATIONS_COLLECTION), where(field, '==', cid)));
+            return await getDocs(query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', cid)));
           }
           throw qErr;
         }
       };
 
-      const opSnaps = await Promise.all(
-        complexCandidates.flatMap(cid => [
-          runOpsQuery('complexId', cid),
-          runOpsQuery('complejoId', cid)
-        ])
-      );
+      const opSnaps = await Promise.all(complexCandidates.map(cid => runOpsQuery(cid)));
       opSnaps.forEach(snap => {
         snap.forEach(opDoc => {
           const opD = opDoc.data();
@@ -2180,13 +2347,13 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
     });
   } else {
     try {
-      const runMovsQuery = async (field: 'complexId' | 'complejoId', cid: string) => {
+      const runMovsQuery = async (cid: string) => {
         try {
           const [byBooking, ...byOps] = await Promise.all([
             getDocs(
               query(
                 collection(db, FINANCIAL_MOVEMENTS_COLLECTION),
-                where(field, '==', cid),
+                where('complexId', '==', cid),
                 where('bookingId', '==', strId)
               )
             ),
@@ -2194,7 +2361,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
               getDocs(
                 query(
                   collection(db, FINANCIAL_MOVEMENTS_COLLECTION),
-                  where(field, '==', cid),
+                  where('complexId', '==', cid),
                   where('operationId', '==', opKey)
                 )
               )
@@ -2203,18 +2370,13 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
           return [byBooking, ...byOps];
         } catch (qErr: any) {
           if (qErr?.code === 'failed-precondition') {
-            return [await getDocs(query(collection(db, FINANCIAL_MOVEMENTS_COLLECTION), where(field, '==', cid)))];
+            return [await getDocs(query(collection(db, FINANCIAL_MOVEMENTS_COLLECTION), where('complexId', '==', cid)))];
           }
           throw qErr;
         }
       };
 
-      const movSnapGroups = await Promise.all(
-        complexCandidates.flatMap(cid => [
-          runMovsQuery('complexId', cid),
-          runMovsQuery('complejoId', cid)
-        ])
-      );
+      const movSnapGroups = await Promise.all(complexCandidates.map(cid => runMovsQuery(cid)));
       const seenMovIds = new Set<string>();
       movSnapGroups.flat().forEach(snap => {
         snap.forEach(mDoc => {
@@ -2244,13 +2406,13 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
     });
   } else {
     try {
-      const runTxQuery = async (field: 'complexId' | 'complejoId', cid: string) => {
+      const runTxQuery = async (cid: string) => {
         try {
           const [byBooking, ...byOps] = await Promise.all([
             getDocs(
               query(
                 collection(db, TRANSACTIONS_COLLECTION),
-                where(field, '==', cid),
+                where('complexId', '==', cid),
                 where('bookingId', '==', strId)
               )
             ),
@@ -2258,7 +2420,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
               getDocs(
                 query(
                   collection(db, TRANSACTIONS_COLLECTION),
-                  where(field, '==', cid),
+                  where('complexId', '==', cid),
                   where('operationId', '==', opKey)
                 )
               )
@@ -2267,18 +2429,13 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
           return [byBooking, ...byOps];
         } catch (qErr: any) {
           if (qErr?.code === 'failed-precondition') {
-            return [await getDocs(query(collection(db, TRANSACTIONS_COLLECTION), where(field, '==', cid)))];
+            return [await getDocs(query(collection(db, TRANSACTIONS_COLLECTION), where('complexId', '==', cid)))];
           }
           throw qErr;
         }
       };
 
-      const txSnapGroups = await Promise.all(
-        complexCandidates.flatMap(cid => [
-          runTxQuery('complexId', cid),
-          runTxQuery('complejoId', cid)
-        ])
-      );
+      const txSnapGroups = await Promise.all(complexCandidates.map(cid => runTxQuery(cid)));
       const seenTxIds = new Set<string>();
       txSnapGroups.flat().forEach(snap => {
         snap.forEach(tDoc => {
@@ -2340,7 +2497,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
 
     if (debtToRevert > 0 && userExists && cachedUserData) {
       try {
-        const uOrigin = cachedUserData?.originComplejoId || cachedUserData?.originComplexId || cachedUserData?.complejoId || cachedUserData?.complexId;
+        const uOrigin = cachedUserData?.complexId;
         if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
           const currentDebt = Math.max(0, Number(cachedUserData?.debt || 0));
           const nextDebt = Math.max(0, currentDebt - debtToRevert);
@@ -2370,7 +2527,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
         uData.isOwner === true
       );
       const isPermanentOrForeignUser = uData && (
-        (uData.originComplejoId && !isSameComplex(uData.originComplejoId, targetComplexId)) ||
+        (uData.complexId && !isSameComplex(uData.complexId, targetComplexId)) ||
         (Array.isArray(uData.associatedComplexIds) && uData.associatedComplexIds.length > 1) ||
         Boolean(uData.canonicalId || uData.canonicalUserId || uData.personId) ||
         (uData.phone && uData.name && !isGenericPlaceholderName(uData.name))
@@ -2396,10 +2553,10 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
           complexCandidates.map(async (cid) => {
             try {
               return await getDocs(
-                query(collection(db, BOOKINGS_COLLECTION), where('complejoId', '==', cid), where('userId', '==', strUserId), limit(2))
+                query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', cid), where('userId', '==', strUserId), limit(2))
               );
             } catch {
-              return await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('complejoId', '==', cid)));
+              return await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', cid)));
             }
           })
         );
@@ -2420,10 +2577,10 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
             complexCandidates.map(async (cid) => {
               try {
                 return await getDocs(
-                  query(collection(db, OPERATIONS_COLLECTION), where('complejoId', '==', cid), where('userId', '==', strUserId), limit(5))
+                  query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', cid), where('userId', '==', strUserId), limit(5))
                 );
               } catch {
-                return await getDocs(query(collection(db, OPERATIONS_COLLECTION), where('complejoId', '==', cid)));
+                return await getDocs(query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', cid)));
               }
             })
           );
@@ -2468,7 +2625,7 @@ export async function deleteBookingInFirestore(bookingId: string | number): Prom
  * Crea un ticket de soporte en la colección canónica /support_tickets
  */
 export async function createSupportTicketInFirestore(data: {
-  complejoId?: string;
+  complexId?: string;
   complexName?: string;
   type: string;
   priority: string;
@@ -2492,7 +2649,7 @@ export async function createSupportTicketInFirestore(data: {
   const ticketData: any = {
     id: ticketRef.id,
     ticket_code: ticketCode,
-    complejoId: data.complejoId || '',
+    complexId: data.complexId || '',
     complexName: data.complexName || 'Complejo Deportivo',
     type: data.type || 'bug',
     priority: data.priority || 'medium',
@@ -2534,7 +2691,7 @@ export function subscribeToSupportTickets(
   }
   const colRef = collection(db, SUPPORT_TICKETS_COLLECTION);
   
-  const q = query(colRef, where('complejoId', '==', targetId));
+  const q = query(colRef, where('complexId', '==', targetId));
   
   return onSnapshot(q, (snap) => {
     const list: SupportTicket[] = [];
@@ -2641,7 +2798,7 @@ function buildUserReactivationPatch(uData: Record<string, any> | undefined, targ
 
   const isHiddenHere = aliases.some(a => hiddenArr.includes(a) || legacyDeletedArr.includes(a));
   const isAssociatedHere = assocArr.includes(targetComplexId);
-  const uOrigin = uData.originComplejoId || uData.originComplexId || uData.complejoId || uData.complexId;
+  const uOrigin = uData.complexId;
   const isOwnOrigin = !uOrigin || isSameComplex(uOrigin, targetComplexId);
   const needsStatusReactivate = isOwnOrigin && uData.status === 'inactivo';
 
@@ -2668,48 +2825,36 @@ function buildUserReactivationPatch(uData: Record<string, any> | undefined, targ
 }
 
 /**
- * Escucha clientes en la colección canónica 'users' filtrando por asociación estricta al complejo activo:
- * originComplejoId, originComplexId, complejoId, complexId y associatedComplexIds.
- * Fusiona los resultados en un mapa deduplicado por ID y garantiza el aislamiento multi-tenant.
+ * Escucha clientes en la colección canónica 'users' filtrando con exactamente 2 suscripciones canónicas:
+ * complexId == targetId y associatedComplexIds array-contains targetId.
  */
 const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit) => {
   try {
     const colRef = collection(db, USERS_COLLECTION);
-    const qOrigin = query(colRef, where('originComplejoId', '==', targetId));
-    const qAltOrigin = query(colRef, where('originComplexId', '==', targetId));
-    const qComplejo = query(colRef, where('complejoId', '==', targetId));
-    const qComplex = query(colRef, where('complexId', '==', targetId));
+    const qOwn = query(colRef, where('complexId', '==', targetId));
     const qAssociated = query(colRef, where('associatedComplexIds', 'array-contains', targetId));
 
-    const mapOrigin = new Map<string, User>();
-    const mapAltOrigin = new Map<string, User>();
-    const mapComplejo = new Map<string, User>();
-    const mapComplex = new Map<string, User>();
+    const mapOwn = new Map<string, User>();
     const mapAssociated = new Map<string, User>();
 
     const emitMerged = () => {
       const rawAll = new Map<string, User>();
-      const collectRaw = (user: User) => {
-        if (user && user.id) {
-          rawAll.set(String(user.id), user);
-        }
-      };
-      mapOrigin.forEach(collectRaw);
-      mapAltOrigin.forEach(collectRaw);
-      mapComplejo.forEach(collectRaw);
-      mapComplex.forEach(collectRaw);
-      mapAssociated.forEach(collectRaw);
+      mapOwn.forEach((user) => {
+        if (user?.id) rawAll.set(String(user.id), user);
+      });
+      mapAssociated.forEach((user) => {
+        if (user?.id) rawAll.set(String(user.id), user);
+      });
       rawClientsByComplexMap.set(targetId, rawAll);
 
       const merged = new Map<string, User>();
       const aliases = getComplexAliasIds(targetId);
 
-      const checkAndAdd = (user: User) => {
+      rawAll.forEach((user) => {
         if (isUserHiddenForComplex(user, targetId)) {
           return;
         }
-
-        const uOrigin = user.originComplejoId || (user as any).originComplexId || (user as any).complejoId || (user as any).complexId;
+        const uOrigin = user.complexId;
         const assocList = Array.isArray(user.associatedComplexIds) ? user.associatedComplexIds.map(String) : [];
         const isAssociated = aliases.some(a => assocList.includes(a));
         const isOriginMatch = Boolean(uOrigin && isSameComplex(uOrigin, targetId));
@@ -2717,38 +2862,18 @@ const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit)
         if (isOriginMatch || isAssociated) {
           merged.set(String(user.id), user);
         }
-      };
-
-      rawAll.forEach(checkAndAdd);
+      });
 
       emit(Array.from(merged.values()));
     };
 
-    const unsubOrigin = onSnapshot(qOrigin, (snap) => {
-      mapOrigin.clear();
-      snap.forEach(d => mapOrigin.set(d.id, { id: d.id, ...d.data() } as unknown as User));
+    const unsubOwn = onSnapshot(qOwn, (snap) => {
+      mapOwn.clear();
+      snap.forEach(d => mapOwn.set(d.id, { id: d.id, ...d.data() } as unknown as User));
       emitMerged();
     }, (err) => {
-      console.warn('[Firestore] Escucha users (originComplejoId):', err);
+      console.warn('[Firestore] Escucha users (complexId):', err);
     });
-
-    const unsubAltOrigin = onSnapshot(qAltOrigin, (snap) => {
-      mapAltOrigin.clear();
-      snap.forEach(d => mapAltOrigin.set(d.id, { id: d.id, ...d.data() } as unknown as User));
-      emitMerged();
-    }, () => {});
-
-    const unsubComplejo = onSnapshot(qComplejo, (snap) => {
-      mapComplejo.clear();
-      snap.forEach(d => mapComplejo.set(d.id, { id: d.id, ...d.data() } as unknown as User));
-      emitMerged();
-    }, () => {});
-
-    const unsubComplex = onSnapshot(qComplex, (snap) => {
-      mapComplex.clear();
-      snap.forEach(d => mapComplex.set(d.id, { id: d.id, ...d.data() } as unknown as User));
-      emitMerged();
-    }, () => {});
 
     const unsubAssociated = onSnapshot(qAssociated, (snap) => {
       mapAssociated.clear();
@@ -2757,10 +2882,7 @@ const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit)
     }, () => {});
 
     return () => {
-      unsubOrigin();
-      unsubAltOrigin();
-      unsubComplejo();
-      unsubComplex();
+      unsubOwn();
       unsubAssociated();
     };
   } catch (e) {
@@ -2780,6 +2902,44 @@ export function subscribeToClients(
     return () => {};
   }
   return sharedSubscribeClients(targetId, onUpdate);
+}
+
+export interface ClientCascadeCheckParams {
+  finalClientId: string;
+  oldId?: string | number | null;
+  oldPhone?: string | null;
+  existingName?: string | null;
+  existingPhone?: string | null;
+  newName: string;
+  newPhone: string;
+  isNewOrUnmatched: boolean;
+}
+
+export function shouldRunClientCascade(params: ClientCascadeCheckParams): boolean {
+  const oldPhoneClean = normalizePhoneNumber(params.oldPhone || params.existingPhone || '');
+  const newPhoneClean = normalizePhoneNumber(params.newPhone || '');
+  const oldIdStr = params.oldId !== undefined && params.oldId !== null ? String(params.oldId).trim() : '';
+  const hasValidOldId = Boolean(oldIdStr && oldIdStr !== '0');
+  const hasIdentityToMatch = Boolean(params.finalClientId || hasValidOldId || oldPhoneClean || newPhoneClean);
+  if (!hasIdentityToMatch) return false;
+
+  const hadPreviousReference = Boolean(
+    (hasValidOldId && oldIdStr !== params.finalClientId) ||
+    (params.oldPhone && normalizePhoneNumber(params.oldPhone) !== '' && normalizePhoneNumber(params.oldPhone) !== newPhoneClean)
+  );
+
+  if (params.isNewOrUnmatched && !hadPreviousReference) {
+    return false;
+  }
+
+  const prevName = String(params.existingName || '').trim();
+  const nextName = String(params.newName || '').trim();
+  const nameChanged = prevName !== nextName;
+  const phoneChanged =
+    oldPhoneClean !== newPhoneClean ||
+    String(params.existingPhone || '').trim() !== String(params.newPhone || '').trim();
+
+  return hadPreviousReference || nameChanged || phoneChanged;
 }
 
 /**
@@ -2811,7 +2971,7 @@ export async function saveClientInFirestore(
   });
 
   if (cachedByCriteria && cachedByCriteria.id && !String(cachedByCriteria.id).startsWith('derived_')) {
-    const docOrigin = cachedByCriteria.originComplejoId || (cachedByCriteria as any).originComplexId || (cachedByCriteria as any).complejoId || (cachedByCriteria as any).complexId;
+    const docOrigin = cachedByCriteria.complexId;
     const assocArr = Array.isArray(cachedByCriteria.associatedComplexIds) ? cachedByCriteria.associatedComplexIds.map(String) : [];
     const hiddenArr = Array.isArray((cachedByCriteria as any).hiddenForComplexIds) ? (cachedByCriteria as any).hiddenForComplexIds.map(String) : [];
     const isOriginHere = !docOrigin || isSameComplex(docOrigin, targetId);
@@ -2831,7 +2991,7 @@ export async function saveClientInFirestore(
       const existingDoc = await getDoc(candidateDocRef);
       if (existingDoc.exists()) {
         const docData = existingDoc.data();
-        const docOrigin = docData.originComplejoId || docData.originComplexId || docData.complejoId || docData.complexId;
+        const docOrigin = docData.complexId;
         const assocArr = Array.isArray(docData.associatedComplexIds) ? docData.associatedComplexIds.map(String) : [];
         const hiddenArr = Array.isArray(docData.hiddenForComplexIds) ? docData.hiddenForComplexIds.map(String) : [];
         const isOriginHere = !docOrigin || isSameComplex(docOrigin, targetId);
@@ -2852,7 +3012,7 @@ export async function saveClientInFirestore(
     }
   }
 
-  // 2. Fallback si caché frío: comprobar si ya existe un documento local en originComplejoId que coincida con canonicalId o teléfono
+  // 2. Fallback si caché frío: comprobar si ya existe un documento local en complexId que coincida con canonicalId o teléfono
   if (!isOwnDocument && !rawClientsByComplexMap.has(targetId)) {
     const normPhone = normalizePhoneNumber(client.phone || existingData?.phone);
     const canonId = client.canonicalId || (client as any).canonicalUserId || existingData?.canonicalId || existingData?.canonicalUserId;
@@ -2860,7 +3020,7 @@ export async function saveClientInFirestore(
     if (normPhone || canonId) {
       try {
         const usersCol = collection(db, USERS_COLLECTION);
-        const qOrigin = query(usersCol, where('originComplejoId', '==', targetId));
+        const qOrigin = query(usersCol, where('complexId', '==', targetId));
         const snapOrigin = await getDocs(qOrigin);
 
         const localMatchDoc = snapOrigin.docs.find(d => {
@@ -2923,8 +3083,6 @@ export async function saveClientInFirestore(
     assignedDebt = 0;
   }
 
-  const preservedOriginComplejoId = (isOwnDocument && existingData?.originComplejoId) ? existingData.originComplejoId : targetId;
-  const preservedComplejoId = (isOwnDocument && existingData?.complejoId) ? existingData.complejoId : targetId;
   const preservedComplexId = (isOwnDocument && existingData?.complexId) ? existingData.complexId : targetId;
 
   const mergedAssociatedIds = Array.from(new Set([
@@ -2954,10 +3112,8 @@ export async function saveClientInFirestore(
     acquisitionTime: (isOwnDocument && existingData?.acquisitionTime) || client.acquisitionTime || timeStr,
     activationDate: client.activationDate !== undefined ? client.activationDate : (isOwnDocument ? (existingData?.activationDate || null) : null),
     activationTime: client.activationTime !== undefined ? client.activationTime : (isOwnDocument ? (existingData?.activationTime || null) : null),
-    originComplejoId: preservedOriginComplejoId,
-    originComplejoName: (isOwnDocument && existingData?.originComplejoName) || client.originComplejoName || targetId,
-    complejoId: preservedComplejoId,
     complexId: preservedComplexId,
+    complexName: (isOwnDocument && existingData?.complexName) || client.complexName || targetId,
     associatedComplexIds: mergedAssociatedIds,
     ...(isOwnDocument && Array.isArray(existingData?.hiddenForComplexIds)
       ? { hiddenForComplexIds: existingData.hiddenForComplexIds.map(String).filter((id: string) => !aliases.includes(id)) }
@@ -2984,7 +3140,7 @@ export async function saveClientInFirestore(
 
   await setDoc(doc(db, USERS_COLLECTION, finalClientId), payload, { merge: true });
 
-  // 5. Propagación en cascada de cambios de nombre y teléfono a turnos y operaciones
+  // 5. Propagación en cascada selectiva (cache-first + solo cuando nombre o teléfono cambiaron)
   const newName = payload.name;
   const newPhone = payload.phone;
   const oldPhoneVal = (client as any).oldPhone || existingData?.phone;
@@ -2992,99 +3148,134 @@ export async function saveClientInFirestore(
   const normNewPhone = normalizePhoneNumber(newPhone);
   const normOldPhone = normalizePhoneNumber(oldPhoneVal);
 
-  try {
-    const batch = writeBatch(db);
-    let batchCount = 0;
+  const runCascade = shouldRunClientCascade({
+    finalClientId,
+    oldId: oldIdVal,
+    oldPhone: (client as any).oldPhone,
+    existingName: existingData?.name,
+    existingPhone: existingData?.phone,
+    newName,
+    newPhone,
+    isNewOrUnmatched: !isOwnDocument,
+  });
 
-    // A. Actualizar bookings del complejo donde figure como host o en array players
-    const bookingsCol = collection(db, BOOKINGS_COLLECTION);
-    const qBookings = query(bookingsCol, where('complejoId', '==', targetId));
-    const bSnap = await getDocs(qBookings);
+  if (runCascade) {
+    try {
+      const batch = writeBatch(db);
+      let batchCount = 0;
 
-    bSnap.forEach(bDoc => {
-      const bData = bDoc.data();
-      let shouldUpdate = false;
-      const bPatch: Record<string, any> = {};
+      // A. Actualizar bookings del complejo (caché en memoria primero; query canónica solo en frío)
+      const cachedBookings = sharedSubscribeBookings.getCached(`${targetId}::*`);
+      const bookingEntries: Array<{ id: string; data: any }> = cachedBookings
+        ? cachedBookings.map((b) => ({ id: String(b.id), data: b }))
+        : (await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId)))).docs.map((d) => ({
+            id: d.id,
+            data: d.data(),
+          }));
 
-      const isHost = (
-        (bData.userId && (String(bData.userId) === finalClientId || String(bData.userId) === String(oldIdVal))) ||
-        (bData.host_id && (String(bData.host_id) === finalClientId || String(bData.host_id) === String(oldIdVal))) ||
-        (normOldPhone && normalizePhoneNumber(bData.userPhone || bData.host_phone || bData.clientPhone) === normOldPhone)
-      );
+      for (const { id: bId, data: bData } of bookingEntries) {
+        let shouldUpdate = false;
+        const bPatch: Record<string, any> = {};
 
-      if (isHost) {
-        shouldUpdate = true;
-        bPatch.userName = newName;
-        bPatch.clientName = newName;
-        bPatch.host_name = newName;
-        bPatch.userPhone = newPhone;
-        bPatch.clientPhone = newPhone;
-        bPatch.host_phone = newPhone;
-      }
+        const isHost = (
+          (bData.userId && (String(bData.userId) === finalClientId || String(bData.userId) === String(oldIdVal))) ||
+          (bData.host_id && (String(bData.host_id) === finalClientId || String(bData.host_id) === String(oldIdVal))) ||
+          (normOldPhone && normalizePhoneNumber(bData.userPhone || bData.host_phone || bData.clientPhone) === normOldPhone)
+        );
 
-      if (Array.isArray(bData.players) && bData.players.length > 0) {
-        let playersChanged = false;
-        const updatedPlayers = bData.players.map((p: any) => {
-          if (!p) return p;
-          const pId = String(p.id || p.userId || '');
-          const pNorm = normalizePhoneNumber(p.phone || '');
-          const isMatch = (
-            (pId && (pId === finalClientId || pId === String(oldIdVal))) ||
-            (normOldPhone && pNorm && pNorm === normOldPhone) ||
-            (normNewPhone && pNorm && pNorm === normNewPhone)
-          );
-          if (isMatch) {
-            playersChanged = true;
-            return {
-              ...p,
-              name: newName,
-              phone: newPhone
-            };
+        if (isHost) {
+          const curNameMatch =
+            String(bData.userName || '') === newName &&
+            String(bData.clientName || '') === newName &&
+            String(bData.host_name || '') === newName;
+          const curPhoneMatch =
+            String(bData.userPhone || '') === newPhone &&
+            String(bData.clientPhone || '') === newPhone &&
+            String(bData.host_phone || '') === newPhone;
+          if (!curNameMatch || !curPhoneMatch) {
+            shouldUpdate = true;
+            bPatch.userName = newName;
+            bPatch.clientName = newName;
+            bPatch.host_name = newName;
+            bPatch.userPhone = newPhone;
+            bPatch.clientPhone = newPhone;
+            bPatch.host_phone = newPhone;
           }
-          return p;
-        });
+        }
 
-        if (playersChanged) {
-          shouldUpdate = true;
-          bPatch.players = updatedPlayers;
+        if (Array.isArray(bData.players) && bData.players.length > 0) {
+          let playersChanged = false;
+          const updatedPlayers = bData.players.map((p: any) => {
+            if (!p) return p;
+            const pId = String(p.id || p.userId || '');
+            const pNorm = normalizePhoneNumber(p.phone || '');
+            const isMatch = (
+              (pId && (pId === finalClientId || pId === String(oldIdVal))) ||
+              (normOldPhone && pNorm && pNorm === normOldPhone) ||
+              (normNewPhone && pNorm && pNorm === normNewPhone)
+            );
+            if (isMatch && (String(p.name || '') !== newName || String(p.phone || '') !== newPhone)) {
+              playersChanged = true;
+              return {
+                ...p,
+                name: newName,
+                phone: newPhone
+              };
+            }
+            return p;
+          });
+
+          if (playersChanged) {
+            shouldUpdate = true;
+            bPatch.players = updatedPlayers;
+          }
+        }
+
+        if (shouldUpdate && batchCount < 400) {
+          batch.update(doc(db, BOOKINGS_COLLECTION, bId), bPatch);
+          batchCount++;
         }
       }
 
-      if (shouldUpdate && batchCount < 400) {
-        batch.update(bDoc.ref, bPatch);
-        batchCount++;
+      // B. Actualizar operations del complejo (caché en memoria primero; query canónica solo en frío)
+      const cachedOps = sharedSubscribeOperations.getCached(targetId);
+      const opEntries: Array<{ id: string; data: any }> = cachedOps
+        ? cachedOps.map((op) => ({ id: String(op.id), data: op }))
+        : (await getDocs(query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId)))).docs.map((d) => ({
+            id: d.id,
+            data: d.data(),
+          }));
+
+      for (const { id: opId, data: opData } of opEntries) {
+        const isOpMatch = (
+          (opData.userId && (String(opData.userId) === finalClientId || String(opData.userId) === String(oldIdVal))) ||
+          (opData.clientId && (String(opData.clientId) === finalClientId || String(opData.clientId) === String(oldIdVal))) ||
+          (normOldPhone && normalizePhoneNumber(opData.userPhone || opData.clientPhone) === normOldPhone)
+        );
+
+        const opAlreadySynced =
+          String(opData.userName || '') === newName &&
+          String(opData.clientName || '') === newName &&
+          String(opData.userPhone || '') === newPhone &&
+          String(opData.clientPhone || '') === newPhone;
+
+        if (isOpMatch && !opAlreadySynced && batchCount < 400) {
+          batch.update(doc(db, OPERATIONS_COLLECTION, opId), {
+            userName: newName,
+            clientName: newName,
+            userPhone: newPhone,
+            clientPhone: newPhone
+          });
+          batchCount++;
+        }
       }
-    });
 
-    // B. Actualizar operations del complejo
-    const opsCol = collection(db, OPERATIONS_COLLECTION);
-    const qOps = query(opsCol, where('complejoId', '==', targetId));
-    const opsSnap = await getDocs(qOps);
-
-    opsSnap.forEach(opDoc => {
-      const opData = opDoc.data();
-      const isOpMatch = (
-        (opData.userId && (String(opData.userId) === finalClientId || String(opData.userId) === String(oldIdVal))) ||
-        (opData.clientId && (String(opData.clientId) === finalClientId || String(opData.clientId) === String(oldIdVal))) ||
-        (normOldPhone && normalizePhoneNumber(opData.userPhone || opData.clientPhone) === normOldPhone)
-      );
-
-      if (isOpMatch && batchCount < 400) {
-        batch.update(opDoc.ref, {
-          userName: newName,
-          clientName: newName,
-          userPhone: newPhone,
-          clientPhone: newPhone
-        });
-        batchCount++;
+      if (batchCount > 0) {
+        await batch.commit();
       }
-    });
-
-    if (batchCount > 0) {
-      await batch.commit();
+    } catch (propagateErr) {
+      console.warn('[Firestore] Error propagando actualización de cliente:', propagateErr);
     }
-  } catch (propagateErr) {
-    console.warn('[Firestore] Error propagando actualización de cliente:', propagateErr);
   }
 
   return finalClientId;
@@ -3171,9 +3362,9 @@ export async function deleteClientInFirestore(clientId: string | number, complex
 export const syncTurnoToFirestore = (data: any, complexId?: string) => {
   const cId = complexId || getActiveComplexId();
   if (data.id && typeof data.id === 'string' && data.id.length > 5) {
-    return updateBookingInFirestore(data.id, { ...data, complejoId: cId });
+    return updateBookingInFirestore(data.id, { ...data, complexId: cId });
   }
-  return createBookingInFirestore({ ...data, complejoId: cId });
+  return createBookingInFirestore({ ...data, complexId: cId });
 };
 
 export const updateTurnoStatusInFirestore = (id: string | number, status: string) => {
@@ -3285,7 +3476,6 @@ export async function seedDefaultExpenseCategoriesInFirestore(complexId: string)
     const catId = `exp_rubro_${targetId}_${rubroSlug}`;
     const catDocRef = doc(db, CATEGORIES_COLLECTION, catId);
     batch.set(catDocRef, {
-      complejoId: targetId,
       complexId: targetId,
       name: rubro,
       description: `Rubro de egresos: ${rubro}`,
@@ -3297,7 +3487,7 @@ export async function seedDefaultExpenseCategoriesInFirestore(complexId: string)
 
     defaults.push({
       id: catId,
-      complejoId: targetId,
+      complexId: targetId,
       name: rubro,
       description: '',
       catalogType: 'expense',
@@ -3310,7 +3500,6 @@ export async function seedDefaultExpenseCategoriesInFirestore(complexId: string)
     batch.set(counterRef, {
       expenseCategoriesInitialized: true,
       complexId: targetId,
-      complejoId: targetId,
       updatedAt: serverTimestamp()
     }, { merge: true });
   } catch (e) {
@@ -3329,7 +3518,7 @@ const sharedSubscribeExpenseCategories = createSharedSubscription<ProductCategor
   const colRef = collection(db, CATEGORIES_COLLECTION);
   const q = query(
     colRef,
-    where('complejoId', '==', targetId),
+    where('complexId', '==', targetId),
     where('catalogType', '==', 'expense')
   );
 
@@ -3342,7 +3531,7 @@ const sharedSubscribeExpenseCategories = createSharedSubscription<ProductCategor
       if (data.catalogType === 'expense') {
         list.push({
           id: d.id,
-          complejoId: data.complejoId || targetId,
+          complexId: data.complexId || targetId,
           name: data.name || '',
           description: data.description || '',
           catalogType: 'expense',
@@ -3426,7 +3615,6 @@ export async function saveExpenseCategoryInFirestore(
   const catRef = doc(db, CATEGORIES_COLLECTION, catId);
 
   await setDoc(catRef, {
-    complejoId: targetId,
     complexId: targetId,
     name: newName,
     description: category.description || '',
@@ -3439,7 +3627,7 @@ export async function saveExpenseCategoryInFirestore(
   // Marcar flag de inicialización en el contador del complejo de forma autorizada
   try {
     const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
-    await setDoc(counterRef, { expenseCategoriesInitialized: true, complexId: targetId, complejoId: targetId }, { merge: true });
+    await setDoc(counterRef, { expenseCategoriesInitialized: true, complexId: targetId }, { merge: true });
   } catch (e) {
     // ignorar
   }
@@ -3450,7 +3638,7 @@ export async function saveExpenseCategoryInFirestore(
     try {
       const q = query(
         collection(db, PRODUCTS_COLLECTION),
-        where('complejoId', '==', targetId),
+        where('complexId', '==', targetId),
         where('catalogType', '==', 'expense')
       );
       const itemsSnap = await getDocs(q);
@@ -3500,7 +3688,7 @@ export async function deleteExpenseCategoryInFirestore(
       localStorage.setItem(`jogo_expense_rubros_seeded_${targetId}`, 'true');
     }
     const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
-    setDoc(counterRef, { expenseCategoriesInitialized: true, complexId: targetId, complejoId: targetId }, { merge: true }).catch(() => {});
+    setDoc(counterRef, { expenseCategoriesInitialized: true, complexId: targetId }, { merge: true }).catch(() => {});
   } catch (e) {}
 
   try {
@@ -3542,7 +3730,7 @@ const sharedSubscribeExpenseItems = createSharedSubscription<Product[]>((targetI
   const colRef = collection(db, PRODUCTS_COLLECTION);
   const q = query(
     colRef,
-    where('complejoId', '==', targetId),
+    where('complexId', '==', targetId),
     where('catalogType', '==', 'expense')
   );
 
@@ -3552,7 +3740,7 @@ const sharedSubscribeExpenseItems = createSharedSubscription<Product[]>((targetI
       const data = d.data();
       list.push({
         id: d.id,
-        complejoId: data.complejoId || targetId,
+        complexId: data.complexId || targetId,
         name: data.name || 'Sin nombre',
         categoryId: data.categoryId || '',
         categoryName: data.categoryName || data.categoryId || '',
@@ -3610,7 +3798,6 @@ export async function saveExpenseItemInFirestore(
   const cleanName = item.name.trim();
 
   await setDoc(itemRef, {
-    complejoId: targetId,
     complexId: targetId,
     name: cleanName,
     categoryId: cleanCategory,
@@ -3680,7 +3867,7 @@ export async function toggleExpenseItemStatus(
  */
 const sharedSubscribeExpenseEntities = createSharedSubscription<ExpenseEntity[]>((targetId, emit) => {
   const colRef = collection(db, CATEGORIES_COLLECTION);
-  const q = query(colRef, where('complejoId', '==', targetId));
+  const q = query(colRef, where('complexId', '==', targetId));
 
   return onSnapshot(q, (snapshot) => {
     const list: ExpenseEntity[] = [];
@@ -3689,7 +3876,6 @@ const sharedSubscribeExpenseEntities = createSharedSubscription<ExpenseEntity[]>
       if (data.catalogType === 'entity') {
         list.push({
           id: d.id,
-          complejoId: data.complejoId || targetId,
           complexId: data.complexId || targetId,
           name: data.name || '',
           type: (data.type as ExpenseEntityType) || 'Otro',
@@ -3750,7 +3936,7 @@ export async function saveExpenseEntityInFirestore(
 
   // Chequeo de duplicados en la colección categories con catalogType === 'entity'
   const colRef = collection(db, CATEGORIES_COLLECTION);
-  const q = query(colRef, where('complejoId', '==', targetId));
+  const q = query(colRef, where('complexId', '==', targetId));
   const snap = await getDocs(q);
   for (const d of snap.docs) {
     if (entity.id && d.id === entity.id) continue;
@@ -3776,7 +3962,6 @@ export async function saveExpenseEntityInFirestore(
   const entityRef = doc(colRef, entityId);
 
   const payload: any = {
-    complejoId: targetId,
     complexId: targetId,
     catalogType: 'entity',
     name: cleanName,
@@ -3798,7 +3983,6 @@ export async function saveExpenseEntityInFirestore(
 
   return {
     id: entityId,
-    complejoId: targetId,
     complexId: targetId,
     name: cleanName,
     type: entity.type,
@@ -3860,7 +4044,7 @@ export async function saveSupplierConceptInFirestore(
   const colRef = collection(db, PRODUCTS_COLLECTION);
   const q = query(
     colRef,
-    where('complejoId', '==', targetId),
+    where('complexId', '==', targetId),
     where('catalogType', '==', 'expense')
   );
   const snap = await getDocs(q);
@@ -3873,7 +4057,7 @@ export async function saveSupplierConceptInFirestore(
     if (normCur === normNew) {
       existing = {
         id: d.id,
-        complejoId: data.complejoId || targetId,
+        complexId: data.complexId || targetId,
         name: data.name,
         categoryId: data.categoryId || categoryName,
         categoryName: data.categoryName || categoryName,
@@ -3894,7 +4078,6 @@ export async function saveSupplierConceptInFirestore(
   const catSlug = categoryName.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, '_');
   const catRef = doc(db, CATEGORIES_COLLECTION, `exp_cat_${targetId}_${catSlug}`);
   await setDoc(catRef, {
-    complejoId: targetId,
     complexId: targetId,
     name: categoryName,
     catalogType: 'expense',
@@ -3906,7 +4089,7 @@ export async function saveSupplierConceptInFirestore(
   const itemRef = doc(db, PRODUCTS_COLLECTION, itemId);
   const newProduct: Product = {
     id: itemId,
-    complejoId: targetId,
+    complexId: targetId,
     name: cleanName,
     categoryId: categoryName,
     categoryName: categoryName,
@@ -3918,7 +4101,6 @@ export async function saveSupplierConceptInFirestore(
   };
 
   await setDoc(itemRef, {
-    complejoId: targetId,
     complexId: targetId,
     name: cleanName,
     categoryId: categoryName,
@@ -4046,7 +4228,6 @@ export async function executeExpenseOperation(params: {
     const opDocData: OperationDocument = {
       id: operationId,
       complexId: targetId,
-      complejoId: targetId,
       ticketCode,
       operationType: 'expense',
       responsibleType: 'supplier',
@@ -4102,7 +4283,6 @@ export async function executeExpenseOperation(params: {
     t.set(counterRef, {
       [seqKey]: nextSeq,
       complexId: targetId,
-      complejoId: targetId,
       updatedAt: serverTimestamp()
     }, { merge: true });
 
@@ -4136,7 +4316,6 @@ export async function executeExpenseOperation(params: {
     t.set(idemRef, {
       idempotencyKey: idemKey,
       complexId: targetId,
-      complejoId: targetId,
       operationId,
       ticketCode,
       amount,
@@ -4167,7 +4346,7 @@ export async function executeExpenseOperation(params: {
  */
 const sharedSubscribeProducts = createSharedSubscription<Product[]>((targetId, emit) => {
   const colRef = collection(db, PRODUCTS_COLLECTION);
-  const q = query(colRef, where('complejoId', '==', targetId));
+  const q = query(colRef, where('complexId', '==', targetId));
 
   return onSnapshot(q, (snap) => {
     const list: Product[] = [];
@@ -4178,7 +4357,7 @@ const sharedSubscribeProducts = createSharedSubscription<Product[]>((targetId, e
       const rawBatches = Array.isArray(data.batches) ? data.batches : [];
       list.push({
         id: d.id,
-        complejoId: data.complejoId || targetId,
+        complexId: data.complexId || targetId,
         name: data.name || 'Sin nombre',
         categoryId: data.categoryId || '',
         categoryName: data.categoryName || data.categoryId || '',
@@ -4293,7 +4472,7 @@ export async function saveProductInFirestore(
   }
 
   const payload: any = {
-    complejoId: targetId,
+    complexId: targetId,
     name: (product.name || existingData?.name || '').trim(),
     categoryId: (product.categoryId || existingData?.categoryId || '').trim(),
     categoryName: (product.categoryName || product.categoryId || existingData?.categoryId || '').trim(),
@@ -4321,7 +4500,6 @@ export async function saveProductInFirestore(
       const movRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
       await setDoc(movRef, {
         productId: prodId,
-        complejoId: targetId,
         complexId: targetId,
         type: 'initial',
         typeLabel: 'Stock inicial',
@@ -4341,7 +4519,6 @@ export async function saveProductInFirestore(
       const movRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
       await setDoc(movRef, {
         productId: prodId,
-        complejoId: targetId,
         complexId: targetId,
         type: 'adjustment',
         typeLabel: 'Ajuste manual',
@@ -4382,7 +4559,7 @@ export function subscribeToProductMovements(
       list.push({
         id: d.id,
         productId: data.productId,
-        complejoId: data.complejoId,
+        complexId: data.complexId || '',
         type: data.type || 'adjustment',
         typeLabel: data.typeLabel || 'Ajuste manual',
         quantity: Number(data.quantity || 0),
@@ -4481,7 +4658,6 @@ export async function adjustProductStockInFirestore(params: {
   const movRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
   await setDoc(movRef, {
     productId: params.productId,
-    complejoId: targetId,
     complexId: targetId,
     type: params.type,
     typeLabel: params.typeLabel,
@@ -4661,7 +4837,6 @@ export async function registerMerchandisePurchaseInFirestore(params: {
     const opDocData: OperationDocument = {
       id: operationId,
       complexId: targetId,
-      complejoId: targetId,
       ticketCode,
       operationType: 'purchase',
       responsibleType: 'supplier',
@@ -4723,7 +4898,6 @@ export async function registerMerchandisePurchaseInFirestore(params: {
     t.set(counterRef, {
       [seqKey]: nextSeq,
       complexId: targetId,
-      complejoId: targetId,
       updatedAt: serverTimestamp()
     }, { merge: true });
 
@@ -4742,7 +4916,6 @@ export async function registerMerchandisePurchaseInFirestore(params: {
     const invMovRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
     t.set(invMovRef, {
       productId: params.productId,
-      complejoId: targetId,
       complexId: targetId,
       type: 'restock',
       typeLabel: 'Reposición de stock',
@@ -4786,7 +4959,6 @@ export async function registerMerchandisePurchaseInFirestore(params: {
     t.set(idemRef, {
       idempotencyKey: idemKey,
       complexId: targetId,
-      complejoId: targetId,
       operationId,
       amount: totalPurchase,
       paymentMethod: builtPurchaseMov?.paymentMethod || 'other',
@@ -4824,14 +4996,19 @@ export async function deleteProductInFirestore(
     throw new Error('complexId requerido para eliminar producto.');
   }
   try {
-    // Verificar si el producto tiene ventas históricas en transactions
-    const qTx = query(collection(db, TRANSACTIONS_COLLECTION), where('complejoId', '==', targetId));
-    const txSnap = await getDocs(qTx);
+    // Verificar si el producto tiene ventas históricas en transactions (caché primero)
     let hasSales = false;
-    for (const d of txSnap.docs) {
-      const items = d.data().items;
-      if (Array.isArray(items)) {
-        if (items.some((it: any) => it.productId === productId)) {
+    const cachedTxs = sharedSubscribeTransactions.getCached(targetId);
+    if (Array.isArray(cachedTxs)) {
+      hasSales = cachedTxs.some((tx: any) =>
+        Array.isArray(tx.items) && tx.items.some((it: any) => it.productId === productId)
+      );
+    } else {
+      const qTx = query(collection(db, TRANSACTIONS_COLLECTION), where('complexId', '==', targetId));
+      const txSnap = await getDocs(qTx);
+      for (const d of txSnap.docs) {
+        const items = d.data().items;
+        if (Array.isArray(items) && items.some((it: any) => it.productId === productId)) {
           hasSales = true;
           break;
         }
@@ -4839,13 +5016,20 @@ export async function deleteProductInFirestore(
     }
 
     if (!hasSales) {
-      const qOp = query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId));
-      const opSnap = await getDocs(qOp);
-      for (const d of opSnap.docs) {
-        const items = d.data().items;
-        if (Array.isArray(items) && items.some((it: any) => it.productId === productId)) {
-          hasSales = true;
-          break;
+      const cachedOps = sharedSubscribeOperations.getCached(targetId);
+      if (Array.isArray(cachedOps)) {
+        hasSales = cachedOps.some((op: any) =>
+          Array.isArray(op.items) && op.items.some((it: any) => it.productId === productId)
+        );
+      } else {
+        const qOp = query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId));
+        const opSnap = await getDocs(qOp);
+        for (const d of opSnap.docs) {
+          const items = d.data().items;
+          if (Array.isArray(items) && items.some((it: any) => it.productId === productId)) {
+            hasSales = true;
+            break;
+          }
         }
       }
     }
@@ -4873,16 +5057,13 @@ export async function deleteProductInFirestore(
 }
 
 /**
- * Impacta la transacción de venta del POS en Firestore:
- * 1. Crea documento en transactions con foto congelada de productos y desglose de pagos
-/**
  * Impacta la transacción de venta del POS en Firestore.
  * Delegada al motor transaccional unificado (createOperationWithInitialPayment) para
  * garantizar que la venta se registre en /operations y /financial_movements sin
  * doble descuento de stock ni fallbacks silenciosos que generen escrituras parciales.
  */
 export async function executePOSSale(sale: {
-  complejoId: string;
+  complexId: string;
   items: TransactionItem[];
   payments: TransactionPayment[];
   total: number;
@@ -4895,9 +5076,9 @@ export async function executePOSSale(sale: {
   notes?: string;
   idempotencyKey?: string;
 }): Promise<string> {
-  const targetId = String(sale.complejoId || '').trim();
+  const targetId = String(sale.complexId || '').trim();
   if (!targetId) {
-    throw new Error('complejoId requerido para ejecutar venta POS.');
+    throw new Error('complexId requerido para ejecutar venta POS.');
   }
   const saleIdemKey = sale.idempotencyKey || `pos_sale_${Date.now()}_${generateUUID().slice(0, 8)}`;
 
@@ -5003,8 +5184,8 @@ export async function settleFiadoTransaction(params: {
         const userSnap = await t.get(userRef);
         if (!userSnap.exists()) return;
         const uData = userSnap.data();
-        const uOrigin = uData?.originComplejoId || uData?.originComplexId || uData?.complejoId || uData?.complexId;
-        const txComplex = txData.complexId || txData.complejoId;
+        const uOrigin = uData?.complexId;
+        const txComplex = txData.complexId;
         if (!uOrigin || isSameComplex(uOrigin, txComplex)) {
           const currentDebt = Math.max(0, Number(uData?.debt || 0));
           t.update(userRef, {
@@ -5020,8 +5201,7 @@ export async function settleFiadoTransaction(params: {
 }
 
 /**
- * Escucha las transacciones en tiempo real (/transactions),
- * fusionando queries por complexId y complejoId para garantizar cobertura total.
+ * Escucha las transacciones en tiempo real (/transactions) usando el campo canónico complexId.
  */
 const sharedSubscribeTransactions = createSharedSubscription<any[]>((targetId, emit) => {
   const cleanId = String(targetId || '').trim();
@@ -5030,56 +5210,27 @@ const sharedSubscribeTransactions = createSharedSubscription<any[]>((targetId, e
     return () => {};
   }
   const colRef = collection(db, TRANSACTIONS_COLLECTION);
-  const targetIds = [cleanId];
+  const q1 = query(colRef, where('complexId', '==', cleanId));
 
-  const maps = targetIds.flatMap(() => [new Map<string, any>(), new Map<string, any>()]);
-  const unsubs: Array<() => void> = [];
-
-  const emitMerged = () => {
-    const merged = new Map<string, any>();
-    maps.forEach(m => {
-      m.forEach((val, key) => merged.set(key, val));
-    });
-    const list = Array.from(merged.values());
+  return onSnapshot(q1, (snap) => {
+    const list: any[] = [];
+    snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
     list.sort((a, b) => {
       const tA = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : (a.createdAt ? new Date(a.createdAt).getTime() : 0);
       const tB = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : (b.createdAt ? new Date(b.createdAt).getTime() : 0);
       return tB - tA;
     });
     emit(list);
-  };
-
-  let mapIdx = 0;
-  targetIds.forEach((tId) => {
-    const idx1 = mapIdx++;
-    const q1 = query(colRef, where('complexId', '==', tId));
-    unsubs.push(
-      onSnapshot(q1, (snap) => {
-        maps[idx1].clear();
-        snap.forEach((d) => maps[idx1].set(d.id, { id: d.id, ...d.data() }));
-        emitMerged();
-      }, (err) => {
-        console.warn(`[Firestore] Error escuchando transacciones (complexId: ${tId}):`, err);
-      })
-    );
-
-    const idx2 = mapIdx++;
-    const q2 = query(colRef, where('complejoId', '==', tId));
-    unsubs.push(
-      onSnapshot(q2, (snap) => {
-        maps[idx2].clear();
-        snap.forEach((d) => maps[idx2].set(d.id, { id: d.id, ...d.data() }));
-        emitMerged();
-      }, (err) => {
-        console.warn(`[Firestore] Error escuchando transacciones (complejoId: ${tId}):`, err);
-      })
-    );
+  }, (err) => {
+    console.warn(`[Firestore] Error escuchando transacciones (complexId: ${cleanId}):`, err);
   });
-
-  return () => {
-    unsubs.forEach(u => u());
-  };
 });
+
+export function getCachedTransactionsForComplex(complexId: string): any[] | undefined {
+  const targetId = String(complexId || '').trim();
+  if (!targetId) return undefined;
+  return sharedSubscribeTransactions.getCached(targetId);
+}
 
 export function subscribeToTransactions(
   complexId: string,
@@ -5325,7 +5476,6 @@ export async function createOperationWithInitialPayment(
     t.set(counterRef, {
       [seqKey]: nextSeq,
       complexId: params.complexId,
-      complejoId: params.complexId,
       updatedAt: serverTimestamp()
     }, { merge: true });
 
@@ -5366,7 +5516,6 @@ export async function createOperationWithInitialPayment(
     const opDocData: OperationDocument = {
       id: operationId,
       complexId: params.complexId,
-      complejoId: params.complexId,
       ticketCode,
       operationType: params.operationType,
       ...(params.bookingId ? { bookingId: params.bookingId } : {}),
@@ -5459,7 +5608,6 @@ export async function createOperationWithInitialPayment(
       t.set(opIdemRef, {
         idempotencyKey: params.idempotencyKey,
         complexId: params.complexId,
-        complejoId: params.complexId,
         operationId,
         amount: balances.contractualAmount,
         paymentMethod: builtOpMov?.paymentMethod || 'other',
@@ -5477,7 +5625,6 @@ export async function createOperationWithInitialPayment(
       t.set(pIdemRef, {
         idempotencyKey: rawPayments[0].idempotencyKey,
         complexId: params.complexId,
-        complejoId: params.complexId,
         operationId,
         amount: builtOpMov.totalAmount,
         paymentMethod: builtOpMov.paymentMethod,
@@ -5507,7 +5654,6 @@ export async function createOperationWithInitialPayment(
       const invMovRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
       t.set(invMovRef, {
         productId: prodId,
-        complejoId: params.complexId,
         complexId: params.complexId,
         type: 'sale',
         typeLabel: 'Venta',
@@ -5526,7 +5672,7 @@ export async function createOperationWithInitialPayment(
     if (userRef) {
       if (userSnap && userSnap.exists()) {
         const uData = userSnap.data();
-        const uOrigin = uData?.originComplejoId || uData?.originComplexId || uData?.complejoId || uData?.complexId;
+        const uOrigin = uData?.complexId;
         const isOwnOrigin = !uOrigin || isSameComplex(uOrigin, params.complexId);
         const userPatch: Record<string, any> = buildUserReactivationPatch(uData, params.complexId) || {};
 
@@ -5730,7 +5876,7 @@ export async function registerOperationPayment(
       }
 
       // 2.2 Validaciones de negocio sobre la operación
-      const opComplex = opData.complexId || (opData as any).complejoId;
+      const opComplex = opData.complexId;
       if (opComplex && !isSameComplex(opComplex, targetComplexId)) {
         throw new Error('La operación no pertenece al complejo activo.');
       }
@@ -5802,7 +5948,6 @@ export async function registerOperationPayment(
       t.set(idemRef, {
         idempotencyKey: params.idempotencyKey,
         complexId: targetComplexId,
-        complejoId: targetComplexId,
         operationId: params.operationId,
         amount: params.amount,
         paymentMethod: builtPayMov.paymentMethod,
@@ -5827,7 +5972,7 @@ export async function registerOperationPayment(
       // 3.4 Reducir users/{userId}.debt exactamente por clearedDebt si aplica (con clamp >= 0)
       if (clearedDebt > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
-        const uOrigin = uData?.originComplejoId || uData?.originComplexId || uData?.complejoId || uData?.complexId;
+        const uOrigin = uData?.complexId;
         if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
           t.update(userRef, {
@@ -5957,7 +6102,6 @@ export async function registerHistoricalDebtPayment(
     t.set(counterRef, {
       historical_debt_sequence: nextSeq,
       complexId: params.complexId,
-      complejoId: params.complexId,
       updatedAt: serverTimestamp()
     }, { merge: true });
 
@@ -5988,7 +6132,6 @@ export async function registerHistoricalDebtPayment(
     t.set(idemRef, {
       idempotencyKey: params.idempotencyKey,
       complexId: params.complexId,
-      complejoId: params.complexId,
       operationId: null,
       amount: settle.clearedAmount,
       paymentMethod: builtHistMov.paymentMethod,
@@ -6092,7 +6235,6 @@ export async function executeManualFinanceTransaction(params: {
     const opDocData: OperationDocument = {
       id: operationId,
       complexId: targetId,
-      complejoId: targetId,
       ticketCode,
       operationType: isIncome ? 'sale' : 'expense',
       responsibleType: isIncome ? 'anonymous' : 'supplier',
@@ -6136,7 +6278,6 @@ export async function executeManualFinanceTransaction(params: {
     t.set(counterRef, {
       [seqKey]: nextSeq,
       complexId: targetId,
-      complejoId: targetId,
       updatedAt: serverTimestamp()
     }, { merge: true });
 
@@ -6173,7 +6314,6 @@ export async function executeManualFinanceTransaction(params: {
     t.set(idemRef, {
       idempotencyKey: idemKey,
       complexId: targetId,
-      complejoId: targetId,
       operationId,
       ticketCode,
       amount,
@@ -6233,18 +6373,21 @@ export async function cancelOperationWithSettlement(
       bookingRef ? t.get(bookingRef) : Promise.resolve(null)
     ]);
 
-    // Lectura de complejo y locks si corresponde a una reserva
+    // Lectura de complejo y locks multi-día si corresponde a una reserva
     let lockEntries: Array<{ ref: ReturnType<typeof doc>; snap: any }> = [];
     if (opData.bookingId && bookingSnap && bookingSnap.exists()) {
       const bData = bookingSnap.data();
-      const normalizedComplexId = String(bData.complejoId || bData.complexId || params.complexId || '').trim();
+      const normalizedComplexId = String(bData.complexId || params.complexId || '').trim();
       const courtId = String(bData.courtId || bData.court_id || 'c_1');
-      const date = bData.date;
-      if (normalizedComplexId && courtId && date) {
+      if (normalizedComplexId && courtId) {
         const compSnap = await t.get(doc(db, COMPLEJOS_COLLECTION, normalizedComplexId));
-        const affectedCourts = getOverlappingCourtIdsFromList(compSnap.exists() ? compSnap.data() : null, courtId);
-        const lockRefs = affectedCourts.map(cid =>
-          doc(db, BOOKING_LOCKS_COLLECTION, `${normalizedComplexId}__${cid}__${date}`)
+        const compData = compSnap.exists() ? compSnap.data() : null;
+        const schedule = normalizeComplexSchedule(compData);
+        const affectedCourts = getOverlappingCourtIdsFromList(compData, courtId);
+        const calendarDates = resolveLockCalendarDatesForBooking(bData, schedule);
+        const descriptors = buildLockDescriptors(normalizedComplexId, affectedCourts, calendarDates);
+        const lockRefs = descriptors.map((d) =>
+          doc(db, BOOKING_LOCKS_COLLECTION, d.lockKey)
         );
         const lockSnaps = await Promise.all(lockRefs.map(ref => t.get(ref)));
         lockEntries = lockRefs.map((ref, idx) => ({ ref, snap: lockSnaps[idx] }));
@@ -6348,7 +6491,6 @@ export async function cancelOperationWithSettlement(
       const refundMovData: FinancialMovementDocument = {
         id: refundMovementId,
         complexId: params.complexId,
-        complejoId: params.complexId,
         operationId: params.operationId,
         ...(opData.bookingId ? { bookingId: opData.bookingId } : {}),
         ticketCode: opData.ticketCode,
@@ -6371,7 +6513,6 @@ export async function cancelOperationWithSettlement(
         t.set(idemRef, {
           idempotencyKey: params.idempotencyKey,
           complexId: params.complexId,
-          complejoId: params.complexId,
           operationId: params.operationId,
           amount: refundAmount,
           paymentMethod: refundMethod,
@@ -6386,7 +6527,6 @@ export async function cancelOperationWithSettlement(
       t.set(idemRef, {
         idempotencyKey: params.idempotencyKey,
         complexId: params.complexId,
-        complejoId: params.complexId,
         operationId: params.operationId,
         amount: 0,
         paymentMethod: 'other',
@@ -6400,7 +6540,7 @@ export async function cancelOperationWithSettlement(
     // 3.3 Si había deuda fiada sin cobrar, descontarla de users/{userId}.debt con clamp >= 0
     if (debtToExtinguish > 0 && userRef && userSnap && userSnap.exists()) {
       const uData = userSnap.data();
-      const uOrigin = uData?.originComplejoId || uData?.originComplexId || uData?.complejoId || uData?.complexId;
+      const uOrigin = uData?.complexId;
       if (!uOrigin || isSameComplex(uOrigin, params.complexId)) {
         const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
         t.update(userRef, {
@@ -6456,7 +6596,6 @@ export async function cancelOperationWithSettlement(
         const invMovRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
         t.set(invMovRef, {
           productId: pEntry.pId,
-          complejoId: params.complexId,
           complexId: params.complexId,
           type: 'restock',
           typeLabel: 'Ajuste por cancelación',
@@ -6482,7 +6621,6 @@ export async function cancelOperationWithSettlement(
         const invMovRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
         t.set(invMovRef, {
           productId: pEntry.pId,
-          complejoId: params.complexId,
           complexId: params.complexId,
           type: 'adjustment',
           typeLabel: 'Anulación compra',
@@ -6507,8 +6645,7 @@ export async function cancelOperationWithSettlement(
 }
 
 /**
- * Escucha en tiempo real las operaciones de un complejo ordenadas cronológicamente,
- * fusionando queries por complexId y complejoId para garantizar cobertura total en Vercel.
+ * Escucha en tiempo real las operaciones de un complejo ordenadas cronológicamente usando complexId.
  */
 const sharedSubscribeOperations = createSharedSubscription<OperationDocument[]>((targetId, emit) => {
   const cleanId = String(targetId || '').trim();
@@ -6517,61 +6654,33 @@ const sharedSubscribeOperations = createSharedSubscription<OperationDocument[]>(
     return () => {};
   }
   const colRef = collection(db, OPERATIONS_COLLECTION);
-  const targetIds = [cleanId];
+  const q1 = query(colRef, where('complexId', '==', cleanId));
 
-  const maps = targetIds.flatMap(() => [new Map<string, OperationDocument>(), new Map<string, OperationDocument>()]);
-  const unsubs: Array<() => void> = [];
+  const parseTime = (item: any) => {
+    const v = item?.createdAt || item?.date;
+    if (!v) return 0;
+    if (typeof v?.toDate === 'function') return v.toDate().getTime();
+    if (typeof v?.toMillis === 'function') return v.toMillis();
+    if (v instanceof Date) return v.getTime();
+    const t = new Date(v).getTime();
+    return isNaN(t) ? 0 : t;
+  };
 
-  const emitMerged = () => {
-    const merged = new Map<string, OperationDocument>();
-    maps.forEach(m => {
-      m.forEach((val, key) => merged.set(key, val));
-    });
-    const list = Array.from(merged.values());
-    const parseTime = (item: any) => {
-      const v = item?.createdAt || item?.date;
-      if (!v) return 0;
-      if (typeof v?.toDate === 'function') return v.toDate().getTime();
-      if (typeof v?.toMillis === 'function') return v.toMillis();
-      if (v instanceof Date) return v.getTime();
-      const t = new Date(v).getTime();
-      return isNaN(t) ? 0 : t;
-    };
+  return onSnapshot(q1, (snap) => {
+    const list: OperationDocument[] = [];
+    snap.forEach((d) => list.push({ id: d.id, ...d.data() } as OperationDocument));
     list.sort((a, b) => parseTime(b) - parseTime(a));
     emit(list);
-  };
-
-  let mapIdx = 0;
-  targetIds.forEach((tId) => {
-    const idx1 = mapIdx++;
-    const q1 = query(colRef, where('complexId', '==', tId));
-    unsubs.push(
-      onSnapshot(q1, (snap) => {
-        maps[idx1].clear();
-        snap.forEach((d) => maps[idx1].set(d.id, { id: d.id, ...d.data() } as OperationDocument));
-        emitMerged();
-      }, (err) => {
-        console.warn(`[Firestore] Error escuchando operaciones (complexId: ${tId}):`, err);
-      })
-    );
-
-    const idx2 = mapIdx++;
-    const q2 = query(colRef, where('complejoId', '==', tId));
-    unsubs.push(
-      onSnapshot(q2, (snap) => {
-        maps[idx2].clear();
-        snap.forEach((d) => maps[idx2].set(d.id, { id: d.id, ...d.data() } as OperationDocument));
-        emitMerged();
-      }, (err) => {
-        console.warn(`[Firestore] Error escuchando operaciones (complejoId: ${tId}):`, err);
-      })
-    );
+  }, (err) => {
+    console.warn(`[Firestore] Error escuchando operaciones (complexId: ${cleanId}):`, err);
   });
-
-  return () => {
-    unsubs.forEach(u => u());
-  };
 });
+
+export function getCachedOperationsForComplex(complexId: string): OperationDocument[] | undefined {
+  const targetId = String(complexId || '').trim();
+  if (!targetId) return undefined;
+  return sharedSubscribeOperations.getCached(targetId);
+}
 
 export function subscribeToOperations(
   complexId: string,
@@ -6586,8 +6695,7 @@ export function subscribeToOperations(
 }
 
 /**
- * Escucha en tiempo real los movimientos de caja (/financial_movements) de un complejo,
- * fusionando queries por complexId y complejoId para garantizar cobertura total en Vercel.
+ * Escucha en tiempo real los movimientos de caja (/financial_movements) de un complejo usando complexId.
  */
 const sharedSubscribeFinancialMovements = createSharedSubscription<FinancialMovementDocument[]>((targetId, emit) => {
   const cleanId = String(targetId || '').trim();
@@ -6596,61 +6704,33 @@ const sharedSubscribeFinancialMovements = createSharedSubscription<FinancialMove
     return () => {};
   }
   const colRef = collection(db, FINANCIAL_MOVEMENTS_COLLECTION);
-  const targetIds = [cleanId];
+  const q1 = query(colRef, where('complexId', '==', cleanId));
 
-  const maps = targetIds.flatMap(() => [new Map<string, FinancialMovementDocument>(), new Map<string, FinancialMovementDocument>()]);
-  const unsubs: Array<() => void> = [];
+  const parseTime = (item: any) => {
+    const v = item?.createdAt || item?.date;
+    if (!v) return 0;
+    if (typeof v?.toDate === 'function') return v.toDate().getTime();
+    if (typeof v?.toMillis === 'function') return v.toMillis();
+    if (v instanceof Date) return v.getTime();
+    const t = new Date(v).getTime();
+    return isNaN(t) ? 0 : t;
+  };
 
-  const emitMerged = () => {
-    const merged = new Map<string, FinancialMovementDocument>();
-    maps.forEach(m => {
-      m.forEach((val, key) => merged.set(key, val));
-    });
-    const list = Array.from(merged.values());
-    const parseTime = (item: any) => {
-      const v = item?.createdAt || item?.date;
-      if (!v) return 0;
-      if (typeof v?.toDate === 'function') return v.toDate().getTime();
-      if (typeof v?.toMillis === 'function') return v.toMillis();
-      if (v instanceof Date) return v.getTime();
-      const t = new Date(v).getTime();
-      return isNaN(t) ? 0 : t;
-    };
+  return onSnapshot(q1, (snap) => {
+    const list: FinancialMovementDocument[] = [];
+    snap.forEach((d) => list.push({ id: d.id, ...d.data() } as FinancialMovementDocument));
     list.sort((a, b) => parseTime(b) - parseTime(a));
     emit(list);
-  };
-
-  let mapIdx = 0;
-  targetIds.forEach((tId) => {
-    const idx1 = mapIdx++;
-    const q1 = query(colRef, where('complexId', '==', tId));
-    unsubs.push(
-      onSnapshot(q1, (snap) => {
-        maps[idx1].clear();
-        snap.forEach((d) => maps[idx1].set(d.id, { id: d.id, ...d.data() } as FinancialMovementDocument));
-        emitMerged();
-      }, (err) => {
-        console.warn(`[Firestore] Error escuchando movimientos (complexId: ${tId}):`, err);
-      })
-    );
-
-    const idx2 = mapIdx++;
-    const q2 = query(colRef, where('complejoId', '==', tId));
-    unsubs.push(
-      onSnapshot(q2, (snap) => {
-        maps[idx2].clear();
-        snap.forEach((d) => maps[idx2].set(d.id, { id: d.id, ...d.data() } as FinancialMovementDocument));
-        emitMerged();
-      }, (err) => {
-        console.warn(`[Firestore] Error escuchando movimientos (complejoId: ${tId}):`, err);
-      })
-    );
+  }, (err) => {
+    console.warn(`[Firestore] Error escuchando movimientos (complexId: ${cleanId}):`, err);
   });
-
-  return () => {
-    unsubs.forEach(u => u());
-  };
 });
+
+export function getCachedFinancialMovementsForComplex(complexId: string): FinancialMovementDocument[] | undefined {
+  const targetId = String(complexId || '').trim();
+  if (!targetId) return undefined;
+  return sharedSubscribeFinancialMovements.getCached(targetId);
+}
 
 export function subscribeToFinancialMovements(
   complexId: string,
@@ -6775,8 +6855,7 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
 
   // CASO B — Operación de Mostrador (pos_sale), Compra (purchase) o Gasto (expense)
   const effectiveOpId = opId || movDocData?.operationId || null;
-  const targetComplexId = String(opDocData?.complexId || opDocData?.complejoId || movDocData?.complexId || movDocData?.complejoId || params.complexId || '').trim();
-  const complexCandidates = targetComplexId ? [targetComplexId] : [];
+  const targetComplexId = String(opDocData?.complexId || movDocData?.complexId || params.complexId || '').trim();
 
   if (opDocData) {
     const isSale = opDocData.operationType === 'pos_sale' || opDocData.type === 'pos' || opDocData.type === 'sale';
@@ -6846,8 +6925,8 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
           const userDocSnap = await t.get(userDocRef);
           if (!userDocSnap.exists()) return;
           const uData = userDocSnap.data();
-          const uOrigin = uData?.originComplejoId || uData?.originComplexId || uData?.complejoId || uData?.complexId;
-          const opComplex = opDocData.complexId || opDocData.complejoId;
+          const uOrigin = uData?.complexId;
+          const opComplex = opDocData.complexId;
           if (!uOrigin || isSameComplex(uOrigin, opComplex)) {
             const currentDebt = Math.max(0, Number(uData?.debt || 0));
             t.update(userDocRef, {
@@ -6873,7 +6952,7 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
       deleteBatch.delete(doc(db, TRANSACTIONS_COLLECTION, String(effectiveOpId)));
     }
 
-    // Documentos en financial_movements: caché en memoria primero (0 lecturas), luego query acotada
+    // Documentos en financial_movements: caché en memoria primero (0 lecturas), luego query canónica
     const cachedFm = sharedSubscribeFinancialMovements.getCached(targetComplexId);
     if (cachedFm) {
       cachedFm.forEach(mData => {
@@ -6882,80 +6961,62 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
           deleteBatch.delete(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, mData.id));
         }
       });
-    } else {
+    } else if (targetComplexId) {
       try {
-        const runFmQuery = async (field: 'complexId' | 'complejoId', cid: string) => {
-          try {
-            return await getDocs(
-              query(
-                collection(db, FINANCIAL_MOVEMENTS_COLLECTION),
-                where(field, '==', cid),
-                where('operationId', '==', String(effectiveOpId))
-              )
-            );
-          } catch (qErr: any) {
-            if (qErr?.code === 'failed-precondition') {
-              return await getDocs(query(collection(db, FINANCIAL_MOVEMENTS_COLLECTION), where(field, '==', cid)));
-            }
-            throw qErr;
-          }
-        };
-        const fmSnaps = await Promise.all(
-          complexCandidates.flatMap(cid => [
-            runFmQuery('complexId', cid),
-            runFmQuery('complejoId', cid)
-          ])
-        );
-        const seenFmIds = new Set<string>();
-        fmSnaps.forEach(snap => {
-          snap.forEach(d => {
-            const mData = d.data();
-            if (!seenFmIds.has(d.id) && String(mData.operationId || '') === String(effectiveOpId)) {
-              seenFmIds.add(d.id);
-              if (mData.idempotencyKey) trackedIdemKeys.add(String(mData.idempotencyKey));
-              deleteBatch.delete(d.ref);
-            }
-          });
-        });
-      } catch {}
-    }
-
-    // Documentos en inventory_movements acotados por operationId cuando aplica
-    try {
-      const runImQuery = async (field: 'complexId' | 'complejoId', cid: string) => {
+        let fmSnap;
         try {
-          return await getDocs(
+          fmSnap = await getDocs(
             query(
-              collection(db, INVENTORY_MOVEMENTS_COLLECTION),
-              where(field, '==', cid),
+              collection(db, FINANCIAL_MOVEMENTS_COLLECTION),
+              where('complexId', '==', targetComplexId),
               where('operationId', '==', String(effectiveOpId))
             )
           );
         } catch (qErr: any) {
           if (qErr?.code === 'failed-precondition') {
-            return await getDocs(query(collection(db, INVENTORY_MOVEMENTS_COLLECTION), where(field, '==', cid)));
+            fmSnap = await getDocs(query(collection(db, FINANCIAL_MOVEMENTS_COLLECTION), where('complexId', '==', targetComplexId)));
+          } else {
+            throw qErr;
           }
-          throw qErr;
         }
-      };
-      const imSnaps = await Promise.all(
-        complexCandidates.flatMap(cid => [
-          runImQuery('complexId', cid),
-          runImQuery('complejoId', cid)
-        ])
-      );
-      const seenImIds = new Set<string>();
-      imSnaps.forEach(snap => {
-        snap.forEach(d => {
-          if (!seenImIds.has(d.id) && String(d.data().operationId || '') === String(effectiveOpId)) {
-            seenImIds.add(d.id);
+        fmSnap.forEach(d => {
+          const mData = d.data();
+          if (String(mData.operationId || '') === String(effectiveOpId)) {
+            if (mData.idempotencyKey) trackedIdemKeys.add(String(mData.idempotencyKey));
             deleteBatch.delete(d.ref);
           }
         });
-      });
-    } catch {}
+      } catch {}
+    }
 
-    // Documentos en transactions: caché en memoria primero (0 lecturas), luego query acotada
+    // Documentos en inventory_movements acotados por operationId cuando aplica
+    if (targetComplexId) {
+      try {
+        let imSnap;
+        try {
+          imSnap = await getDocs(
+            query(
+              collection(db, INVENTORY_MOVEMENTS_COLLECTION),
+              where('complexId', '==', targetComplexId),
+              where('operationId', '==', String(effectiveOpId))
+            )
+          );
+        } catch (qErr: any) {
+          if (qErr?.code === 'failed-precondition') {
+            imSnap = await getDocs(query(collection(db, INVENTORY_MOVEMENTS_COLLECTION), where('complexId', '==', targetComplexId)));
+          } else {
+            throw qErr;
+          }
+        }
+        imSnap.forEach(d => {
+          if (String(d.data().operationId || '') === String(effectiveOpId)) {
+            deleteBatch.delete(d.ref);
+          }
+        });
+      } catch {}
+    }
+
+    // Documentos en transactions: caché en memoria primero (0 lecturas), luego query canónica
     const cachedTxList = sharedSubscribeTransactions.getCached(targetComplexId);
     if (cachedTxList) {
       cachedTxList.forEach(tData => {
@@ -6963,38 +7024,28 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
           deleteBatch.delete(doc(db, TRANSACTIONS_COLLECTION, tData.id));
         }
       });
-    } else {
+    } else if (targetComplexId) {
       try {
-        const runTxOpQuery = async (field: 'complexId' | 'complejoId', cid: string) => {
-          try {
-            return await getDocs(
-              query(
-                collection(db, TRANSACTIONS_COLLECTION),
-                where(field, '==', cid),
-                where('operationId', '==', String(effectiveOpId))
-              )
-            );
-          } catch (qErr: any) {
-            if (qErr?.code === 'failed-precondition') {
-              return await getDocs(query(collection(db, TRANSACTIONS_COLLECTION), where(field, '==', cid)));
-            }
+        let txSnap;
+        try {
+          txSnap = await getDocs(
+            query(
+              collection(db, TRANSACTIONS_COLLECTION),
+              where('complexId', '==', targetComplexId),
+              where('operationId', '==', String(effectiveOpId))
+            )
+          );
+        } catch (qErr: any) {
+          if (qErr?.code === 'failed-precondition') {
+            txSnap = await getDocs(query(collection(db, TRANSACTIONS_COLLECTION), where('complexId', '==', targetComplexId)));
+          } else {
             throw qErr;
           }
-        };
-        const txSnaps = await Promise.all(
-          complexCandidates.flatMap(cid => [
-            runTxOpQuery('complexId', cid),
-            runTxOpQuery('complejoId', cid)
-          ])
-        );
-        const seenTxIds = new Set<string>([String(effectiveOpId)]);
-        txSnaps.forEach(snap => {
-          snap.forEach(d => {
-            if (!seenTxIds.has(d.id) && String(d.data().operationId || '') === String(effectiveOpId)) {
-              seenTxIds.add(d.id);
-              deleteBatch.delete(d.ref);
-            }
-          });
+        }
+        txSnap.forEach(d => {
+          if (String(d.id) !== String(effectiveOpId) && String(d.data().operationId || '') === String(effectiveOpId)) {
+            deleteBatch.delete(d.ref);
+          }
         });
       } catch {}
     }
@@ -7168,7 +7219,7 @@ export async function registerOperationPaymentsBatch(params: {
       );
 
       // 2. Validaciones
-      const opComplex = opData.complexId || (opData as any).complejoId;
+      const opComplex = opData.complexId;
       if (opComplex && !isSameComplex(opComplex, targetComplexId)) {
         throw new Error('La operación no pertenece al complejo activo.');
       }
@@ -7251,7 +7302,6 @@ export async function registerOperationPaymentsBatch(params: {
       t.set(pIdemRef, {
         idempotencyKey: batchIdemKey,
         complexId: targetComplexId,
-        complejoId: targetComplexId,
         operationId: params.operationId,
         amount: builtBatchMov.totalAmount,
         paymentMethod: builtBatchMov.paymentMethod,
@@ -7276,7 +7326,7 @@ export async function registerOperationPaymentsBatch(params: {
       // Descontar users/{userId}.debt con clamp >= 0
       if (clearedDebt > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
-        const uOrigin = uData?.originComplejoId || uData?.originComplexId || uData?.complejoId || uData?.complexId;
+        const uOrigin = uData?.complexId;
         if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
           t.update(userRef, {
@@ -7397,7 +7447,6 @@ export async function settleLegacyOrVirtualDebt(params: {
       await setDoc(idemRef, {
         idempotencyKey: settleIdemKey,
         complexId: targetComplexId,
-        complejoId: targetComplexId,
         operationId: params.operationId,
         amount: builtSettleMov.totalAmount,
         paymentMethod: builtSettleMov.paymentMethod,
@@ -7505,7 +7554,7 @@ export async function settleLegacyOrVirtualDebt(params: {
           const userSnap = await t.get(userRef);
           if (!userSnap.exists()) return;
           const uData = userSnap.data();
-          const uOrigin = uData?.originComplejoId || uData?.originComplexId || uData?.complejoId || uData?.complexId;
+          const uOrigin = uData?.complexId;
           if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
             const currentDebt = Math.max(0, Number(uData?.debt || 0));
             t.update(userRef, {
@@ -7682,7 +7731,6 @@ export async function registerBookingPaymentInFirestore(params: {
       t.set(idemRef, {
         idempotencyKey: idemKey,
         complexId: targetComplexId,
-        complejoId: targetComplexId,
         operationId: opDocId,
         bookingId: strBookingId,
         amount: payAmt,
@@ -7709,7 +7757,6 @@ export async function registerBookingPaymentInFirestore(params: {
         t.set(opRef, {
           id: opDocId,
           complexId: targetComplexId,
-          complejoId: targetComplexId,
           ticketCode,
           operationType: 'court_booking',
           bookingId: strBookingId,
@@ -7738,7 +7785,7 @@ export async function registerBookingPaymentInFirestore(params: {
       // 2.4 Descontar deuda de usuario si correspondía
       if (clearedDebt > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
-        const uOrigin = uData?.originComplejoId || uData?.originComplexId || uData?.complejoId || uData?.complexId;
+        const uOrigin = uData?.complexId;
         if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
           t.update(userRef, {
@@ -7899,17 +7946,20 @@ export async function cancelBookingWithPolicy(
     const userRef = userIdToSync ? doc(db, USERS_COLLECTION, userIdToSync) : null;
     const userSnap = userRef ? await t.get(userRef) : null;
 
-    // Leer complejo y booking_locks en Fase 1 para liberarlos dentro de la transacción
-    const targetComplexId = String(bData.complejoId || bData.complexId || params.complexId || '').trim();
+    // Leer complejo y booking_locks multi-día en Fase 1 para liberarlos dentro de la transacción
+    const targetComplexId = String(bData.complexId || params.complexId || '').trim();
     const courtId = String(bData.courtId || bData.court_id || 'c_1');
-    const date = bData.date;
 
     let lockEntries: Array<{ ref: ReturnType<typeof doc>; snap: any }> = [];
-    if (targetComplexId && courtId && date) {
+    if (targetComplexId && courtId) {
       const compSnap = await t.get(doc(db, COMPLEJOS_COLLECTION, targetComplexId));
-      const affectedCourts = getOverlappingCourtIdsFromList(compSnap.exists() ? compSnap.data() : null, courtId);
-      const lockRefs = affectedCourts.map(cid =>
-        doc(db, BOOKING_LOCKS_COLLECTION, `${targetComplexId}__${cid}__${date}`)
+      const compData = compSnap.exists() ? compSnap.data() : null;
+      const schedule = normalizeComplexSchedule(compData);
+      const affectedCourts = getOverlappingCourtIdsFromList(compData, courtId);
+      const calendarDates = resolveLockCalendarDatesForBooking(bData, schedule);
+      const descriptors = buildLockDescriptors(targetComplexId, affectedCourts, calendarDates);
+      const lockRefs = descriptors.map((d) =>
+        doc(db, BOOKING_LOCKS_COLLECTION, d.lockKey)
       );
       const lockSnaps = await Promise.all(lockRefs.map(ref => t.get(ref)));
       lockEntries = lockRefs.map((ref, idx) => ({ ref, snap: lockSnaps[idx] }));
@@ -7972,8 +8022,7 @@ export async function cancelBookingWithPolicy(
 
       t.set(refundMovRef, {
         id: refundMovementId,
-        complexId: params.complexId,
-        complejoId: params.complexId,
+        complexId: targetComplexId || params.complexId,
         operationId: opRef ? opRef.id : `${params.bookingId}-booking`,
         bookingId: params.bookingId,
         ticketCode,
@@ -7994,8 +8043,7 @@ export async function cancelBookingWithPolicy(
       if (idemRef) {
         t.set(idemRef, {
           idempotencyKey: params.idempotencyKey,
-          complexId: params.complexId,
-          complejoId: params.complexId,
+          complexId: targetComplexId || params.complexId,
           operationId: `${params.bookingId}-booking`,
           bookingId: params.bookingId,
           amount: plan.refundAmount,
@@ -8010,8 +8058,7 @@ export async function cancelBookingWithPolicy(
     } else if (idemRef) {
       t.set(idemRef, {
         idempotencyKey: params.idempotencyKey,
-        complexId: params.complexId,
-        complejoId: params.complexId,
+        complexId: targetComplexId || params.complexId,
         bookingId: params.bookingId,
         amount: 0,
         paymentMethod: 'other',
@@ -8044,8 +8091,8 @@ export async function cancelBookingWithPolicy(
 
       if (debtToExtinguish > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
-        const uOrigin = uData?.originComplejoId || uData?.originComplexId || uData?.complejoId || uData?.complexId;
-        if (!uOrigin || isSameComplex(uOrigin, params.complexId)) {
+        const uOrigin = uData?.complexId;
+        if (!uOrigin || isSameComplex(uOrigin, targetComplexId || params.complexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
           t.update(userRef, {
             debt: Math.max(0, currentUserDebt - debtToExtinguish),
@@ -8066,7 +8113,7 @@ export async function cancelBookingWithPolicy(
 
   if (userIdToSync) {
     try {
-      syncUserMetricsWithBookings(userIdToSync);
+      syncUserMetricsWithBookings(userIdToSync, undefined, params.complexId);
     } catch {}
   }
 

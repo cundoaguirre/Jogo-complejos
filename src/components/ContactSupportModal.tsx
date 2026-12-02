@@ -95,7 +95,7 @@ export const ContactSupportModal: React.FC<ContactSupportModalProps> = ({
       timestamp: new Date().toISOString(),
       theme: isDarkMode ? 'dark' : 'light',
       venue: venueName,
-      complejoId: effectiveComplexId
+      complexId: effectiveComplexId
     };
   };
 
@@ -148,7 +148,7 @@ export const ContactSupportModal: React.FC<ContactSupportModalProps> = ({
 
       // Create ticket directly in Firestore canonical collection /support_tickets
       const createdTicket = await createSupportTicketInFirestore({
-        complejoId: effectiveComplexId,
+        complexId: effectiveComplexId,
         complexName: venueName,
         type: ticketType,
         priority,

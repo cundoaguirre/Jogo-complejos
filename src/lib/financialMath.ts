@@ -345,7 +345,6 @@ export interface ComplexFinancialSummary {
 export interface UnifiedFinancialOperationInput {
   id: string;
   complexId?: string | null;
-  complejoId?: string | null;
   contractualAmount: number;
   totalCollected: number;
   amountPending: number;
@@ -360,7 +359,6 @@ export interface UnifiedFinancialOperationInput {
 export interface UnifiedFinancialMovementInput {
   id: string;
   complexId?: string | null;
-  complejoId?: string | null;
   flow: 'income' | 'expense';
   category?: string;
   amount: number;
@@ -393,16 +391,14 @@ export function computeComplexFinancialSummary(params: {
   // Filtrado estricto por aislamiento de complejo
   const complexOps = params.operations.filter(op => {
     const c1 = op.complexId ? String(op.complexId).trim().toLowerCase() : null;
-    const c2 = op.complejoId ? String(op.complejoId).trim().toLowerCase() : null;
     if (allowedIds.size === 0) return true;
-    return (c1 && allowedIds.has(c1)) || (c2 && allowedIds.has(c2));
+    return Boolean(c1 && allowedIds.has(c1));
   });
 
   const complexMovs = params.movements.filter(mov => {
     const c1 = mov.complexId ? String(mov.complexId).trim().toLowerCase() : null;
-    const c2 = mov.complejoId ? String(mov.complejoId).trim().toLowerCase() : null;
     if (allowedIds.size === 0) return true;
-    return (c1 && allowedIds.has(c1)) || (c2 && allowedIds.has(c2));
+    return Boolean(c1 && allowedIds.has(c1));
   });
 
   let economicIncome = 0;
@@ -618,7 +614,6 @@ export function computeCajaPaymentBreakdown(params: {
   rawFinancialMovements: Array<{
     id: string;
     complexId?: string | null;
-    complejoId?: string | null;
     flow: 'income' | 'expense';
     amount: number;
     paymentMethod?: string;
@@ -629,10 +624,9 @@ export function computeCajaPaymentBreakdown(params: {
   const allowedIds = new Set(params.targetComplexIds.map(id => String(id).trim().toLowerCase()));
   const scopedRawMovs = params.rawFinancialMovements.filter(m => {
     const c1 = m.complexId ? String(m.complexId).trim().toLowerCase() : null;
-    const c2 = m.complejoId ? String(m.complejoId).trim().toLowerCase() : null;
     if (allowedIds.size === 0) return true;
-    if (!c1 && !c2) return true;
-    return (c1 && allowedIds.has(c1)) || (c2 && allowedIds.has(c2));
+    if (!c1) return true;
+    return allowedIds.has(c1);
   });
 
   const incomeTotals: Record<CajaBreakdownBucketKey, number> = {

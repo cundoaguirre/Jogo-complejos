@@ -10,29 +10,8 @@ import {
 } from 'lucide-react';
 import { StartTimeStaggeredPicker } from './StartTimeStaggeredPicker';
 import { DurationSelector } from './DurationSelector';
-import { getCourtPriceForDuration } from '../../lib/scheduleUtils';
-
-interface BookingStepOneFormProps {
-  data: any;
-  setData: React.Dispatch<React.SetStateAction<any>>;
-  courts: any[];
-  selectedCourt: any;
-  priceTotal: number;
-  selectedDuration: number;
-  selectedUserName: string;
-  isSelectUserOpen: boolean;
-  setIsSelectUserOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  userSearch: string;
-  setUserSearch: (val: string) => void;
-  userSearchInputRef: React.RefObject<HTMLInputElement | null>;
-  filteredUsers: any[];
-  onOpenNewUser: () => void;
-  allHalfHourSlots: string[];
-  displayHours: string[];
-  isCourtOccupiedForTime: (courtId: string | number) => boolean;
-  onCourtChange: (newCourtId: string) => void;
-  errorMessage: string | null;
-}
+import { getCourtPriceForDuration } from '../../../lib/scheduleUtils';
+import type { BookingStepOneFormProps } from '../types/agenda.types';
 
 export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
   data,
@@ -41,6 +20,7 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
   selectedCourt,
   priceTotal,
   selectedDuration,
+  durationOptions,
   selectedUserName,
   isSelectUserOpen,
   setIsSelectUserOpen,
@@ -54,6 +34,7 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
   isCourtOccupiedForTime,
   onCourtChange,
   errorMessage,
+  isClosedDay = false,
 }) => {
   const formatDisplayDate = (ymd: string) => {
     if (!ymd) return 'Elige fecha';
@@ -263,6 +244,8 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
             placeholder={
               !data.date
                 ? 'Elige fecha'
+                : isClosedDay
+                ? 'Día cerrado'
                 : displayHours.length === 0
                 ? 'Sin horarios'
                 : 'Elige un horario'
@@ -272,9 +255,19 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
         </div>
       </div>
 
+      {isClosedDay && (
+        <p className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold flex items-center gap-1">
+          <AlertCircle size={13} className="shrink-0" />
+          <span>
+            El complejo permanece cerrado en esta fecha según la configuración horaria vigente.
+          </span>
+        </p>
+      )}
+
       {/* Fila 3: Duración * */}
       <DurationSelector
         durationMinutes={selectedDuration}
+        durationOptions={durationOptions}
         onChange={(dur) => setData({ ...data, durationMinutes: dur })}
       />
 

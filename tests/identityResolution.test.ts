@@ -52,7 +52,7 @@ const localUserElSalon: User = {
   name: 'Pájaro Gutiérrez',
   phone: FORMATTED_PHONE,
   email: 'pajaro@salon.com',
-  originComplejoId: COMPLEX_EL_SALON,
+  complexId: COMPLEX_EL_SALON,
   canonicalId: CANONICAL_PERSON_ID,
   canonicalName: CANONICAL_NAME,
   historicalId: 'hist_salon_001',
@@ -64,7 +64,7 @@ const localUserElPato: User = {
   name: 'Pájaro',
   phone: FORMATTED_PHONE,
   email: 'pajaro@pato.com',
-  originComplejoId: COMPLEX_EL_PATO,
+  complexId: COMPLEX_EL_PATO,
   canonicalId: CANONICAL_PERSON_ID,
   canonicalName: CANONICAL_NAME,
   historicalId: 'hist_pato_002',
@@ -76,18 +76,17 @@ const localUserElMesias: User = {
   name: 'Federico Gutiérrez', // Nombre local del complejo El Mesías
   phone: FORMATTED_PHONE,
   email: 'federico@mesias.com',
-  originComplejoId: COMPLEX_EL_MESIAS,
+  complexId: COMPLEX_EL_MESIAS,
   canonicalId: CANONICAL_PERSON_ID,
   canonicalName: CANONICAL_NAME,
   historicalId: 'hist_mesias_003',
   historicalIds: ['hist_mesias_003']
 };
 
-function createMockMatch(partial: Partial<Match> & { id: string; complejoId: string; date: string }): Match {
+function createMockMatch(partial: Partial<Match> & { id: string; complexId: string; date: string }): Match {
   return {
     id: partial.id,
-    complejoId: partial.complejoId,
-    complexId: partial.complexId || partial.complejoId,
+    complexId: partial.complexId,
     court_id: partial.court_id || 'cancha_1',
     court_name: partial.court_name || 'Cancha 1',
     date: partial.date,
@@ -118,7 +117,6 @@ console.log('--- 1. ESCENARIO: Ficha local preexistente en El Mesías ("Federico
 // Reserva 1: Creada desde ERP con el nombre histórico de El Salón ("Pájaro Gutiérrez") y su histórico ID
 const bookingFromErp_SalonRecord: Match = createMockMatch({
   id: 'booking_erp_01',
-  complejoId: COMPLEX_EL_MESIAS,
   complexId: COMPLEX_EL_MESIAS,
   court_id: 'cancha_1',
   court_name: 'Cancha 1',
@@ -149,7 +147,6 @@ const bookingFromErp_SalonRecord: Match = createMockMatch({
 // Reserva 2: Creada desde ERP con el nombre histórico de El Pato ("Pájaro")
 const bookingFromErp_PatoRecord: Match = createMockMatch({
   id: 'booking_erp_02',
-  complejoId: COMPLEX_EL_MESIAS,
   complexId: COMPLEX_EL_MESIAS,
   court_id: 'cancha_2',
   court_name: 'Cancha 2',
@@ -180,7 +177,6 @@ const bookingFromErp_PatoRecord: Match = createMockMatch({
 // Reserva 3: Creada desde SaaS en El Mesías
 const bookingFromSaaS_MesiasRecord: Match = createMockMatch({
   id: 'booking_saas_03',
-  complejoId: COMPLEX_EL_MESIAS,
   complexId: COMPLEX_EL_MESIAS,
   court_id: 'cancha_1',
   court_name: 'Cancha 1',
@@ -263,7 +259,6 @@ assertEqual(indexPato.crmUsers[0].name, 'Pájaro', 'En El Pato el nombre local e
 // Una reserva para El Salón no debe acumularse en El Mesías
 const foreignBookingForSalon: Match = createMockMatch({
   id: 'booking_salon_other',
-  complejoId: COMPLEX_EL_SALON,
   complexId: COMPLEX_EL_SALON,
   date: '2026-11-04',
   court_id: 'c_salon_1',
@@ -281,7 +276,6 @@ assertEqual(isolatedMetrics?.reservas, 3, 'Las reservas de otro complejo NO debe
 // 7. Jugador nuevo sin ficha local preexistente: crea ficha derivada en memoria con identidad de ERP
 const newPlayerBooking: Match = createMockMatch({
   id: 'booking_new_player',
-  complejoId: COMPLEX_EL_MESIAS,
   complexId: COMPLEX_EL_MESIAS,
   date: '2026-11-05',
   court_id: 'cancha_1',

@@ -9,6 +9,7 @@ import {
 } from 'firebase/auth';
 import { doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, serverTimestamp } from 'firebase/firestore';
 import { auth, googleProvider, testConnection, db } from '../lib/firebase';
+import { subscribeToComplejoDoc } from '../lib/firestoreSync';
 import {
   parseTrialExpiration,
   isComplexCommerciallyAuthorized,
@@ -32,7 +33,7 @@ interface FirebaseContextType {
   hasAccess: boolean;
   authorizedComplexes: AuthorizedComplexItem[];
   activeComplexId: string | null;
-  activeComplejoName: string;
+  activeComplexName: string;
   activeComplex: any | null;
   collaboratorData: CollaboratorProfile | null;
   billingConfig: BillingConfig;
@@ -55,7 +56,7 @@ const FirebaseContext = createContext<FirebaseContextType>({
   hasAccess: false,
   authorizedComplexes: [],
   activeComplexId: null,
-  activeComplejoName: 'Complejo Deportivo',
+  activeComplexName: 'Complejo Deportivo',
   activeComplex: null,
   collaboratorData: null,
   billingConfig: DEFAULT_BILLING_CONFIG,
@@ -78,6 +79,20 @@ function normalizeMemberRole(rawRoleValue: any): ComplexUserRole {
   return 'staff';
 }
 
+function areMembershipsEqual(a: ComplexMembership[], b: ComplexMembership[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      (a[i]?.complexId || '') !== (b[i]?.complexId || '') ||
+      (a[i]?.complexName || '') !== (b[i]?.complexName || '') ||
+      (a[i]?.role || '') !== (b[i]?.role || '')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Super admin email list for support purposes
 const SUPER_ADMIN_EMAILS = [
   'aguirrecundo@gmail.com', 
@@ -92,9 +107,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [authorizedComplexes, setAuthorizedComplexes] = useState<AuthorizedComplexItem[]>([]);
   const [activeComplexId, setActiveComplexIdState] = useState<string | null>(null);
   const activeComplexIdRef = useRef<string | null>(null);
+  const collaboratorActiveComplexIdRef = useRef<string | null>(null);
   const [activeComplex, setActiveComplex] = useState<any | null>(null);
   const [collaboratorData, setCollaboratorData] = useState<CollaboratorProfile | null>(null);
   const [memberships, setMemberships] = useState<ComplexMembership[]>([]);
+  const membershipsRef = useRef<ComplexMembership[]>([]);
+  const liveComplexMapRef = useRef<Record<string, any>>({});
+  const liveMemberMapRef = useRef<Record<string, { exists: boolean; role: ComplexUserRole | null }>>({});
   const [billingConfig, setBillingConfig] = useState<BillingConfig>(DEFAULT_BILLING_CONFIG);
   const [authError, setAuthError] = useState<string | null>(null);
   const [activeRole, setActiveRole] = useState<ComplexUserRole | null>(null);
@@ -168,6 +187,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           expirationTimerRef.current = null;
         }
         setCollaboratorData(null);
+        collaboratorActiveComplexIdRef.current = null;
+        membershipsRef.current = [];
+        liveComplexMapRef.current = {};
+        liveMemberMapRef.current = {};
         setMemberships([]);
         setAuthorizedComplexes([]);
         setHasAccess(false);
@@ -200,7 +223,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (!colabSnap.exists()) {
         console.log('[Auth] Collaborator document does not exist for UID:', user.uid);
         setCollaboratorData(null);
-        setMemberships([]);
+        collaboratorActiveComplexIdRef.current = null;
+        if (membershipsRef.current.length > 0) {
+          membershipsRef.current = [];
+          setMemberships([]);
+        }
+        liveComplexMapRef.current = {};
+        liveMemberMapRef.current = {};
         setAuthorizedComplexes([]);
         setHasAccess(false);
         activeComplexIdRef.current = null;
@@ -216,11 +245,17 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const data = colabSnap.data() as CollaboratorProfile;
       setCollaboratorData(data);
+      collaboratorActiveComplexIdRef.current = data.activeComplexId || null;
       const mList = Array.isArray(data.memberships) ? data.memberships : [];
-      setMemberships(mList);
+      if (!areMembershipsEqual(membershipsRef.current, mList)) {
+        membershipsRef.current = mList;
+        setMemberships(mList);
+      }
 
       if (mList.length === 0) {
         console.log('[Auth] Collaborator has 0 memberships for UID:', user.uid);
+        liveComplexMapRef.current = {};
+        liveMemberMapRef.current = {};
         setAuthorizedComplexes([]);
         setHasAccess(false);
         activeComplexIdRef.current = null;
@@ -235,6 +270,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }, (err) => {
       console.warn('[Collaborators] Real-time listener error:', err);
       setCollaboratorData(null);
+      collaboratorActiveComplexIdRef.current = null;
+      membershipsRef.current = [];
+      liveComplexMapRef.current = {};
+      liveMemberMapRef.current = {};
       setMemberships([]);
       setAuthorizedComplexes([]);
       setHasAccess(false);
@@ -318,9 +357,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
 
-    // In-memory live mirror of complex & member documents
-    const liveComplexMap: Record<string, any> = {};
-    const liveMemberMap: Record<string, { exists: boolean; role: ComplexUserRole | null }> = {};
+    // In-memory live mirror of complex & member documents (stored in refs for instant complex switching)
+    liveComplexMapRef.current = {};
+    liveMemberMapRef.current = {};
     const respondedComplexIds = new Set<string>();
     const respondedMemberIds = new Set<string>();
 
@@ -342,14 +381,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (!respondedComplexIds.has(cid) || !respondedMemberIds.has(cid)) continue;
         seenAuthorizedCids.add(cid);
 
-        const cData = liveComplexMap[cid];
+        const cData = liveComplexMapRef.current[cid];
         if (!cData) {
           revokedComplexIds.push(cid);
           continue;
         }
 
         const isOwnerByComplexUid = cData.ownerUid === user.uid;
-        const memberState = liveMemberMap[cid];
+        const memberState = liveMemberMapRef.current[cid];
         const hasVerifiedMemberDoc = Boolean(memberState?.exists);
 
         // Strict rule: DO NOT grant access if members/{uid} does not exist and user is not ownerUid
@@ -418,7 +457,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           savedPref = localStorage.getItem('activeComplexId');
         } catch (e) {}
 
-        const candidate = activeComplexIdRef.current || collaboratorData?.activeComplexId || savedPref;
+        const candidate = activeComplexIdRef.current || collaboratorActiveComplexIdRef.current || savedPref;
         if (candidate && authorized.some(c => c.complexId === candidate)) {
           chosenId = candidate;
         }
@@ -429,12 +468,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         activeComplexIdRef.current = chosenId;
 
-        const currentDoc = liveComplexMap[chosenId];
+        const currentDoc = liveComplexMapRef.current[chosenId];
         if (currentDoc) {
           setActiveComplex({ id: chosenId, ...currentDoc });
         }
 
-        const chosenMemberState = liveMemberMap[chosenId];
+        const chosenMemberState = liveMemberMapRef.current[chosenId];
         const chosenRole: ComplexUserRole | null = currentDoc?.ownerUid === user.uid
           ? 'owner'
           : (chosenMemberState?.exists ? (chosenMemberState.role || 'staff') : null);
@@ -480,20 +519,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const unsubs: Array<() => void> = [];
 
     for (const cid of complexIds) {
-      const compRef = doc(db, 'complejos', cid);
       unsubs.push(
-        onSnapshot(compRef, (snap) => {
+        subscribeToComplejoDoc(cid, ({ exists, data }) => {
           respondedComplexIds.add(cid);
-          if (snap.exists()) {
-            liveComplexMap[cid] = snap.data();
+          if (exists && data) {
+            liveComplexMapRef.current[cid] = data;
           } else {
-            delete liveComplexMap[cid];
+            delete liveComplexMapRef.current[cid];
           }
-          recomputeAuthorization();
-        }, (err) => {
-          console.warn(`[Auth] Real-time snapshot error for complejo ${cid}:`, err);
-          respondedComplexIds.add(cid);
-          delete liveComplexMap[cid];
           recomputeAuthorization();
         })
       );
@@ -503,18 +536,18 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         onSnapshot(memberRef, (snap) => {
           respondedMemberIds.add(cid);
           if (snap.exists()) {
-            liveMemberMap[cid] = {
+            liveMemberMapRef.current[cid] = {
               exists: true,
               role: normalizeMemberRole(snap.data()?.role)
             };
           } else {
-            liveMemberMap[cid] = { exists: false, role: null };
+            liveMemberMapRef.current[cid] = { exists: false, role: null };
           }
           recomputeAuthorization();
         }, (err) => {
           console.warn(`[Auth] Real-time member snapshot error for complejo ${cid}:`, err);
           respondedMemberIds.add(cid);
-          liveMemberMap[cid] = { exists: false, role: null };
+          liveMemberMapRef.current[cid] = { exists: false, role: null };
           recomputeAuthorization();
         })
       );
@@ -527,7 +560,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       unsubs.forEach(u => u());
     };
-  }, [user, memberships, collaboratorData?.activeComplexId, cleanupRevokedMemberships]);
+  }, [user, memberships, cleanupRevokedMemberships]);
 
   /**
    * Switch active complex among the authorized complexes.
@@ -544,6 +577,20 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     activeComplexIdRef.current = newId;
+    collaboratorActiveComplexIdRef.current = newId;
+
+    const currentDoc = liveComplexMapRef.current[newId];
+    if (currentDoc) {
+      setActiveComplex({ id: newId, ...currentDoc });
+    }
+    const chosenMemberState = liveMemberMapRef.current[newId];
+    const nextRole: ComplexUserRole | null = (user && currentDoc?.ownerUid === user.uid)
+      ? 'owner'
+      : (chosenMemberState?.exists ? (chosenMemberState.role || 'staff') : null);
+    if (nextRole) {
+      setActiveRole(nextRole);
+    }
+
     setActiveComplexIdState(newId);
     try {
       localStorage.setItem('activeComplexId', newId);
@@ -599,6 +646,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       await signOut(auth);
       setUser(null);
       setCollaboratorData(null);
+      collaboratorActiveComplexIdRef.current = null;
+      membershipsRef.current = [];
+      liveComplexMapRef.current = {};
+      liveMemberMapRef.current = {};
       setMemberships([]);
       setAuthorizedComplexes([]);
       setHasAccess(false);
@@ -616,6 +667,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const reloadCollaboratorData = useCallback(async (preferredComplexId?: string) => {
     if (preferredComplexId) {
       activeComplexIdRef.current = preferredComplexId;
+      collaboratorActiveComplexIdRef.current = preferredComplexId;
       try {
         localStorage.setItem('activeComplexId', preferredComplexId);
       } catch (e) {}
@@ -632,6 +684,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const colabSnap = await getDoc(doc(db, 'collaborators', currentUser.uid));
       if (!colabSnap.exists()) {
         setCollaboratorData(null);
+        collaboratorActiveComplexIdRef.current = null;
+        membershipsRef.current = [];
         setMemberships([]);
         setLoading(false);
         return;
@@ -639,8 +693,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const data = colabSnap.data() as CollaboratorProfile;
       setCollaboratorData(data);
+      collaboratorActiveComplexIdRef.current = preferredComplexId || data.activeComplexId || null;
       const mList = Array.isArray(data.memberships) ? data.memberships : [];
-      setMemberships(mList);
+      if (!areMembershipsEqual(membershipsRef.current, mList)) {
+        membershipsRef.current = mList;
+        setMemberships(mList);
+      } else {
+        setLoading(false);
+      }
       if (mList.length === 0) {
         setLoading(false);
       }
@@ -653,7 +713,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const userEmail = user?.email?.toLowerCase() || '';
   const isAdmin = Boolean(user && SUPER_ADMIN_EMAILS.includes(userEmail));
 
-  const activeComplejoName = activeComplex?.name || 
+  const activeComplexName = activeComplex?.name || 
     activeComplex?.company || 
     (authorizedComplexes.find(c => c.complexId === activeComplexId)?.complexName) || 
     'Complejo Deportivo';
@@ -667,7 +727,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         hasAccess,
         authorizedComplexes,
         activeComplexId,
-        activeComplejoName,
+        activeComplexName,
         activeComplex,
         collaboratorData,
         billingConfig,

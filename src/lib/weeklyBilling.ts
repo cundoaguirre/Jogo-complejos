@@ -961,7 +961,7 @@ export function calculateWeeklyObligations(
     let periodGmv = 0;
 
     for (const b of bookings) {
-      const bComplex = b.complexId || b.complejoId;
+      const bComplex = b.complexId;
       if (bComplex && bComplex !== complexId) continue;
 
       const source = b.createdSource === 'jogo' ? 'jogo' : 'complejo';
@@ -1320,7 +1320,7 @@ export async function syncPlayedBookings(complexId: string, bookings: Match[]): 
   const toUpdate: string[] = [];
 
   for (const b of bookings) {
-    const bComplex = b.complexId || b.complejoId;
+    const bComplex = b.complexId;
     if (bComplex && bComplex !== complexId) continue;
 
     const bId = String(b.id || '');

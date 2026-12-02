@@ -115,7 +115,6 @@ export function adaptLegacyTransactionOperations(params: {
     const virtualOp: OperationDocument = {
       id: txId,
       complexId: targetId,
-      complejoId: targetId,
       ticketCode,
       operationType: isGasto ? 'expense' : 'pos_sale',
       ...(t.bookingId !== undefined && t.bookingId !== null
@@ -148,7 +147,6 @@ export function adaptLegacyTransactionOperations(params: {
     records.push({
       id: txId,
       complexId: targetId,
-      complejoId: targetId,
       ticketCode,
       date: resolvedDate.date,
       hasValidDate: resolvedDate.hasValidDate,
@@ -241,7 +239,6 @@ export function adaptLegacyBookingOperations(params: {
     const virtualBookingOp: OperationDocument = {
       id: `${bId}-booking`,
       complexId: targetId,
-      complejoId: targetId,
       ticketCode,
       operationType: 'court_booking',
       bookingId: bId,
@@ -277,7 +274,6 @@ export function adaptLegacyBookingOperations(params: {
     records.push({
       id: `${bId}-booking`,
       complexId: targetId,
-      complejoId: targetId,
       ticketCode,
       date: resolvedDate.date,
       hasValidDate: resolvedDate.hasValidDate,

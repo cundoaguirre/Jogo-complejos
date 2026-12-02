@@ -6,142 +6,61 @@
  * y normaliza la estructura de canchas y datos de contacto.
  */
 
-export const UNIFIED_DAYS = [
-  { key: 'lunes', label: 'Lunes' },
-  { key: 'martes', label: 'Martes' },
-  { key: 'miercoles', label: 'Miércoles' },
-  { key: 'jueves', label: 'Jueves' },
-  { key: 'viernes', label: 'Viernes' },
-  { key: 'sabado', label: 'Sábado' },
-  { key: 'domingo', label: 'Domingo' }
-] as const;
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  doesCrossMidnightReal,
+  hoursToWeeklySchedule as sharedHoursToWeeklySchedule,
+  normalizeComplexSchedule,
+  normalizeDayKey as sharedNormalizeDayKey,
+  timeToMinutes as sharedTimeToMinutes,
+  UNIFIED_DAYS as SHARED_UNIFIED_DAYS,
+  weeklyScheduleToHours as sharedWeeklyScheduleToHours,
+  type DayScheduleERP,
+  type DayScheduleSaaS,
+  type WeekdayKey,
+} from '../shared/temporal';
 
-export type UnifiedDayKey = typeof UNIFIED_DAYS[number]['key'];
+export const UNIFIED_DAYS = SHARED_UNIFIED_DAYS;
 
-export interface DayScheduleERP {
-  open: string;            // ej: "14:00"
-  close: string;           // ej: "00:00" o "02:00"
-  isClosed: boolean;
-  crossesMidnight: boolean;
-}
+export type UnifiedDayKey = WeekdayKey;
 
-export interface DayScheduleSaaS {
-  day: string;             // ej: "Lunes" o "lunes"
-  open: boolean;
-  start: string;           // ej: "14:00"
-  end: string;             // ej: "00:00"
-}
+export type { DayScheduleERP, DayScheduleSaaS };
 
 /**
  * Convierte una cadena de hora "HH:mm" a minutos desde 00:00.
+ * Preserva '24:00' como 1440 para evitar colisión con '00:00'.
  */
 export function timeToMinutes(timeStr: string): number {
-  if (!timeStr) return 0;
-  const clean = timeStr.trim();
-  if (clean === '24:00' || clean === '24:00:00') return 0;
-  const parts = clean.split(':').map(Number);
-  const h = isNaN(parts[0]) ? 0 : parts[0];
-  const m = isNaN(parts[1]) ? 0 : parts[1];
-  return (h % 24) * 60 + m;
+  return sharedTimeToMinutes(timeStr);
 }
 
 /**
- * Retorna true si ambos existen y los minutos de close son menores o iguales a los de open.
- * Ej: "14:00" a "00:00" o "02:00".
+ * Retorna true únicamente si el cierre pertenece al día calendario siguiente
+ * (0 < close < open, excluyendo cierres exactos a medianoche '00:00'/'24:00' y apertura == cierre).
  */
 export function doesCrossMidnight(open: string, close: string): boolean {
-  if (!open || !close) return false;
-  const openM = timeToMinutes(open);
-  const closeM = timeToMinutes(close);
-  return closeM <= openM;
+  return doesCrossMidnightReal(open, close);
 }
 
 /**
  * Normaliza nombres de días (removiendo tildes y mayúsculas) a la clave estándar.
  */
 export function normalizeDayKey(rawDay: string): UnifiedDayKey | null {
-  if (!rawDay) return null;
-  const s = rawDay
-    .toLowerCase()
-    .trim()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-
-  if (s.startsWith('lun')) return 'lunes';
-  if (s.startsWith('mar')) return 'martes';
-  if (s.startsWith('mie') || s.startsWith('mié')) return 'miercoles';
-  if (s.startsWith('jue')) return 'jueves';
-  if (s.startsWith('vie')) return 'viernes';
-  if (s.startsWith('sab') || s.startsWith('sáb')) return 'sabado';
-  if (s.startsWith('dom')) return 'domingo';
-  return null;
+  return sharedNormalizeDayKey(rawDay);
 }
 
 /**
- * Convierte el array hours del SaaS ([{ day: 'Lunes', open: true, start: '14:00', end: '00:00' }, ...])
- * al objeto weeklySchedule del ERP ({ lunes: { open: '14:00', close: '00:00', isClosed: false, crossesMidnight: true }, ... }).
+ * Convierte el array hours del SaaS al objeto weeklySchedule del ERP usando el dominio temporal compartido.
  */
 export function hoursToWeeklySchedule(hours: any[]): Record<string, DayScheduleERP> {
-  const result: Record<string, DayScheduleERP> = {};
-  const hoursMap: Record<string, any> = {};
-
-  if (Array.isArray(hours)) {
-    for (const h of hours) {
-      if (!h) continue;
-      const key = normalizeDayKey(h.day || h.name || '');
-      if (key) {
-        hoursMap[key] = h;
-      }
-    }
-  }
-
-  for (const { key } of UNIFIED_DAYS) {
-    const entry = hoursMap[key];
-    if (entry) {
-      const open = entry.start || entry.openTime || entry.open || '14:00';
-      const close = entry.end || entry.closeTime || entry.close || '00:00';
-      const isClosed = entry.open === false || entry.isClosed === true;
-      result[key] = {
-        open,
-        close,
-        isClosed,
-        crossesMidnight: doesCrossMidnight(open, close)
-      };
-    } else {
-      result[key] = {
-        open: '14:00',
-        close: '00:00',
-        isClosed: false,
-        crossesMidnight: true
-      };
-    }
-  }
-
-  return result;
+  return sharedHoursToWeeklySchedule(hours);
 }
 
 /**
  * Convierte el objeto weeklySchedule del ERP al array hours de 7 días del SaaS.
  */
 export function weeklyScheduleToHours(weeklySchedule: Record<string, any>): DayScheduleSaaS[] {
-  const result: DayScheduleSaaS[] = [];
-  const sched = weeklySchedule || {};
-
-  for (const { key, label } of UNIFIED_DAYS) {
-    const dayEntry = sched[key] || sched[label] || sched[key.toLowerCase()] || {};
-    const isOpen = dayEntry.isClosed !== true && dayEntry.open !== false;
-    const start = dayEntry.open || dayEntry.start || '14:00';
-    const end = dayEntry.close || dayEntry.end || '00:00';
-
-    result.push({
-      day: label,
-      open: isOpen,
-      start,
-      end
-    });
-  }
-
-  return result;
+  return sharedWeeklyScheduleToHours(weeklySchedule);
 }
 
 /**
@@ -153,63 +72,16 @@ export function resolveUnifiedSchedule(data: any): {
   openTime: string;
   closeTime: string;
   crossesMidnight: boolean;
+  timeZone: string;
 } {
-  const hasHours = Array.isArray(data?.hours) && data.hours.length > 0;
-  const hasSchedule = Boolean(data?.weeklySchedule && typeof data.weeklySchedule === 'object' && Object.keys(data.weeklySchedule).length > 0);
-
-  let finalHours: DayScheduleSaaS[];
-  let finalWeeklySchedule: Record<string, DayScheduleERP>;
-
-  if (data?.hoursUpdatedAt && data?.scheduleUpdatedAt) {
-    const hTime = new Date(data.hoursUpdatedAt).getTime();
-    const sTime = new Date(data.scheduleUpdatedAt).getTime();
-
-    if (sTime > hTime && hasSchedule) {
-      finalWeeklySchedule = data.weeklySchedule;
-      finalHours = weeklyScheduleToHours(finalWeeklySchedule);
-    } else if (hasHours) {
-      finalHours = data.hours.map((h: any) => ({
-        day: h.day || 'Lunes',
-        open: h.open !== false,
-        start: h.start || '14:00',
-        end: h.end || '00:00'
-      }));
-      finalWeeklySchedule = hoursToWeeklySchedule(finalHours);
-    } else if (hasSchedule) {
-      finalWeeklySchedule = data.weeklySchedule;
-      finalHours = weeklyScheduleToHours(finalWeeklySchedule);
-    } else {
-      finalWeeklySchedule = hoursToWeeklySchedule([]);
-      finalHours = weeklyScheduleToHours(finalWeeklySchedule);
-    }
-  } else if (hasSchedule && !hasHours) {
-    finalWeeklySchedule = data.weeklySchedule;
-    finalHours = weeklyScheduleToHours(finalWeeklySchedule);
-  } else if (hasHours) {
-    finalHours = data.hours.map((h: any) => ({
-      day: h.day || 'Lunes',
-      open: h.open !== false,
-      start: h.start || '14:00',
-      end: h.end || '00:00'
-    }));
-    finalWeeklySchedule = hoursToWeeklySchedule(finalHours);
-  } else {
-    finalWeeklySchedule = hoursToWeeklySchedule([]);
-    finalHours = weeklyScheduleToHours(finalWeeklySchedule);
-  }
-
-  // Determinar openTime, closeTime y crossesMidnight predominantes
-  const openDays = finalHours.filter(h => h.open);
-  const openTime = openDays[0]?.start || '14:00';
-  const closeTime = openDays[0]?.end || '00:00';
-  const crosses = openDays.some(h => doesCrossMidnight(h.start, h.end));
-
+  const normalized = normalizeComplexSchedule(data);
   return {
-    hours: finalHours,
-    weeklySchedule: finalWeeklySchedule,
-    openTime,
-    closeTime,
-    crossesMidnight: crosses
+    hours: normalized.hours,
+    weeklySchedule: normalized.weeklySchedule,
+    openTime: normalized.openTime,
+    closeTime: normalized.closeTime,
+    crossesMidnight: normalized.crossesMidnight,
+    timeZone: normalized.timeZone || DEFAULT_COMPLEX_TIMEZONE,
   };
 }
 

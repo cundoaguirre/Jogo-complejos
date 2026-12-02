@@ -21,7 +21,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
       email: 'pepe@complejo-a.com',
       category: 'primera',
       notes: 'Juega de 9 los martes',
-      originComplejoId: 'complejo_a',
+      complexId: 'complejo_a',
       debt: 0
     };
 
@@ -33,7 +33,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
       email: 'juan@complejo-b.com',
       category: 'veterano',
       notes: 'Pide siempre cancha 1',
-      originComplejoId: 'complejo_b',
+      complexId: 'complejo_b',
       debt: 0
     };
 
@@ -48,7 +48,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
 
     // Simulación de saveClientInFirestore en Complejo A
     const simulateSaveClient = (targetComplexId: string, currentCard: User, update: Partial<User>, existingDocs: Map<string, any>) => {
-      const isOwn = isSameComplex(currentCard.originComplejoId, targetComplexId);
+      const isOwn = isSameComplex(currentCard.complexId, targetComplexId);
       let targetId: string = String(currentCard.id);
       if (!isOwn) {
         targetId = `user_${targetComplexId}_new`;
@@ -58,7 +58,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
         ...existing,
         ...update,
         id: targetId,
-        originComplejoId: isOwn ? currentCard.originComplejoId : targetComplexId
+        complexId: isOwn ? currentCard.complexId : targetComplexId
       };
       existingDocs.set(targetId, savedDoc);
       return savedDoc;
@@ -82,7 +82,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
     assert.equal(juanAfter.email, 'juan@complejo-b.com', 'El email de Juan no debe modificarse');
     assert.equal(juanAfter.category, 'veterano', 'La categoría de Juan no debe modificarse');
     assert.equal(juanAfter.notes, 'Pide siempre cancha 1', 'Las notas de Juan no deben modificarse');
-    assert.equal(juanAfter.originComplejoId, 'complejo_b');
+    assert.equal(juanAfter.complexId, 'complejo_b');
   });
 
   await t.test('Escenario B: Validación de teléfonos duplicados aislada por complejo', () => {
@@ -95,7 +95,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
         name: 'Pepe',
         phone: SAME_PHONE,
         email: 'pepe@a.com',
-        originComplejoId: 'complejo_a'
+        complexId: 'complejo_a'
       }
     ];
 
@@ -105,7 +105,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
         name: 'Juan',
         phone: SAME_PHONE,
         email: 'juan@b.com',
-        originComplejoId: 'complejo_b'
+        complexId: 'complejo_b'
       }
     ];
 
@@ -142,13 +142,13 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
     let debtA = 0;
     let debtB = 0;
 
-    const userCardA = { id: 'user_a', originComplejoId: 'complejo_a', debt: 0 };
-    const userCardB = { id: 'user_b', originComplejoId: 'complejo_b', debt: 0 };
+    const userCardA = { id: 'user_a', complexId: 'complejo_a', debt: 0 };
+    const userCardB = { id: 'user_b', complexId: 'complejo_b', debt: 0 };
 
     // 1. Complejo A registra fiado de $10.000
     const opAComplex = 'complejo_a';
     const fiadoAmount = 10000;
-    if (isSameComplex(userCardA.originComplejoId, opAComplex)) {
+    if (isSameComplex(userCardA.complexId, opAComplex)) {
       userCardA.debt += fiadoAmount;
     }
     // Complejo B NO recibe esa deuda
@@ -157,7 +157,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
 
     // 2. Complejo A registra pago parcial de $4.000
     const paymentAmount = 4000;
-    if (isSameComplex(userCardA.originComplejoId, opAComplex)) {
+    if (isSameComplex(userCardA.complexId, opAComplex)) {
       userCardA.debt -= paymentAmount;
     }
     assert.equal(userCardA.debt, 6000, 'El saldo pendiente de Pepe en A debe ser $6.000');
@@ -165,7 +165,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
 
     // 3. Devolución / anulación en A no altera saldos de B
     const cancelRefundToExtinguish = 6000;
-    if (isSameComplex(userCardA.originComplejoId, opAComplex)) {
+    if (isSameComplex(userCardA.complexId, opAComplex)) {
       userCardA.debt -= cancelRefundToExtinguish;
     }
     assert.equal(userCardA.debt, 0, 'La deuda de A se extinguió por cancelación');
@@ -178,7 +178,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
       name: 'Federico',
       phone: '1144556677',
       email: 'fede@test.com',
-      originComplejoId: 'complejo_el_mesias'
+      complexId: 'complejo_el_mesias'
     };
 
     const userPato: User = {
@@ -186,13 +186,13 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
       name: 'Pájaro',
       phone: '1144556677',
       email: 'pajaro@test.com',
-      originComplejoId: 'complejo_el_pato'
+      complexId: 'complejo_el_pato'
     };
 
     const bookings: Match[] = [
       {
         id: 'b_mesias_1',
-        complejoId: 'complejo_el_mesias',
+        complexId: 'complejo_el_mesias',
         courtId: 'c1',
         date: '2026-10-20',
         startTime: '19:00',
@@ -203,7 +203,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
       },
       {
         id: 'b_mesias_2',
-        complejoId: 'complejo_el_mesias',
+        complexId: 'complejo_el_mesias',
         courtId: 'c1',
         date: '2026-10-22',
         startTime: '20:00',
@@ -214,7 +214,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
       },
       {
         id: 'b_pato_1',
-        complejoId: 'complejo_el_pato',
+        complexId: 'complejo_el_pato',
         courtId: 'c1',
         date: '2026-10-24',
         startTime: '18:00',
@@ -255,7 +255,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
       canonicalId: 'canon_erp_555',
       canonicalUserId: 'canon_erp_555',
       historicalIds: ['old_user_1', 'old_user_2'],
-      originComplejoId: 'complejo_historico'
+      complexId: 'complejo_historico'
     };
 
     // Coincidencia por canonicalId
@@ -279,7 +279,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
     const guestBookings: Match[] = [
       {
         id: 'b_guest_1',
-        complejoId: 'complejo_a',
+        complexId: 'complejo_a',
         courtId: 'c1',
         date: '2026-10-20',
         startTime: '19:00',
@@ -290,7 +290,7 @@ test('JOGO SAAS — AISLAMIENTO DE JUGADORES POR COMPLEJO', async (t) => {
       },
       {
         id: 'b_guest_2',
-        complejoId: 'complejo_a',
+        complexId: 'complejo_a',
         courtId: 'c1',
         date: '2026-10-21',
         startTime: '20:00',

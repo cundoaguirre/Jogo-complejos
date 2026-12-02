@@ -154,8 +154,7 @@ function buildOperationOriginalDocCopy(params: {
   return {
     ...(op as Partial<OperationDocument>),
     id: String(op.id),
-    complexId: String(op.complexId || op.complejoId || targetId || ''),
-    ...(op.complejoId ? { complejoId: String(op.complejoId) } : {}),
+    complexId: String(op.complexId || targetId || ''),
     ticketCode: op.ticketCode || String(op.id).slice(0, 8).toUpperCase(),
     operationType: toOperationType(op.operationType, isExp),
     ...(op.bookingId !== undefined && op.bookingId !== null
@@ -301,7 +300,6 @@ export function adaptDirectOperations(params: {
     records.push({
       id: opId,
       complexId: targetId,
-      complejoId: targetId,
       ticketCode: normalizedOriginalDoc.ticketCode,
       date: resolvedDate.date,
       hasValidDate: resolvedDate.hasValidDate,

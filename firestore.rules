@@ -1,8 +1,13 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Default deny safety net for unspecified paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
     // ------------------------------------------------------------------------
-    // Helper Functions for Multi-Tenant Authorization
+    // Helper Functions for Multi-Tenant Authorization (Canonical: complejos + complexId)
     // ------------------------------------------------------------------------
     function isSignedIn() {
       return request.auth != null;
@@ -16,7 +21,6 @@ service cloud.firestore {
       );
     }
 
-    // Check if the authenticated user has verified membership in complexId
     // Check if the authenticated user has verified membership in complexId
     function isCollaboratorOf(complexId) {
       let colabPath = /databases/$(database)/documents/collaborators/$(request.auth.uid);
@@ -47,17 +51,10 @@ service cloud.firestore {
         );
     }
 
-    // Check if complex is commercially active:
-    // active -> allowed
-    // trial && request.time < trialEndsAt -> allowed
-    // trial && request.time >= trialEndsAt -> denied
-    // paused -> denied
-    // inactive -> denied
+    // Check if canonical complex in /complejos/{complexId} is commercially active
     function isComplexCommerciallyActive(complexId) {
       let complexPath = /databases/$(database)/documents/complejos/$(complexId);
-      let altComplexPath = /databases/$(database)/documents/complexes/$(complexId);
-      return (exists(complexPath) && isDocCommerciallyActive(get(complexPath).data)) ||
-             (exists(altComplexPath) && isDocCommerciallyActive(get(altComplexPath).data));
+      return exists(complexPath) && isDocCommerciallyActive(get(complexPath).data);
     }
 
     // Role-based helpers backed by complejos/{complexId}/members/{uid}
@@ -107,10 +104,11 @@ service cloud.firestore {
       );
     }
 
-    // Resolves complex ID from document data regardless of field naming (complexId or complejoId)
+    // Resolves canonical complexId from document data
     function getDocComplexId(data) {
-      return ('complexId' in data && data.complexId != null) ? data.complexId :
-             (('complejoId' in data && data.complejoId != null) ? data.complejoId : null);
+      return ('complexId' in data && data.complexId is string && data.complexId.size() > 0)
+        ? data.complexId
+        : null;
     }
 
     function canAccessDocComplex(data) {
@@ -123,12 +121,11 @@ service cloud.firestore {
              ('operationType' in data && data.operationType == 'jogo_billing');
     }
 
-    // Resolves complex ID for users/clients collection
+    // Resolves canonical complexId for users/clients collection
     function getUserDocComplexId(data) {
-      return ('originComplejoId' in data && data.originComplejoId != null && data.originComplejoId != '') ? data.originComplejoId :
-             (('originComplexId' in data && data.originComplexId != null && data.originComplexId != '') ? data.originComplexId :
-             (('complexId' in data && data.complexId != null && data.complexId != '') ? data.complexId :
-             (('complejoId' in data && data.complejoId != null && data.complejoId != '') ? data.complejoId : null)));
+      return ('complexId' in data && data.complexId is string && data.complexId.size() > 0)
+        ? data.complexId
+        : null;
     }
 
     function getCollaboratorActiveComplexId() {
@@ -157,9 +154,6 @@ service cloud.firestore {
 
     function hasImmutableUserOrigin(newData, oldData) {
       return getUserDocComplexId(newData) == getUserDocComplexId(oldData) &&
-        (!('originComplejoId' in oldData) || ('originComplejoId' in newData && newData.originComplejoId == oldData.originComplejoId)) &&
-        (!('originComplexId' in oldData) || ('originComplexId' in newData && newData.originComplexId == oldData.originComplexId)) &&
-        (!('complejoId' in oldData) || ('complejoId' in newData && newData.complejoId == oldData.complejoId)) &&
         (!('complexId' in oldData) || ('complexId' in newData && newData.complexId == oldData.complexId));
     }
 
@@ -190,14 +184,10 @@ service cloud.firestore {
         // Memberships and complexIds cannot be altered on self-update:
         request.resource.data.complexIds == resource.data.complexIds &&
         request.resource.data.memberships == resource.data.memberships &&
-        // If activeComplexId / activeComplejoId is present, it must be in authorized complexIds:
+        // Canonical activeComplexId must be in authorized complexIds if present:
         (
           !('activeComplexId' in request.resource.data) ||
           request.resource.data.activeComplexId in resource.data.complexIds
-        ) &&
-        (
-          !('activeComplejoId' in request.resource.data) ||
-          request.resource.data.activeComplejoId in resource.data.complexIds
         );
     }
 
@@ -271,19 +261,15 @@ service cloud.firestore {
         (!('expiresAt' in get(invitePath).data) || !(get(invitePath).data.expiresAt is timestamp) || request.time < get(invitePath).data.expiresAt) &&
         getAfter(invitePath).data.status == 'claimed' &&
         getAfter(invitePath).data.claimedByUid == request.auth.uid &&
-        // Ownership assignment rule:
         (
           (!('ownerUid' in request.resource.data) && !('ownerUid' in resource.data)) ||
           (request.resource.data.ownerUid == resource.data.ownerUid) ||
           ((!('ownerUid' in resource.data) || resource.data.ownerUid == null || resource.data.ownerUid == '') &&
            request.resource.data.ownerUid == request.auth.uid)
         ) &&
-        // Commercial status rule:
         (
-          // Status not modified:
           (!('clientStatus' in request.resource.data) && !('clientStatus' in resource.data)) ||
           (request.resource.data.clientStatus == resource.data.clientStatus) ||
-          // Or first trial from inactive (only if never had prior trial history):
           (
             (!('clientStatus' in resource.data) || resource.data.clientStatus == 'inactive' || resource.data.clientStatus == null) &&
             request.resource.data.clientStatus == 'trial' &&
@@ -297,7 +283,6 @@ service cloud.firestore {
             request.resource.data.trialEndsAt > request.time
           )
         ) &&
-        // Forbid setting status to active or paused from client claim:
         (
           !request.resource.data.diff(resource.data).affectedKeys().hasAny(['clientStatus']) ||
           (request.resource.data.clientStatus != 'active' && request.resource.data.clientStatus != 'paused')
@@ -343,61 +328,9 @@ service cloud.firestore {
     }
 
     // ------------------------------------------------------------------------
-    // Complejos / Complexes Collection (Venues from ERP)
+    // Complejos Canonical Collection (Sole Source of Truth for Venues)
     // ------------------------------------------------------------------------
     match /complejos/{complexId} {
-      allow get: if true; // Public read of venue metadata for invitations and status checks
-      allow list: if isSignedIn();
-      allow create, delete: if isSuperAdmin();
-      allow update: if isSignedIn() && (
-        isSuperAdmin() ||
-        isCollaboratorOperationalUpdate(complexId) ||
-        isLegitimateComplexClaimUpdate(complexId)
-      );
-
-      match /members/{memberUid} {
-        allow get: if isSignedIn() && (request.auth.uid == memberUid || hasComplexAccess(complexId) || isSuperAdmin());
-        allow list: if isSignedIn() && (hasComplexAccess(complexId) || isSuperAdmin());
-        allow create: if isSignedIn() && (
-          isSuperAdmin() ||
-          isComplexOwner(complexId) ||
-          (
-            request.auth.uid == memberUid &&
-            exists(/databases/$(database)/documents/complejos/$(complexId)) &&
-            get(/databases/$(database)/documents/complejos/$(complexId)).data.ownerUid == request.auth.uid &&
-            request.resource.data.role == 'owner'
-          ) ||
-          (
-            request.auth.uid == memberUid &&
-            exists(/databases/$(database)/documents/complejos/$(complexId)) &&
-            get(/databases/$(database)/documents/complejos/$(complexId)).data.memberInviteEnabled == true &&
-            (
-              !('inviteToken' in request.resource.data) ||
-              get(/databases/$(database)/documents/complejos/$(complexId)).data.memberInviteToken == request.resource.data.inviteToken
-            ) &&
-            request.resource.data.role == 'staff' &&
-            request.resource.data.uid == request.auth.uid
-          )
-        );
-        allow update, delete: if isSignedIn() && (isSuperAdmin() || isComplexOwner(complexId));
-      }
-
-      match /payment_obligations/{obligationId} {
-        allow read: if isSignedIn() && (isCollaboratorOf(complexId) || isSuperAdmin());
-        allow write: if isSuperAdmin();
-
-        match /transactions/{txId} {
-          allow read: if isSignedIn() && (isSuperAdmin() || hasComplexAccess(complexId));
-          allow write: if isSuperAdmin();
-        }
-      }
-
-      match /payments/{paymentId} {
-        allow read, write: if isSuperAdmin();
-      }
-    }
-
-    match /complexes/{complexId} {
       allow get: if true;
       allow list: if isSignedIn();
       allow create, delete: if isSuperAdmin();
@@ -508,7 +441,7 @@ service cloud.firestore {
     }
 
     // ------------------------------------------------------------------------
-    // Users / Clientes Collection (Clients Isolated per Origin Complex)
+    // Users / Clientes Collection (Clients Isolated per Canonical complexId)
     // ------------------------------------------------------------------------
     match /users/{userId} {
       allow get: if isSignedIn() && (resource == null || canAccessUserDoc(resource.data) || isSuperAdmin());
@@ -737,7 +670,9 @@ service cloud.firestore {
       allow create: if isSignedIn() && (
         isSuperAdmin() ||
         canAccessDocComplex(request.resource.data) ||
-        request.resource.data.complejoId == null
+        !('complexId' in request.resource.data) ||
+        request.resource.data.complexId == null ||
+        request.resource.data.complexId == ''
       );
       allow update: if isSignedIn() && (
         isSuperAdmin() ||
@@ -762,8 +697,7 @@ service cloud.firestore {
       allow read: if isSignedIn() && (
         isSuperAdmin() ||
         canAccessDocComplex(resource.data) ||
-        ('complexId' in resource.data && isCollaboratorOf(resource.data.complexId)) ||
-        ('complejoId' in resource.data && isCollaboratorOf(resource.data.complejoId))
+        ('complexId' in resource.data && isCollaboratorOf(resource.data.complexId))
       );
       allow write: if isSuperAdmin();
     }

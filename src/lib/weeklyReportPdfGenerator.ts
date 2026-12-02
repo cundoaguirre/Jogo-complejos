@@ -8,6 +8,13 @@
 import jsPDF from 'jspdf';
 import { collection, getDocs, query, where, doc as firestoreDoc, getDoc } from 'firebase/firestore';
 import { db } from './firebase';
+import {
+  subscribeToComplejoDoc,
+  getCachedBookingsForComplex,
+  getCachedOperationsForComplex,
+  getCachedFinancialMovementsForComplex,
+  getCachedTransactionsForComplex
+} from './firestoreSync';
 import { parseYmdRangeToPeriod } from '../modules/finance/domain/period';
 import { unifyOperations } from '../modules/finance/domain/operations';
 import { unifyMovements } from '../modules/finance/domain/movements';
@@ -296,9 +303,14 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
 
   try {
     if (!hasPropVenue && targetId) {
-      const snap = await getDoc(firestoreDoc(db, 'complejos', targetId));
-      if (snap.exists()) {
-        venueProfile = snap.data();
+      const cachedComp = subscribeToComplejoDoc.getCached(targetId);
+      if (cachedComp && cachedComp.exists) {
+        venueProfile = cachedComp.data;
+      } else {
+        const snap = await getDoc(firestoreDoc(db, 'complejos', targetId));
+        if (snap.exists()) {
+          venueProfile = snap.data();
+        }
       }
     }
   } catch (e) {
@@ -309,29 +321,27 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
     if (!hasPropCourts) {
       if (Array.isArray(venueProfile?.courts) && venueProfile.courts.length > 0) {
         courts = venueProfile.courts;
-      } else if (targetId) {
-        const qC = query(collection(db, 'courts'), where('complejoId', '==', targetId));
-        const snapC = await getDocs(qC);
-        courts = snapC.docs.map(d => ({ id: d.id, ...d.data() }));
+      } else if (Array.isArray(venueProfile?.canchas) && venueProfile.canchas.length > 0) {
+        courts = venueProfile.canchas;
       }
     }
   } catch (e) {
-    console.warn('[ReportPDF] Error fetching courts:', e);
+    console.warn('[ReportPDF] Error resolving courts:', e);
   }
 
   try {
     if (!hasPropBookings && targetIds.length > 0) {
-      const allB: any[] = [];
-      for (const tId of targetIds) {
-        const qB1 = query(collection(db, 'bookings'), where('complejoId', '==', tId));
-        const snapB1 = await getDocs(qB1);
-        snapB1.docs.forEach(d => allB.push({ id: d.id, ...d.data() }));
-        const qB2 = query(collection(db, 'bookings'), where('complexId', '==', tId));
-        const snapB2 = await getDocs(qB2);
-        snapB2.docs.forEach(d => allB.push({ id: d.id, ...d.data() }));
-      }
       const bMap = new Map<string, any>();
-      allB.forEach(b => bMap.set(b.id, b));
+      for (const tId of targetIds) {
+        const cachedB = getCachedBookingsForComplex(tId);
+        if (Array.isArray(cachedB)) {
+          cachedB.forEach(b => bMap.set(String(b.id), b));
+        } else {
+          const qB = query(collection(db, 'bookings'), where('complexId', '==', tId));
+          const snapB = await getDocs(qB);
+          snapB.docs.forEach(d => bMap.set(d.id, { id: d.id, ...d.data() }));
+        }
+      }
       bookings = Array.from(bMap.values());
     }
   } catch (e) {
@@ -340,17 +350,17 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
 
   try {
     if (!hasPropOperations && targetIds.length > 0) {
-      const allO: any[] = [];
-      for (const tId of targetIds) {
-        const qO1 = query(collection(db, 'operations'), where('complexId', '==', tId));
-        const snapO1 = await getDocs(qO1);
-        snapO1.docs.forEach(d => allO.push({ id: d.id, ...d.data() }));
-        const qO2 = query(collection(db, 'operations'), where('complejoId', '==', tId));
-        const snapO2 = await getDocs(qO2);
-        snapO2.docs.forEach(d => allO.push({ id: d.id, ...d.data() }));
-      }
       const oMap = new Map<string, any>();
-      allO.forEach(o => oMap.set(o.id, o));
+      for (const tId of targetIds) {
+        const cachedO = getCachedOperationsForComplex(tId);
+        if (Array.isArray(cachedO)) {
+          cachedO.forEach(o => oMap.set(String(o.id), o));
+        } else {
+          const qO = query(collection(db, 'operations'), where('complexId', '==', tId));
+          const snapO = await getDocs(qO);
+          snapO.docs.forEach(d => oMap.set(d.id, { id: d.id, ...d.data() }));
+        }
+      }
       operations = Array.from(oMap.values());
     }
   } catch (e) {
@@ -359,17 +369,17 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
 
   try {
     if (!hasPropMovements && targetIds.length > 0) {
-      const allM: any[] = [];
-      for (const tId of targetIds) {
-        const qM1 = query(collection(db, 'financial_movements'), where('complexId', '==', tId));
-        const snapM1 = await getDocs(qM1);
-        snapM1.docs.forEach(d => allM.push({ id: d.id, ...d.data() }));
-        const qM2 = query(collection(db, 'financial_movements'), where('complejoId', '==', tId));
-        const snapM2 = await getDocs(qM2);
-        snapM2.docs.forEach(d => allM.push({ id: d.id, ...d.data() }));
-      }
       const mMap = new Map<string, any>();
-      allM.forEach(m => mMap.set(m.id, m));
+      for (const tId of targetIds) {
+        const cachedM = getCachedFinancialMovementsForComplex(tId);
+        if (Array.isArray(cachedM)) {
+          cachedM.forEach(m => mMap.set(String(m.id), m));
+        } else {
+          const qM = query(collection(db, 'financial_movements'), where('complexId', '==', tId));
+          const snapM = await getDocs(qM);
+          snapM.docs.forEach(d => mMap.set(d.id, { id: d.id, ...d.data() }));
+        }
+      }
       movements = Array.from(mMap.values());
     }
   } catch (e) {
@@ -378,17 +388,17 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
 
   try {
     if (!hasPropTransactions && targetIds.length > 0) {
-      const allT: any[] = [];
-      for (const tId of targetIds) {
-        const qT1 = query(collection(db, 'transactions'), where('complexId', '==', tId));
-        const snapT1 = await getDocs(qT1);
-        snapT1.docs.forEach(d => allT.push({ id: d.id, ...d.data() }));
-        const qT2 = query(collection(db, 'transactions'), where('complejoId', '==', tId));
-        const snapT2 = await getDocs(qT2);
-        snapT2.docs.forEach(d => allT.push({ id: d.id, ...d.data() }));
-      }
       const tMap = new Map<string, any>();
-      allT.forEach(t => tMap.set(t.id, t));
+      for (const tId of targetIds) {
+        const cachedT = getCachedTransactionsForComplex(tId);
+        if (Array.isArray(cachedT)) {
+          cachedT.forEach(t => tMap.set(String(t.id), t));
+        } else {
+          const qT = query(collection(db, 'transactions'), where('complexId', '==', tId));
+          const snapT = await getDocs(qT);
+          snapT.docs.forEach(d => tMap.set(d.id, { id: d.id, ...d.data() }));
+        }
+      }
       legacyTransactions = Array.from(tMap.values());
     }
   } catch (e) {

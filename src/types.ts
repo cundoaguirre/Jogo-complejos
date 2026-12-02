@@ -27,12 +27,17 @@ export type BookingCreatedSource = 'jogo' | 'complejo';
 export type BookingCancelledSource = 'jogo' | 'complejo';
 
 export interface CanonicalBooking {
-  complejoId: string;
-  complejoName: string;
+  complexId: string;
+  complexName: string;
   courtName: string;
   date: string; // YYYY-MM-DD
+  operationalDate?: string; // YYYY-MM-DD de jornada operativa
   startTime: string; // HH:mm
   endTime: string; // HH:mm
+  startAt?: any;
+  endAt?: any;
+  startAtMs?: number;
+  endAtMs?: number;
   durationMinutes: number;
   price: number;
   deposit: number;
@@ -60,8 +65,7 @@ export interface Match {
   court_id: number | string;
   courtId?: number | string;
   complexId?: string;
-  complejoId?: string;
-  complejoName?: string;
+  complexName?: string;
   host_id: number | string;
   userId?: string | number;
   start_time: string;
@@ -70,6 +74,11 @@ export interface Match {
   endTime?: string;
   time?: string;
   date?: string;
+  operationalDate?: string;
+  startAt?: any;
+  endAt?: any;
+  startAtMs?: number;
+  endAtMs?: number;
   durationMinutes?: number;
   is_open: boolean;
   mode?: string;
@@ -133,8 +142,8 @@ export interface CanonicalUser {
   acquisitionTime: string;
   activationDate: string | null;
   activationTime: string | null;
-  originComplejoId: string;
-  originComplejoName: string;
+  complexId: string;
+  complexName: string;
   totalBookings: number;
   totalMatchesPlayed: number;
   participatedMatches: number;
@@ -176,8 +185,8 @@ export interface User {
   acquisitionTime?: string;
   activationDate?: string | null;
   activationTime?: string | null;
-  originComplejoId?: string;
-  originComplejoName?: string;
+  complexId?: string;
+  complexName?: string;
   totalBookings?: number;
   totalMatchesPlayed?: number;
   participatedMatches?: number;
@@ -221,7 +230,7 @@ export interface ProductBatch {
 
 export interface ProductCategory {
   id: string;
-  complejoId: string;
+  complexId: string;
   name: string;
   description?: string;
   catalogType?: 'sale' | 'expense';
@@ -233,7 +242,7 @@ export interface ProductCategory {
 export interface InventoryMovement {
   id: string;
   productId: string;
-  complejoId: string;
+  complexId: string;
   type: 'initial' | 'sale' | 'restock' | 'adjustment' | string;
   typeLabel: string; // 'Stock inicial', 'Venta', 'Reposición de stock', 'Ajuste manual'
   quantity: number; // e.g. +10 or -1
@@ -249,7 +258,7 @@ export interface InventoryMovement {
 
 export interface Product {
   id: string;
-  complejoId: string;
+  complexId: string;
   name: string;
   categoryId: string;
   categoryName?: string;
@@ -283,7 +292,7 @@ export interface TransactionItem {
 
 export interface POSTransaction {
   id: string;
-  complejoId: string;
+  complexId: string;
   type: 'venta' | 'gasto' | string;
   total: number;
   payments: TransactionPayment[];
@@ -310,7 +319,7 @@ export interface Transaction {
   userId?: string;
   userName?: string;
   paymentStatus?: string;
-  complejoId?: string;
+  complexId?: string;
 }
 
 export interface DashboardStats {
@@ -365,6 +374,11 @@ export interface CanonicalComplejo {
   description?: string;
   courts?: any[];
   hours?: any[];
+  weeklySchedule?: Record<string, any>;
+  openTime?: string;
+  closeTime?: string;
+  crossesMidnight?: boolean;
+  timeZone?: string;
   isActivated?: boolean;
   ownerUid?: string;
   ownerEmail?: string;
@@ -447,7 +461,6 @@ export type FinancialMovementCategory =
 export interface OperationDocument {
   id: string;                         // UUID v4 único
   complexId: string;                  // Aislamiento multi-tenant
-  complejoId?: string;                // Compatibilidad con reglas y queries en español
   ticketCode: string;                 // Código secuencial legible (ej. T-26-000042)
   operationType: OperationType;
 
@@ -515,7 +528,6 @@ export interface OperationDocument {
 export interface FinancialMovementDocument {
   id: string;                         // UUID v4 único
   complexId: string;                  // Aislamiento multi-tenant
-  complejoId?: string;                // Compatibilidad con reglas y queries en español
   operationId?: string | null;        // FK opcional a /operations (null en abonos de deuda histórica directa)
   bookingId?: string | null;          // FK opcional a /bookings
   ticketCode: string;                 // Desnormalizado para búsquedas e impresión
@@ -557,7 +569,6 @@ export interface FinancialMovementDocument {
 export interface IdempotencyRecord {
   idempotencyKey: string;
   complexId: string;
-  complejoId?: string;
   operationId?: string | null;        // Opcional para abonos directos de deuda histórica
   ticketCode?: string;
   amount: number;
@@ -729,7 +740,6 @@ export type ExpenseEntityType = 'Empresa' | 'Sector Público' | 'Persona' | 'ONG
 
 export interface ExpenseEntity {
   id: string;
-  complejoId: string;
   complexId: string;
   name: string;               // Obligatorio
   type: ExpenseEntityType;    // Obligatorio

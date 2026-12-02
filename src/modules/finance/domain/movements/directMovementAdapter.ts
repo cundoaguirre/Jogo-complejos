@@ -201,7 +201,6 @@ export function adaptDirectMovements(params: {
     records.push({
       id: String(firstM.id),
       complexId: targetId,
-      complejoId: targetId,
       date: firstEntry.resolvedDate.date,
       hasValidDate: firstEntry.resolvedDate.hasValidDate,
       hasExplicitTime: firstEntry.resolvedDate.hasExplicitTime,
@@ -319,7 +318,6 @@ export function adaptAutoMovementsFromOperations(params: {
     records.push({
       id: `${opId}_mov_auto`,
       complexId: targetId,
-      complejoId: targetId,
       date: resolvedDate.date,
       hasValidDate: resolvedDate.hasValidDate,
       hasExplicitTime: resolvedDate.hasExplicitTime,

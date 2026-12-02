@@ -52,7 +52,6 @@ export interface RawOperationMetadata {
 export interface RawOperationSource {
   id: string;
   complexId?: string | null;
-  complejoId?: string | null;
   ticketCode?: string;
   operationType?: OperationType | string;
   bookingId?: string | number | null;
@@ -132,7 +131,6 @@ export interface RawOperationSource {
 export interface RawMovementSource {
   id: string;
   complexId?: string | null;
-  complejoId?: string | null;
   operationId?: string | null;
   bookingId?: string | number | null;
   ticketCode?: string;
@@ -185,7 +183,6 @@ export interface RawMovementSource {
 export interface RawLegacyTransactionSource {
   id: string;
   complexId?: string | null;
-  complejoId?: string | null;
   type?: string;
   category?: string;
   description?: string;
@@ -232,7 +229,6 @@ export interface RawLegacyTransactionSource {
 export interface RawBookingSource {
   id: string | number;
   complexId?: string | null;
-  complejoId?: string | null;
   status?: string;
   payment_status?: string;
   paymentStatus?: string;

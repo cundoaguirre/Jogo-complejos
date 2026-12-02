@@ -595,7 +595,7 @@ async function runTests() {
     t.update('products/prod_water', { stock: newStock });
     t.set('inventory_movements/inv_101', {
       productId: 'prod_water',
-      complejoId: 'complejo_pos_demo',
+      complexId: 'complejo_pos_demo',
       operationId: opId,
       quantity: -2,
       resultingStock: newStock
@@ -821,15 +821,13 @@ async function runTests() {
       // 3. Escrituras respetando omisión de undefined en opDocData
       t.set(`complex_counters/${posParams.complexId}`, {
         pos_sale_sequence: seq,
-        complexId: posParams.complexId,
-        complejoId: posParams.complexId
+        complexId: posParams.complexId
       }, { merge: true });
 
       const opId = 'op_counter_sale_9';
       const opDocData: OperationDocument = {
         id: opId,
         complexId: posParams.complexId,
-        complejoId: posParams.complexId,
         ticketCode,
         operationType: posParams.operationType,
         ...(posParams.bookingId ? { bookingId: posParams.bookingId } : {}),
@@ -873,7 +871,6 @@ async function runTests() {
       const movDocData: FinancialMovementDocument = {
         id: movId,
         complexId: posParams.complexId,
-        complejoId: posParams.complexId,
         operationId: opId,
         ticketCode,
         idempotencyKey: posParams.initialPayments[0].idempotencyKey,
@@ -898,7 +895,6 @@ async function runTests() {
 
       t.set('inventory_movements/inv_mov_9', {
         productId: 'prod_snack',
-        complejoId: posParams.complexId,
         complexId: posParams.complexId,
         type: 'sale',
         typeLabel: 'Venta',

@@ -1,0 +1,58 @@
+/**
+ * Punto de entrada público del módulo de Agenda.
+ * Expone componentes, formatters, dominio temporal/disponibilidad y contratos de tipos propios del módulo.
+ */
+
+export { ScheduleView } from './components/ScheduleView';
+export { MatchListCard } from './components/MatchListCard';
+export { AgendaGrid } from './components/AgendaGrid';
+export { CreateMatchModal } from './components/CreateMatchModal';
+export { BookingStepOneForm } from './components/BookingStepOneForm';
+export { BookingStepTwoPayment } from './components/BookingStepTwoPayment';
+export { DurationSelector } from './components/DurationSelector';
+export { StartTimeStaggeredPicker } from './components/StartTimeStaggeredPicker';
+export { useCreateMatchModal } from './hooks/useCreateMatchModal';
+
+export {
+  getTodayLocalYMD,
+  shiftDateYMD,
+  getWeekDaysArray,
+  formatMonthYearHeading,
+  formatListCardDateTime,
+} from './formatters/agendaDisplayFormatters';
+
+export {
+  getVenueScheduleWindow,
+  getVenueHalfHourSlots,
+  normalizeTimeToOperationalDay,
+  resolveBookingInterval,
+  resolveBookingTemporalForAgenda,
+  resolveSlotClockInstants,
+  resolveSlotWindowMs,
+  getAvailableBookingHours,
+  isCourtOccupiedAtBookingTime,
+  getAvailableDurationsForSlot,
+  type VenueHourConfig,
+  type VenueScheduleInput,
+  type VenueScheduleWindow,
+  type AvailableBookingHoursParams,
+  type CourtOccupancyParams,
+  type BookingTimeInterval,
+  type AvailableDurationOption,
+  type AvailableDurationsParams,
+  type DurationUnavailabilityReason,
+  type ResolvedSlotRange,
+} from './domain/bookingAvailability';
+
+export {
+  resolveBookingGridOperationalDate,
+  getActiveMatchesForOperationalDate,
+  resolveAgendaGridTimeline,
+  resolveGridEmptyCellPrefill,
+  classifyAndSortAgendaMatches,
+  type AgendaBookingMatchWithTemporal,
+  type AgendaGridTimeline,
+  type ClassifiedAgendaMatches,
+} from './domain/agendaTemporalHelpers';
+
+export type * from './types/agenda.types';

@@ -350,7 +350,7 @@ export function findMatchingLocalUser(
       return false;
     }
     if (complexId) {
-      const uOrigin = u.originComplejoId || (u as any).originComplexId || (u as any).complejoId || (u as any).complexId;
+      const uOrigin = (u as any).complexId;
       const assoc = Array.isArray(u.associatedComplexIds) ? u.associatedComplexIds.map(String) : [];
       const isAssociated = complexAliases.some(a => assoc.includes(a));
       const hiddenArr = Array.isArray((u as any).hiddenForComplexIds) ? (u as any).hiddenForComplexIds.map(String) : [];
@@ -666,7 +666,7 @@ export function buildCrmActivityIndex(
       canonicalUserId: p.canonicalId,
       canonicalName: p.canonicalName,
       historicalIds: p.historicalIds,
-      originComplejoId: normComplexId || undefined,
+      complexId: normComplexId || undefined,
       acquisitionDate: bookingDate || systemDate.toISOString().split('T')[0],
       acquisitionChannel: 'Jogo',
       isDerived: true,
@@ -686,7 +686,7 @@ export function buildCrmActivityIndex(
     if (!booking) continue;
 
     // Asegurar que la reserva corresponda al complejo activo
-    const bComplex = booking.complejoId || booking.complexId;
+    const bComplex = booking.complexId;
     if (bComplex && normComplexId && !isSameComplex(bComplex, normComplexId)) {
       continue;
     }
