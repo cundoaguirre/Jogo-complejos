@@ -228,7 +228,7 @@ export function getVenueScheduleWindow(
   const closeAbsMin = crossesMidnight ? closeMin + 1440 : closeMin;
 
   return {
-    isOpen: true,
+    isOpen: closeAbsMin > startMin,
     startMin,
     closeAbsMin,
     crossesMidnight,

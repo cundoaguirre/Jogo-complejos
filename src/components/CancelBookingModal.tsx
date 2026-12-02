@@ -30,20 +30,18 @@ export const CancelBookingModal: React.FC<CancelBookingModalProps> = ({
   operatorId,
   onSuccess
 }) => {
-  if (!isOpen || !booking) return null;
-
   // Datos financieros reales de la reserva
-  const contractualAmount = Number(booking.price ?? booking.price_total ?? 0);
-  const totalCollected = Number(booking.amount_paid ?? booking.deposit ?? 0);
-  const previousRefunds = Number(booking.totalRefunded ?? 0);
+  const contractualAmount = Number(booking?.price ?? booking?.price_total ?? 0);
+  const totalCollected = Number(booking?.amount_paid ?? booking?.deposit ?? 0);
+  const previousRefunds = Number(booking?.totalRefunded ?? 0);
   const señaEfectivamenteCobrada = Math.max(0, totalCollected - previousRefunds);
   const originalPending = Math.max(0, contractualAmount - totalCollected);
 
   // Cliente y horario
-  const clientName = booking.userName || booking.clientName || booking.host_name || 'Cliente';
-  const courtName = booking.courtName || booking.court_name || 'Cancha';
-  const bookingDate = booking.date || '';
-  const bookingTime = booking.startTime || booking.time || (booking.start_time && booking.start_time.includes('T') ? booking.start_time.split('T')[1].substring(0, 5) : '');
+  const clientName = booking?.userName || booking?.clientName || booking?.host_name || 'Cliente';
+  const courtName = booking?.courtName || booking?.court_name || 'Cancha';
+  const bookingDate = booking?.date || '';
+  const bookingTime = booking?.startTime || booking?.time || (booking?.start_time && booking.start_time.includes('T') ? booking.start_time.split('T')[1].substring(0, 5) : '');
 
   // Si tiene seña, comenzamos en el paso 1 (input de devolución). Si no tiene seña, vamos directo al paso de confirmación.
   const hasSeña = señaEfectivamenteCobrada > 0;
@@ -56,6 +54,7 @@ export const CancelBookingModal: React.FC<CancelBookingModalProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!isOpen || !booking) return;
     if (hasSeña) {
       setStep('input');
       setRefundInput(String(señaEfectivamenteCobrada));
@@ -64,7 +63,7 @@ export const CancelBookingModal: React.FC<CancelBookingModalProps> = ({
       setRefundInput('0');
     }
     setErrorMessage(null);
-  }, [booking?.id, hasSeña, señaEfectivamenteCobrada]);
+  }, [isOpen, booking?.id, hasSeña, señaEfectivamenteCobrada]);
 
   // Cálculo del importe a devolver y retenido
   const importeADevolver = useMemo(() => {
@@ -75,6 +74,8 @@ export const CancelBookingModal: React.FC<CancelBookingModalProps> = ({
   }, [refundInput, hasSeña, señaEfectivamenteCobrada]);
 
   const importeRetenido = Math.max(0, señaEfectivamenteCobrada - importeADevolver);
+
+  if (!isOpen || !booking) return null;
 
   // Validaciones
   const numInput = Number(refundInput);

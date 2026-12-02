@@ -419,17 +419,13 @@ export async function claimSaasInvitation(
 
       const alreadyHas = existingMemberships.some(m => m.complexId === complexId);
       const updatedMemberships = alreadyHas
-        ? existingMemberships.map(m =>
-            m.complexId === complexId
-              ? { ...m, complexName: compName, role: resolvedMemberRole || m.role || 'staff' }
-              : m
-          )
+        ? existingMemberships
         : [...existingMemberships, { complexId, complexName: compName, role: resolvedMemberRole }];
 
       const updatedComplexIds = Array.from(new Set([...existingComplexIds, complexId]));
 
       await updateDoc(colabRef, {
-        uid: user.uid,
+        uid: existing.uid || user.uid,
         email: existing.email || user.email || null,
         name: existing.name || user.displayName || user.email?.split('@')[0] || 'Miembro',
         memberships: updatedMemberships,
@@ -530,8 +526,13 @@ export async function claimSaasInvitation(
       throw new Error('La invitación ha expirado.');
     }
 
+    const invRole = (invData.role || 'owner').toString().toLowerCase().trim();
+    const isOwnerInvitation = invRole === 'owner';
+
     const complexRef = doc(db, 'complejos', invData.complexId);
+    const memberRef = doc(db, 'complejos', invData.complexId, 'members', user.uid);
     const compSnap = await transaction.get(complexRef);
+    const memberSnap = await transaction.get(memberRef);
     const compName = compSnap.exists()
       ? (compSnap.data().name || compSnap.data().company || invData.complexName || 'Mi Complejo')
       : (invData.complexName || 'Mi Complejo');
@@ -589,6 +590,27 @@ export async function claimSaasInvitation(
       });
     }
 
+    // 4b. Ensure canonical member doc exists inside complejos/{complexId}/members/{uid} without privilege escalation
+    if (compSnap.exists() && !memberSnap.exists()) {
+      const cData = compSnap.data();
+      const canCreateOwnerMember = isOwnerInvitation && (!cData.ownerUid || cData.ownerUid === user.uid);
+      const resolvedMemberRole = canCreateOwnerMember
+        ? 'owner'
+        : invRole === 'manager'
+          ? 'manager'
+          : 'staff';
+
+      transaction.set(memberRef, {
+        uid: user.uid,
+        email: user.email || '',
+        displayName: user.displayName || user.email?.split('@')[0] || (canCreateOwnerMember ? 'Propietario' : 'Miembro'),
+        photoURL: user.photoURL || null,
+        role: resolvedMemberRole,
+        inviteToken: inviteDocId,
+        joinedAt: serverTimestamp()
+      });
+    }
+
     // 5. Update complex document according to canonical business rules:
     // Identity linking is decoupled from commercial status!
     if (compSnap.exists()) {
@@ -613,7 +635,7 @@ export async function claimSaasInvitation(
       if (!cData.isActivated) {
         complexUpdates.isActivated = true;
       }
-      if (!cData.ownerUid) {
+      if (!cData.ownerUid && isOwnerInvitation) {
         complexUpdates.ownerUid = user.uid;
         complexUpdates.ownerEmail = user.email || '';
       }

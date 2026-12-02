@@ -268,6 +268,7 @@ export const BookingStepTwoPayment: React.FC<BookingStepTwoPaymentProps> = ({
                   setData((prev: any) => ({
                     ...prev,
                     host_id: '',
+                    userId: '',
                     clientName: '',
                     clientPhone: '',
                     clientEmail: '',

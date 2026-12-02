@@ -447,7 +447,7 @@ export function normalizeLockEntryTemporal(
     }
   }
 
-  return resolveBookingTemporal(candidate, schedule);
+  return resolveExistingBookingTemporal(candidate, schedule);
 }
 
 /**

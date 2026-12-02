@@ -857,6 +857,47 @@ export async function deleteCourtInFirestore(courtId: string | number, complexId
   }
 }
 
+function mapComplejoDocToVenueProfile(id: string, data: any) {
+  const { hours, weeklySchedule, openTime, closeTime, crossesMidnight, timeZone } = resolveUnifiedSchedule(data);
+  return {
+    id,
+    name: data.name || data.company || '',
+    company: data.company || data.name || '',
+    phone: data.phone || '',
+    email: data.email || '',
+    address: data.address || '',
+    instagram: data.instagram || '',
+    description: data.description || data.notes || '',
+    alias: data.alias || '',
+    ownerName: data.ownerName || '',
+    ownerPhone: data.ownerPhone || '',
+    ownerEmail: data.ownerEmail || '',
+    managerName: data.managerName || '',
+    managerPhone: data.managerPhone || '',
+    managerEmail: data.managerEmail || '',
+    contactChannel: data.contactChannel || 'WhatsApp',
+    hours,
+    weeklySchedule,
+    openTime,
+    closeTime,
+    crossesMidnight,
+    timeZone,
+    services: data.services || {},
+    photos: Array.isArray(data.photos) ? data.photos : [],
+    courts: Array.isArray(data.courts) ? data.courts.map(normalizeUnifiedCourt) : []
+  };
+}
+
+export function getCachedVenueProfile(complexId: string): any | null {
+  const targetId = String(complexId || '').trim();
+  if (!targetId) return null;
+  const cached = subscribeToComplejoDoc.getCached(targetId);
+  if (cached?.exists && cached.data) {
+    return mapComplejoDocToVenueProfile(cached.id, cached.data);
+  }
+  return null;
+}
+
 /**
  * Escucha el perfil de la sede deportiva en complejos/{activeComplejoId}
  */
@@ -870,35 +911,7 @@ export function subscribeToVenueProfile(
   }
   return subscribeToComplejoDoc(targetId, ({ exists, id, data }) => {
     if (exists && data) {
-      const { hours, weeklySchedule, openTime, closeTime, crossesMidnight, timeZone } = resolveUnifiedSchedule(data);
-      const profile = {
-        id,
-        name: data.name || data.company || '',
-        company: data.company || data.name || '',
-        phone: data.phone || '',
-        email: data.email || '',
-        address: data.address || '',
-        instagram: data.instagram || '',
-        description: data.description || data.notes || '',
-        alias: data.alias || '',
-        ownerName: data.ownerName || '',
-        ownerPhone: data.ownerPhone || '',
-        ownerEmail: data.ownerEmail || '',
-        managerName: data.managerName || '',
-        managerPhone: data.managerPhone || '',
-        managerEmail: data.managerEmail || '',
-        contactChannel: data.contactChannel || 'WhatsApp',
-        hours,
-        weeklySchedule,
-        openTime,
-        closeTime,
-        crossesMidnight,
-        timeZone,
-        services: data.services || {},
-        photos: Array.isArray(data.photos) ? data.photos : [],
-        courts: Array.isArray(data.courts) ? data.courts.map(normalizeUnifiedCourt) : []
-      };
-      onUpdate(profile);
+      onUpdate(mapComplejoDocToVenueProfile(id, data));
     }
   });
 }
@@ -1130,8 +1143,12 @@ export async function syncUserMetricsWithBookings(
       return st !== 'cancelled' && st !== 'cancelado';
     });
 
+    const cachedComp = effectiveCacheKey ? subscribeToComplejoDoc.getCached(effectiveCacheKey) : undefined;
+    const complexSchedule = cachedComp?.exists && cachedComp.data
+      ? normalizeComplexSchedule(cachedComp.data)
+      : undefined;
     const now = new Date();
-    const totalPlayed = validBookings.filter(b => isBookingPlayed(b, now)).length;
+    const totalPlayed = validBookings.filter(b => isBookingPlayed(b, now, complexSchedule)).length;
 
     const dates = validBookings.map(b => b.date).filter(Boolean).sort();
     const firstDate = dates[0] || null;
@@ -1703,6 +1720,8 @@ export async function updateBookingInFirestore(
   let legacySeedBookings: Array<Record<string, any>> = [];
   let didFetchSeed = false;
   let resolvedBookingComplexId = '';
+  let previousUserIdForSync = '';
+  let previousUserPhoneForSync = '';
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -1714,6 +1733,8 @@ export async function updateBookingInFirestore(
         }
 
         const curr = bSnap.data();
+        previousUserIdForSync = String(curr.userId || curr.host_id || '').trim();
+        previousUserPhoneForSync = String(curr.userPhone || curr.clientPhone || curr.host_phone || '').trim();
         const targetComplexId = String(curr.complexId || patch.complexId || '').trim();
         if (!targetComplexId) {
           throw new Error('La reserva no tiene un complexId válido.');
@@ -1727,12 +1748,18 @@ export async function updateBookingInFirestore(
           ? await transaction.get(doc(db, COMPLEJOS_COLLECTION, targetComplexId))
           : null;
 
-        let effectiveUserId = String(patch.userId || curr.userId || opData?.userId || '').trim();
+        const hasExplicitClientIdPatch = patch.userId !== undefined || patch.host_id !== undefined;
+        let effectiveUserId = hasExplicitClientIdPatch
+          ? String(patch.userId ?? patch.host_id ?? '0').trim()
+          : String(curr.userId || opData?.userId || '').trim();
         if (!effectiveUserId || effectiveUserId === '0' || effectiveUserId.startsWith('derived_')) {
+          const fallbackPhone = hasExplicitClientIdPatch
+            ? (patch.userPhone ?? patch.clientPhone ?? '')
+            : (patch.userPhone || patch.clientPhone || curr.userPhone || curr.clientPhone);
           const cachedMatch = findHiddenOrExistingClientInCache(targetComplexId, {
             id: effectiveUserId,
-            phone: patch.userPhone || patch.clientPhone || curr.userPhone || curr.clientPhone,
-            canonicalId: patch.canonicalId || curr.canonicalId
+            phone: fallbackPhone,
+            canonicalId: hasExplicitClientIdPatch ? patch.canonicalId : (patch.canonicalId || curr.canonicalId)
           });
           if (cachedMatch?.id && !String(cachedMatch.id).startsWith('derived_')) {
             effectiveUserId = String(cachedMatch.id);
@@ -2075,13 +2102,20 @@ export async function updateBookingInFirestore(
               opPatch.paymentStatus = ps === 'pagado' ? 'paid' : (ps === 'seña' ? 'partial' : (ps === 'pendiente' ? 'unpaid' : ps));
             }
           }
-          if (patch.userName || patch.clientName) {
-            opPatch.userName = patch.userName || patch.clientName;
-            opPatch.clientName = patch.userName || patch.clientName;
+          if (patch.userId !== undefined || patch.host_id !== undefined) {
+            opPatch.userId = bookingClientId;
+            opPatch.clientId = bookingClientId;
+            opPatch.responsibleType = bookingClientId ? 'user' : 'anonymous';
           }
-          if (patch.userPhone || patch.clientPhone) {
-            opPatch.userPhone = patch.userPhone || patch.clientPhone;
-            opPatch.clientPhone = patch.userPhone || patch.clientPhone;
+          if (patch.userName !== undefined || patch.clientName !== undefined) {
+            const nextOpName = String(patch.userName ?? patch.clientName ?? '').trim() || 'Cliente';
+            opPatch.userName = nextOpName;
+            opPatch.clientName = nextOpName;
+          }
+          if (patch.userPhone !== undefined || patch.clientPhone !== undefined) {
+            const nextOpPhone = String(patch.userPhone ?? patch.clientPhone ?? '');
+            opPatch.userPhone = nextOpPhone;
+            opPatch.clientPhone = nextOpPhone;
           }
           if (builtDeltaMov && deltaPaidAmount > 0) {
             opPatch.idempotencyKeys = arrayUnion(movementIdemKey);
@@ -2186,6 +2220,13 @@ export async function updateBookingInFirestore(
   const finalPhone = patch.userPhone || patch.clientPhone;
   if ((finalUserId && finalUserId !== '0') || finalPhone) {
     syncUserMetricsWithBookings(finalUserId || '', finalPhone, resolvedBookingComplexId || patch.complexId);
+  }
+  if (
+    previousUserIdForSync &&
+    previousUserIdForSync !== '0' &&
+    previousUserIdForSync !== String(finalUserId || '')
+  ) {
+    syncUserMetricsWithBookings(previousUserIdForSync, previousUserPhoneForSync, resolvedBookingComplexId || patch.complexId);
   }
 }
 
@@ -4539,27 +4580,35 @@ export async function saveProductInFirestore(
 }
 
 /**
- * Escucha el historial de movimientos de inventario de un producto
+ * Escucha el historial de movimientos de inventario de un producto dentro de un complejo
  */
 export function subscribeToProductMovements(
+  complexId: string,
   productId: string,
   cb: (movements: InventoryMovement[]) => void
 ): () => void {
-  if (!productId) {
+  const cleanComplexId = String(complexId || '').trim();
+  const cleanProductId = String(productId || '').trim();
+  if (!cleanComplexId || !cleanProductId) {
     cb([]);
     return () => {};
   }
   const colRef = collection(db, INVENTORY_MOVEMENTS_COLLECTION);
-  const q = query(colRef, where('productId', '==', productId));
+  const q = query(
+    colRef,
+    where('complexId', '==', cleanComplexId),
+    where('productId', '==', cleanProductId)
+  );
 
   return onSnapshot(q, (snap) => {
     const list: InventoryMovement[] = [];
     snap.forEach((d) => {
       const data = d.data();
+      if (data.complexId && data.complexId !== cleanComplexId) return;
       list.push({
         id: d.id,
         productId: data.productId,
-        complexId: data.complexId || '',
+        complexId: data.complexId || cleanComplexId,
         type: data.type || 'adjustment',
         typeLabel: data.typeLabel || 'Ajuste manual',
         quantity: Number(data.quantity || 0),
@@ -7093,33 +7142,6 @@ export async function getOperationById(operationId: string): Promise<OperationDo
   const snap = await getDoc(opRef);
   if (!snap.exists()) return null;
   return snap.data() as OperationDocument;
-}
-
-/**
- * Escucha los movimientos financieros asociados a una operación específica.
- */
-export function subscribeToMovementsByOperation(
-  operationId: string,
-  cb: (movements: FinancialMovementDocument[]) => void
-): () => void {
-  const colRef = collection(db, FINANCIAL_MOVEMENTS_COLLECTION);
-  const q = query(colRef, where('operationId', '==', operationId));
-
-  return onSnapshot(q, (snap) => {
-    const list: FinancialMovementDocument[] = [];
-    snap.forEach((d) => {
-      list.push(d.data() as FinancialMovementDocument);
-    });
-    list.sort((a, b) => {
-      const tA = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : (a.createdAt ? new Date(a.createdAt).getTime() : 0);
-      const tB = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : (b.createdAt ? new Date(b.createdAt).getTime() : 0);
-      return tA - tB; // Cronológico
-    });
-    cb(list);
-  }, (err) => {
-    console.warn('[Firestore] Error escuchando movimientos de operación:', err);
-    cb([]);
-  });
 }
 
 /**

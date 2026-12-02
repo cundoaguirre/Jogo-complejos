@@ -32,6 +32,7 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
   allHalfHourSlots,
   displayHours,
   isCourtOccupiedForTime,
+  isCourtSwitchDisabled,
   onCourtChange,
   errorMessage,
   isClosedDay = false,
@@ -176,7 +177,9 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
                 Seleccionar cancha...
               </option>
               {courts.map((court, cIdx) => {
-                const isOccupied = isCourtOccupiedForTime(court.id);
+                const isOccupied = isCourtSwitchDisabled
+                  ? isCourtSwitchDisabled(court.id)
+                  : isCourtOccupiedForTime(court.id);
                 const isInactive = court.status === 'inactiva';
                 const isDisabled = isOccupied || isInactive;
                 return (

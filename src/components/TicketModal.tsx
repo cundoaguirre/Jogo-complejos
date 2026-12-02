@@ -204,9 +204,10 @@ export const TicketModal: React.FC<TicketModalProps> = ({
 
   // Booking concept breakdown
   const isCancelled = Boolean(
-    linkedBooking?.status === 'cancelled' || 
-    (operation as any)?.status === 'cancelled' ||
-    (operation as any)?.originalDoc?.status === 'cancelled'
+    ['cancelado', 'cancelled', 'canceled'].includes(String(linkedBooking?.status || '').toLowerCase().trim()) ||
+    ['cancelado', 'cancelled', 'canceled'].includes(String((operation as any)?.status || '').toLowerCase().trim()) ||
+    ['cancelado', 'cancelled', 'canceled'].includes(String((operation as any)?.originalDoc?.status || '').toLowerCase().trim()) ||
+    String(operation?.paymentStatus || '').toLowerCase().startsWith('cancelled')
   );
 
   const bookingCourtName = useMemo(() => {

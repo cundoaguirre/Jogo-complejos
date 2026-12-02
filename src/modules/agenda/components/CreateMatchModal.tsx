@@ -72,6 +72,7 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
     orderedBookingMethods,
     bookingSheetDragControls,
     isCourtOccupiedForTime,
+    isCourtSwitchDisabled,
     handleCourtChange,
     handleProceedToPayment,
     handleSubmit,
@@ -218,6 +219,7 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
                 allHalfHourSlots={allHalfHourSlots}
                 displayHours={displayHours}
                 isCourtOccupiedForTime={isCourtOccupiedForTime}
+                isCourtSwitchDisabled={isCourtSwitchDisabled}
                 onCourtChange={handleCourtChange}
                 errorMessage={errorMessage}
                 isClosedDay={isClosedDay}

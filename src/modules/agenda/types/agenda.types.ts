@@ -150,6 +150,7 @@ export interface BookingStepOneFormProps {
   allHalfHourSlots: string[];
   displayHours: string[];
   isCourtOccupiedForTime: (courtId: string | number) => boolean;
+  isCourtSwitchDisabled?: (courtId: string | number) => boolean;
   onCourtChange: (newCourtId: string) => void;
   errorMessage: string | null;
   isClosedDay?: boolean;

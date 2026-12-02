@@ -11,6 +11,7 @@ import {
 import { cn } from '../../../lib/utils';
 import { findMatchingLocalUser, isGenericPlaceholderName } from '../../../lib/crmActivityIndex';
 import {
+  getCachedVenueProfile,
   subscribeToBookings,
   subscribeToCourts,
   subscribeToVenueProfile
@@ -67,14 +68,19 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     return m.host_name || m.userName || m.clientName || 'Cliente';
   }, [users]);
 
-  const [venueProfile, setVenueProfile] = useState<any>(null);
+  const [venueProfile, setVenueProfile] = useState<any>(() =>
+    complexId ? getCachedVenueProfile(complexId) : null
+  );
   const complexSchedule = useMemo(
     () => normalizeComplexSchedule(venueProfile),
     [venueProfile]
   );
 
   // 2. Navegación Temporal Semanal en la zona horaria del complejo
-  const [selectedDateStr, setSelectedDateStr] = useState<string>(() => getTodayLocalYMD());
+  const hasUserSelectedDateRef = useRef<boolean>(false);
+  const [selectedDateStr, setSelectedDateStr] = useState<string>(() =>
+    getTodayLocalYMD(normalizeComplexSchedule(complexId ? getCachedVenueProfile(complexId) : null).timeZone)
+  );
 
   // Firestore snapshots in memory - Inicializados con props para eliminar parpadeo
   const [matches, setMatches] = useState<Match[]>(() => Array.isArray(initialBookings) ? initialBookings : []);
@@ -185,7 +191,17 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
   // Firestore reactive subscriptions (Multi-tenant scoped to complexId)
   useEffect(() => {
-    if (!complexId) return;
+    hasUserSelectedDateRef.current = false;
+    if (!complexId) {
+      setVenueProfile(null);
+      return;
+    }
+
+    const cachedVenue = getCachedVenueProfile(complexId);
+    if (cachedVenue) {
+      setVenueProfile(cachedVenue);
+      setSelectedDateStr(getTodayLocalYMD(normalizeComplexSchedule(cachedVenue).timeZone));
+    }
 
     const unsubBookings = subscribeToBookings(complexId, (bookingsList) => {
       setMatches(Array.isArray(bookingsList) ? bookingsList : []);
@@ -208,6 +224,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
     const unsubVenue = subscribeToVenueProfile(complexId, (venueData) => {
       setVenueProfile(venueData || null);
+      if (venueData && !hasUserSelectedDateRef.current) {
+        const resolvedTz = normalizeComplexSchedule(venueData).timeZone;
+        setSelectedDateStr(getTodayLocalYMD(resolvedTz));
+      }
     });
 
     return () => {
@@ -375,7 +395,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
             <div className="flex items-center justify-between px-1">
               <button
                 type="button"
-                onClick={() => setSelectedDateStr(prev => shiftDateYMD(prev, -7, complexSchedule.timeZone))}
+                onClick={() => {
+                  hasUserSelectedDateRef.current = true;
+                  setSelectedDateStr(prev => shiftDateYMD(prev, -7, complexSchedule.timeZone));
+                }}
                 className="p-2 text-gray-400 hover:text-gray-600 dark:text-slate-500 dark:hover:text-slate-300 rounded-full transition-colors cursor-pointer"
                 title="Semana anterior"
                 aria-label="Semana anterior"
@@ -396,7 +419,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => setSelectedDateStr(prev => shiftDateYMD(prev, 7, complexSchedule.timeZone))}
+                onClick={() => {
+                  hasUserSelectedDateRef.current = true;
+                  setSelectedDateStr(prev => shiftDateYMD(prev, 7, complexSchedule.timeZone));
+                }}
                 className="p-2 text-gray-400 hover:text-gray-600 dark:text-slate-500 dark:hover:text-slate-300 rounded-full transition-colors cursor-pointer"
                 title="Semana siguiente"
                 aria-label="Semana siguiente"
@@ -413,7 +439,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                   <button
                     type="button"
                     key={`weekday-${day.dateStr}-${dIdx}`}
-                    onClick={() => setSelectedDateStr(day.dateStr)}
+                    onClick={() => {
+                      hasUserSelectedDateRef.current = true;
+                      setSelectedDateStr(day.dateStr);
+                    }}
                     className={cn(
                       "flex flex-col items-center justify-center rounded-2xl transition-all cursor-pointer relative py-2 lg:py-3",
                       isSelected

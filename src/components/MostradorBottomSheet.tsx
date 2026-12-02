@@ -311,19 +311,33 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
     };
   }, [targetId, isOpen, selectedProduct?.id]);
 
-  // Subscribe to movements of currently viewed product
+  // Reset complex-scoped selection and movements when switching complexes
   useEffect(() => {
-    if (!selectedProduct?.id) {
+    setSelectedProduct(null);
+    setProductMovements([]);
+    setSelectedCategory(null);
+    setCategories([]);
+    setProducts([]);
+    setExpenseCategories([]);
+    setExpenseItems([]);
+    setExpenseEntities([]);
+    setIsAdjustStockOpen(false);
+    setIsProductModalOpen(false);
+  }, [targetId]);
+
+  // Subscribe to movements of currently viewed product within active complex
+  useEffect(() => {
+    if (!targetId || !selectedProduct?.id) {
       setProductMovements([]);
       return;
     }
 
-    const unsubMovs = subscribeToProductMovements(selectedProduct.id, (movs) => {
+    const unsubMovs = subscribeToProductMovements(targetId, selectedProduct.id, (movs) => {
       setProductMovements(movs);
     });
 
     return () => unsubMovs();
-  }, [selectedProduct?.id]);
+  }, [targetId, selectedProduct?.id]);
 
   // Reset tab and category context when opened
   useEffect(() => {

@@ -64,6 +64,7 @@ import {
   saveClientInFirestore,
   deleteClientInFirestore,
   subscribeToVenueProfile,
+  getCachedVenueProfile,
   saveVenueProfileInFirestore,
   subscribeToTransactions,
   subscribeToOperations,
@@ -866,7 +867,8 @@ const UserDetailModal = ({
     }).length;
 
     // Partidos jugados, último partido, días sin jugar y time-to-value cuentan host + invitados en match.players
-    const played = userParticipatedBookings.filter(b => isBookingPlayed(b, now));
+    const venueSchedule = activeComplexId ? getCachedVenueProfile(activeComplexId) : null;
+    const played = userParticipatedBookings.filter(b => isBookingPlayed(b, now, venueSchedule));
     const sortedPlayed = [...played].sort((a, b) => {
       const aDate = a.date || a.startTime || a.start_time;
       const bDate = b.date || b.startTime || b.start_time;
@@ -5139,7 +5141,14 @@ export default function App() {
     const bId = String(liveBooking.id);
     const tot = Number(liveBooking.price_total ?? liveBooking.price ?? 0);
     const paid = Number(liveBooking.amount_paid ?? liveBooking.deposit ?? 0);
-    const pending = Math.max(0, tot - paid);
+    const isCancelledBooking =
+      liveBooking.status === 'cancelado' ||
+      liveBooking.status === 'cancelled' ||
+      String((liveBooking as any).paymentStatus || (liveBooking as any).payment_status || '').startsWith('cancelled');
+    const pending = isCancelledBooking ? 0 : Math.max(0, tot - paid);
+    const resolvedPaymentStatus = isCancelledBooking
+      ? ((liveBooking as any).paymentStatus || (liveBooking as any).payment_status || 'cancelled')
+      : (pending > 0 ? (paid > 0 ? 'partial' : 'unpaid') : 'paid');
 
     return {
       id: `${bId}-booking`,
@@ -5156,13 +5165,14 @@ export default function App() {
       clientPhone: liveBooking.userPhone || liveBooking.clientPhone || liveBooking.host_phone || '',
       contractualAmount: tot,
       totalCollected: paid,
-      totalRefunded: 0,
-      netCollected: paid,
-      retainedAmount: 0,
+      totalRefunded: Number((liveBooking as any).totalRefunded ?? 0),
+      netCollected: paid - Number((liveBooking as any).totalRefunded ?? 0),
+      retainedAmount: Number((liveBooking as any).retainedAmount ?? 0),
       amountPending: pending,
-      paymentStatus: (pending > 0 ? (paid > 0 ? 'partial' : 'unpaid') : 'paid') as any,
-      currentAccountAssigned: pending > 0,
-      currentAccountDebtAmount: pending,
+      paymentStatus: resolvedPaymentStatus as any,
+      status: liveBooking.status,
+      currentAccountAssigned: !isCancelledBooking && pending > 0,
+      currentAccountDebtAmount: isCancelledBooking ? 0 : pending,
       notes: `Reserva · ${liveBooking.court_name || liveBooking.courtName || 'Cancha'}`,
       createdAt: (liveBooking as any).createdAt || liveBooking.date || new Date(),
       updatedAt: (liveBooking as any).updatedAt || new Date(),
@@ -6118,9 +6128,13 @@ export default function App() {
                 complexId: activeComplexId
               });
               setCreateMatchOpen(false);
-              setSelectedMatch(prev => prev ? ({ ...prev, ...data, status: isCancelled ? 'cancelado' : (data.status || 'confirmado') }) : null);
+              setSelectedMatch(prev => {
+                if (!prev) return null;
+                const { startAt: _sa, endAt: _ea, startAtMs: _sam, endAtMs: _eam, ...restPrev } = prev as any;
+                return { ...restPrev, ...data, status: isCancelled ? 'cancelado' : (data.status || 'confirmado') };
+              });
             } : handleCreateMatch}
-            onQuickAddUser={(userData) => handleCreateUser({ ...userData, email: '', skill_level: 'Amateur' })}
+            onQuickAddUser={(userData) => handleCreateUser({ email: '', ...userData, skill_level: 'Amateur' })}
           />
         )}
         {cancelModalBooking && (

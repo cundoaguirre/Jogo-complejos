@@ -3,6 +3,17 @@
  * Documento de Arquitectura y Persistencia Operativa: Módulo de Usuarios / CRM
  */
 
+import {
+  addDaysToYmd,
+  classifyBookingTemporalState,
+  isValidYmd,
+  normalizeComplexSchedule,
+  parseClockTime,
+  resolveBookingTemporal,
+  resolveOperationalWindow,
+  type BookingTemporalContext,
+} from '../shared/temporal';
+
 export interface RawBooking {
   id?: string | number;
   userId?: string | number;
@@ -145,7 +156,11 @@ export function formatDDMMYY(val: any): string {
  * b) la fecha/hora de finalización del turno es <= now.getTime() (contemplando cruce de medianoche).
  * Si el turno es futuro (endMs > now.getTime()) y su estado es 'confirmado' o 'scheduled', retorna false.
  */
-export function isBookingPlayed(b: RawBooking, now: Date = new Date()): boolean {
+export function isBookingPlayed(
+  b: RawBooking,
+  now: Date = new Date(),
+  temporalContext?: BookingTemporalContext
+): boolean {
   if (!b) return false;
   const st = String(b.status || '').toLowerCase().trim();
   const paySt = String((b as any).paymentStatus || (b as any).payment_status || '').toLowerCase().trim();
@@ -153,60 +168,66 @@ export function isBookingPlayed(b: RawBooking, now: Date = new Date()): boolean 
   if (isCancelled) return false;
   if (st === 'jugado' || st === 'completed') return true;
 
-  const dateStr = b.date || (b.startTime ? String(b.startTime).split('T')[0] : (b.start_time ? String(b.start_time).split('T')[0] : null));
-  const ymd = parseYMD(dateStr);
-  if (!ymd) return false;
+  const nowMs = now instanceof Date ? now.getTime() : Date.now();
+  if (!Number.isFinite(nowMs)) return false;
 
-  const rawStart = String(b.startTime || b.start_time || '00:00');
-  const startPart = rawStart.includes('T') ? rawStart.split('T')[1] : rawStart;
-  const startMatch = startPart.match(/(\d{1,2}):(\d{2})/);
-  const startHour = startMatch ? parseInt(startMatch[1], 10) : 0;
-  const startMin = startMatch ? parseInt(startMatch[2], 10) : 0;
+  const schedule =
+    temporalContext && typeof temporalContext === 'object'
+      ? normalizeComplexSchedule(
+          'schedule' in temporalContext && temporalContext.schedule
+            ? temporalContext.schedule
+            : temporalContext
+        )
+      : null;
 
-  const rawEnd = b.endTime || b.end_time;
-  let endHour = startHour + 1;
-  let endMin = startMin;
-  let crossMidnight = false;
+  const hasExplicitInstant =
+    typeof (b as any).startAtMs === 'number' ||
+    (b as any).startAt !== undefined ||
+    isValidYmd((b as any).operationalDate);
 
-  if (rawEnd) {
-    const endPart = String(rawEnd).includes('T') ? String(rawEnd).split('T')[1] : String(rawEnd);
-    const endMatch = endPart.match(/(\d{1,2}):(\d{2})/);
-    if (endMatch) {
-      endHour = parseInt(endMatch[1], 10);
-      endMin = parseInt(endMatch[2], 10);
-      if (endHour < startHour || (endHour === startHour && endMin <= startMin)) {
-        crossMidnight = true;
-      }
-    }
-  } else if (b.durationMinutes) {
-    const totalMin = startHour * 60 + startMin + Number(b.durationMinutes);
-    endHour = Math.floor(totalMin / 60);
-    endMin = totalMin % 60;
-    if (endHour >= 24) {
-      crossMidnight = true;
-      endHour = endHour % 24;
+  let candidateBooking: any = b;
+  if (!hasExplicitInstant && schedule && isValidYmd(b.date)) {
+    const bDate = String(b.date).trim();
+    const rawStart = String(b.startTime || (b as any).time || b.start_time || '');
+    const parsedStart = parseClockTime(
+      rawStart.includes('T') ? rawStart.split('T')[1].substring(0, 5) : rawStart
+    );
+    const sameDayWin = resolveOperationalWindow(schedule, bDate);
+    const dayCfg = schedule.days[sameDayWin.weekday];
+    if (
+      sameDayWin.isOpen &&
+      dayCfg.crossesMidnight &&
+      parsedStart.ok &&
+      !parsedStart.is2400 &&
+      parsedStart.minutesFromMidnight < dayCfg.openMinutes &&
+      parsedStart.minutesFromMidnight <= dayCfg.closeTimeMinutes
+    ) {
+      candidateBooking = {
+        ...b,
+        operationalDate: bDate,
+        date: addDaysToYmd(bDate, 1),
+      };
     }
   }
 
-  const endDay = ymd.day + (crossMidnight ? 1 : 0);
-  const endDate = new Date(ymd.year, ymd.month - 1, endDay, endHour, endMin, 0, 0);
-  const endMs = endDate.getTime();
+  const resolvedContext = schedule ?? temporalContext;
+  const temporal = resolveBookingTemporal(candidateBooking, resolvedContext, {
+    fallbackDurationMinutes: 60,
+  });
 
-  if (isNaN(endMs)) return false;
-
-  if (endMs <= now.getTime()) {
-    return true;
+  if (!temporal.valid || temporal.endAtMs === null) {
+    return false;
   }
 
-  // Turno futuro con estado confirmado o scheduled
-  return false;
+  return classifyBookingTemporalState(temporal, nowMs, resolvedContext) === 'jugado';
 }
 
 export function calculateUserLifecycleMetrics(
   user: any,
   associatedBookings: RawBooking[] = [],
   systemDate: Date = new Date(),
-  organizedBookings?: RawBooking[]
+  organizedBookings?: RawBooking[],
+  temporalContext?: BookingTemporalContext
 ): UserLifecycleMetrics {
   const todayYMD = parseYMD(systemDate)!;
 
@@ -233,7 +254,7 @@ export function calculateUserLifecycleMetrics(
   });
 
   // Filtrar exclusivamente partidos que ya han sido jugados/finalizados
-  const playedBookings = activeBookings.filter(b => isBookingPlayed(b, systemDate));
+  const playedBookings = activeBookings.filter(b => isBookingPlayed(b, systemDate, temporalContext));
   const juegos = playedBookings.length;
 
   // A. Adquisición (T_adq)

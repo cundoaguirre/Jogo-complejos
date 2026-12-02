@@ -2,7 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDragControls } from 'motion/react';
 import { useFirebase } from '../../../components/FirebaseContext';
 import { isUserHiddenForComplex } from '../../../lib/crmActivityIndex';
-import { subscribeToBookings, subscribeToVenueProfile } from '../../../lib/firestoreSync';
+import {
+  getCachedVenueProfile,
+  subscribeToBookings,
+  subscribeToVenueProfile,
+} from '../../../lib/firestoreSync';
 import {
   isResolvedBookingPersistence,
   resolveBookingForPersistence,
@@ -31,6 +35,244 @@ import type {
   BookingPaymentRow,
   CreateMatchModalProps,
 } from '../types/agenda.types';
+
+export interface ResolveModalInitialTemporalInput {
+  initialData?: any;
+  courts: any[];
+  existingBookings: any[];
+  venueProfile?: any;
+}
+
+export interface ResolveModalInitialTemporalResult {
+  isEvent: boolean;
+  isPrefilledSlot: boolean;
+  isRealMatch: boolean;
+  isEditingExisting: boolean;
+  scheduleSnapshot: ReturnType<typeof normalizeComplexSchedule>;
+  initialCourtId: string | number;
+  currentCourt: any;
+  initialDate: string;
+  initialTime: string;
+  initialDuration: number;
+  courtPrice: number;
+  initialHostId: string;
+  initialClientName: string;
+  initialClientPhone: string;
+  initialClientEmail: string;
+  initialStatus: string;
+  initialPaymentStatus: string;
+  initialAmountPaid: number;
+  initialNotes: string;
+}
+
+export function resolveModalInitialTemporalState({
+  initialData,
+  courts,
+  existingBookings,
+  venueProfile,
+}: ResolveModalInitialTemporalInput): ResolveModalInitialTemporalResult {
+  const isEvent = Boolean(
+    initialData &&
+      (initialData.nativeEvent ||
+        initialData.target ||
+        initialData._reactName ||
+        typeof initialData.preventDefault === 'function')
+  );
+  const isPrefilledSlot = Boolean(
+    initialData?.isPrefilledFromSlot ||
+      initialData?.fromSlot ||
+      (!initialData?.id &&
+        (initialData?.courtId || initialData?.court_id || initialData?.startTime))
+  );
+  const isRealMatch = !isEvent && Boolean(initialData && initialData.id && !isPrefilledSlot);
+
+  const scheduleSnapshot = normalizeComplexSchedule(venueProfile);
+  let initialCourtId = courts.length > 0 ? courts[0].id : '';
+  let initialDate = getTodayLocalYMD(scheduleSnapshot.timeZone);
+  let initialTime = '18:00';
+  let initialHostId = '';
+  let initialClientName = '';
+  let initialClientPhone = '';
+  let initialClientEmail = '';
+  let initialStatus = 'confirmado';
+  let initialPaymentStatus = 'pending';
+  let initialAmountPaid = 0;
+  let initialNotes = '';
+  let resolvedMatchDuration: number | null = null;
+
+  if (isRealMatch) {
+    if (initialData.court_id || initialData.courtId) {
+      initialCourtId = initialData.court_id || initialData.courtId;
+    }
+
+    const resolvedTemporal = resolveBookingTemporalForAgenda(initialData, scheduleSnapshot);
+    const opDate = resolveBookingGridOperationalDate(
+      initialData,
+      scheduleSnapshot,
+      resolvedTemporal
+    );
+
+    if (opDate) {
+      initialDate = opDate;
+    } else if (resolvedTemporal.valid && resolvedTemporal.startCalendarDate) {
+      initialDate = resolvedTemporal.startCalendarDate;
+    } else if (initialData.date) {
+      initialDate = initialData.date;
+    }
+
+    if (resolvedTemporal.valid && resolvedTemporal.startTime) {
+      initialTime = resolvedTemporal.startTime;
+    } else if (initialData.startTime || initialData.time) {
+      initialTime = String(initialData.startTime || initialData.time).substring(0, 5);
+    }
+
+    if (resolvedTemporal.valid && resolvedTemporal.durationMinutes) {
+      resolvedMatchDuration = resolvedTemporal.durationMinutes;
+    } else if (Number(initialData?.durationMinutes) > 0) {
+      resolvedMatchDuration = Number(initialData.durationMinutes);
+    }
+
+    initialHostId = initialData.host_id || initialData.userId || '';
+    initialClientName = initialData.userName || initialData.clientName || '';
+    initialClientPhone = initialData.userPhone || initialData.clientPhone || '';
+    initialClientEmail = initialData.userEmail || initialData.clientEmail || '';
+    initialStatus = initialData.status || 'confirmado';
+    initialPaymentStatus = initialData.payment_status || initialData.paymentStatus || 'pending';
+    initialAmountPaid = Number(initialData.amount_paid ?? initialData.deposit ?? 0);
+    initialNotes = initialData.notes || '';
+  } else if (initialData && typeof initialData === 'object' && !isEvent) {
+    if (initialData.date) initialDate = initialData.date;
+    if (initialData.courtId || initialData.court_id) {
+      initialCourtId = initialData.courtId || initialData.court_id;
+    }
+    if (initialData.startTime || initialData.time) {
+      initialTime = String(initialData.startTime || initialData.time).substring(0, 5);
+    } else {
+      const win = getVenueScheduleWindow(scheduleSnapshot, initialDate);
+      if (!win.isOpen || win.slots.length === 0) {
+        initialTime = '';
+      } else if (!win.slots.includes('18:00')) {
+        initialTime = win.slots[0];
+      }
+    }
+    initialAmountPaid = 0;
+    initialPaymentStatus = 'pending';
+  } else {
+    const win = getVenueScheduleWindow(scheduleSnapshot, initialDate);
+    if (!win.isOpen || win.slots.length === 0) {
+      initialTime = '';
+    } else if (!win.slots.includes('18:00')) {
+      initialTime = win.slots[0];
+    }
+  }
+
+  const currentCourt =
+    courts.find((c) => String(c.id) === String(initialCourtId)) ||
+    (courts.length > 0 ? courts[0] : null);
+  let initialDuration =
+    isRealMatch && resolvedMatchDuration
+      ? resolvedMatchDuration
+      : isPrefilledSlot && Number(initialData?.durationMinutes) > 0
+      ? Number(initialData.durationMinutes)
+      : getCourtDefaultDuration(currentCourt);
+
+  // Si es nueva reserva con hora preseleccionada, adaptar duración al tiempo disponible hasta el cierre
+  if (!isRealMatch && initialDate && initialTime && initialCourtId) {
+    const durOptions = getAvailableDurationsForSlot({
+      date: initialDate,
+      time: initialTime,
+      courtId: initialCourtId,
+      existingBookings,
+      selectedCourt: currentCourt,
+      courts,
+      venue: scheduleSnapshot,
+    });
+    const currentValid = durOptions.find((d) => d.duration === initialDuration && d.available);
+    if (!currentValid) {
+      const firstValid = [...durOptions]
+        .sort((a, b) => b.duration - a.duration)
+        .find((d) => d.available);
+      if (firstValid) {
+        initialDuration = firstValid.duration;
+      }
+    }
+  }
+
+  const courtPrice = Number(
+    (isRealMatch ? initialData?.price ?? initialData?.price_total : undefined) ??
+      getCourtPriceForDuration(currentCourt, initialDuration)
+  );
+  if (isRealMatch) {
+    const hasExplicitPaid =
+      initialData.amount_paid !== undefined || initialData.deposit !== undefined;
+    if (
+      !hasExplicitPaid &&
+      initialPaymentStatus === 'partial' &&
+      initialAmountPaid === 0 &&
+      courtPrice > 0
+    ) {
+      initialAmountPaid = Math.round(courtPrice * 0.1);
+    } else if (
+      !hasExplicitPaid &&
+      initialPaymentStatus === 'paid' &&
+      initialAmountPaid === 0 &&
+      courtPrice > 0
+    ) {
+      initialAmountPaid = courtPrice;
+    }
+  } else {
+    initialAmountPaid = 0;
+    initialPaymentStatus = 'pending';
+  }
+
+  const isEditingExisting = Boolean(isRealMatch && initialData?.id);
+  return {
+    isEvent,
+    isPrefilledSlot,
+    isRealMatch,
+    isEditingExisting,
+    scheduleSnapshot,
+    initialCourtId,
+    currentCourt,
+    initialDate,
+    initialTime,
+    initialDuration,
+    courtPrice,
+    initialHostId,
+    initialClientName,
+    initialClientPhone,
+    initialClientEmail,
+    initialStatus,
+    initialPaymentStatus,
+    initialAmountPaid,
+    initialNotes,
+  };
+}
+
+export function canSwitchToCourtAtSlot(params: {
+  date: string;
+  time: string;
+  courtId: string | number;
+  excludeBookingId?: string | number;
+  existingBookings: any[];
+  courts: any[];
+  venue: any;
+}): boolean {
+  if (!params.date || !params.time) return true;
+  const targetCourt =
+    params.courts.find((c) => String(c.id) === String(params.courtId)) || null;
+  const opts = getAvailableDurationsForSlot({
+    date: params.date,
+    time: params.time,
+    courtId: params.courtId,
+    excludeBookingId: params.excludeBookingId,
+    existingBookings: params.existingBookings,
+    selectedCourt: targetCourt,
+    courts: params.courts,
+    venue: params.venue,
+  });
+  return opts.some((d) => d.available);
+}
 
 const DEFAULT_BOOKING_METHODS = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
 
@@ -95,7 +337,9 @@ export function useCreateMatchModal({
   });
 
   const [existingBookings, setExistingBookings] = useState<any[]>([]);
-  const [venue, setVenue] = useState<any>(null);
+  const [venue, setVenue] = useState<any>(() =>
+    complexId ? getCachedVenueProfile(complexId) : null
+  );
 
   const userSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [userSearch, setUserSearch] = useState('');
@@ -105,6 +349,8 @@ export function useCreateMatchModal({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const initialPaidOnOpenRef = useRef<number>(0);
+  const hasUserEditedTemporalRef = useRef<boolean>(false);
+  const lastSyncedVenueRef = useRef<any>(null);
   const originalSlotSignatureRef = useRef<{
     courtId: string;
     date: string;
@@ -152,7 +398,13 @@ export function useCreateMatchModal({
 
   // Suscripciones en tiempo real a Firestore para horarios del complejo y turnos existentes
   useEffect(() => {
-    if (!isOpen || !complexId) return;
+    if (!complexId) {
+      setVenue(null);
+      return;
+    }
+    const cachedVenue = getCachedVenueProfile(complexId);
+    setVenue(cachedVenue || null);
+    if (!isOpen) return;
     const unsubVenue = subscribeToVenueProfile(complexId, (profile) => {
       if (profile) setVenue(profile);
     });
@@ -165,164 +417,55 @@ export function useCreateMatchModal({
     };
   }, [isOpen, complexId]);
 
+  const setModalData: React.Dispatch<React.SetStateAction<any>> = useCallback((updater) => {
+    setData((prev: any) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (
+        next &&
+        prev &&
+        (next.date !== prev.date ||
+          next.time !== prev.time ||
+          String(next.court_id) !== String(prev.court_id) ||
+          Number(next.durationMinutes) !== Number(prev.durationMinutes))
+      ) {
+        hasUserEditedTemporalRef.current = true;
+      }
+      return next;
+    });
+  }, []);
+
   // Inicialización de datos al abrir o cambiar initialData
   useEffect(() => {
     if (!isOpen) return;
+    hasUserEditedTemporalRef.current = false;
 
-    const isEvent =
-      initialData &&
-      (initialData.nativeEvent ||
-        initialData.target ||
-        initialData._reactName ||
-        typeof initialData.preventDefault === 'function');
-    const isPrefilledSlot = Boolean(
-      initialData?.isPrefilledFromSlot ||
-        initialData?.fromSlot ||
-        (!initialData?.id &&
-          (initialData?.courtId || initialData?.court_id || initialData?.startTime))
-    );
-    const isRealMatch = !isEvent && Boolean(initialData && initialData.id && !isPrefilledSlot);
+    const venueSnapshot = venue || (complexId ? getCachedVenueProfile(complexId) : null);
+    lastSyncedVenueRef.current = venueSnapshot;
+    const resolved = resolveModalInitialTemporalState({
+      initialData,
+      courts,
+      existingBookings,
+      venueProfile: venueSnapshot,
+    });
 
-    const scheduleSnapshot = normalizeComplexSchedule(venue);
-    let initialCourtId = courts.length > 0 ? courts[0].id : '';
-    let initialDate = getTodayLocalYMD(scheduleSnapshot.timeZone);
-    let initialTime = '18:00';
-    let initialHostId = '';
-    let initialClientName = '';
-    let initialClientPhone = '';
-    let initialClientEmail = '';
-    let initialStatus = 'confirmado';
-    let initialPaymentStatus = 'pending';
-    let initialAmountPaid = 0;
-    let initialNotes = '';
-    let resolvedMatchDuration: number | null = null;
+    const {
+      isRealMatch,
+      isEditingExisting,
+      initialCourtId,
+      initialDate,
+      initialTime,
+      initialDuration,
+      courtPrice,
+      initialHostId,
+      initialClientName,
+      initialClientPhone,
+      initialClientEmail,
+      initialStatus,
+      initialPaymentStatus,
+      initialAmountPaid,
+      initialNotes,
+    } = resolved;
 
-    if (isRealMatch) {
-      if (initialData.court_id || initialData.courtId) {
-        initialCourtId = initialData.court_id || initialData.courtId;
-      }
-
-      const resolvedTemporal = resolveBookingTemporalForAgenda(initialData, scheduleSnapshot);
-      const opDate = resolveBookingGridOperationalDate(
-        initialData,
-        scheduleSnapshot,
-        resolvedTemporal
-      );
-
-      if (opDate) {
-        initialDate = opDate;
-      } else if (resolvedTemporal.valid && resolvedTemporal.startCalendarDate) {
-        initialDate = resolvedTemporal.startCalendarDate;
-      } else if (initialData.date) {
-        initialDate = initialData.date;
-      }
-
-      if (resolvedTemporal.valid && resolvedTemporal.startTime) {
-        initialTime = resolvedTemporal.startTime;
-      } else if (initialData.startTime || initialData.time) {
-        initialTime = String(initialData.startTime || initialData.time).substring(0, 5);
-      }
-
-      if (resolvedTemporal.valid && resolvedTemporal.durationMinutes) {
-        resolvedMatchDuration = resolvedTemporal.durationMinutes;
-      } else if (Number(initialData?.durationMinutes) > 0) {
-        resolvedMatchDuration = Number(initialData.durationMinutes);
-      }
-
-      initialHostId = initialData.host_id || initialData.userId || '';
-      initialClientName = initialData.userName || initialData.clientName || '';
-      initialClientPhone = initialData.userPhone || initialData.clientPhone || '';
-      initialClientEmail = initialData.userEmail || initialData.clientEmail || '';
-      initialStatus = initialData.status || 'confirmado';
-      initialPaymentStatus = initialData.payment_status || initialData.paymentStatus || 'pending';
-      initialAmountPaid = Number(initialData.amount_paid ?? initialData.deposit ?? 0);
-      initialNotes = initialData.notes || '';
-    } else if (initialData && typeof initialData === 'object' && !isEvent) {
-      if (initialData.date) initialDate = initialData.date;
-      if (initialData.courtId || initialData.court_id) {
-        initialCourtId = initialData.courtId || initialData.court_id;
-      }
-      if (initialData.startTime || initialData.time) {
-        initialTime = String(initialData.startTime || initialData.time).substring(0, 5);
-      } else {
-        const win = getVenueScheduleWindow(scheduleSnapshot, initialDate);
-        if (!win.isOpen || win.slots.length === 0) {
-          initialTime = '';
-        } else if (!win.slots.includes('18:00')) {
-          initialTime = win.slots[0];
-        }
-      }
-      initialAmountPaid = 0;
-      initialPaymentStatus = 'pending';
-    } else {
-      const win = getVenueScheduleWindow(scheduleSnapshot, initialDate);
-      if (!win.isOpen || win.slots.length === 0) {
-        initialTime = '';
-      } else if (!win.slots.includes('18:00')) {
-        initialTime = win.slots[0];
-      }
-    }
-
-    const currentCourt =
-      courts.find((c) => String(c.id) === String(initialCourtId)) ||
-      (courts.length > 0 ? courts[0] : null);
-    let initialDuration =
-      isRealMatch && resolvedMatchDuration
-        ? resolvedMatchDuration
-        : isPrefilledSlot && Number(initialData?.durationMinutes) > 0
-        ? Number(initialData.durationMinutes)
-        : getCourtDefaultDuration(currentCourt);
-
-    // Si es nueva reserva con hora preseleccionada, adaptar duración al tiempo disponible hasta el cierre
-    if (!isRealMatch && initialDate && initialTime && initialCourtId) {
-      const durOptions = getAvailableDurationsForSlot({
-        date: initialDate,
-        time: initialTime,
-        courtId: initialCourtId,
-        existingBookings,
-        selectedCourt: currentCourt,
-        courts,
-        venue: scheduleSnapshot,
-      });
-      const currentValid = durOptions.find((d) => d.duration === initialDuration && d.available);
-      if (!currentValid) {
-        const firstValid = [...durOptions]
-          .sort((a, b) => b.duration - a.duration)
-          .find((d) => d.available);
-        if (firstValid) {
-          initialDuration = firstValid.duration;
-        }
-      }
-    }
-
-    const courtPrice = Number(
-      (isRealMatch ? initialData?.price ?? initialData?.price_total : undefined) ??
-        getCourtPriceForDuration(currentCourt, initialDuration)
-    );
-    if (isRealMatch) {
-      const hasExplicitPaid =
-        initialData.amount_paid !== undefined || initialData.deposit !== undefined;
-      if (
-        !hasExplicitPaid &&
-        initialPaymentStatus === 'partial' &&
-        initialAmountPaid === 0 &&
-        courtPrice > 0
-      ) {
-        initialAmountPaid = Math.round(courtPrice * 0.1);
-      } else if (
-        !hasExplicitPaid &&
-        initialPaymentStatus === 'paid' &&
-        initialAmountPaid === 0 &&
-        courtPrice > 0
-      ) {
-        initialAmountPaid = courtPrice;
-      }
-    } else {
-      initialAmountPaid = 0;
-      initialPaymentStatus = 'pending';
-    }
-
-    const isEditingExisting = Boolean(isRealMatch && initialData?.id);
     initialPaidOnOpenRef.current = isEditingExisting
       ? Math.max(0, Number(initialAmountPaid) || 0)
       : 0;
@@ -400,6 +543,60 @@ export function useCreateMatchModal({
       ]);
     }
   }, [isOpen, initialData, courts]);
+
+  // Re-sincronizar campos temporales cuando llega el perfil del complejo de forma asíncrona
+  // sin pisar cambios manuales hechos por el usuario tras abrir el modal
+  useEffect(() => {
+    if (
+      !isOpen ||
+      !venue ||
+      hasUserEditedTemporalRef.current ||
+      lastSyncedVenueRef.current === venue
+    ) {
+      return;
+    }
+    lastSyncedVenueRef.current = venue;
+
+    const resolved = resolveModalInitialTemporalState({
+      initialData,
+      courts,
+      existingBookings,
+      venueProfile: venue,
+    });
+
+    if (resolved.isEditingExisting) {
+      originalSlotSignatureRef.current = {
+        courtId: String(resolved.initialCourtId),
+        date: resolved.initialDate,
+        time: resolved.initialTime,
+        durationMinutes: resolved.initialDuration,
+      };
+    }
+
+    setData((prev: any) => {
+      if (
+        prev.date === resolved.initialDate &&
+        prev.time === resolved.initialTime &&
+        Number(prev.durationMinutes) === resolved.initialDuration
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        date: resolved.initialDate,
+        time: resolved.initialTime,
+        durationMinutes: resolved.initialDuration,
+      };
+    });
+
+    if (resolved.isEditingExisting && initialPaidOnOpenRef.current <= 0) {
+      setBookingPayments((prev) =>
+        prev.length === 1 && prev[0].method === 'Pendiente'
+          ? [{ ...prev[0], amount: resolved.courtPrice > 0 ? resolved.courtPrice : '' }]
+          : prev
+      );
+    }
+  }, [isOpen, venue, initialData, courts]);
 
   const isJogoCreated = Boolean(
     (initialData || data)?.createdSource === 'jogo' ||
@@ -498,6 +695,20 @@ export function useCreateMatchModal({
     [data.date, data.time, data.id, existingBookings, courts, selectedDuration, complexSchedule]
   );
 
+  const isCourtSwitchDisabled = useCallback(
+    (courtId: string | number) =>
+      !canSwitchToCourtAtSlot({
+        date: data.date,
+        time: data.time,
+        courtId,
+        excludeBookingId: data.id,
+        existingBookings,
+        courts,
+        venue: complexSchedule,
+      }),
+    [data.date, data.time, data.id, existingBookings, courts, complexSchedule]
+  );
+
   // Sincronización reactiva cuando cambia fecha, cancha o configuración horaria del complejo
   useEffect(() => {
     if (!isOpen || !data.date || !data.court_id) return;
@@ -532,15 +743,22 @@ export function useCreateMatchModal({
     if (availableHours.length > 0) {
       setData((prev: any) => ({ ...prev, time: availableHours[0] }));
     } else {
-      // Buscar si alguna duración menor tiene disponibilidad en el día
-      const fallback30 = getAvailableHours(30);
-      if (fallback30.length > 0 && selectedDuration !== 30) {
-        setData((prev: any) => ({
-          ...prev,
-          time: fallback30[0],
-          durationMinutes: 30,
-        }));
-      } else if (data.time) {
+      // Buscar en orden descendente [60, 30] si alguna duración menor tiene disponibilidad en el día
+      const fallbackDurations = [60, 30].filter((d) => d < selectedDuration);
+      let adapted = false;
+      for (const dur of fallbackDurations) {
+        const fallbackHours = getAvailableHours(dur);
+        if (fallbackHours.length > 0) {
+          setData((prev: any) => ({
+            ...prev,
+            time: fallbackHours[0],
+            durationMinutes: dur,
+          }));
+          adapted = true;
+          break;
+        }
+      }
+      if (!adapted && data.time) {
         setData((prev: any) => ({ ...prev, time: '' }));
       }
     }
@@ -821,6 +1039,22 @@ export function useCreateMatchModal({
 
     const isEditing = Boolean(data.id);
     const previousDeposit = isEditing ? initialPaidOnOpenRef.current : 0;
+
+    if (!isCancelled && isEditing && previousDeposit > 0) {
+      if (priceTotal > 0 && priceTotal + 0.01 < previousDeposit) {
+        setErrorMessage(
+          `El nuevo precio ($${priceTotal.toLocaleString()}) no puede ser menor al importe ya cobrado ($${previousDeposit.toLocaleString()}). Para devolver dinero, usá Cancelar reserva.`
+        );
+        return;
+      }
+      if (paidAmount + 0.01 < previousDeposit) {
+        setErrorMessage(
+          `No podés reducir los cobros ya registrados ($${previousDeposit.toLocaleString()}). Para registrar una devolución, usá Cancelar reserva.`
+        );
+        return;
+      }
+    }
+
     const deltaPaid = isEditing
       ? Math.max(0, Number((paidAmount - previousDeposit).toFixed(2)))
       : paidAmount;
@@ -855,6 +1089,12 @@ export function useCreateMatchModal({
       ? 'seña'
       : 'pendiente';
 
+    const resolvedHostId = selectedHost?.id
+      ? String(selectedHost.id)
+      : data.host_id && String(data.host_id) !== '0' && !String(data.host_id).startsWith('temp_')
+      ? String(data.host_id)
+      : '0';
+
     setIsSubmitting(true);
     try {
       const resolvedCanonId = selectedHost?.canonicalId || data.canonicalId;
@@ -871,11 +1111,14 @@ export function useCreateMatchModal({
         courtName,
         clientName,
         userName: clientName,
+        host_name: clientName,
         clientPhone,
         userPhone: clientPhone,
+        host_phone: clientPhone,
         clientEmail,
         userEmail: clientEmail,
-        userId: selectedHost?.id ? String(selectedHost.id) : '0',
+        userId: resolvedHostId,
+        host_id: resolvedHostId,
         date: data.date,
         startTime: temporalResolution.persistedStartTime,
         endTime: endTimeStr,
@@ -903,7 +1146,7 @@ export function useCreateMatchModal({
             }),
         status: isCancelled
           ? 'cancelado'
-          : endAtMs < Date.now()
+          : endAtMs <= Date.now()
           ? 'jugado'
           : 'confirmado',
         paymentStatus,
@@ -964,7 +1207,6 @@ export function useCreateMatchModal({
   };
 
   const handleCourtChange = (newCourtId: string) => {
-    if (isCourtOccupiedForTime(newCourtId)) return;
     const court = courts.find((c) => String(c.id) === String(newCourtId));
     let nextDuration = !data.id ? getCourtDefaultDuration(court) : selectedDuration;
 
@@ -979,6 +1221,9 @@ export function useCreateMatchModal({
         courts,
         venue: complexSchedule,
       });
+      if (!nextDurOptions.some((d) => d.available)) {
+        return;
+      }
       const isNextValid = nextDurOptions.some(
         (d) => d.duration === nextDuration && d.available
       );
@@ -992,11 +1237,12 @@ export function useCreateMatchModal({
       }
     }
 
+    hasUserEditedTemporalRef.current = true;
     const newPrice = getCourtPriceForDuration(court, nextDuration);
     setData((prev: any) => ({
       ...prev,
       court_id: newCourtId,
-      ...(!prev.id ? { durationMinutes: nextDuration } : {}),
+      durationMinutes: nextDuration,
     }));
     if (data.id && initialPaidOnOpenRef.current <= 0 && bookingPayments.length <= 1) {
       setBookingPayments([
@@ -1062,7 +1308,7 @@ export function useCreateMatchModal({
     step,
     setStep,
     data,
-    setData,
+    setData: setModalData,
     selectedCourt,
     selectedDuration,
     durationOptions,
@@ -1106,6 +1352,7 @@ export function useCreateMatchModal({
     orderedBookingMethods,
     bookingSheetDragControls,
     isCourtOccupiedForTime,
+    isCourtSwitchDisabled,
     handleCourtChange,
     handleProceedToPayment,
     handleSubmit,
