@@ -119,7 +119,7 @@ export const FinanceSummaryCard: React.FC<FinanceSummaryCardProps> = ({
         {topKpiCards.map((card) => (
           <div
             key={card.key}
-            className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-none px-2.5 py-3 sm:px-3 sm:py-3.5 flex flex-col justify-start min-w-0"
+            className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none px-2.5 py-3 sm:px-3 sm:py-3.5 flex flex-col justify-start min-w-0"
           >
             {/* Grupo 1: Título */}
             <div className="text-[9.5px] md:text-xs font-bold text-[#999494] dark:text-slate-400 leading-tight truncate">
@@ -163,7 +163,7 @@ export const FinanceSummaryCard: React.FC<FinanceSummaryCardProps> = ({
         isAmountsHidden={isAmountsHidden}
         className="cursor-pointer block"
       >
-        <div className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-none px-3.5 py-3.5 sm:px-4 sm:py-4 flex items-center justify-between gap-3">
+        <div className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none px-3.5 py-3.5 sm:px-4 sm:py-4 flex items-center justify-between gap-3">
           {/* Izquierda: Ícono billetera a la izquierda + bloque Caja / monto / comparación alineado a su columna */}
           <div className="min-w-0 flex-1 flex items-start gap-2.5 sm:gap-3">
             <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-[6px] bg-[#062EFC]/20 text-[#062EFC] dark:bg-[#062EFC]/25 dark:text-[#6680FF] flex items-center justify-center shrink-0">

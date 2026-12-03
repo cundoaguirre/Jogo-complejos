@@ -99,6 +99,60 @@ export interface MatchListCardProps {
   resolvedTemporal?: ResolvedBookingTemporal;
 }
 
+export interface MatchListCardDisplay {
+  clientName: string;
+  courtName: string;
+  showCourt: boolean;
+  deposit: number;
+  totalPrice: number;
+  matchDate: string;
+  matchTime: string;
+  formattedDateTime: string;
+}
+
+export interface AgendaMatchStatusBadgeProps {
+  category: AgendaMatchCategory;
+}
+
+export interface AgendaListEmptyStateProps {
+  message: string;
+}
+
+export interface AgendaListSectionItem {
+  match: Match;
+  temporal: ResolvedBookingTemporal;
+}
+
+export interface AgendaListSectionConfig {
+  key: string;
+  category: AgendaMatchCategory;
+  title: string;
+  emptyText: string;
+  items: AgendaListSectionItem[];
+  isMutedTitle?: boolean;
+}
+
+export interface AgendaListGroupCardProps {
+  section: AgendaListSectionConfig;
+  isCollapsed: boolean;
+  onToggle: () => void;
+  courtsCount: number;
+  getMatchHostDisplayName: (match: Match) => string;
+  onMatchClick: (match: Match) => void;
+}
+
+export interface AgendaListSectionProps {
+  enJuego: AgendaListSectionItem[];
+  proximos: AgendaListSectionItem[];
+  jugados: AgendaListSectionItem[];
+  cancelados: AgendaListSectionItem[];
+  collapsedSections?: AgendaSectionCollapseState;
+  onToggleSection?: (sectionKey: string) => void;
+  courtsCount: number;
+  getMatchHostDisplayName: (match: Match) => string;
+  onMatchClick: (match: Match) => void;
+}
+
 export interface CreateMatchModalProps {
   isOpen: boolean;
   onClose: () => void;

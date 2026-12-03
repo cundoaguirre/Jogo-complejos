@@ -23,7 +23,6 @@ import {
   resolveAgendaGridTimeline
 } from '../domain/agendaTemporalHelpers';
 import type {
-  AgendaSectionCollapseState,
   ScheduleViewMode,
   ScheduleViewProps
 } from '../types/agenda.types';
@@ -134,15 +133,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     }
     return 64;
   });
-
-  // Collapsible state for the 4 list sections (cancelados colapsado por defecto)
-  const [collapsedSections, setCollapsedSections] = useState<AgendaSectionCollapseState>({
-    cancelados: true
-  });
-
-  const toggleSection = (sectionKey: string) => {
-    setCollapsedSections(prev => ({ ...prev, [sectionKey]: !prev[sectionKey] }));
-  };
 
   // Pinch-to-zoom gesture refs and handlers
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -439,8 +429,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               proximos={proximos}
               jugados={jugados}
               cancelados={cancelados}
-              collapsedSections={collapsedSections}
-              onToggleSection={toggleSection}
               courtsCount={courts.length}
               getMatchHostDisplayName={getMatchHostDisplayName}
               onMatchClick={onMatchClick}

@@ -11,8 +11,10 @@ import {
   isValidYmd,
   parseYmdParts,
   resolveComplexTimeZone,
+  type ResolvedBookingTemporal,
 } from '../../../shared/temporal';
-import type { AgendaWeekDayItem } from '../types/agenda.types';
+import type { Match } from '../../../types';
+import type { AgendaWeekDayItem, MatchListCardDisplay } from '../types/agenda.types';
 
 const SPANISH_MONTHS_LONG = [
   'Enero',
@@ -106,4 +108,52 @@ export function formatListCardDateTime(dateStr?: string, timeStr?: string): stri
     return `${parts.day} de ${monthName}, ${cleanTime}hs`;
   }
   return `${dateStr}, ${cleanTime}hs`;
+}
+
+export function resolveMatchListCardDisplay(params: {
+  match: Match;
+  courtsCount: number;
+  displayClientName?: string;
+  resolvedTemporal?: ResolvedBookingTemporal;
+}): MatchListCardDisplay {
+  const { match, courtsCount, displayClientName, resolvedTemporal } = params;
+  const deposit = Number(match.deposit ?? match.amount_paid ?? 0);
+  const totalPrice = Number(match.price_total ?? match.price ?? 0);
+  const clientName =
+    displayClientName ||
+    match.host_name ||
+    match.userName ||
+    (match as any).user_name ||
+    (match as any).clientName ||
+    'Cliente';
+  const courtName = match.courtName || match.court_name || 'Cancha';
+  const showCourt = courtsCount > 1;
+
+  const fallbackDate =
+    match.date || (match.start_time ? String(match.start_time).split('T')[0] : '');
+  const fallbackTime =
+    match.startTime ||
+    (match.start_time && match.start_time.includes('T')
+      ? match.start_time.split('T')[1].substring(0, 5)
+      : '');
+
+  const matchDate =
+    resolvedTemporal?.valid && resolvedTemporal.startCalendarDate
+      ? resolvedTemporal.startCalendarDate
+      : fallbackDate;
+  const matchTime =
+    resolvedTemporal?.valid && resolvedTemporal.startTime
+      ? resolvedTemporal.startTime
+      : fallbackTime;
+
+  return {
+    clientName,
+    courtName,
+    showCourt,
+    deposit,
+    totalPrice,
+    matchDate,
+    matchTime,
+    formattedDateTime: formatListCardDateTime(matchDate, matchTime),
+  };
 }

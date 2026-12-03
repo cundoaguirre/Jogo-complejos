@@ -126,7 +126,7 @@ export const FinanceTimelineSection: React.FC<FinanceTimelineSectionProps> = ({
 
   return (
     <div className="lg:col-span-7">
-      <div className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-none p-4 sm:p-5 pb-36 flex flex-col space-y-4">
+      <div className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none p-4 sm:p-5 pb-36 flex flex-col space-y-4">
         {/* Fila Superior: Pestañas Movimientos | Operaciones y Filtro desplegable */}
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-5 sm:gap-6">
