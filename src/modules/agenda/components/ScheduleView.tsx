@@ -1,25 +1,16 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import {
-  AlertCircle,
-  CalendarPlus,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Moon,
-  Plus
-} from 'lucide-react';
+import { AlertCircle, Moon, Plus } from 'lucide-react';
 import { cn } from '../../../lib/utils';
 import { findMatchingLocalUser, isGenericPlaceholderName } from '../../../lib/crmActivityIndex';
 import {
+  getCachedBookingsForComplex,
   getCachedVenueProfile,
   subscribeToBookings,
   subscribeToCourts,
   subscribeToVenueProfile
 } from '../../../lib/firestoreSync';
 import { normalizeComplexSchedule } from '../../../shared/temporal';
-import { AgendaGrid } from './AgendaGrid';
 import type { Court, Match } from '../../../types';
-import { MatchListCard } from './MatchListCard';
 import {
   formatMonthYearHeading,
   getTodayLocalYMD,
@@ -36,6 +27,12 @@ import type {
   ScheduleViewMode,
   ScheduleViewProps
 } from '../types/agenda.types';
+import { AgendaCourtSelectorCard } from './AgendaCourtSelectorCard';
+import { AgendaFloatingCreateButton } from './AgendaFloatingCreateButton';
+import { AgendaGrid } from './AgendaGrid';
+import { AgendaListSection } from './AgendaListSection';
+import { AgendaViewSelector } from './AgendaViewSelector';
+import { AgendaWeekSelectorCard } from './AgendaWeekSelectorCard';
 
 export const ScheduleView: React.FC<ScheduleViewProps> = ({
   onMatchClick,
@@ -82,18 +79,25 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     getTodayLocalYMD(normalizeComplexSchedule(complexId ? getCachedVenueProfile(complexId) : null).timeZone)
   );
 
-  // Firestore snapshots in memory - Inicializados con props para eliminar parpadeo
-  const [matches, setMatches] = useState<Match[]>(() => Array.isArray(initialBookings) ? initialBookings : []);
-  const [courts, setCourts] = useState<Court[]>(() => Array.isArray(initialCourts) ? initialCourts : []);
-  const [isCourtsLoaded, setIsCourtsLoaded] = useState<boolean>(() => Array.isArray(initialCourts) && initialCourts.length > 0);
+  // Firestore snapshots en memoria inicializados con props o caché compartida
+  const [matches, setMatches] = useState<Match[]>(() => {
+    if (Array.isArray(initialBookings)) return initialBookings;
+    return complexId ? getCachedBookingsForComplex(complexId) ?? [] : [];
+  });
+  const [courts, setCourts] = useState<Court[]>(() =>
+    Array.isArray(initialCourts) ? initialCourts : []
+  );
+  const [isCourtsLoaded, setIsCourtsLoaded] = useState<boolean>(
+    () => Array.isArray(initialCourts) && initialCourts.length > 0
+  );
 
-  // Sincronizar en memoria si llegan initialCourts/initialBookings
+  // Sincronizar en memoria si llegan initialCourts/initialBookings desde App
   useEffect(() => {
-    if (Array.isArray(initialCourts) && initialCourts.length > 0 && courts.length === 0) {
+    if (Array.isArray(initialCourts) && initialCourts.length > 0) {
       setCourts(initialCourts);
       setIsCourtsLoaded(true);
     }
-    if (Array.isArray(initialBookings) && initialBookings.length > 0 && matches.length === 0) {
+    if (Array.isArray(initialBookings) && initialBookings.length > 0) {
       setMatches(initialBookings);
     }
   }, [initialCourts, initialBookings]);
@@ -107,7 +111,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
           const parsed = JSON.parse(saved);
           if (Array.isArray(parsed) && parsed.length > 0) return parsed;
         }
-      } catch (e) {}
+      } catch {}
     }
     if (Array.isArray(initialCourts) && initialCourts.length > 0) {
       return [initialCourts[0].id];
@@ -126,7 +130,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
           const val = parseInt(saved, 10);
           if (!isNaN(val) && val >= 32 && val <= 120) return val;
         }
-      } catch (e) {}
+      } catch {}
     }
     return 64;
   });
@@ -175,7 +179,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       initialSlotHeight.current = null;
       try {
         localStorage.setItem('jogo_agenda_zoom', String(slotHeight));
-      } catch (e) {}
+      } catch {}
     }
   };
 
@@ -184,12 +188,12 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       const next = Math.max(32, Math.min(120, prev + delta));
       try {
         localStorage.setItem('jogo_agenda_zoom', String(next));
-      } catch (e) {}
+      } catch {}
       return next;
     });
   };
 
-  // Firestore reactive subscriptions (Multi-tenant scoped to complexId)
+  // Firestore reactive subscriptions (Multi-tenant scoped to complexId, compartidas sin duplicar lecturas)
   useEffect(() => {
     hasUserSelectedDateRef.current = false;
     if (!complexId) {
@@ -242,7 +246,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     if (selectedCourtIds.length > 0) {
       try {
         localStorage.setItem('jogo_agenda_selected_courts', JSON.stringify(selectedCourtIds));
-      } catch (e) {}
+      } catch {}
     }
   }, [selectedCourtIds]);
 
@@ -306,414 +310,147 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     [matches, complexSchedule, nowMs]
   );
 
-  return (
-    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col space-y-3.5 relative pb-0">
-      {/* 1.2. Selector de Vista: Montado directamente sobre el fondo general, alineado a la izquierda */}
-      <div className="flex items-center justify-between px-1 relative lg:hidden">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setViewMode('calendar')}
-            className={cn(
-              "transition-all cursor-pointer",
-              viewMode === 'calendar'
-                ? "bg-gray-200/90 dark:bg-slate-800 text-gray-700 dark:text-white font-bold rounded-full px-5 py-1.5 text-xs sm:text-sm shadow-2xs"
-                : "bg-transparent text-gray-400 hover:text-gray-600 dark:text-slate-400 font-semibold px-4 py-1.5 text-xs sm:text-sm"
-            )}
-          >
-            Calendario
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('list')}
-            className={cn(
-              "transition-all cursor-pointer",
-              viewMode === 'list'
-                ? "bg-gray-200/90 dark:bg-slate-800 text-gray-700 dark:text-white font-bold rounded-full px-5 py-1.5 text-xs sm:text-sm shadow-2xs"
-                : "bg-transparent text-gray-400 hover:text-gray-600 dark:text-slate-400 font-semibold px-4 py-1.5 text-xs sm:text-sm"
-            )}
-          >
-            Lista
-          </button>
-        </div>
+  const monthYearHeading = useMemo(
+    () => formatMonthYearHeading(selectedDateStr),
+    [selectedDateStr]
+  );
 
-        {/* Zoom Controls (para escritorio / accesibilidad en vista Calendario) */}
-        {viewMode === 'calendar' && (
-          <div className="hidden sm:flex items-center gap-1 bg-white dark:bg-slate-800 rounded-xl px-2 py-1 border border-gray-200/60 dark:border-slate-700 shadow-xs">
-            <button
-              type="button"
-              onClick={() => updateZoomStep(-8)}
-              className="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-gray-100 dark:hover:bg-slate-700 text-gray-600 dark:text-slate-300 text-sm font-bold cursor-pointer transition-colors"
-              title="Reducir altura (Zoom Out)"
-            >
-              -
-            </button>
-            <span className="text-[11px] font-mono text-gray-400 dark:text-slate-500 px-1 font-semibold">
-              {slotHeight}px
-            </span>
-            <button
-              type="button"
-              onClick={() => updateZoomStep(8)}
-              className="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-gray-100 dark:hover:bg-slate-700 text-gray-600 dark:text-slate-300 text-sm font-bold cursor-pointer transition-colors"
-              title="Aumentar altura (Zoom In)"
-            >
-              +
-            </button>
-          </div>
-        )}
-      </div>
+  return (
+    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col space-y-3 relative pb-0">
+      {/* Selector de vista Calendario | Lista sobre lienzo #FAFAFA */}
+      <AgendaViewSelector
+        viewMode={viewMode}
+        onChangeViewMode={setViewMode}
+        slotHeight={slotHeight}
+        onZoomStep={updateZoomStep}
+      />
 
       {/* Manejo de Canchas Vacías */}
       {isCourtsLoaded && courts.length === 0 ? (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 md:p-12 text-center my-4 shadow-sm">
-          <div className="w-16 h-16 rounded-3xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto mb-4 border border-amber-200/60 dark:border-amber-800/40">
-            <AlertCircle size={32} />
+        <div className="bg-[#FFFFFF] dark:bg-slate-900 border-0 shadow-none rounded-[6px] p-8 md:p-12 text-center my-2">
+          <div className="w-14 h-14 rounded-2xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto mb-4">
+            <AlertCircle size={28} />
           </div>
-          <h3 className="text-lg font-bold text-gray-900 dark:text-white mb-2">No hay canchas configuradas</h3>
-          <p className="text-sm text-gray-500 dark:text-slate-400 max-w-md mx-auto mb-6">
+          <h3 className="text-base font-bold text-[#535353] dark:text-white mb-2">
+            No hay canchas configuradas
+          </h3>
+          <p className="text-xs sm:text-sm text-[#999494] dark:text-slate-400 max-w-md mx-auto mb-6">
             Este complejo deportivo aún no tiene canchas registradas en su sede. Para habilitar la grilla horaria y poder recibir reservas, agrega tu primera cancha desde la sección de Perfil.
           </p>
           {onNavigate && (
             <button
               type="button"
               onClick={() => onNavigate('profile')}
-              className="inline-flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-5 py-2.5 rounded-xl font-bold text-sm shadow-md transition-all active:scale-95 cursor-pointer"
+              className="inline-flex items-center gap-2 bg-[#129D44] hover:bg-[#099309] text-white px-5 py-2.5 rounded-xl font-bold text-sm transition-all active:scale-95 cursor-pointer"
             >
               <Plus size={16} /> Configurar Canchas en Perfil
             </button>
           )}
         </div>
       ) : (
-      <div className="lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start flex-1">
-
-        {/* =================================================================== */}
-        {/* COLUMNA IZQUIERDA: CALENDARIO (Mobile: si viewMode==='calendar' | PC: siempre visible col-span-7) */}
-        {/* =================================================================== */}
-        <div className={cn("space-y-3.5 lg:col-span-7", viewMode === 'calendar' ? "flex flex-col flex-1" : "hidden lg:flex lg:flex-col")}>
-          {/* Tarjeta de Calendario Semanal */}
-          <div className="shrink-0 bg-white dark:bg-slate-900 p-4 lg:p-5 rounded-3xl border border-gray-100 dark:border-slate-800 shadow-sm space-y-3">
-            <div className="flex items-center justify-between px-1">
-              <button
-                type="button"
-                onClick={() => {
-                  hasUserSelectedDateRef.current = true;
-                  setSelectedDateStr(prev => shiftDateYMD(prev, -7, complexSchedule.timeZone));
-                }}
-                className="p-2 text-gray-400 hover:text-gray-600 dark:text-slate-500 dark:hover:text-slate-300 rounded-full transition-colors cursor-pointer"
-                title="Semana anterior"
-                aria-label="Semana anterior"
-              >
-                <ChevronLeft size={20} />
-              </button>
-
-              <div className="text-center">
-                <h3 className="font-bold text-base sm:text-lg lg:text-xl text-gray-700 dark:text-white capitalize">
-                  {formatMonthYearHeading(selectedDateStr)}
-                </h3>
-                <p className="text-xs lg:text-sm text-gray-500 dark:text-slate-400 mt-0.5">
-                  {dayBookingsCount === 0
-                    ? 'Sin reservas confirmadas'
-                    : `${dayBookingsCount} ${dayBookingsCount === 1 ? 'reserva confirmada' : 'reservas confirmadas'}`}
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  hasUserSelectedDateRef.current = true;
-                  setSelectedDateStr(prev => shiftDateYMD(prev, 7, complexSchedule.timeZone));
-                }}
-                className="p-2 text-gray-400 hover:text-gray-600 dark:text-slate-500 dark:hover:text-slate-300 rounded-full transition-colors cursor-pointer"
-                title="Semana siguiente"
-                aria-label="Semana siguiente"
-              >
-                <ChevronRight size={20} />
-              </button>
-            </div>
-
-            {/* 7 Columnas: Lun a Dom */}
-            <div className="grid grid-cols-7 gap-1 sm:gap-2">
-              {weekDays.map((day, dIdx) => {
-                const isSelected = day.dateStr === selectedDateStr;
-                return (
-                  <button
-                    type="button"
-                    key={`weekday-${day.dateStr}-${dIdx}`}
-                    onClick={() => {
-                      hasUserSelectedDateRef.current = true;
-                      setSelectedDateStr(day.dateStr);
-                    }}
-                    className={cn(
-                      "flex flex-col items-center justify-center rounded-2xl transition-all cursor-pointer relative py-2 lg:py-3",
-                      isSelected
-                        ? "bg-[#129D44] text-white shadow-sm"
-                        : "hover:bg-gray-50 dark:hover:bg-slate-800/80"
-                    )}
-                  >
-                    <span className={cn(
-                      "text-xs lg:text-sm font-medium mb-0.5",
-                      isSelected ? "text-white" : "text-gray-400 dark:text-slate-400"
-                    )}>
-                      {day.dayLabel}
-                    </span>
-                    <span className={cn(
-                      "text-xl sm:text-2xl lg:text-3xl font-semibold leading-tight",
-                      isSelected ? "text-white font-bold" : "text-gray-300 dark:text-slate-500"
-                    )}>
-                      {day.dayNumber}
-                    </span>
-                    {day.isToday ? (
-                      <span className={cn(
-                        "w-1.5 h-1.5 lg:w-2 lg:h-2 rounded-full mt-1 animate-pulse",
-                        isSelected ? "bg-white" : "bg-[#129D44]"
-                      )} />
-                    ) : (
-                      <span className="w-1.5 h-1.5 lg:w-2 lg:h-2 mt-1" />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Barra de Canchas con tipografía expandida en desktop */}
-          <div className="shrink-0 bg-white dark:bg-slate-900 rounded-full border border-gray-100 dark:border-slate-800 shadow-sm p-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-            {courts.map((court, cIdx) => {
-              const isSelected = selectedCourtIds.some(id => String(id) === String(court.id));
-              return (
-                <button
-                  type="button"
-                  key={`sched-court-tab-${court.id || cIdx}-${cIdx}`}
-                  onClick={() => toggleCourtSelection(court.id)}
-                  className={cn(
-                    "flex-1 py-2 px-4 lg:py-2.5 lg:px-5 rounded-full text-xs sm:text-sm lg:text-base whitespace-nowrap flex items-center justify-center cursor-pointer transition-colors",
-                    isSelected
-                      ? "bg-[#129D44] text-white font-bold shadow-xs"
-                      : "bg-transparent text-gray-400 hover:text-gray-600 dark:text-slate-400 font-semibold"
-                  )}
-                  title={isSelected ? "Toca para ocultar columna" : "Toca para comparar columna"}
-                >
-                  <span className="truncate">{court.name}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Grilla Horaria */}
+        <div className="lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start flex-1">
+          {/* COLUMNA IZQUIERDA: CALENDARIO */}
           <div
-            id="reservations-grid-viewport"
-            ref={viewportRef}
-            onTouchStart={handleTouchStart}
-            onTouchMove={handleTouchMove}
-            onTouchEnd={handleTouchEnd}
-            style={{ touchAction: 'pan-x pan-y' }}
-            className="flex-1 bg-white dark:bg-slate-900 rounded-3xl border border-gray-100 dark:border-slate-800 shadow-sm p-3 sm:p-4 lg:p-5 pb-36 overflow-hidden select-none relative flex flex-col"
+            className={cn(
+              'space-y-3 lg:col-span-7',
+              viewMode === 'calendar' ? 'flex flex-col flex-1' : 'hidden lg:flex lg:flex-col'
+            )}
           >
-            {/* Bordes con degradado sutil difuminado */}
-            <div className="pointer-events-none absolute top-0 left-0 right-0 h-4 bg-gradient-to-b from-white dark:from-slate-900 to-transparent z-10 opacity-70" />
-            <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-6 bg-gradient-to-t from-white dark:from-slate-900 to-transparent z-10 opacity-80" />
+            {/* Tarjeta de Calendario Semanal */}
+            <AgendaWeekSelectorCard
+              monthYearHeading={monthYearHeading}
+              dayBookingsCount={dayBookingsCount}
+              weekDays={weekDays}
+              selectedDateStr={selectedDateStr}
+              onPrevWeek={() => {
+                hasUserSelectedDateRef.current = true;
+                setSelectedDateStr(prev => shiftDateYMD(prev, -7, complexSchedule.timeZone));
+              }}
+              onNextWeek={() => {
+                hasUserSelectedDateRef.current = true;
+                setSelectedDateStr(prev => shiftDateYMD(prev, 7, complexSchedule.timeZone));
+              }}
+              onSelectDate={(dateStr) => {
+                hasUserSelectedDateRef.current = true;
+                setSelectedDateStr(dateStr);
+              }}
+            />
 
-            {(!gridTimeline.isOpenDay && !gridTimeline.isHistoricalClosedDay) || gridTimeline.hourRows.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-20 text-gray-400">
-                <Moon size={48} className="mb-4 opacity-50 text-gray-300 dark:text-slate-600" />
-                <p className="font-bold text-lg text-gray-700 dark:text-slate-300">Cerrado este día</p>
-                <p className="text-xs text-gray-500 dark:text-slate-400 mt-1">Configura los horarios en la sección de Perfil.</p>
-              </div>
-            ) : (
-              <>
-                {gridTimeline.isHistoricalClosedDay && (
-                  <div className="mb-3 px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-900/50 text-amber-800 dark:text-amber-300 text-xs font-semibold">
-                    Día cerrado según la configuración actual · Se muestran las reservas históricas existentes.
-                  </div>
-                )}
-                <AgendaGrid
-                  hourRows={gridTimeline.hourRows}
-                  rangeStartMs={gridTimeline.rangeStartMs}
-                  rangeEndMs={gridTimeline.rangeEndMs}
-                  closingLabel={gridTimeline.closingLabel}
-                  slotHeight={slotHeight}
-                  displayedCourts={displayedCourts}
-                  courts={courts}
-                  dayActiveMatches={dayActiveMatches}
-                  complexSchedule={complexSchedule}
-                  operationalWindow={gridTimeline.opWindow}
-                  currentTimePos={gridTimeline.currentTimePos}
-                  currentTimeLabel={gridTimeline.currentTimeLabel}
-                  getMatchHostDisplayName={getMatchHostDisplayName}
-                  onMatchClick={onMatchClick}
-                  onNewBooking={onNewBooking}
-                />
-              </>
-            )}
+            {/* Tarjeta de Selector de Canchas */}
+            <AgendaCourtSelectorCard
+              courts={courts}
+              selectedCourtIds={selectedCourtIds}
+              onToggleCourt={toggleCourtSelection}
+            />
+
+            {/* Tarjeta de Grilla Horaria */}
+            <div
+              id="reservations-grid-viewport"
+              ref={viewportRef}
+              onTouchStart={handleTouchStart}
+              onTouchMove={handleTouchMove}
+              onTouchEnd={handleTouchEnd}
+              style={{ touchAction: 'pan-x pan-y' }}
+              className="flex-1 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-none p-3 sm:p-4 pb-36 overflow-hidden select-none relative flex flex-col"
+            >
+              {(!gridTimeline.isOpenDay && !gridTimeline.isHistoricalClosedDay) || gridTimeline.hourRows.length === 0 ? (
+                <div className="flex flex-col items-center justify-center py-20 text-[#999494]">
+                  <Moon size={44} className="mb-4 opacity-40 text-[#999494] dark:text-slate-600" />
+                  <p className="font-bold text-base text-[#535353] dark:text-slate-300">
+                    Cerrado este día
+                  </p>
+                  <p className="text-xs text-[#999494] dark:text-slate-400 mt-1">
+                    Configura los horarios en la sección de Perfil.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {gridTimeline.isHistoricalClosedDay && (
+                    <div className="mb-3 px-3 py-2 rounded-[6px] bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 text-xs font-medium">
+                      Día cerrado según la configuración actual · Se muestran las reservas históricas existentes.
+                    </div>
+                  )}
+                  <AgendaGrid
+                    hourRows={gridTimeline.hourRows}
+                    rangeStartMs={gridTimeline.rangeStartMs}
+                    rangeEndMs={gridTimeline.rangeEndMs}
+                    closingLabel={gridTimeline.closingLabel}
+                    slotHeight={slotHeight}
+                    displayedCourts={displayedCourts}
+                    courts={courts}
+                    dayActiveMatches={dayActiveMatches}
+                    complexSchedule={complexSchedule}
+                    operationalWindow={gridTimeline.opWindow}
+                    currentTimePos={gridTimeline.currentTimePos}
+                    currentTimeLabel={gridTimeline.currentTimeLabel}
+                    getMatchHostDisplayName={getMatchHostDisplayName}
+                    onMatchClick={onMatchClick}
+                    onNewBooking={onNewBooking}
+                  />
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* COLUMNA DERECHA: LISTA DE PARTIDOS */}
+          <div className={cn('lg:col-span-5', viewMode === 'list' ? 'block' : 'hidden lg:block')}>
+            <AgendaListSection
+              enJuego={enJuego}
+              proximos={proximos}
+              jugados={jugados}
+              cancelados={cancelados}
+              collapsedSections={collapsedSections}
+              onToggleSection={toggleSection}
+              courtsCount={courts.length}
+              getMatchHostDisplayName={getMatchHostDisplayName}
+              onMatchClick={onMatchClick}
+            />
           </div>
         </div>
-
-        {/* =================================================================== */}
-        {/* COLUMNA DERECHA: LISTA DE PARTIDOS (Mobile: si viewMode==='list' | PC: siempre visible col-span-5) */}
-        {/* =================================================================== */}
-        <div className={cn("space-y-4 pb-28 lg:pb-0 lg:col-span-5", viewMode === 'list' ? "block" : "hidden lg:block")}>
-          {/* Sección 1: En juego */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-gray-100 dark:border-slate-800 shadow-sm overflow-hidden">
-            <button
-              type="button"
-              onClick={() => toggleSection('en_juego')}
-              className="w-full p-4 flex items-center justify-between hover:bg-gray-50/60 dark:hover:bg-slate-800/50 transition-colors text-left cursor-pointer"
-            >
-              <h3 className="font-bold text-sm sm:text-base text-gray-900 dark:text-white">
-                En juego ({enJuego.length})
-              </h3>
-              <ChevronDown
-                size={18}
-                className={cn("text-gray-400 transition-transform duration-200", collapsedSections.en_juego ? "-rotate-90" : "rotate-0")}
-              />
-            </button>
-
-            {!collapsedSections.en_juego && (
-              <div className="border-t border-gray-100 dark:border-slate-800 divide-y divide-gray-100 dark:divide-slate-800">
-                {enJuego.length === 0 ? (
-                  <p className="text-xs text-gray-400 dark:text-slate-500 py-3 text-center italic">
-                    No hay partidos en juego en este momento.
-                  </p>
-                ) : (
-                  enJuego.map((item, idx) => (
-                    <MatchListCard
-                      key={`list-ej-${item.match.id || idx}-${idx}`}
-                      match={item.match}
-                      resolvedTemporal={item.temporal}
-                      category="en_juego"
-                      courtsCount={courts.length}
-                      displayClientName={getMatchHostDisplayName(item.match)}
-                      onClick={() => onMatchClick(item.match)}
-                    />
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Sección 2: Próximos */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-gray-100 dark:border-slate-800 shadow-sm overflow-hidden">
-            <button
-              type="button"
-              onClick={() => toggleSection('proximos')}
-              className="w-full p-4 flex items-center justify-between hover:bg-gray-50/60 dark:hover:bg-slate-800/50 transition-colors text-left cursor-pointer"
-            >
-              <h3 className="font-bold text-sm sm:text-base text-gray-900 dark:text-white">
-                Próximos ({proximos.length})
-              </h3>
-              <ChevronDown
-                size={18}
-                className={cn("text-gray-400 transition-transform duration-200", collapsedSections.proximos ? "-rotate-90" : "rotate-0")}
-              />
-            </button>
-
-            {!collapsedSections.proximos && (
-              <div className="border-t border-gray-100 dark:border-slate-800 divide-y divide-gray-100 dark:divide-slate-800">
-                {proximos.length === 0 ? (
-                  <p className="text-xs text-gray-400 dark:text-slate-500 py-3 text-center italic">
-                    No hay próximos partidos programados.
-                  </p>
-                ) : (
-                  proximos.map((item, idx) => (
-                    <MatchListCard
-                      key={`list-prox-${item.match.id || idx}-${idx}`}
-                      match={item.match}
-                      resolvedTemporal={item.temporal}
-                      category="proximos"
-                      courtsCount={courts.length}
-                      displayClientName={getMatchHostDisplayName(item.match)}
-                      onClick={() => onMatchClick(item.match)}
-                    />
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Sección 3: Jugados */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-gray-100 dark:border-slate-800 shadow-sm overflow-hidden">
-            <button
-              type="button"
-              onClick={() => toggleSection('jugados')}
-              className="w-full p-4 flex items-center justify-between hover:bg-gray-50/60 dark:hover:bg-slate-800/50 transition-colors text-left cursor-pointer"
-            >
-              <h3 className="font-bold text-sm sm:text-base text-gray-900 dark:text-white">
-                Jugados ({jugados.length})
-              </h3>
-              <ChevronDown
-                size={18}
-                className={cn("text-gray-400 transition-transform duration-200", collapsedSections.jugados ? "-rotate-90" : "rotate-0")}
-              />
-            </button>
-
-            {!collapsedSections.jugados && (
-              <div className="border-t border-gray-100 dark:border-slate-800 divide-y divide-gray-100 dark:divide-slate-800">
-                {jugados.length === 0 ? (
-                  <p className="text-xs text-gray-400 dark:text-slate-500 py-3 text-center italic">
-                    No hay partidos disputados registrados.
-                  </p>
-                ) : (
-                  jugados.map((item, idx) => (
-                    <MatchListCard
-                      key={`list-jug-${item.match.id || idx}-${idx}`}
-                      match={item.match}
-                      resolvedTemporal={item.temporal}
-                      category="jugados"
-                      courtsCount={courts.length}
-                      displayClientName={getMatchHostDisplayName(item.match)}
-                      onClick={() => onMatchClick(item.match)}
-                    />
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Sección 4: Cancelados */}
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-gray-100 dark:border-slate-800 shadow-sm overflow-hidden">
-            <button
-              type="button"
-              onClick={() => toggleSection('cancelados')}
-              className="w-full p-4 flex items-center justify-between hover:bg-gray-50/60 dark:hover:bg-slate-800/50 transition-colors text-left cursor-pointer"
-            >
-              <h3 className="font-bold text-sm sm:text-base text-gray-700 dark:text-slate-300">
-                Cancelados ({cancelados.length})
-              </h3>
-              <ChevronDown
-                size={18}
-                className={cn("text-gray-400 transition-transform duration-200", collapsedSections.cancelados ? "-rotate-90" : "rotate-0")}
-              />
-            </button>
-
-            {!collapsedSections.cancelados && (
-              <div className="border-t border-gray-100 dark:border-slate-800 divide-y divide-gray-100 dark:divide-slate-800">
-                {cancelados.length === 0 ? (
-                  <p className="text-xs text-gray-400 dark:text-slate-500 py-3 text-center italic">
-                    No hay reservas canceladas.
-                  </p>
-                ) : (
-                  cancelados.map((item, idx) => (
-                    <MatchListCard
-                      key={`list-canc-${item.match.id || idx}-${idx}`}
-                      match={item.match}
-                      resolvedTemporal={item.temporal}
-                      category="cancelados"
-                      courtsCount={courts.length}
-                      displayClientName={getMatchHostDisplayName(item.match)}
-                      onClick={() => onMatchClick(item.match)}
-                    />
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
       )}
 
-      {/* Botón Flotante de Acción (FAB +) */}
-      <button
-        type="button"
+      {/* Botón Flotante de Acción (FAB) idéntico en eje, tamaño y estilo al de Finanzas */}
+      <AgendaFloatingCreateButton
         onClick={() => {
           const firstCourt = displayedCourts[0] || courts[0];
           onNewBooking({
@@ -724,12 +461,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
             isPrefilledFromSlot: false
           });
         }}
-        aria-label="Crear Nueva Reserva"
-        title="Crear Nueva Reserva"
-        className="fixed bottom-20 right-4 sm:right-6 lg:bottom-8 lg:right-8 z-30 w-13 h-13 sm:w-14 sm:h-14 bg-[#129D44] hover:bg-[#099309] active:scale-95 text-white rounded-2xl shadow-lg shadow-emerald-950/20 flex items-center justify-center transition-all cursor-pointer"
-      >
-        <CalendarPlus size={26} strokeWidth={2.4} />
-      </button>
+      />
     </div>
   );
 };

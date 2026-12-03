@@ -1,43 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { differenceInDays, endOfWeek, format, isSameDay, isSameMonth, parseISO, startOfWeek } from 'date-fns';
-import { es } from 'date-fns/locale';
 import { X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { subscribeToBookings } from '../../../lib/firestoreSync';
+import { subscribeToBookings, subscribeToVenueProfile } from '../../../lib/firestoreSync';
 import { cn } from '../../../lib/utils';
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  diffCalendarDaysYmd,
+  extractCalendarYmdInTimeZone,
+  formatCalendarDateEs,
+  getComplexNowParts,
+  getWeekBoundsYmd,
+  isValidYmd,
+  parseYmdParts,
+  resolveTemporalTimeZone
+} from '../../../shared/temporal';
 import type { Match } from '../../../types';
 
-function parseChartDate(dateVal: any): Date | null {
-  if (!dateVal) return null;
-  try {
-    if (dateVal instanceof Date) return isNaN(dateVal.getTime()) ? null : dateVal;
-    if (typeof dateVal?.toDate === 'function') {
-      const d = dateVal.toDate();
-      return isNaN(d.getTime()) ? null : d;
-    }
-    if (typeof dateVal?.seconds === 'number') {
-      const d = new Date(dateVal.seconds * 1000);
-      return isNaN(d.getTime()) ? null : d;
-    }
-    const d = typeof dateVal === 'string' ? parseISO(dateVal) : new Date(dateVal);
-    if (!isNaN(d.getTime())) return d;
-    const fallback = new Date(dateVal);
-    return isNaN(fallback.getTime()) ? null : fallback;
-  } catch {
-    return null;
-  }
-}
-
-function formatChartDate(dateVal: any, formatStr: string, options?: any, fallback = '-'): string {
-  const d = parseChartDate(dateVal);
-  if (!d) return fallback;
-  try {
-    return format(d, formatStr, options);
-  } catch {
-    return fallback;
-  }
-}
+const MONTHS_SHORT_CAP = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
 
 export interface FinanceChartModalProps {
   isOpen: boolean;
@@ -53,56 +33,65 @@ export const FinanceChartModal: React.FC<FinanceChartModalProps> = ({
   const [chartPeriod, setChartPeriod] = useState<'today' | 'week' | 'month' | 'year'>('month');
   const [chartData, setChartData] = useState<any[]>([]);
   const [bookings, setBookings] = useState<Match[]>([]);
+  const [complexTimeZone, setComplexTimeZone] = useState<string>(DEFAULT_COMPLEX_TIMEZONE);
 
   useEffect(() => {
     if (!isOpen || !complexId) return;
-    const unsub = subscribeToBookings(complexId, (b) => setBookings(Array.isArray(b) ? b : []));
-    return () => unsub();
+    const unsubBookings = subscribeToBookings(complexId, (b) => setBookings(Array.isArray(b) ? b : []));
+    const unsubVenue = subscribeToVenueProfile(complexId, (profile) => {
+      setComplexTimeZone(resolveTemporalTimeZone(profile));
+    });
+    return () => {
+      unsubBookings();
+      unsubVenue();
+    };
   }, [isOpen, complexId]);
 
   useEffect(() => {
     if (!isOpen) return;
-    const today = new Date();
+    const nowParts = getComplexNowParts(complexTimeZone);
+    const todayYmd = nowParts.ymd;
+    const todayMonthKey = todayYmd.slice(0, 7);
+
     let incomeTx = bookings
-      .filter((b) => b.status !== 'cancelled')
+      .filter((b) => b.status !== 'cancelled' && b.status !== 'cancelado')
       .map((b) => {
         const price = Number(b.price || b.price_total || 0);
         const paid = b.payment_status === 'paid' ? price : Number(b.amount_paid || b.deposit || 0);
+        const ymd =
+          extractCalendarYmdInTimeZone(b.date, complexTimeZone) ||
+          extractCalendarYmdInTimeZone(b.start_time || b.startAt, complexTimeZone) ||
+          todayYmd;
         return {
-          date: b.date || (b.start_time ? String(b.start_time).split('T')[0] : new Date().toISOString().split('T')[0]),
+          ymd,
           time: b.startTime || '18:00',
           amount: paid > 0 ? paid : price
         };
       });
 
     if (chartPeriod === 'today') {
-      incomeTx = incomeTx.filter((t: any) => {
-        const parsed = parseChartDate(t?.date);
-        return parsed ? isSameDay(parsed, today) : false;
-      });
+      incomeTx = incomeTx.filter((t) => t.ymd === todayYmd);
     } else if (chartPeriod === 'week') {
-      incomeTx = incomeTx.filter((t: any) => {
-        const parsed = parseChartDate(t?.date);
-        return parsed ? differenceInDays(today, parsed) <= 7 && differenceInDays(today, parsed) >= 0 : false;
+      incomeTx = incomeTx.filter((t) => {
+        if (!isValidYmd(t.ymd)) return false;
+        const delta = diffCalendarDaysYmd(todayYmd, t.ymd);
+        return delta >= 0 && delta <= 7;
       });
     } else if (chartPeriod === 'month') {
-      incomeTx = incomeTx.filter((t: any) => {
-        const parsed = parseChartDate(t?.date);
-        return parsed ? isSameMonth(parsed, today) : false;
-      });
+      incomeTx = incomeTx.filter((t) => t.ymd.startsWith(todayMonthKey));
     }
 
     const grouped: Record<string, number> = {};
-    incomeTx.forEach((tx: any) => {
-      const dateObj = new Date(tx.date);
+    incomeTx.forEach((tx) => {
+      const ymdParts = parseYmdParts(tx.ymd);
+      if (!ymdParts) return;
       let key = '';
       if (chartPeriod === 'today') {
         key = tx.time.split(':')[0].padStart(2, '0') + ':00';
       } else if (chartPeriod === 'week' || chartPeriod === 'month') {
-        key = `${dateObj.getDate().toString().padStart(2, '0')}/${(dateObj.getMonth() + 1).toString().padStart(2, '0')}`;
+        key = `${String(ymdParts.day).padStart(2, '0')}/${String(ymdParts.month).padStart(2, '0')}`;
       } else if (chartPeriod === 'year') {
-        const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-        key = months[dateObj.getMonth()];
+        key = MONTHS_SHORT_CAP[ymdParts.month - 1];
       }
       grouped[key] = (grouped[key] || 0) + tx.amount;
     });
@@ -114,8 +103,7 @@ export const FinanceChartModal: React.FC<FinanceChartModalProps> = ({
         if (!grouped[h]) grouped[h] = 0;
       });
     } else if (chartPeriod === 'year') {
-      const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-      months.forEach((m) => {
+      MONTHS_SHORT_CAP.forEach((m) => {
         if (!grouped[m]) grouped[m] = 0;
       });
     }
@@ -126,19 +114,19 @@ export const FinanceChartModal: React.FC<FinanceChartModalProps> = ({
         if (chartPeriod === 'today') return a.time.localeCompare(b.time);
         const [dA, mA] = a.time.split('/');
         const [dB, mB] = b.time.split('/');
-        const d1 = new Date(2024, Number(mA) - 1, Number(dA));
-        const d2 = new Date(2024, Number(mB) - 1, Number(dB));
-        return d1.getTime() - d2.getTime();
+        return Number(mA) !== Number(mB) ? Number(mA) - Number(mB) : Number(dA) - Number(dB);
       });
     } else {
-      const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-      dataArray.sort((a, b) => months.indexOf(a.time) - months.indexOf(b.time));
+      dataArray.sort((a, b) => MONTHS_SHORT_CAP.indexOf(a.time) - MONTHS_SHORT_CAP.indexOf(b.time));
     }
 
     setChartData(dataArray);
-  }, [isOpen, bookings, chartPeriod]);
+  }, [isOpen, bookings, chartPeriod, complexTimeZone]);
 
   if (!isOpen) return null;
+
+  const nowParts = getComplexNowParts(complexTimeZone);
+  const currentWeek = getWeekBoundsYmd(nowParts.ymd, 1);
 
   return (
     <div
@@ -162,10 +150,10 @@ export const FinanceChartModal: React.FC<FinanceChartModalProps> = ({
               {chartPeriod === 'today'
                 ? '24hs'
                 : chartPeriod === 'week'
-                ? `${formatChartDate(startOfWeek(new Date(), { weekStartsOn: 1 }), 'dd/MM')} al ${formatChartDate(endOfWeek(new Date(), { weekStartsOn: 1 }), 'dd/MM')}`
+                ? `${formatCalendarDateEs(currentWeek.startYmd, 'dd_mm')} al ${formatCalendarDateEs(currentWeek.endYmd, 'dd_mm')}`
                 : chartPeriod === 'month'
-                ? formatChartDate(new Date(), 'MMMM', { locale: es }).replace(/^./, (c) => c.toUpperCase())
-                : formatChartDate(new Date(), 'yyyy')}
+                ? formatCalendarDateEs(nowParts.ymd, 'month_year_heading').split(' ')[0]
+                : String(nowParts.year)}
             </div>
           </div>
           <button

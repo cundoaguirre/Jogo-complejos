@@ -3,6 +3,7 @@ import { useDragControls } from 'motion/react';
 import { useFirebase } from '../../../components/FirebaseContext';
 import { isUserHiddenForComplex } from '../../../lib/crmActivityIndex';
 import {
+  getCachedBookingsForComplex,
   getCachedVenueProfile,
   subscribeToBookings,
   subscribeToVenueProfile,
@@ -336,7 +337,9 @@ export function useCreateMatchModal({
     notes: '',
   });
 
-  const [existingBookings, setExistingBookings] = useState<any[]>([]);
+  const [existingBookings, setExistingBookings] = useState<any[]>(() =>
+    complexId ? getCachedBookingsForComplex(complexId) ?? [] : []
+  );
   const [venue, setVenue] = useState<any>(() =>
     complexId ? getCachedVenueProfile(complexId) : null
   );
@@ -400,10 +403,15 @@ export function useCreateMatchModal({
   useEffect(() => {
     if (!complexId) {
       setVenue(null);
+      setExistingBookings([]);
       return;
     }
     const cachedVenue = getCachedVenueProfile(complexId);
     setVenue(cachedVenue || null);
+    const cachedBookings = getCachedBookingsForComplex(complexId);
+    if (cachedBookings) {
+      setExistingBookings(cachedBookings);
+    }
     if (!isOpen) return;
     const unsubVenue = subscribeToVenueProfile(complexId, (profile) => {
       if (profile) setVenue(profile);

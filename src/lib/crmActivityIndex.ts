@@ -18,6 +18,12 @@
 
 import { User, Match } from '../types';
 import { calculateUserLifecycleMetrics, UserLifecycleMetrics, RawBooking } from './userMetrics';
+import {
+  extractCalendarYmdInTimeZone,
+  getTodayYmdInTimeZone,
+  resolveTemporalTimeZone,
+  type BookingTemporalContext,
+} from '../shared/temporal';
 
 /**
  * Normaliza un número telefónico argentino eliminando formato y prefijos redundantes:
@@ -477,8 +483,10 @@ export function buildCrmActivityIndex(
   activeComplexId: string = '',
   systemDate: Date = new Date(),
   deletedPlayerKeys: string[] = [],
-  hiddenRegisteredUsers: User[] = []
+  hiddenRegisteredUsers: User[] = [],
+  temporalContext?: BookingTemporalContext
 ): CrmActivityIndexResult {
+  const complexTz = resolveTemporalTimeZone(temporalContext);
   const normComplexId = String(activeComplexId || '').trim();
   const deletedKeysSet = new Set(
     (Array.isArray(deletedPlayerKeys) ? deletedPlayerKeys : [])
@@ -667,7 +675,14 @@ export function buildCrmActivityIndex(
       canonicalName: p.canonicalName,
       historicalIds: p.historicalIds,
       complexId: normComplexId || undefined,
-      acquisitionDate: bookingDate || systemDate.toISOString().split('T')[0],
+      acquisitionDate:
+        bookingDate ||
+        getTodayYmdInTimeZone(
+          complexTz,
+          systemDate instanceof Date && Number.isFinite(systemDate.getTime())
+            ? systemDate.getTime()
+            : Date.now()
+        ),
       acquisitionChannel: 'Jogo',
       isDerived: true,
       isActivated: true
@@ -691,7 +706,14 @@ export function buildCrmActivityIndex(
       continue;
     }
 
-    const bookingDate = booking.date || (booking.startTime ? String(booking.startTime).split('T')[0] : undefined);
+    const rawDate = typeof booking.date === 'string' && booking.date.trim() ? booking.date.trim() : null;
+    const bookingDate =
+      rawDate ||
+      extractCalendarYmdInTimeZone(
+        (booking as any).startAt ?? booking.startTime ?? booking.start_time,
+        complexTz
+      ) ||
+      undefined;
     const participants = extractBookingParticipants(booking);
 
     for (const p of participants) {
@@ -742,7 +764,13 @@ export function buildCrmActivityIndex(
     const associated = associatedBookingsMap.get(uId) || [];
     const organized = organizedBookingsMap.get(uId) || [];
 
-    const metrics = calculateUserLifecycleMetrics(user, associated, systemDate, organized);
+    const metrics = calculateUserLifecycleMetrics(
+      user,
+      associated,
+      systemDate,
+      organized,
+      temporalContext
+    );
     userMetricsMap.set(uId, metrics);
 
     // Enriquecer en memoria con estadísticas reales

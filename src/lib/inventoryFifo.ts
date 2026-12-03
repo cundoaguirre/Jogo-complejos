@@ -1,4 +1,11 @@
 import type { ProductBatch } from '../types';
+import {
+  calendarDateToAnchorUtcMs,
+  DEFAULT_COMPLEX_TIMEZONE,
+  parseTemporalValue,
+  resolveTemporalTimeZone,
+  type TemporalContext,
+} from '../shared/temporal';
 
 export interface FifoConsumeResult {
   newStock: number;
@@ -8,12 +15,48 @@ export interface FifoConsumeResult {
   category: string;
 }
 
-function getBatchCreatedAtMs(val: any): number {
+export function resolveBatchCreatedAtSortMs(
+  val: unknown,
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+): number {
   if (!val) return 0;
-  if (typeof val?.toMillis === 'function') return val.toMillis();
-  if (typeof val?.seconds === 'number') return val.seconds * 1000;
-  const t = new Date(val).getTime();
-  return isNaN(t) ? 0 : t;
+  const tz = resolveTemporalTimeZone(context);
+  const parsed = parseTemporalValue(val, tz);
+  if (parsed.utcMs !== null) return parsed.utcMs;
+  if (parsed.calendarDate) {
+    return calendarDateToAnchorUtcMs(parsed.calendarDate, tz, '00:00') ?? 0;
+  }
+  return 0;
+}
+
+export function reduceProductBatchesFifo(
+  batchesInput: ReadonlyArray<ProductBatch>,
+  qtyToReduce: number,
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+): ProductBatch[] {
+  const batches: ProductBatch[] = batchesInput.map((b) => ({ ...b }));
+  let toReduce = Math.max(0, Number(qtyToReduce || 0));
+  if (toReduce <= 0 || batches.length === 0) return batches;
+
+  batches.sort(
+    (a, b) =>
+      resolveBatchCreatedAtSortMs(a.createdAt, context) -
+      resolveBatchCreatedAtSortMs(b.createdAt, context)
+  );
+
+  for (const b of batches) {
+    if (toReduce <= 0) break;
+    if (b.quantity <= 0) continue;
+    const take = Math.min(b.quantity, toReduce);
+    b.quantity -= take;
+    toReduce -= take;
+  }
+
+  return batches;
+}
+
+function getBatchCreatedAtMs(val: any): number {
+  return resolveBatchCreatedAtSortMs(val, DEFAULT_COMPLEX_TIMEZONE);
 }
 
 /**

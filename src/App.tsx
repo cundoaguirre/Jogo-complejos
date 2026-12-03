@@ -9,9 +9,7 @@ import {
   Coins, Receipt, CheckCircle2, Mail, Copy, Building2, CreditCard, Info, Pencil, Footprints, Share2,
   Loader2, FileDown
 } from 'lucide-react';
-import { format, differenceInDays, isSameDay, isSameWeek, isSameMonth, parseISO, startOfWeek, endOfWeek, startOfYear, endOfYear } from 'date-fns';
-import { es } from 'date-fns/locale';
-import { cn } from './lib/utils';
+import { cn, safeFormatDate, safeParseDate } from './lib/utils';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, LineChart, Line, PieChart, Pie, Cell, AreaChart, Area } from 'recharts';
 import type { User, Match, Transaction, DashboardStats, Court } from './types';
 import { logCrashReport } from './logger';
@@ -89,11 +87,24 @@ import {
   sanitizePricesByDuration,
 } from './lib/scheduleUtils';
 import {
+  addDaysToYmd,
+  addMonthsToYmd,
   DEFAULT_COMPLEX_TIMEZONE,
   DEFAULT_WEEKLY_HOURS,
   doesCrossMidnightReal,
+  extractCalendarYmdInTimeZone,
+  formatCalendarDateEs,
+  formatTimelineGroupInTimeZone,
+  getComplexNowParts,
+  getTodayYmdInTimeZone,
+  getWeekdayIndexFromYmd,
+  parseTemporalValue,
+  parseYmdParts,
+  resolveBookingTemporal,
   resolveComplexTimeZone,
+  resolveTemporalTimeZone,
   validateComplexSchedule,
+  type TemporalContext,
 } from './shared/temporal';
 import { CourtEditModal } from './components/CourtEditModal';
 
@@ -156,36 +167,7 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   }
 }
 
-export function safeFormatDate(dateVal: any, formatStr: string, options?: any, fallback = '-'): string {
-  const d = safeParseDate(dateVal);
-  if (!d) return fallback;
-  try {
-    return format(d, formatStr, options);
-  } catch (e) {
-    return fallback;
-  }
-}
-
-export function safeParseDate(dateVal: any): Date | null {
-  if (!dateVal) return null;
-  try {
-    if (dateVal instanceof Date) return isNaN(dateVal.getTime()) ? null : dateVal;
-    if (typeof dateVal?.toDate === 'function') {
-      const d = dateVal.toDate();
-      return isNaN(d.getTime()) ? null : d;
-    }
-    if (typeof dateVal?.seconds === 'number') {
-      const d = new Date(dateVal.seconds * 1000);
-      return isNaN(d.getTime()) ? null : d;
-    }
-    const d = typeof dateVal === 'string' ? parseISO(dateVal) : new Date(dateVal);
-    if (!isNaN(d.getTime())) return d;
-    const fallback = new Date(dateVal);
-    return isNaN(fallback.getTime()) ? null : fallback;
-  } catch {
-    return null;
-  }
-}
+export { safeFormatDate, safeParseDate };
 
 export type NavTabId = 'finance' | 'schedule' | 'users' | 'profile' | 'analytics';
 
@@ -502,62 +484,43 @@ function formatCurrencyAmount(amount: number): string {
   return rounded.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
 }
 
-function formatPendingDate(dateVal: any, timeFallback?: string): string {
+function formatPendingDate(
+  dateVal: any,
+  timeFallback?: string,
+  temporalContext?: TemporalContext
+): string {
   if (!dateVal) return timeFallback || '—';
-  let d: Date | null = null;
-  if (typeof dateVal?.toDate === 'function') d = dateVal.toDate();
-  else if (typeof dateVal?.toMillis === 'function') d = new Date(dateVal.toMillis());
-  else if (dateVal instanceof Date) d = dateVal;
-  else if (typeof dateVal === 'string') {
-    const ymd = parseYMD(dateVal);
-    if (ymd) {
-      const timeMatch = dateVal.match(/(\d{1,2}):(\d{2})/);
-      const h = timeMatch ? parseInt(timeMatch[1], 10) : (timeFallback ? parseInt(timeFallback.split(':')[0], 10) : 0);
-      const m = timeMatch ? parseInt(timeMatch[2], 10) : (timeFallback ? parseInt(timeFallback.split(':')[1], 10) : 0);
-      d = new Date(ymd.year, ymd.month - 1, ymd.day, h, m);
-    } else {
-      d = new Date(dateVal);
-    }
-  } else if (typeof dateVal === 'number') d = new Date(dateVal);
-
-  if (!d || isNaN(d.getTime())) return timeFallback || '—';
+  const tz = resolveTemporalTimeZone(temporalContext);
+  const parsed = parseTemporalValue(dateVal, tz);
+  if (!parsed.valid || !parsed.calendarDate) return timeFallback || '—';
+  const parts = parseYmdParts(parsed.calendarDate);
+  if (!parts) return timeFallback || '—';
   const fullMonths = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
-  const timeStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  return `${d.getDate()} de ${fullMonths[d.getMonth()]}, ${timeStr}`;
+  const timeStr = parsed.hasExplicitTime && parsed.clockTime
+    ? parsed.clockTime
+    : (timeFallback || '00:00');
+  return `${parts.day} de ${fullMonths[parts.month - 1]}, ${timeStr}`;
 }
 
-function formatTimelineDate(dateVal: any, timeFallback?: string): string {
+function formatTimelineDate(
+  dateVal: any,
+  timeFallback?: string,
+  temporalContext?: TemporalContext
+): string {
   if (!dateVal) return timeFallback || '—';
-  let d: Date | null = null;
-  if (typeof dateVal?.toDate === 'function') d = dateVal.toDate();
-  else if (typeof dateVal?.toMillis === 'function') d = new Date(dateVal.toMillis());
-  else if (dateVal instanceof Date) d = dateVal;
-  else if (typeof dateVal === 'string') {
-    const ymd = parseYMD(dateVal);
-    if (ymd) {
-      const timeMatch = dateVal.match(/(\d{1,2}):(\d{2})/);
-      const h = timeMatch ? parseInt(timeMatch[1], 10) : (timeFallback ? parseInt(timeFallback.split(':')[0], 10) : 0);
-      const m = timeMatch ? parseInt(timeMatch[2], 10) : (timeFallback ? parseInt(timeFallback.split(':')[1], 10) : 0);
-      d = new Date(ymd.year, ymd.month - 1, ymd.day, h, m);
-    } else {
-      d = new Date(dateVal);
-    }
-  } else if (typeof dateVal === 'number') d = new Date(dateVal);
-
-  if (!d || isNaN(d.getTime())) return timeFallback || '—';
-  const now = new Date();
-  const timeStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-
-  const isToday = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-  if (isToday) return `Hoy, ${timeStr}`;
-
-  const yesterday = new Date(now);
-  yesterday.setDate(yesterday.getDate() - 1);
-  const isYesterday = d.getFullYear() === yesterday.getFullYear() && d.getMonth() === yesterday.getMonth() && d.getDate() === yesterday.getDate();
-  if (isYesterday) return `Ayer, ${timeStr}`;
-
+  const tz = resolveTemporalTimeZone(temporalContext);
+  const parsed = parseTemporalValue(dateVal, tz);
+  if (!parsed.valid || !parsed.calendarDate) return timeFallback || '—';
+  const timeStr = parsed.hasExplicitTime && parsed.clockTime
+    ? parsed.clockTime
+    : (timeFallback || '00:00');
+  const group = formatTimelineGroupInTimeZone(dateVal, tz);
+  if (group.key === 'hoy') return `Hoy, ${timeStr}`;
+  if (group.key === 'ayer') return `Ayer, ${timeStr}`;
+  const parts = parseYmdParts(parsed.calendarDate);
+  if (!parts) return timeFallback || '—';
   const shortMonths = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sept', 'oct', 'nov', 'dic'];
-  return `${d.getDate()} de ${shortMonths[d.getMonth()]}, ${timeStr}`;
+  return `${parts.day} de ${shortMonths[parts.month - 1]}, ${timeStr}`;
 }
 
 function cleanPhoneForWa(phone: string): string {
@@ -568,14 +531,17 @@ function cleanPhoneForWa(phone: string): string {
   return digits;
 }
 
-function calculateAgeFromBirthDate(birthDateStr?: string): number | null {
+function calculateAgeFromBirthDate(
+  birthDateStr?: string,
+  temporalContext?: TemporalContext
+): number | null {
   if (!birthDateStr) return null;
-  const ymd = parseYMD(birthDateStr);
+  const ymd = parseYMD(birthDateStr, resolveTemporalTimeZone(temporalContext));
   if (!ymd) return null;
-  const today = new Date();
-  let age = today.getFullYear() - ymd.year;
-  const m = today.getMonth() + 1 - ymd.month;
-  if (m < 0 || (m === 0 && today.getDate() < ymd.day)) {
+  const today = getComplexNowParts(temporalContext);
+  let age = today.year - ymd.year;
+  const m = today.month - ymd.month;
+  if (m < 0 || (m === 0 && today.day < ymd.day)) {
     age--;
   }
   return age >= 0 ? age : null;
@@ -814,6 +780,11 @@ const UserDetailModal = ({
     });
   }, [bookings, currentUser, normUserPhone]);
 
+  const effectiveVenueContext = useMemo(
+    () => venueProfile || (complexId ? getCachedVenueProfile(complexId) : null),
+    [venueProfile, complexId]
+  );
+
   // Commercial operations of the player in the active complex (unified Finance domain model)
   const playerCommercialOperations = useMemo(() => {
     return buildPlayerCommercialOperations({
@@ -823,9 +794,9 @@ const UserDetailModal = ({
       legacyTransactions,
       bookings,
       normUserPhone,
-      formatDate: formatTimelineDate
+      formatDate: (d, tf) => formatTimelineDate(d, tf, effectiveVenueContext)
     });
-  }, [currentUser, operations, legacyTransactions, bookings, complexId, normUserPhone]);
+  }, [currentUser, operations, legacyTransactions, bookings, complexId, normUserPhone, effectiveVenueContext]);
 
   // Exclusive pending operations with real pending balance > 0
   const pendingOperations = useMemo(() => {
@@ -841,22 +812,25 @@ const UserDetailModal = ({
   const hasDebt = totalCalculatedDebt > 0;
 
   const futureBookingsCount = useMemo(() => {
-    const todayIso = new Date().toISOString().split('T')[0];
+    const todayIso = getTodayYmdInTimeZone(resolveTemporalTimeZone(effectiveVenueContext));
     return userBookings.filter(b => {
       const st = String(b.status || '').toLowerCase();
       const paySt = String((b as any).paymentStatus || (b as any).payment_status || '').toLowerCase();
       if (st === 'cancelled' || st === 'cancelado' || paySt.includes('cancel')) return false;
-      const bDate = String(b.date || (b.startTime ? String(b.startTime).split('T')[0] : '')).trim();
+      const bDate = extractCalendarYmdInTimeZone(
+        b.date || (b as any).operationalDate || (b as any).startAt || b.startTime || b.start_time,
+        effectiveVenueContext
+      ) || '';
       return bDate >= todayIso;
     }).length;
-  }, [userBookings]);
+  }, [userBookings, effectiveVenueContext]);
 
   // 12 Lifecycle Metrics for "Datos" tab
   const metricsData = useMemo(() => {
     const now = new Date();
-    const todayYMD = parseYMD(now)!;
+    const todayYMD = parseYMD(now, effectiveVenueContext)!;
     const rawAdq = currentUser?.acquisitionDate || currentUser?.created_at || currentUser?.createdAt;
-    const adqYMD = parseYMD(rawAdq) || todayYMD;
+    const adqYMD = parseYMD(rawAdq, effectiveVenueContext) || todayYMD;
 
     // Reservas históricas organizadas: cuenta TODAS las reservas organizadas sin restar ni excluir canceladas
     const reservasCount = userBookings.length;
@@ -867,25 +841,24 @@ const UserDetailModal = ({
     }).length;
 
     // Partidos jugados, último partido, días sin jugar y time-to-value cuentan host + invitados en match.players
-    const venueSchedule = activeComplexId ? getCachedVenueProfile(activeComplexId) : null;
-    const played = userParticipatedBookings.filter(b => isBookingPlayed(b, now, venueSchedule));
+    const played = userParticipatedBookings.filter(b => isBookingPlayed(b, now, effectiveVenueContext));
     const sortedPlayed = [...played].sort((a, b) => {
-      const aDate = a.date || a.startTime || a.start_time;
-      const bDate = b.date || b.startTime || b.start_time;
-      const aYMD = parseYMD(aDate);
-      const bYMD = parseYMD(bDate);
+      const aDate = a.date || (a as any).operationalDate || (a as any).startAt || a.startTime || a.start_time;
+      const bDate = b.date || (b as any).operationalDate || (b as any).startAt || b.startTime || b.start_time;
+      const aYMD = parseYMD(aDate, effectiveVenueContext);
+      const bYMD = parseYMD(bDate, effectiveVenueContext);
       if (!aYMD || !bYMD) return 0;
-      return (new Date(aYMD.year, aYMD.month - 1, aYMD.day).getTime()) - (new Date(bYMD.year, bYMD.month - 1, bYMD.day).getTime());
+      return Date.UTC(aYMD.year, aYMD.month - 1, aYMD.day) - Date.UTC(bYMD.year, bYMD.month - 1, bYMD.day);
     });
 
     const firstMatch = sortedPlayed[0];
     const lastMatch = sortedPlayed[sortedPlayed.length - 1];
 
-    const firstMatchDateStr = firstMatch ? (firstMatch.date || firstMatch.startTime || firstMatch.start_time) : null;
-    const lastMatchDateStr = lastMatch ? (lastMatch.date || lastMatch.startTime || lastMatch.start_time) : null;
+    const firstMatchDateStr = firstMatch ? (firstMatch.date || (firstMatch as any).operationalDate || (firstMatch as any).startAt || firstMatch.startTime || firstMatch.start_time) : null;
+    const lastMatchDateStr = lastMatch ? (lastMatch.date || (lastMatch as any).operationalDate || (lastMatch as any).startAt || lastMatch.startTime || lastMatch.start_time) : null;
 
-    const firstMatchYMD = parseYMD(firstMatchDateStr);
-    const lastMatchYMD = parseYMD(lastMatchDateStr);
+    const firstMatchYMD = parseYMD(firstMatchDateStr, effectiveVenueContext);
+    const lastMatchYMD = parseYMD(lastMatchDateStr, effectiveVenueContext);
 
     let ttvFormatted = '—';
     let semanaActFormatted = '—';
@@ -924,12 +897,12 @@ const UserDetailModal = ({
       antiguedadFormatted,
       actividadFormatted,
     };
-  }, [currentUser, userBookings, userParticipatedBookings]);
+  }, [currentUser, userBookings, userParticipatedBookings, effectiveVenueContext]);
 
   // Calculated age & category for "Información"
   const calculatedAge = useMemo(() => {
-    return calculateAgeFromBirthDate(currentUser?.birthDate || (currentUser as any)?.birthdate);
-  }, [currentUser?.birthDate, (currentUser as any)?.birthdate]);
+    return calculateAgeFromBirthDate(currentUser?.birthDate || (currentUser as any)?.birthdate, effectiveVenueContext);
+  }, [currentUser?.birthDate, (currentUser as any)?.birthdate, effectiveVenueContext]);
 
   const ageAndCategoryText = useMemo(() => {
     const parts: string[] = [];
@@ -1351,7 +1324,7 @@ const UserDetailModal = ({
                               </div>
                               <div className="min-w-0">
                                 <div className="font-bold text-gray-800 text-sm truncate">{item.title}</div>
-                                <div className="text-xs text-gray-400 mt-0.5">{formatPendingDate(item.rawDate)}</div>
+                                <div className="text-xs text-gray-400 mt-0.5">{formatPendingDate(item.rawDate, undefined, effectiveVenueContext)}</div>
                               </div>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
@@ -1790,9 +1763,14 @@ const MatchDetailModal = ({
   if (!match) return null;
 
   const isJogoCreated = Boolean(match?.createdSource === 'jogo' || (match as any)?.originalDoc?.createdSource === 'jogo');
-  const now = new Date();
-  const matchEnd = new Date(match.end_time);
-  const isPast = now > matchEnd;
+  const matchTemporalCtx = (match as any)?.complexId ? getCachedVenueProfile(String((match as any).complexId)) : null;
+  const matchTemporal = resolveBookingTemporal(match, matchTemporalCtx);
+  const isPast = matchTemporal.valid && matchTemporal.endAtMs !== null
+    ? Date.now() > matchTemporal.endAtMs
+    : ((safeParseDate(match.end_time, matchTemporalCtx)?.getTime() ?? Infinity) < Date.now());
+  const matchDateTimeLabel = matchTemporal.valid && matchTemporal.startCalendarDate && matchTemporal.startTime
+    ? `${formatCalendarDateEs(matchTemporal.startCalendarDate, 'weekday_day_month_long')}, ${matchTemporal.startTime}`
+    : safeFormatDate(match.start_time, "EEEE d 'de' MMMM, HH:mm", matchTemporalCtx);
 
   return (
     <div 
@@ -1842,7 +1820,7 @@ const MatchDetailModal = ({
           </div>
           <h2 className="text-2xl font-bold mb-1">{match.court_name}</h2>
           <p className="text-gray-500 text-sm">
-            {safeFormatDate(match.start_time, "EEEE d 'de' MMMM, HH:mm", { locale: es })} hs
+            {matchDateTimeLabel} hs
           </p>
           {match.mode && (
             <div className={cn(
@@ -2536,7 +2514,7 @@ const ExposureStatsModal = ({
 
     const daysCount = period === 'hoy' ? 1 : period === '7d' ? 7 : period === '14d' ? 14 : period === '30d' ? 30 : period === '60d' ? 60 : 90;
     const chartData: any[] = [];
-    const now = new Date();
+    const todayYmd = getTodayYmdInTimeZone(DEFAULT_COMPLEX_TIMEZONE);
 
     if (period === 'hoy') {
       for (let h = 8; h <= 23; h++) {
@@ -2553,13 +2531,14 @@ const ExposureStatsModal = ({
       }
     } else {
       for (let i = daysCount - 1; i >= 0; i--) {
-        const d = new Date(now);
-        d.setDate(d.getDate() - i);
-        const isWeekend = d.getDay() === 0 || d.getDay() === 5 || d.getDay() === 6;
+        const ymd = addDaysToYmd(todayYmd, -i);
+        const dow = getWeekdayIndexFromYmd(ymd);
+        const parts = parseYmdParts(ymd)!;
+        const isWeekend = dow === 0 || dow === 5 || dow === 6;
         const dayFactor = isWeekend ? 1.4 : 0.9;
         chartData.push({
-          date: d.toISOString().split('T')[0],
-          displayLabel: `${d.getDate()}/${d.getMonth() + 1}`,
+          date: ymd,
+          displayLabel: `${parts.day}/${parts.month}`,
           impresiones: Math.round((baseImpressions / daysCount) * dayFactor),
           visitas: Math.round((baseVisits / daysCount) * dayFactor),
           clic_reservas: Math.round((baseClicks / daysCount) * dayFactor),
@@ -3255,20 +3234,26 @@ const ExposureStatsModal = ({
   );
 };
 
-const computeCohorts = (userList: User[], bookingList: Match[]) => {
+const computeCohorts = (
+  userList: User[],
+  bookingList: Match[],
+  temporalContext?: TemporalContext
+) => {
+  const tz = resolveTemporalTimeZone(temporalContext);
   const monthNames = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
   const cohortsMap: Record<string, any> = {};
 
   (userList || []).forEach(u => {
     const rawDate = (u as any).created_at || (u as any).acquisitionDate || (u as any).createdAt;
     if (!rawDate) return;
-    const d = new Date(rawDate);
-    if (isNaN(d.getTime())) return;
-    const joinMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const ymd = extractCalendarYmdInTimeZone(rawDate, tz);
+    const parts = ymd ? parseYmdParts(ymd) : null;
+    if (!parts) return;
+    const joinMonth = `${parts.year}-${String(parts.month).padStart(2, '0')}`;
     if (!cohortsMap[joinMonth]) {
       cohortsMap[joinMonth] = {
         monthKey: joinMonth,
-        month: `${monthNames[d.getMonth()]} ${d.getFullYear()}`,
+        month: `${monthNames[parts.month - 1]} ${parts.year}`,
         newUsers: 0,
         activeMonths: {} as Record<string, string[]>
       };
@@ -3282,11 +3267,12 @@ const computeCohorts = (userList: User[], bookingList: Match[]) => {
   (bookingList || []).forEach((b: any) => {
     const uId = String(b.userId || b.host_id || '');
     if (!uId || uId === '0') return;
-    const bDate = b.date || b.start_time || b.startTime;
+    const bDate = b.date || b.operationalDate || b.startAt || b.start_time || b.startTime;
     if (!bDate) return;
-    const d = new Date(bDate);
-    if (isNaN(d.getTime())) return;
-    const matchMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const ymd = extractCalendarYmdInTimeZone(bDate, tz);
+    const parts = ymd ? parseYmdParts(ymd) : null;
+    if (!parts) return;
+    const matchMonth = `${parts.year}-${String(parts.month).padStart(2, '0')}`;
 
     Object.values(cohortsMap).forEach((c: any) => {
       if (c.activeMonths[uId] && !c.activeMonths[uId].includes(matchMonth)) {
@@ -3300,10 +3286,8 @@ const computeCohorts = (userList: User[], bookingList: Match[]) => {
     let m2Count = 0;
     let m3Count = 0;
 
-    const [y, m] = c.monthKey.split('-').map(Number);
     const getNextMonth = (offset: number) => {
-      const d = new Date(y, m - 1 + offset, 1);
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      return addMonthsToYmd(`${c.monthKey}-01`, offset).slice(0, 7);
     };
 
     const m1Key = getNextMonth(1);
@@ -3317,6 +3301,7 @@ const computeCohorts = (userList: User[], bookingList: Match[]) => {
     });
 
     return {
+      monthKey: c.monthKey,
       month: c.month,
       newUsers: c.newUsers,
       m1: c.newUsers > 0 ? Math.round((m1Count / c.newUsers) * 100) : 0,
@@ -3325,7 +3310,7 @@ const computeCohorts = (userList: User[], bookingList: Match[]) => {
     };
   });
 
-  return result.sort((a, b) => b.month.localeCompare(a.month));
+  return result.sort((a, b) => b.monthKey.localeCompare(a.monthKey));
 };
 
 const RetentionStats = ({ onClose, complexId = '' }: { onClose: () => void, complexId?: string }) => {
@@ -3344,8 +3329,9 @@ const RetentionStats = ({ onClose, complexId = '' }: { onClose: () => void, comp
   }, [complexId]);
 
   useEffect(() => {
-    setCohorts(computeCohorts(users, bookings));
-  }, [users, bookings]);
+    const venueCtx = complexId ? getCachedVenueProfile(complexId) : undefined;
+    setCohorts(computeCohorts(users, bookings, venueCtx));
+  }, [users, bookings, complexId]);
 
   return (
     <div 
@@ -3477,7 +3463,8 @@ const UsersView = ({
     if (unifiedUsers && userMetrics) {
       return { crmUsers: unifiedUsers, userMetricsMap: userMetrics };
     }
-    return buildCrmActivityIndex(users, bookings, complexId, new Date(), [], getHiddenClientsForComplex(complexId));
+    const venueCtx = complexId ? getCachedVenueProfile(complexId) : undefined;
+    return buildCrmActivityIndex(users, bookings, complexId, new Date(), [], getHiddenClientsForComplex(complexId), venueCtx);
   }, [users, bookings, complexId, unifiedUsers, userMetrics]);
 
   const { crmUsers, userMetricsMap } = computedIndex;
@@ -3710,7 +3697,8 @@ const UsersView = ({
               <tbody className="divide-y divide-gray-100 dark:divide-slate-700/60">
                 {filteredUsers.map((user, idx) => {
                   if (!user) return null;
-                  const metrics = userMetricsMap.get(String(user.id)) || calculateUserLifecycleMetrics(user, [], new Date());
+                  const venueCtx = complexId ? getCachedVenueProfile(complexId) : undefined;
+                  const metrics = userMetricsMap.get(String(user.id)) || calculateUserLifecycleMetrics(user, [], new Date(), undefined, venueCtx);
                   const badge = getSinJugarBadge(metrics.sinJugarDays);
                   const waUrl = getWhatsAppUrl(user.phone);
                   const hasPhone = Boolean(waUrl && user.phone && user.phone.trim() && user.phone.trim() !== '-' && !user.phone.toLowerCase().includes('sin') && !user.phone.includes('@'));
@@ -3840,7 +3828,10 @@ const AnalyticsView = ({ complexId = '' }: { complexId?: string }) => {
     };
   }, [complexId]);
 
-  const cohortsList = useMemo(() => computeCohorts(users, bookings), [users, bookings]);
+  const cohortsList = useMemo(() => {
+    const venueCtx = complexId ? getCachedVenueProfile(complexId) : undefined;
+    return computeCohorts(users, bookings, venueCtx);
+  }, [users, bookings, complexId]);
 
   if (isLoading && users.length === 0 && bookings.length === 0) return <div className="p-6 text-center text-gray-500">Cargando métricas...</div>;
 
@@ -5130,9 +5121,9 @@ export default function App() {
   }, [isOwner, financePeriod]);
 
   const capitalizedTodayDate = useMemo(() => {
-    const raw = format(new Date(), "EEEE, d 'de' MMMM", { locale: es });
-    return raw.charAt(0).toUpperCase() + raw.slice(1);
-  }, []);
+    const todayYmd = getTodayYmdInTimeZone(resolveTemporalTimeZone(activeComplex));
+    return formatCalendarDateEs(todayYmd, 'weekday_day_month_long');
+  }, [activeComplex]);
 
   // Memoized OperationDocument for selectedMatch in Agenda with live reactive lookup from activeBookings
   const selectedMatchOperation = useMemo<OperationDocument | null>(() => {
@@ -5174,13 +5165,13 @@ export default function App() {
       currentAccountAssigned: !isCancelledBooking && pending > 0,
       currentAccountDebtAmount: isCancelledBooking ? 0 : pending,
       notes: `Reserva · ${liveBooking.court_name || liveBooking.courtName || 'Cancha'}`,
-      createdAt: (liveBooking as any).createdAt || liveBooking.date || new Date(),
+      createdAt: (liveBooking as any).createdAt || liveBooking.date || getTodayYmdInTimeZone(resolveTemporalTimeZone(activeComplex)),
       updatedAt: (liveBooking as any).updatedAt || new Date(),
       createdBy: 'agenda',
       metadata: { originalDoc: liveBooking },
       originalDoc: liveBooking
     };
-  }, [selectedMatch, activeBookings, activeComplexId]);
+  }, [selectedMatch, activeBookings, activeComplexId, activeComplex]);
 
   const [subcollectionObligations, setSubcollectionObligations] = useState<any[]>([]);
 
@@ -5267,8 +5258,8 @@ export default function App() {
 
   // Índice de actividad unificado de jugadores del complejo activo (registrados + organizadores y participantes de reservas)
   const { crmUsers: unifiedCrmUsers, userMetricsMap: unifiedUserMetricsMap } = useMemo(() => {
-    return buildCrmActivityIndex(users, activeBookings, activeComplexId, new Date(), [], getHiddenClientsForComplex(activeComplexId));
-  }, [users, activeBookings, activeComplexId]);
+    return buildCrmActivityIndex(users, activeBookings, activeComplexId, new Date(), [], getHiddenClientsForComplex(activeComplexId), activeComplex);
+  }, [users, activeBookings, activeComplexId, activeComplex]);
 
   // Cálculo y sincronización de obligaciones semanales (Carril B: Turnos de Jogo)
   const weeklyObligations = useMemo(() => {
@@ -5278,11 +5269,11 @@ export default function App() {
 
   // Sincronización automática de estado 'jugado' en /bookings para reservas cuyo horario de fin ya pasó
   useEffect(() => {
-    if (!activeComplexId || activeBookings.length === 0) return;
-    syncPlayedBookings(activeComplexId, activeBookings).catch((err) => {
+    if (!activeComplexId || !activeComplex || activeBookings.length === 0) return;
+    syncPlayedBookings(activeComplexId, activeBookings, activeComplex).catch((err) => {
       console.warn('[WeeklyBilling] Error sincronizando reservas transcurridas a jugado:', err);
     });
-  }, [activeComplexId, activeBookings]);
+  }, [activeComplexId, activeComplex, activeBookings]);
 
   // Evaluar estado de aviso (Prueba, Carril A: Plan Jogo, Carril B: Turnos de Jogo) y pausa de cuenta
   const billingNoticeState = useMemo<BillingNoticeState>(() => {
@@ -5542,7 +5533,7 @@ export default function App() {
 
   const handleCreateUser = async (data: any): Promise<string | undefined> => {
     try {
-      const now = new Date();
+      const nowParts = getComplexNowParts(activeComplex);
       const userPayload = {
         name: (data.name || 'Cliente').trim(),
         phone: (data.phone || '').trim(),
@@ -5553,8 +5544,8 @@ export default function App() {
         status: data.status || 'activo',
         isActivated: false,
         acquisitionChannel: data.acquisitionChannel || 'WhatsApp',
-        acquisitionDate: data.acquisitionDate || safeFormatDate(now, 'yyyy-MM-dd'),
-        acquisitionTime: data.acquisitionTime || safeFormatDate(now, 'HH:mm'),
+        acquisitionDate: data.acquisitionDate || nowParts.ymd,
+        acquisitionTime: data.acquisitionTime || nowParts.hhmm,
         activationDate: null,
         activationTime: null,
         complexId: activeComplexId,
@@ -5685,7 +5676,7 @@ export default function App() {
     <POSCartProvider complexId={activeComplexId}>
       <div className={cn(
         "flex w-full h-[100dvh] overflow-hidden font-sans text-slate-900 dark:text-slate-100 transition-colors",
-        activeTab === 'finance' ? "bg-[#FAFAFA] dark:bg-slate-950" : "bg-white dark:bg-slate-950"
+        (activeTab === 'finance' || activeTab === 'schedule') ? "bg-[#FAFAFA] dark:bg-slate-950" : "bg-white dark:bg-slate-950"
       )}>
       {isOwner && (
         <Sidebar 
@@ -5713,37 +5704,37 @@ export default function App() {
         {/* Header */}
         <header className={cn(
           "h-16 md:h-20 flex items-center justify-between px-4 md:px-6 transition-colors",
-          activeTab === 'finance'
+          (activeTab === 'finance' || activeTab === 'schedule')
             ? "absolute top-0 inset-x-0 z-30 pointer-events-none text-[#535353] dark:text-slate-100"
-            : (activeTab === 'users' || activeTab === 'schedule' || activeTab === 'profile')
+            : (activeTab === 'users' || activeTab === 'profile')
               ? "relative z-20 bg-[#f4f5f7] dark:bg-slate-900 text-slate-700 dark:text-slate-100 border-b border-transparent"
               : "relative z-20 bg-[#129D44] dark:bg-[#129D44] text-white"
         )}>
-          {activeTab === 'finance' && (
+          {(activeTab === 'finance' || activeTab === 'schedule') && (
             <div
               aria-hidden="true"
               className="pointer-events-none absolute inset-x-0 top-0 h-20 md:h-24 -z-10 bg-[#FAFAFA]/95 dark:bg-slate-950/95 backdrop-blur-[6px] [mask-image:linear-gradient(to_bottom,black_0%,black_58%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_bottom,black_0%,black_58%,transparent_100%)]"
             />
           )}
-          <div className={cn("flex items-center gap-3 sm:gap-3.5 min-w-0", activeTab === 'finance' && "pointer-events-auto")}>
+          <div className={cn("flex items-center gap-3 sm:gap-3.5 min-w-0", (activeTab === 'finance' || activeTab === 'schedule') && "pointer-events-auto")}>
             {isOwner && (
               <button 
                 type="button" 
                 onClick={() => setSidebarOpen(true)} 
                 className={cn(
                   "lg:hidden p-1 -ml-1 cursor-pointer transition-colors shrink-0",
-                  activeTab === 'finance'
+                  (activeTab === 'finance' || activeTab === 'schedule')
                     ? "text-[#111827] dark:text-slate-100 hover:text-black"
-                    : (activeTab === 'users' || activeTab === 'schedule' || activeTab === 'profile')
+                    : (activeTab === 'users' || activeTab === 'profile')
                       ? "text-slate-600 dark:text-slate-100 hover:text-slate-800"
                       : "text-white hover:text-white/80"
                 )} 
                 aria-label="Abrir menú lateral"
               >
-                <Menu size={activeTab === 'finance' ? 24 : (activeTab === 'users' || activeTab === 'schedule' || activeTab === 'profile') ? 30 : 32} strokeWidth={2.5} />
+                <Menu size={(activeTab === 'finance' || activeTab === 'schedule') ? 24 : (activeTab === 'users' || activeTab === 'profile') ? 30 : 32} strokeWidth={2.5} />
               </button>
             )}
-            {activeTab === 'finance' && (
+            {(activeTab === 'finance' || activeTab === 'schedule') && (
               <div className="w-8 h-8 md:w-9 md:h-9 rounded-[6px] bg-[#129D44] flex items-center justify-center px-1.5 shrink-0 select-none">
                 <img
                   src="/assets/jogo-logo-white.png"
@@ -5759,22 +5750,23 @@ export default function App() {
               </div>
             )}
             <div className="flex flex-col min-w-0">
-              <h2 className={cn(
-                activeTab === 'finance'
-                  ? "text-[14px] md:text-base font-bold text-[#535353] dark:text-slate-100 tracking-tight leading-tight truncate"
-                  : activeTab === 'profile'
-                    ? "text-2xl sm:text-3xl font-bold text-slate-600 dark:text-slate-100 tracking-tight leading-tight"
-                    : (activeTab === 'users' || activeTab === 'schedule') 
-                      ? "text-[22px] md:text-[26px] font-bold tracking-tight leading-tight text-slate-800 dark:text-slate-100" 
-                      : "text-[22px] md:text-[26px] font-bold tracking-tight leading-tight text-white"
-              )}>
-                { 
-                 activeTab === 'finance' ? capitalizedTodayDate :
-                 activeTab === 'schedule' ? 'Agenda' :
-                 activeTab === 'users' ? 'Usuarios' :
-                 activeTab === 'profile' ? 'Mí perfil' : 
-                 activeTab === 'analytics' ? 'Analíticas' : activeTab}
-              </h2>
+              {activeTab !== 'schedule' && (
+                <h2 className={cn(
+                  activeTab === 'finance'
+                    ? "text-[14px] md:text-base font-bold text-[#535353] dark:text-slate-100 tracking-tight leading-tight truncate"
+                    : activeTab === 'profile'
+                      ? "text-2xl sm:text-3xl font-bold text-slate-600 dark:text-slate-100 tracking-tight leading-tight"
+                      : activeTab === 'users'
+                        ? "text-[22px] md:text-[26px] font-bold tracking-tight leading-tight text-slate-800 dark:text-slate-100"
+                        : "text-[22px] md:text-[26px] font-bold tracking-tight leading-tight text-white"
+                )}>
+                  {
+                    activeTab === 'finance' ? capitalizedTodayDate :
+                    activeTab === 'users' ? 'Usuarios' :
+                    activeTab === 'profile' ? 'Mí perfil' :
+                    activeTab === 'analytics' ? 'Analíticas' : activeTab}
+                </h2>
+              )}
               {activeTab !== 'users' && activeTab !== 'schedule' && activeTab !== 'finance' && activeTab !== 'profile' && authorizedComplexes.length > 1 ? (
                 <div className="relative inline-block mt-0.5">
                   <select
@@ -5799,17 +5791,14 @@ export default function App() {
               ) : null}
             </div>
           </div>
-          <div className={cn("flex items-center gap-2 sm:gap-4 shrink-0", activeTab === 'finance' && "pointer-events-auto")}>
+          <div className={cn("flex items-center gap-2 sm:gap-4 shrink-0", (activeTab === 'finance' || activeTab === 'schedule') && "pointer-events-auto")}>
             {activeTab === 'users' ? (
               <div className="flex items-center gap-1.5 text-slate-800 dark:text-slate-100 font-bold text-2xl md:text-3xl mr-1">
                 <UserIcon size={26} strokeWidth={2.4} />
                 <span>{unifiedCrmUsers.length}</span>
               </div>
             ) : activeTab === 'schedule' ? (
-              <div className="flex items-center gap-1.5 text-slate-800 dark:text-slate-100 font-bold text-2xl md:text-3xl mr-1">
-                <Calendar size={26} strokeWidth={2.4} />
-                <span>{dayBookingsCount}</span>
-              </div>
+              null
             ) : activeTab === 'finance' ? (
               <button
                 type="button"
@@ -5888,11 +5877,9 @@ export default function App() {
             "flex-1 relative", 
             activeTab === 'users' 
               ? "bg-[#f4f5f7] dark:bg-slate-900 pt-0 px-2 sm:px-4 md:px-6 pb-16 lg:pb-3 flex flex-col min-h-0 overflow-hidden" 
-              : activeTab === 'finance'
+              : (activeTab === 'finance' || activeTab === 'schedule')
                 ? "bg-[#FAFAFA] dark:bg-slate-950 pt-16 md:pt-20 px-3 md:px-6 pb-0 overflow-y-auto flex flex-col"
-                : activeTab === 'schedule'
-                  ? "bg-[#f4f5f7] dark:bg-slate-900 pt-0 px-3 md:px-6 pb-0 overflow-y-auto flex flex-col"
-                  : "bg-[#f0f2f5] dark:bg-slate-900 pt-0 px-3 md:px-6 pb-24 lg:pb-6 overflow-y-auto" 
+                : "bg-[#f0f2f5] dark:bg-slate-900 pt-0 px-3 md:px-6 pb-24 lg:pb-6 overflow-y-auto" 
           )}
         >
           {activationSuccessBanner && (
@@ -5918,7 +5905,7 @@ export default function App() {
           )}
 
           <ErrorBoundary key={`section-boundary-${activeTab}`} sectionName={activeTab}>
-            <div className={cn("w-full", activeTab === 'users' ? "flex-1 flex flex-col min-h-0 pt-1.5 sm:pt-3" : activeTab === 'finance' ? "flex-1 flex flex-col pt-1 md:pt-2" : activeTab === 'schedule' ? "flex-1 flex flex-col pt-3 md:pt-5" : "pt-3 md:pt-5")}>
+            <div className={cn("w-full", activeTab === 'users' ? "flex-1 flex flex-col min-h-0 pt-1.5 sm:pt-3" : (activeTab === 'finance' || activeTab === 'schedule') ? "flex-1 flex flex-col pt-1 md:pt-2" : "pt-3 md:pt-5")}>
               {activeTab === 'schedule' && (
                 <ScheduleView 
                   key="view-schedule"
@@ -6059,6 +6046,7 @@ export default function App() {
             isOpen={Boolean(agendaTicketModalOp)}
             onClose={() => setAgendaTicketModalOp(null)}
             operation={agendaTicketModalOp}
+            venueProfile={activeComplex ?? undefined}
             originSection="operations"
             users={unifiedCrmUsers}
             bookings={activeBookings}
@@ -6183,7 +6171,7 @@ export default function App() {
             isDarkMode={isDarkMode} 
           />
         )}
-        {showDemandStats && <DemandHeatmapModal key="modal-demand-stats" onClose={() => setShowDemandStats(false)} complexId={activeComplexId} complexName={activeComplexName || activeComplex?.name || 'Complejo'} bookings={activeBookings} courts={courts} />}
+        {showDemandStats && <DemandHeatmapModal key="modal-demand-stats" onClose={() => setShowDemandStats(false)} complexId={activeComplexId} complexName={activeComplexName || activeComplex?.name || 'Complejo'} bookings={activeBookings} courts={courts} venueProfile={activeComplex ?? undefined} />}
         {showRetentionStats && <RetentionStats key="modal-retention-stats" onClose={() => setShowRetentionStats(false)} complexId={activeComplexId} />}
         {showFinanceChart && <FinanceChartModal key="modal-finance-chart" isOpen={showFinanceChart} onClose={() => setShowFinanceChart(false)} complexId={activeComplexId} />}
         {showReportsModal && <ReportsModal key="modal-reports" isOpen={showReportsModal} onClose={() => setShowReportsModal(false)} complexId={activeComplexId} complexName={activeComplexName} bookings={activeBookings} courts={courts} venueProfile={activeComplex ?? undefined} />}

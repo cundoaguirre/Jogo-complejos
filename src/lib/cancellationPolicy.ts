@@ -1,4 +1,10 @@
 import type { Match } from '../types';
+import {
+  parseTemporalValue,
+  resolveBookingTemporal,
+  resolveTemporalTimeZone,
+  type BookingTemporalContext,
+} from '../shared/temporal';
 
 export interface CancellationPolicy {
   minAnticipationHours: number; // e.g. 24
@@ -30,38 +36,31 @@ export function calculateCancellationRecommendation(
     date?: string;
     startTime?: string;
     start_time?: string;
+    startAt?: unknown;
+    startAtMs?: number;
+    timeZone?: string;
+    [key: string]: any;
   },
   policy: CancellationPolicy = DEFAULT_CANCELLATION_POLICY,
-  now: Date = new Date()
+  now: Date = new Date(),
+  temporalContext?: BookingTemporalContext
 ): CancellationRecommendation {
-  let scheduledDate: Date | null = null;
+  const timeZone = resolveTemporalTimeZone(temporalContext ?? (booking as any)?.timeZone);
+  const temporal = resolveBookingTemporal(booking, temporalContext ?? timeZone);
 
-  if (booking.start_time && booking.start_time.includes('T')) {
-    const parsed = new Date(booking.start_time);
-    if (!isNaN(parsed.getTime())) {
-      scheduledDate = parsed;
+  let scheduledMs: number | null = temporal.valid ? temporal.startAtMs : null;
+
+  if (scheduledMs === null) {
+    const fallbackCandidate =
+      booking.start_time ??
+      (booking.date && booking.startTime ? `${booking.date}T${booking.startTime}` : null);
+    const parsed = parseTemporalValue(fallbackCandidate, timeZone);
+    if (parsed.valid && parsed.utcMs !== null) {
+      scheduledMs = parsed.utcMs;
     }
   }
 
-  if (!scheduledDate && booking.date && booking.startTime) {
-    const timeParts = booking.startTime.split(':');
-    if (timeParts.length >= 2) {
-      const hours = parseInt(timeParts[0], 10);
-      const minutes = parseInt(timeParts[1], 10);
-      const dateParts = booking.date.split('-');
-      if (dateParts.length === 3) {
-        const year = parseInt(dateParts[0], 10);
-        const month = parseInt(dateParts[1], 10) - 1;
-        const day = parseInt(dateParts[2], 10);
-        const d = new Date(year, month, day, hours, minutes, 0, 0);
-        if (!isNaN(d.getTime())) {
-          scheduledDate = d;
-        }
-      }
-    }
-  }
-
-  if (!scheduledDate) {
+  if (scheduledMs === null || !Number.isFinite(scheduledMs)) {
     return {
       canCalculate: false,
       hoursAnticipation: null,
@@ -70,7 +69,8 @@ export function calculateCancellationRecommendation(
     };
   }
 
-  const diffMs = scheduledDate.getTime() - now.getTime();
+  const nowMs = now instanceof Date && Number.isFinite(now.getTime()) ? now.getTime() : Date.now();
+  const diffMs = scheduledMs - nowMs;
   const hoursAnticipation = diffMs / (1000 * 60 * 60);
 
   const minHours = Number(policy.minAnticipationHours) || 24;

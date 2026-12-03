@@ -1,21 +1,17 @@
 /**
  * Funciones puras de dominio para resolución de períodos financieros,
- * parseo seguro de rangos YYYY-MM-DD, filtrado temporal y fechas locales.
- * Independiente de React y Firestore.
+ * parseo seguro de rangos YYYY-MM-DD, filtrado temporal y fechas calendario del complejo.
+ * Delegado a `src/shared/temporal/` para evitar dependencias de la zona horaria del dispositivo.
  */
 
 import {
-  differenceInCalendarDays,
-  endOfDay,
-  endOfMonth,
-  endOfWeek,
-  format,
-  startOfDay,
-  startOfMonth,
-  startOfWeek,
-  subDays,
-  subMonths
-} from 'date-fns';
+  DEFAULT_COMPLEX_TIMEZONE,
+  extractCalendarYmdInTimeZone,
+  resolveComplexPeriodRange,
+  resolveComplexYmdRangePeriod,
+  resolveTemporalTimeZone,
+  type TemporalContext
+} from '../../../shared/temporal';
 import type {
   CustomPeriodMode,
   DateRange,
@@ -26,9 +22,6 @@ import type {
   FinanceTrendResult,
   RawDateValue
 } from '../types/finance.types';
-import { parseFinanceDate } from './dateParsing';
-
-const YMD_STRICT_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
 export const FINANCE_PERIOD_OPTIONS: FinancePeriodOption[] = [
   { id: 'today', label: 'Hoy' },
@@ -40,143 +33,49 @@ export const FINANCE_PERIOD_OPTIONS: FinancePeriodOption[] = [
 
 export function getPeriodRange(
   period: FinancePeriod,
-  now = new Date()
+  now = new Date(),
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
 ): FinancePeriodRange {
-  const tStart = startOfDay(now);
-  const tEnd = endOfDay(now);
+  const tz = resolveTemporalTimeZone(context);
+  const nowMs = now instanceof Date && !Number.isNaN(now.getTime()) ? now.getTime() : Date.now();
+  const resolved = resolveComplexPeriodRange(period, tz, nowMs, 1);
 
-  if (period === 'today') {
-    const yDate = subDays(now, 1);
-    return {
-      current: { start: tStart, end: tEnd },
-      previous: { start: startOfDay(yDate), end: endOfDay(yDate) },
-      compareLabel: 'ayer'
-    };
-  }
-  if (period === 'this_week') {
-    const cStart = startOfWeek(now, { weekStartsOn: 1 });
-    const cEnd = endOfWeek(now, { weekStartsOn: 1 });
-    const pRef = subDays(cStart, 1);
-    return {
-      current: { start: cStart, end: cEnd },
-      previous: {
-        start: startOfWeek(pRef, { weekStartsOn: 1 }),
-        end: endOfWeek(pRef, { weekStartsOn: 1 })
-      },
-      compareLabel: 'sem. ant.'
-    };
-  }
-  if (period === 'last_week') {
-    const thisWStart = startOfWeek(now, { weekStartsOn: 1 });
-    const lRef = subDays(thisWStart, 1);
-    const cStart = startOfWeek(lRef, { weekStartsOn: 1 });
-    const cEnd = endOfWeek(lRef, { weekStartsOn: 1 });
-    const pRef = subDays(cStart, 1);
-    return {
-      current: { start: cStart, end: cEnd },
-      previous: {
-        start: startOfWeek(pRef, { weekStartsOn: 1 }),
-        end: endOfWeek(pRef, { weekStartsOn: 1 })
-      },
-      compareLabel: 'sem. ant.'
-    };
-  }
-  if (period === 'this_month') {
-    const cStart = startOfMonth(now);
-    const cEnd = endOfMonth(now);
-    const pRef = subMonths(cStart, 1);
-    return {
-      current: { start: cStart, end: cEnd },
-      previous: { start: startOfMonth(pRef), end: endOfMonth(pRef) },
-      compareLabel: 'mes ant.'
-    };
-  }
-  // 'last_month'
-  const thisMStart = startOfMonth(now);
-  const lRef = subMonths(thisMStart, 1);
-  const cStart = startOfMonth(lRef);
-  const cEnd = endOfMonth(lRef);
-  const pRef = subMonths(cStart, 1);
   return {
-    current: { start: cStart, end: cEnd },
-    previous: { start: startOfMonth(pRef), end: endOfMonth(pRef) },
-    compareLabel: 'mes ant.'
+    current: {
+      start: new Date(resolved.current.startMs),
+      end: new Date(resolved.current.endMs)
+    },
+    previous: {
+      start: new Date(resolved.previous.startMs),
+      end: new Date(resolved.previous.endMs)
+    },
+    compareLabel: resolved.compareLabel
   };
 }
 
 /**
  * Construye de forma determinista el rango actual y el período comparable anterior
- * a partir de cadenas calendario "YYYY-MM-DD" en hora local.
- *
- * Modos:
- * - 'weekly': período anterior = 7 días inmediatamente anteriores a startDateStr.
- * - 'monthly': período anterior = mes calendario completo previo al mes de startDateStr.
- * - 'custom': período anterior = bloque contiguo de igual cantidad de días calendario
- *   finalizado el día previo a startDateStr.
+ * a partir de cadenas calendario "YYYY-MM-DD" en la zona horaria del complejo.
  */
 export function parseYmdRangeToPeriod(
   startDateStr: string,
   endDateStr: string,
-  mode: CustomPeriodMode = 'weekly'
+  mode: CustomPeriodMode = 'weekly',
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
 ): FinancePeriodRange {
-  const cleanStart = typeof startDateStr === 'string' ? startDateStr.trim() : '';
-  const cleanEnd = typeof endDateStr === 'string' ? endDateStr.trim() : '';
+  const tz = resolveTemporalTimeZone(context);
+  const resolved = resolveComplexYmdRangePeriod(startDateStr, endDateStr, mode, tz);
 
-  if (!YMD_STRICT_REGEX.test(cleanStart) || !YMD_STRICT_REGEX.test(cleanEnd)) {
-    throw new Error(
-      `Rango de fechas inválido (${cleanStart || 'vacío'} .. ${cleanEnd || 'vacío'}): se requiere formato YYYY-MM-DD.`
-    );
-  }
-
-  const parsedStart = parseFinanceDate(cleanStart);
-  const parsedEnd = parseFinanceDate(cleanEnd);
-
-  if (!parsedStart || !parsedEnd) {
-    throw new Error(
-      `Fecha calendario inexistente en rango (${cleanStart} .. ${cleanEnd}).`
-    );
-  }
-
-  const curStart = startOfDay(parsedStart.date);
-  const curEnd = endOfDay(parsedEnd.date);
-
-  if (curStart.getTime() > curEnd.getTime()) {
-    throw new Error(
-      `Rango de fechas invertido: ${cleanStart} es posterior a ${cleanEnd}.`
-    );
-  }
-
-  if (mode === 'monthly') {
-    const prevMonthRef = subMonths(curStart, 1);
-    return {
-      current: { start: curStart, end: curEnd },
-      previous: {
-        start: startOfMonth(prevMonthRef),
-        end: endOfMonth(prevMonthRef)
-      },
-      compareLabel: 'mes ant.'
-    };
-  }
-
-  if (mode === 'weekly') {
-    return {
-      current: { start: curStart, end: curEnd },
-      previous: {
-        start: startOfDay(subDays(curStart, 7)),
-        end: endOfDay(subDays(curStart, 1))
-      },
-      compareLabel: 'sem. ant.'
-    };
-  }
-
-  // 'custom': ventana inmediatamente anterior con exactamente la misma cantidad de días calendario
-  const spanDays = Math.max(1, differenceInCalendarDays(curEnd, curStart) + 1);
-  const prevEnd = endOfDay(subDays(curStart, 1));
-  const prevStart = startOfDay(subDays(prevEnd, spanDays - 1));
   return {
-    current: { start: curStart, end: curEnd },
-    previous: { start: prevStart, end: prevEnd },
-    compareLabel: 'per. ant.'
+    current: {
+      start: new Date(resolved.current.startMs),
+      end: new Date(resolved.current.endMs)
+    },
+    previous: {
+      start: new Date(resolved.previous.startMs),
+      end: new Date(resolved.previous.endMs)
+    },
+    compareLabel: resolved.compareLabel
   };
 }
 
@@ -201,21 +100,13 @@ export function filterByDateRange<T extends DatedFinanceRecord>(
 }
 
 /**
- * Extrae la fecha calendario local "YYYY-MM-DD" sin usar `toISOString().split('T')[0]`
- * para evitar corrimientos de día en horarios nocturnos (ej. 22:30 UTC-3).
+ * Extrae la fecha calendario "YYYY-MM-DD" en la zona horaria del complejo.
  */
-export function extractLocalYmd(value: RawDateValue): string | null {
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (YMD_STRICT_REGEX.test(trimmed)) {
-      const validYmd = parseFinanceDate(trimmed);
-      return validYmd ? trimmed : null;
-    }
-  }
-
-  const parsed = parseFinanceDate(value);
-  if (!parsed) return null;
-  return format(parsed.date, 'yyyy-MM-dd');
+export function extractLocalYmd(
+  value: RawDateValue,
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+): string | null {
+  return extractCalendarYmdInTimeZone(value, context);
 }
 
 export function computeTrend(current: number, previous: number): FinanceTrendResult {

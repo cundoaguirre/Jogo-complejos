@@ -13,6 +13,25 @@
 import { collection, doc, onSnapshot, writeBatch, serverTimestamp } from 'firebase/firestore';
 import { db } from './firebase';
 import { SUPPORT_CONFIG } from '../config/support';
+import {
+  addDaysToYmd,
+  DEFAULT_COMPLEX_TIMEZONE,
+  diffCalendarDaysYmd,
+  extractCalendarYmdInTimeZone,
+  formatCalendarDateEs,
+  formatYmd,
+  getComplexDayBoundsUtcMs,
+  getTodayYmdInTimeZone,
+  getWeekdayIndexFromYmd,
+  isValidYmd,
+  normalizeComplexSchedule,
+  parseYmdParts,
+  resolveTemporalTimeZone,
+  utcMsToZonedParts,
+  type BookingTemporalContext,
+  type TemporalContext,
+} from '../shared/temporal';
+import { isBookingPlayed as isBookingPlayedTemporal } from './userMetrics';
 import type { Match } from '../types';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -66,57 +85,41 @@ export interface BillingNoticeState {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers de Fecha y Zona Horaria (America/Argentina/Buenos_Aires)
+// Helpers de Fecha y Zona Horaria (delegados a src/shared/temporal)
 // ---------------------------------------------------------------------------
 
-function pad2(n: number): string {
-  return n < 10 ? `0${n}` : `${n}`;
-}
-
 /**
- * Obtiene los componentes de fecha y hora actuales en la zona horaria de Argentina (UTC-3).
+ * Obtiene los componentes de fecha y hora actuales en la zona horaria del complejo
+ * (por defecto 'America/Argentina/Buenos_Aires').
  */
-export function getArgentinaNowComponents(d: Date = new Date()) {
-  const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Argentina/Buenos_Aires',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false
-  });
-  const parts = formatter.formatToParts(d);
-  const p: Record<string, string> = {};
-  for (const part of parts) {
-    p[part.type] = part.value;
-  }
-
-  const year = parseInt(p.year || '2026', 10);
-  const month = parseInt(p.month || '1', 10);
-  const day = parseInt(p.day || '1', 10);
-  const hour = parseInt(p.hour || '0', 10);
-  const minute = parseInt(p.minute || '0', 10);
-  const second = parseInt(p.second || '0', 10);
+export function getArgentinaNowComponents(
+  d: Date = new Date(),
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+) {
+  const tz = resolveTemporalTimeZone(context);
+  const utcMs = d instanceof Date && Number.isFinite(d.getTime()) ? d.getTime() : Date.now();
+  const parts = utcMsToZonedParts(utcMs, tz);
 
   return {
-    year,
-    month,
-    day,
-    hour,
-    minute,
-    second,
-    dateStr: `${year}-${pad2(month)}-${pad2(day)}`,
-    timeStr: `${pad2(hour)}:${pad2(minute)}`
+    year: parts.year,
+    month: parts.month,
+    day: parts.day,
+    hour: parts.hour,
+    minute: parts.minute,
+    second: parts.second,
+    dateStr: parts.ymd,
+    timeStr: parts.hhmm,
   };
 }
 
 /**
- * Devuelve la fecha actual en formato YYYY-MM-DD en Argentina.
+ * Devuelve la fecha actual en formato YYYY-MM-DD en la zona horaria indicada (por defecto Argentina).
  */
-export function getArgentinaTodayStr(): string {
-  return getArgentinaNowComponents().dateStr;
+export function getArgentinaTodayStr(
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE,
+  nowMs: number = Date.now()
+): string {
+  return getTodayYmdInTimeZone(resolveTemporalTimeZone(context), nowMs);
 }
 
 /**
@@ -124,9 +127,7 @@ export function getArgentinaTodayStr(): string {
  */
 export function formatDDMM(dateStr: string): string {
   if (!dateStr) return '';
-  const parts = dateStr.split('-');
-  if (parts.length < 3) return dateStr;
-  return `${parts[2]}/${parts[1]}`;
+  return formatCalendarDateEs(dateStr, 'dd_mm', dateStr);
 }
 
 /**
@@ -134,9 +135,7 @@ export function formatDDMM(dateStr: string): string {
  */
 export function formatDDMMYYYY(dateStr: string): string {
   if (!dateStr) return '';
-  const parts = dateStr.split('-');
-  if (parts.length < 3) return dateStr;
-  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+  return formatCalendarDateEs(dateStr, 'dd_mm_yyyy', dateStr);
 }
 
 /**
@@ -152,42 +151,44 @@ export function formatCurrencyARS(amount: number): string {
 }
 
 /**
- * Convierte YYYY, MM, DD en Argentina al timestamp UTC correspondiente
- * a las 23:59:59.999 de ese día en Argentina (UTC-3 => 02:59:59.999 UTC del día siguiente).
+ * Convierte YYYY, MM, DD al timestamp UTC correspondiente a las 23:59:59.999
+ * en la zona horaria del complejo (maneja DST de forma exacta vía shared/temporal).
  */
-function argEndOfDayMs(y: number, m: number, d: number): number {
-  return Date.UTC(y, m - 1, d, 23, 59, 59, 999) + (3 * 3600 * 1000);
+function argEndOfDayMs(
+  y: number,
+  m: number,
+  d: number,
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+): number {
+  return getComplexDayBoundsUtcMs(formatYmd(y, m, d), resolveTemporalTimeZone(context)).endMs;
 }
 
 /**
  * Suma días a una fecha (año, mes 1-indexed, día) de forma segura.
  */
 function addDays(y: number, m: number, d: number, days: number) {
-  const date = new Date(Date.UTC(y, m - 1, d + days));
-  return {
-    year: date.getUTCFullYear(),
-    month: date.getUTCMonth() + 1,
-    day: date.getUTCDate()
-  };
+  const nextYmd = addDaysToYmd(formatYmd(y, m, d), days);
+  return parseYmdParts(nextYmd)!;
 }
 
 function dateToStr(y: number, m: number, d: number): string {
-  return `${y}-${pad2(m)}-${pad2(d)}`;
+  return formatYmd(y, m, d);
 }
 
 function getDayOfWeek(y: number, m: number, d: number): number {
-  return new Date(Date.UTC(y, m - 1, d)).getUTCDay(); // 0 = Sunday, 1 = Monday ...
+  return getWeekdayIndexFromYmd(formatYmd(y, m, d)); // 0 = Sunday, 1 = Monday ...
 }
 
 /**
  * Calcula la diferencia en días enteros entre todayStr (YYYY-MM-DD) y dueStr (YYYY-MM-DD).
  */
 export function diffInDays(todayStr: string, dueStr: string): number {
-  const [ty, tm, td] = todayStr.split('-').map(Number);
-  const [dy, dm, dd] = dueStr.split('-').map(Number);
-  const tMs = Date.UTC(ty, tm - 1, td);
-  const dMs = Date.UTC(dy, dm - 1, dd);
-  return Math.round((tMs - dMs) / 86400000);
+  if (!isValidYmd(todayStr) || !isValidYmd(dueStr)) {
+    const [ty, tm, td] = todayStr.split('-').map(Number);
+    const [dy, dm, dd] = dueStr.split('-').map(Number);
+    return Math.round((Date.UTC(ty, tm - 1, td) - Date.UTC(dy, dm - 1, dd)) / 86400000);
+  }
+  return diffCalendarDaysYmd(todayStr, dueStr);
 }
 
 // ---------------------------------------------------------------------------
@@ -303,26 +304,20 @@ interface RawPeriod {
  * Calcula todos los períodos semanales cerrados (cuyo domingo 23:59:59 en Argentina ya pasó)
  * desde activatedAt hasta la fecha actual.
  */
-export function computeClosedWeeklyPeriods(activatedAt: any, now: Date = new Date()): RawPeriod[] {
+export function computeClosedWeeklyPeriods(
+  activatedAt: any,
+  now: Date = new Date(),
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+): RawPeriod[] {
   if (!activatedAt) return [];
 
-  let actDate: Date;
-  if (typeof activatedAt === 'string') {
-    actDate = new Date(activatedAt);
-  } else if (activatedAt?.toDate && typeof activatedAt.toDate === 'function') {
-    actDate = activatedAt.toDate();
-  } else if (activatedAt?.seconds) {
-    actDate = new Date(activatedAt.seconds * 1000);
-  } else if (activatedAt instanceof Date) {
-    actDate = activatedAt;
-  } else {
-    actDate = new Date(activatedAt);
-  }
+  const tz = resolveTemporalTimeZone(context);
+  const actYmd = extractCalendarYmdInTimeZone(activatedAt, tz);
+  if (!actYmd) return [];
+  const actComp = parseYmdParts(actYmd);
+  if (!actComp) return [];
 
-  if (isNaN(actDate.getTime())) return [];
-
-  const actComp = getArgentinaNowComponents(actDate);
-  const nowMs = now.getTime();
+  const nowMs = now instanceof Date && Number.isFinite(now.getTime()) ? now.getTime() : Date.now();
   const periods: RawPeriod[] = [];
 
   // Encontrar el domingo de la semana en la que cayó activatedAt
@@ -334,7 +329,7 @@ export function computeClosedWeeklyPeriods(activatedAt: any, now: Date = new Dat
   let loopCount = 0;
   while (loopCount < 520) {
     loopCount++;
-    const endMs = argEndOfDayMs(curSunday.year, curSunday.month, curSunday.day);
+    const endMs = argEndOfDayMs(curSunday.year, curSunday.month, curSunday.day, tz);
     if (endMs >= nowMs) {
       // El domingo de este período aún no cerró; la semana está en curso
       break;
@@ -358,14 +353,24 @@ export function computeClosedWeeklyPeriods(activatedAt: any, now: Date = new Dat
 }
 
 /**
- * Evalúa si un período semanal ya cerró en Argentina (el domingo a las 23:59:59.999 ya transcurrió).
+ * Evalúa si un período semanal ya cerró en la zona horaria del complejo (el domingo a las 23:59:59.999 ya transcurrió).
  * Si la semana está en curso o en el futuro, devuelve false (la semana actual nunca se suma a la deuda vencida).
  */
-export function isPeriodClosed(endDateStr: string, now: Date = new Date()): boolean {
+export function isPeriodClosed(
+  endDateStr: string,
+  now: Date = new Date(),
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+): boolean {
   if (!endDateStr) return false;
+  const tz = resolveTemporalTimeZone(context);
+  if (isValidYmd(endDateStr.trim())) {
+    const endMs = getComplexDayBoundsUtcMs(endDateStr.trim(), tz).endMs;
+    const nowMs = now instanceof Date && Number.isFinite(now.getTime()) ? now.getTime() : Date.now();
+    return endMs < nowMs;
+  }
   const parts = endDateStr.split('-').map(Number);
   if (parts.length < 3 || isNaN(parts[0]) || isNaN(parts[1]) || isNaN(parts[2])) return false;
-  const endMs = argEndOfDayMs(parts[0], parts[1], parts[2]);
+  const endMs = argEndOfDayMs(parts[0], parts[1], parts[2], tz);
   return endMs < now.getTime();
 }
 
@@ -430,34 +435,20 @@ function isExplicitCommissionErpItem(item: any, key?: string): boolean {
 }
 
 /**
- * Convierte cualquier representación de fecha (string YYYY-MM-DD, ISO, Timestamp Firestore, Date) a 'YYYY-MM-DD'.
+ * Convierte cualquier representación de fecha (string YYYY-MM-DD, ISO, Timestamp Firestore, Date) a 'YYYY-MM-DD'
+ * en la zona horaria del complejo (sin depender de la zona horaria del dispositivo).
  */
-export function toYmdString(val: any): string | null {
+export function toYmdString(
+  val: any,
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+): string | null {
   if (!val) return null;
+  const tz = resolveTemporalTimeZone(context);
+  const extracted = extractCalendarYmdInTimeZone(val, tz);
+  if (extracted) return extracted;
   if (typeof val === 'string') {
     const trimmed = val.trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
     if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return trimmed.substring(0, 10);
-    const d = new Date(trimmed);
-    if (!isNaN(d.getTime())) {
-      const comp = getArgentinaNowComponents(d);
-      return dateToStr(comp.year, comp.month, comp.day);
-    }
-    return null;
-  }
-  if (typeof val?.toDate === 'function') {
-    const d = val.toDate();
-    const comp = getArgentinaNowComponents(d);
-    return dateToStr(comp.year, comp.month, comp.day);
-  }
-  if (typeof val?.seconds === 'number') {
-    const d = new Date(val.seconds * 1000);
-    const comp = getArgentinaNowComponents(d);
-    return dateToStr(comp.year, comp.month, comp.day);
-  }
-  if (val instanceof Date && !isNaN(val.getTime())) {
-    const comp = getArgentinaNowComponents(val);
-    return dateToStr(comp.year, comp.month, comp.day);
   }
   return null;
 }
@@ -676,7 +667,8 @@ export function extractSubscriptionObligations(
   const rawStatus = (complexDoc.clientStatus || '').toString().toLowerCase().trim();
   if (rawStatus !== 'active') return [];
 
-  const nowArg = getArgentinaNowComponents(now);
+  const tz = resolveTemporalTimeZone(complexDoc);
+  const nowArg = getArgentinaNowComponents(now, tz);
   const complexName = complexDoc.name || complexDoc.company || 'Mi Complejo';
   const defaultFee = Math.max(0, Number(complexDoc.monthlySubscriptionFee || 0));
 
@@ -706,13 +698,16 @@ export function extractSubscriptionObligations(
       if (!isSubscriptionErpItem(item, key)) continue;
 
       let startDateStr = toYmdString(
-        item.startDateStr || item.startDate || item.start || item.from || item.fechaInicio || item.periodStart || item.cycleStart
+        item.startDateStr || item.startDate || item.start || item.from || item.fechaInicio || item.periodStart || item.cycleStart,
+        tz
       );
       let endDateStr = toYmdString(
-        item.endDateStr || item.endDate || item.end || item.to || item.fechaFin || item.periodEnd || item.cycleEnd
+        item.endDateStr || item.endDate || item.end || item.to || item.fechaFin || item.periodEnd || item.cycleEnd,
+        tz
       );
       let dueDateStr = toYmdString(
-        item.dueDateStr || item.dueDate || item.fechaVencimiento || item.dueAt
+        item.dueDateStr || item.dueDate || item.fechaVencimiento || item.dueAt,
+        tz
       );
 
       if (!startDateStr || !endDateStr) {
@@ -893,14 +888,15 @@ export function calculateWeeklyObligations(
     return [];
   }
 
-  const nowArg = getArgentinaNowComponents(now);
+  const tz = resolveTemporalTimeZone(complexDoc);
+  const nowArg = getArgentinaNowComponents(now, tz);
   const erpMap = extractNormalizedErpObligations(complexDoc, subcollectionObligations);
   const complexName = complexDoc.name || complexDoc.company || 'Mi Complejo';
   const commissionPercent = Number(complexDoc?.weeklyCommissionPercent) || 10;
   const commissionRate = commissionPercent / 100;
 
   // Períodos semanales cerrados calculados desde activatedAt
-  const closedPeriods = activatedAt ? computeClosedWeeklyPeriods(activatedAt, now) : [];
+  const closedPeriods = activatedAt ? computeClosedWeeklyPeriods(activatedAt, now, tz) : [];
 
   // Mapear períodos únicos por su clave canónica: ${startDateStr}_${endDateStr}
   const uniquePeriods = new Map<string, RawPeriod>();
@@ -916,11 +912,11 @@ export function calculateWeeklyObligations(
   for (const [periodKey, erpItem] of erpMap.entries()) {
     const existingKey = uniquePeriods.has(periodKey) ? periodKey : endDateToKey.get(erpItem.endDateStr);
     if (!existingKey) {
-      if (isPeriodClosed(erpItem.endDateStr, now)) {
+      if (isPeriodClosed(erpItem.endDateStr, now, tz)) {
         const [ey, em, ed] = erpItem.endDateStr.split('-').map(Number);
         const dueMonday = addDays(ey, em, ed, 1);
         const dueDateStr = erpItem.dueDateStr || dateToStr(dueMonday.year, dueMonday.month, dueMonday.day);
-        const endMs = argEndOfDayMs(ey, em, ed);
+        const endMs = argEndOfDayMs(ey, em, ed, tz);
 
         const newPeriod = {
           startDateStr: erpItem.startDateStr,
@@ -949,7 +945,7 @@ export function calculateWeeklyObligations(
   const results: WeeklyPaymentObligation[] = [];
 
   for (const period of uniquePeriods.values()) {
-    if (!isPeriodClosed(period.endDateStr, now)) {
+    if (!isPeriodClosed(period.endDateStr, now, tz)) {
       continue;
     }
 
@@ -967,10 +963,15 @@ export function calculateWeeklyObligations(
       const source = b.createdSource === 'jogo' ? 'jogo' : 'complejo';
       if (source !== 'jogo') continue;
 
-      const bDate = String(b.date || '').trim();
+      const bDate = extractCalendarYmdInTimeZone(
+        b.date || (b as any).operationalDate || (b as any).startAt || b.start_time || b.startTime,
+        tz
+      ) || '';
       if (!bDate || bDate < period.startDateStr || bDate > period.endDateStr) continue;
 
-      if (isBookingPlayed(b, nowArg)) {
+      const bStatus = String(b.status || '').toLowerCase().trim();
+      const bPlayed = bStatus === 'finalizado' || isBookingPlayedTemporal(b, now, complexDoc);
+      if (bPlayed) {
         playedInPeriod.push(b);
         const price = Number(b.price || b.price_total || 0);
         if (price > 0) {
@@ -1111,7 +1112,8 @@ export function evaluateBillingNoticeState(
     now
   );
 
-  const nowArg = getArgentinaNowComponents(now);
+  const tz = resolveTemporalTimeZone(complexDoc);
+  const nowArg = getArgentinaNowComponents(now, tz);
   const todayStr = nowArg.dateStr;
   const rawStatus = (complexDoc?.clientStatus || '').toString().toLowerCase().trim();
   const isBlockedFlag = complexDoc?.isSaaSBlockedByDebt === true;
@@ -1274,18 +1276,10 @@ export function evaluateBillingNoticeState(
   if (rawStatus === 'trial') {
     const rawExp = complexDoc.trialEndsAt || complexDoc.trialEndDate;
     if (rawExp) {
-      let expMs = 0;
-      if (typeof rawExp === 'string') {
-        expMs = new Date(rawExp).getTime();
-      } else if (rawExp?.toDate && typeof rawExp.toDate === 'function') {
-        expMs = rawExp.toDate().getTime();
-      } else if (rawExp?.seconds) {
-        expMs = rawExp.seconds * 1000;
-      }
+      const expYmd = extractCalendarYmdInTimeZone(rawExp, tz);
 
-      if (expMs > 0) {
-        const expComp = getArgentinaNowComponents(new Date(expMs));
-        const daysLeft = diffInDays(expComp.dateStr, todayStr);
+      if (expYmd) {
+        const daysLeft = diffInDays(expYmd, todayStr);
 
         // Últimos 3 días: quedan 3, 2 o 1 día
         if (daysLeft >= 1 && daysLeft <= 3) {
@@ -1310,21 +1304,29 @@ export function evaluateBillingNoticeState(
 const syncedBookingIds = new Set<string>();
 
 /**
- * Detecta reservas del complejo activo en /bookings con status === 'confirmado'
- * cuyo horario de fin (date + endTime) ya pasó en Argentina y las actualiza a 'jugado'.
+ * Selecciona los IDs de reservas del complejo activo cuyo estado es 'confirmado'/'confirmed'/'activa'
+ * y cuyo instante real de finalización ya ocurrió según la zona horaria y ventana operativa del complejo
+ * (incluyendo cruces de medianoche, turnos post-medianoche y reservas legacy sin endTime).
  */
-export async function syncPlayedBookings(complexId: string, bookings: Match[]): Promise<number> {
-  if (!complexId || !Array.isArray(bookings) || bookings.length === 0) return 0;
+export function selectPlayedBookingIdsToSync(
+  complexId: string,
+  bookings: Match[],
+  temporalContext?: BookingTemporalContext | any,
+  now: Date = new Date(),
+  alreadySyncedIds?: ReadonlySet<string>
+): string[] {
+  if (!complexId || !Array.isArray(bookings) || bookings.length === 0) return [];
 
-  const nowArg = getArgentinaNowComponents();
+  const schedule = normalizeComplexSchedule(temporalContext);
   const toUpdate: string[] = [];
 
   for (const b of bookings) {
+    if (!b) continue;
     const bComplex = b.complexId;
     if (bComplex && bComplex !== complexId) continue;
 
     const bId = String(b.id || '');
-    if (!bId || syncedBookingIds.has(bId)) continue;
+    if (!bId || alreadySyncedIds?.has(bId)) continue;
 
     const rawStatus = String(b.status || '').toLowerCase().trim();
     const rawPaymentStatus = String(b.payment_status || (b as any).paymentStatus || '').toLowerCase().trim();
@@ -1333,15 +1335,41 @@ export async function syncPlayedBookings(complexId: string, bookings: Match[]): 
 
     if (rawStatus !== 'confirmado' && rawStatus !== 'confirmed' && rawStatus !== 'activa') continue;
 
-    const bDate = String(b.date || '').trim();
-    const bEnd = String(b.endTime || b.end_time || '23:59').trim();
-    if (!bDate) continue;
+    const hasDate = Boolean(
+      String(b.date || '').trim() ||
+      (b as any).startAt !== undefined ||
+      typeof (b as any).startAtMs === 'number' ||
+      (b as any).start_time
+    );
+    if (!hasDate) continue;
 
-    const hasEnded = (bDate < nowArg.dateStr) || (bDate === nowArg.dateStr && bEnd <= nowArg.timeStr);
-    if (hasEnded) {
+    if (isBookingPlayedTemporal(b as any, now, schedule)) {
       toUpdate.push(bId);
     }
   }
+
+  return toUpdate;
+}
+
+/**
+ * Detecta reservas del complejo activo en /bookings con status === 'confirmado'
+ * cuyo horario de fin real ya pasó y las actualiza a 'jugado'.
+ */
+export async function syncPlayedBookings(
+  complexId: string,
+  bookings: Match[],
+  temporalContext?: BookingTemporalContext | any,
+  now: Date = new Date()
+): Promise<number> {
+  if (!complexId || !Array.isArray(bookings) || bookings.length === 0) return 0;
+
+  const toUpdate = selectPlayedBookingIdsToSync(
+    complexId,
+    bookings,
+    temporalContext,
+    now,
+    syncedBookingIds
+  );
 
   if (toUpdate.length === 0) return 0;
 
@@ -1482,7 +1510,8 @@ export function getTrialActivationWhatsAppUrl(
 
 export function downloadWeeklyBillingPdf(
   obligation: WeeklyPaymentObligation,
-  complexNameOverride?: string
+  complexNameOverride?: string,
+  timeZoneContext?: TemporalContext
 ): void {
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -1511,7 +1540,7 @@ export function downloadWeeklyBillingPdf(
   doc.setFont('helvetica', 'normal');
   doc.text(`Resumen Semanal · Turnos de Jogo (${pct}%)`, 15, 22);
 
-  const todayArg = getArgentinaTodayStr();
+  const todayArg = getArgentinaTodayStr(timeZoneContext);
   doc.setFontSize(9);
   doc.text(`Emitido: ${formatDDMMYYYY(todayArg)}`, 195, 22, { align: 'right' });
 

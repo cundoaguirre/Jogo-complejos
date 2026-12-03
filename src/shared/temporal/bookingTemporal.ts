@@ -4,12 +4,14 @@ import {
   parseClockTime,
   resolveOperationalWindow,
 } from './complexSchedule';
+import { parseInstantMs, parseNaiveIsoDateTime } from './instants';
 import {
   addDaysToYmd,
   DEFAULT_COMPLEX_TIMEZONE,
   getCalendarDatesInRange,
   isValidYmd,
   resolveComplexTimeZone,
+  resolveTemporalTimeZone,
   utcMsToZonedParts,
   zonedDateTimeToUtcMs,
   type ZonedDateTimeConversionOptions,
@@ -57,7 +59,7 @@ function resolveContext(context?: BookingTemporalContext): {
   const schedule = context.schedule ? normalizeComplexSchedule(context.schedule) : null;
   const timeZone = context.timeZone
     ? resolveComplexTimeZone(context.timeZone)
-    : schedule?.timeZone ?? DEFAULT_COMPLEX_TIMEZONE;
+    : schedule?.timeZone ?? resolveTemporalTimeZone(context);
   return { timeZone, schedule };
 }
 
@@ -91,55 +93,6 @@ function makeUnresolved(
   };
 }
 
-function parseInstantValue(raw: unknown): number | null {
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw === 'number') {
-    return Number.isFinite(raw) ? raw : null;
-  }
-  if (raw instanceof Date) {
-    const ms = raw.getTime();
-    return Number.isFinite(ms) ? ms : null;
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    // Solo aceptar string como instante UTC directo si incluye zona horaria explícita (Z o ±HH:MM)
-    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
-      const ms = Date.parse(trimmed);
-      return Number.isFinite(ms) ? ms : null;
-    }
-    return null;
-  }
-  if (typeof raw === 'object') {
-    const obj = raw as { toMillis?: () => number; seconds?: number; nanoseconds?: number };
-    if (typeof obj.toMillis === 'function') {
-      const ms = obj.toMillis();
-      return Number.isFinite(ms) ? ms : null;
-    }
-    if (typeof obj.seconds === 'number' && Number.isFinite(obj.seconds)) {
-      const ns = typeof obj.nanoseconds === 'number' && Number.isFinite(obj.nanoseconds) ? obj.nanoseconds : 0;
-      return obj.seconds * 1000 + Math.floor(ns / 1_000_000);
-    }
-  }
-  return null;
-}
-
-function parseNaiveIsoDateTime(
-  raw: unknown
-): { ymd: string; hhmm: string; second: number } | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?(?:\.\d+)?$/.exec(trimmed);
-  if (!match) return null;
-  const ymd = match[1];
-  const hhmm = match[2];
-  const second = match[3] !== undefined ? Number(match[3]) : 0;
-  if (!isValidYmd(ymd)) return null;
-  const parsedTime = parseClockTime(hhmm);
-  if (!parsedTime.ok || parsedTime.is2400) return null;
-  if (second < 0 || second > 59) return null;
-  return { ymd, hhmm: parsedTime.hhmm, second };
-}
 
 function extractClockTimeFromField(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -314,7 +267,7 @@ export function resolveBookingTemporal(
     if (typeof booking.endAtMs === 'number' && Number.isFinite(booking.endAtMs)) {
       endAtMs = booking.endAtMs;
     } else {
-      const parsedEndAt = parseInstantValue(booking.endAt);
+      const parsedEndAt = parseInstantMs(booking.endAt);
       if (parsedEndAt !== null) {
         endAtMs = parsedEndAt;
       } else if (explicitDuration !== null) {
@@ -340,9 +293,9 @@ export function resolveBookingTemporal(
   }
 
   // 2. canonical_timestamp
-  const parsedStartAt = parseInstantValue(booking.startAt);
+  const parsedStartAt = parseInstantMs(booking.startAt);
   if (parsedStartAt !== null) {
-    let endAtMs = parseInstantValue(booking.endAt);
+    let endAtMs = parseInstantMs(booking.endAt);
     if (endAtMs === null && explicitDuration !== null) {
       endAtMs = computeBookingEndAtMs(parsedStartAt, explicitDuration);
     } else if (endAtMs === null && fallbackDuration !== null) {
@@ -476,9 +429,9 @@ export function resolveBookingTemporal(
   }
 
   // 4. iso_datetime (priorizar ISO explícito con TZ, o ISO completo sin `date`+`startTime` legacy)
-  const isoStartWithTz = parseInstantValue(booking.start_time);
+  const isoStartWithTz = parseInstantMs(booking.start_time);
   if (isoStartWithTz !== null) {
-    let endAtMs = parseInstantValue(booking.end_time);
+    let endAtMs = parseInstantMs(booking.end_time);
     if (endAtMs === null && explicitDuration !== null) {
       endAtMs = computeBookingEndAtMs(isoStartWithTz, explicitDuration);
     } else if (endAtMs === null && fallbackDuration !== null) {

@@ -43,7 +43,7 @@ import {
 } from './financialMath';
 import { calculateCancellationFinancialPlan } from './cancellationPolicy';
 import { isBookingPlayed } from './userMetrics';
-import { consumeProductBatchesFifo, restoreProductBatches, type FifoConsumeResult } from './inventoryFifo';
+import { consumeProductBatchesFifo, reduceProductBatchesFifo, restoreProductBatches, type FifoConsumeResult } from './inventoryFifo';
 import { 
   normalizeUnifiedCourt, 
   resolveUnifiedSchedule
@@ -58,16 +58,19 @@ import {
 } from './crmActivityIndex';
 import { getCourtPriceForDuration, sanitizePricesByDuration } from './scheduleUtils';
 import {
+  calendarDateToAnchorUtcMs,
   DEFAULT_WEEKLY_HOURS,
+  getComplexNowParts,
   normalizeComplexSchedule,
+  parseTemporalValue,
   resolveComplexTimeZone,
+  resolveTemporalTimeZone,
 } from '../shared/temporal';
 import {
   BOOKING_LOCK_PROTOCOL_VERSION,
   buildBookingLockEntry,
   buildLockDescriptors,
   buildPersistedBookingTemporalFields,
-  buildUpdateBookingCandidateInput,
   computeBoundedLegacySeedDates,
   hasScheduleOrCourtOrStatusChange,
   isBookingCancelledStatus,
@@ -77,6 +80,7 @@ import {
   resolveBookingMatchTemporalFields,
   resolveExistingBookingTemporal,
   resolveLockCalendarDatesForBooking,
+  resolveUpdateBookingTemporalPlan,
   type LockKeyDescriptor,
   type ResolvedBookingPersistence,
 } from './bookingLockProtocol';
@@ -760,11 +764,13 @@ export async function saveCourtInFirestore(
     : [];
 
   const cleanedPricesByDuration = sanitizePricesByDuration((court as any).pricesByDuration);
+  const resolvedDefaultDuration =
+    Number((court as any).defaultDurationMinutes ?? (court as any).defaultDuration) || 60;
   const resolvedHourPrice = cleanedPricesByDuration
     ? cleanedPricesByDuration[60] ??
       getCourtPriceForDuration(
         {
-          defaultDurationMinutes: Number((court as any).defaultDurationMinutes) || 60,
+          defaultDurationMinutes: resolvedDefaultDuration,
           pricesByDuration: cleanedPricesByDuration,
         },
         60
@@ -783,7 +789,7 @@ export async function saveCourtInFirestore(
     is_roofed: Boolean(court.is_roofed ?? (court as any).isCovered),
     isCovered: Boolean(court.is_roofed ?? (court as any).isCovered),
     blockedCourts: normalizedBlockedCourts,
-    defaultDurationMinutes: Number((court as any).defaultDurationMinutes) || 60,
+    defaultDurationMinutes: resolvedDefaultDuration,
     ...(cleanedPricesByDuration ? { pricesByDuration: cleanedPricesByDuration } : {}),
   };
 
@@ -896,6 +902,51 @@ export function getCachedVenueProfile(complexId: string): any | null {
     return mapComplejoDocToVenueProfile(cached.id, cached.data);
   }
   return null;
+}
+
+function resolveComplexTimeZoneForSync(
+  complexId?: string | null,
+  complexDocData?: Record<string, any> | null
+): string {
+  if (complexDocData) {
+    return resolveTemporalTimeZone(complexDocData);
+  }
+  const targetId = String(complexId || '').trim();
+  if (targetId) {
+    const cached = subscribeToComplejoDoc.getCached(targetId);
+    if (cached?.exists && cached.data) {
+      return resolveTemporalTimeZone(cached.data);
+    }
+  }
+  return resolveTemporalTimeZone(null);
+}
+
+async function fetchComplexTimeZoneForSync(complexId?: string | null): Promise<string> {
+  const targetId = String(complexId || '').trim();
+  if (!targetId) return resolveTemporalTimeZone(null);
+  const cached = subscribeToComplejoDoc.getCached(targetId);
+  if (cached?.exists && cached.data) {
+    return resolveTemporalTimeZone(cached.data);
+  }
+  try {
+    const compSnap = await getDoc(doc(db, COMPLEJOS_COLLECTION, targetId));
+    if (compSnap.exists()) {
+      return resolveTemporalTimeZone(compSnap.data());
+    }
+  } catch {}
+  return resolveTemporalTimeZone(null);
+}
+
+function getSortTimeMsForComplex(item: any, complexId?: string | null): number {
+  const tz = resolveComplexTimeZoneForSync(complexId);
+  const v = item?.createdAt ?? item?.effectiveDate ?? item?.created_at ?? item?.date;
+  if (!v) return 0;
+  const parsed = parseTemporalValue(v, tz);
+  if (parsed.utcMs !== null) return parsed.utcMs;
+  if (parsed.calendarDate) {
+    return calendarDateToAnchorUtcMs(parsed.calendarDate, tz, '12:00') ?? 0;
+  }
+  return 0;
 }
 
 /**
@@ -1146,7 +1197,7 @@ export async function syncUserMetricsWithBookings(
     const cachedComp = effectiveCacheKey ? subscribeToComplejoDoc.getCached(effectiveCacheKey) : undefined;
     const complexSchedule = cachedComp?.exists && cachedComp.data
       ? normalizeComplexSchedule(cachedComp.data)
-      : undefined;
+      : normalizeComplexSchedule(null);
     const now = new Date();
     const totalPlayed = validBookings.filter(b => isBookingPlayed(b, now, complexSchedule)).length;
 
@@ -1450,6 +1501,15 @@ export async function createBookingInFirestore(data: {
           }
         }
 
+        const compData = compSnap.exists() ? compSnap.data() : null;
+        const schedule = normalizeComplexSchedule(compData);
+        const resolved = resolveBookingForPersistence(data, schedule, {
+          enforceOperationalWindow: !isCancelledBooking,
+        });
+        if (!isResolvedBookingPersistence(resolved)) {
+          throw new Error('reason' in resolved ? resolved.reason : 'Reserva temporalmente inválida.');
+        }
+
         const built = (price > 0 || deposit > 0)
           ? buildSingleMovementPayload({
               payments: rawPayments,
@@ -1463,22 +1523,13 @@ export async function createBookingInFirestore(data: {
               userId: bookingClientId,
               userPhone: bookingPhone,
               operatorId: auth.currentUser?.uid || data.ownerId || 'pos_operator',
-              notes: data.notes || `Cobro reserva ${resolvedCourtName} ${data.date} ${rawStartTime}`,
+              notes: data.notes || `Cobro reserva ${resolvedCourtName} ${resolved.persistedDate} ${resolved.persistedStartTime}`,
               idempotencyKey: idemKey
             })
           : null;
 
         const actualCollected = built ? built.totalAmount : (Array.isArray(data.payments) ? 0 : deposit);
         const trackedKeys = built ? [idemKey] : [];
-
-        const compData = compSnap.exists() ? compSnap.data() : null;
-        const schedule = normalizeComplexSchedule(compData);
-        const resolved = resolveBookingForPersistence(data, schedule, {
-          enforceOperationalWindow: !isCancelledBooking,
-        });
-        if (!isResolvedBookingPersistence(resolved)) {
-          throw new Error('reason' in resolved ? resolved.reason : 'Reserva temporalmente inválida.');
-        }
 
         const affectedCourts = getOverlappingCourtIdsFromList(compData, resolvedCourtId);
         const lockDescriptors = buildLockDescriptors(
@@ -1797,33 +1848,21 @@ export async function updateBookingInFirestore(
           const oldAffectedCourts = getOverlappingCourtIdsFromList(compData, oldCourtId);
           oldDescriptors = buildLockDescriptors(targetComplexId, oldAffectedCourts, oldDates);
 
-          const oldTemporal = resolveExistingBookingTemporal(curr, schedule);
-          const candidateInput = buildUpdateBookingCandidateInput(curr, patch);
-          const candidateResolved = resolveBookingForPersistence(candidateInput, schedule, {
-            enforceOperationalWindow: false,
-          });
-
           const wasCancelled = isBookingCancelledStatus(curr.status);
-          const slotChanged =
-            !oldTemporal.valid ||
-            !isResolvedBookingPersistence(candidateResolved) ||
-            oldTemporal.startAtMs !== candidateResolved.temporal.startAtMs ||
-            oldTemporal.endAtMs !== candidateResolved.temporal.endAtMs;
-          const courtChanged = oldCourtId !== newCourtId;
-          const wasReactivated = wasCancelled && !isCancelled;
-          shouldCheckSlotAndWindow = !isCancelled && (slotChanged || courtChanged || wasReactivated);
-
-          if (shouldCheckSlotAndWindow) {
-            const strictResolved = resolveBookingForPersistence(candidateInput, schedule, {
-              enforceOperationalWindow: true,
-            });
-            if (!isResolvedBookingPersistence(strictResolved)) {
-              throw new Error('reason' in strictResolved ? strictResolved.reason : 'Reserva temporalmente inválida.');
-            }
-            resolvedPersistence = strictResolved;
-          } else if (isResolvedBookingPersistence(candidateResolved)) {
-            resolvedPersistence = candidateResolved;
+          const temporalPlan = resolveUpdateBookingTemporalPlan({
+            curr,
+            patch,
+            schedule,
+            oldCourtId,
+            newCourtId,
+            wasCancelled,
+            isCancelled,
+          });
+          shouldCheckSlotAndWindow = temporalPlan.shouldCheckSlotAndWindow;
+          if (temporalPlan.errorReason) {
+            throw new Error(temporalPlan.errorReason);
           }
+          resolvedPersistence = temporalPlan.resolvedPersistence;
 
           const newAffectedCourts = !isCancelled
             ? getOverlappingCourtIdsFromList(compData, newCourtId)
@@ -2756,7 +2795,7 @@ export function subscribeToSupportTickets(
       });
     });
 
-    list.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+    list.sort((a, b) => getSortTimeMsForComplex(b, targetId) - getSortTimeMsForComplex(a, targetId));
     cb(list);
   }, (err) => {
     console.warn('[Firestore] Error escuchando support_tickets:', err);
@@ -2995,9 +3034,10 @@ export async function saveClientInFirestore(
     throw new Error('complexId requerido para guardar cliente.');
   }
   const aliases = getComplexAliasIds(targetId);
-  const now = new Date();
-  const dateStr = now.toISOString().split('T')[0];
-  const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  const complexTz = await fetchComplexTimeZoneForSync(targetId);
+  const nowParts = getComplexNowParts(complexTz);
+  const dateStr = nowParts.ymd;
+  const timeStr = nowParts.hhmm;
 
   // 1. Verificar si client.id apunta a un documento existente accesible por ESTE complejo (sin lecturas extra si está en caché)
   let existingData: any = null;
@@ -4232,10 +4272,14 @@ export async function executeExpenseOperation(params: {
   const cleanCategory = (params.category || 'Gastos Generales').trim();
 
   return await runTransaction(db, async (t) => {
-    // 1. Lecturas previas (idempotencia + correlativo secuencial con prefijo 'E')
-    const existingIdemSnap = await t.get(idemRef);
+    // 1. Lecturas previas (idempotencia + correlativo secuencial con prefijo 'E' + complejo)
     const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
-    const counterSnap = await t.get(counterRef);
+    const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
+    const [existingIdemSnap, counterSnap, compSnap] = await Promise.all([
+      t.get(idemRef),
+      t.get(counterRef),
+      t.get(compRef)
+    ]);
 
     if (existingIdemSnap.exists()) {
       const idemData = existingIdemSnap.data() as IdempotencyRecord;
@@ -4255,11 +4299,12 @@ export async function executeExpenseOperation(params: {
       }
     }
 
+    const complexTz = resolveComplexTimeZoneForSync(targetId, compSnap.exists() ? compSnap.data() : null);
     const counterData = counterSnap.exists() ? counterSnap.data() : {};
     const seqKey = 'expense_sequence';
     const currentSeq = Number(counterData[seqKey] || 0);
     const nextSeq = currentSeq + 1;
-    const currentYear = new Date().getFullYear().toString().slice(-2);
+    const currentYear = String(getComplexNowParts(complexTz).year).slice(-2);
     const ticketCode = formatTicketCode('E', currentYear, nextSeq);
 
     const operationId = generateUUID();
@@ -4462,6 +4507,14 @@ export async function saveProductInFirestore(
   const oldStock = existingData ? Number(existingData.stock || 0) : 0;
   const delta = newStock - oldStock;
 
+  let resolvedComplexTz: string | null = null;
+  const getComplexTz = async () => {
+    if (!resolvedComplexTz) {
+      resolvedComplexTz = await fetchComplexTimeZoneForSync(targetId);
+    }
+    return resolvedComplexTz;
+  };
+
   // Manejo de tandas PEPS
   let batches: ProductBatch[] = Array.isArray(product.batches)
     ? [...product.batches]
@@ -4500,15 +4553,8 @@ export async function saveProductInFirestore(
         createdAt: new Date().toISOString()
       });
     } else {
-      let toReduce = Math.abs(delta);
-      batches.sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
-      for (const b of batches) {
-        if (toReduce <= 0) break;
-        if (b.quantity <= 0) continue;
-        const take = Math.min(b.quantity, toReduce);
-        b.quantity -= take;
-        toReduce -= take;
-      }
+      const complexTz = await getComplexTz();
+      batches = reduceProductBatchesFifo(batches, Math.abs(delta), complexTz);
     }
   }
 
@@ -4532,9 +4578,12 @@ export async function saveProductInFirestore(
 
   await setDoc(prodRef, payload, { merge: true });
 
-  const now = new Date();
-  const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  const hoursStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const shouldLogInventoryMovement = (isNew && payload.stock > 0) || (!isNew && delta !== 0);
+  const nowParts = shouldLogInventoryMovement
+    ? getComplexNowParts(await getComplexTz())
+    : null;
+  const dateStr = nowParts?.ymd || '';
+  const hoursStr = nowParts?.hhmm || '';
 
   if (isNew && payload.stock > 0) {
     try {
@@ -4622,9 +4671,10 @@ export function subscribeToProductMovements(
       });
     });
 
+    const complexTz = resolveComplexTimeZoneForSync(cleanComplexId);
     list.sort((a, b) => {
-      const tA = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : (a.createdAt ? new Date(a.createdAt).getTime() : 0);
-      const tB = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : (b.createdAt ? new Date(b.createdAt).getTime() : 0);
+      const tA = parseTemporalValue(a.createdAt || (a.date ? `${a.date} ${a.time || '00:00'}` : null), complexTz).utcMs ?? 0;
+      const tB = parseTemporalValue(b.createdAt || (b.date ? `${b.date} ${b.time || '00:00'}` : null), complexTz).utcMs ?? 0;
       return tB - tA;
     });
 
@@ -4700,9 +4750,10 @@ export async function adjustProductStockInFirestore(params: {
     updatedAt: serverTimestamp()
   });
 
-  const now = new Date();
-  const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  const hoursStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const complexTz = await fetchComplexTimeZoneForSync(targetId);
+  const nowParts = getComplexNowParts(complexTz);
+  const dateStr = nowParts.ymd;
+  const hoursStr = nowParts.hhmm;
 
   const movRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
   await setDoc(movRef, {
@@ -4799,11 +4850,13 @@ export async function registerMerchandisePurchaseInFirestore(params: {
   return await runTransaction(db, async (t) => {
     const prodRef = doc(db, PRODUCTS_COLLECTION, params.productId);
     const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
+    const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
 
-    const [existingIdemSnap, prodSnap, counterSnap] = await Promise.all([
+    const [existingIdemSnap, prodSnap, counterSnap, compSnap] = await Promise.all([
       t.get(idemRef),
       t.get(prodRef),
-      t.get(counterRef)
+      t.get(counterRef),
+      t.get(compRef)
     ]);
 
     if (existingIdemSnap.exists()) {
@@ -4846,11 +4899,13 @@ export async function registerMerchandisePurchaseInFirestore(params: {
       });
     }
 
+    const complexTz = resolveComplexTimeZoneForSync(targetId, compSnap.exists() ? compSnap.data() : null);
+    const nowParts = getComplexNowParts(complexTz);
     const counterData = counterSnap.exists() ? counterSnap.data() : {};
     const seqKey = 'expense_sequence';
     const currentSeq = Number(counterData[seqKey] || 0);
     const nextSeq = currentSeq + 1;
-    const currentYear = new Date().getFullYear().toString().slice(-2);
+    const currentYear = String(nowParts.year).slice(-2);
     const ticketCode = formatTicketCode('E', currentYear, nextSeq);
 
     const operationId = generateUUID();
@@ -4959,9 +5014,8 @@ export async function registerMerchandisePurchaseInFirestore(params: {
     });
 
     // 4. Registrar movimiento de entrada en /inventory_movements
-    const now = new Date();
-    const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const hoursStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const dateStr = nowParts.ymd;
+    const hoursStr = nowParts.hhmm;
     const invMovRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
     t.set(invMovRef, {
       productId: params.productId,
@@ -5264,11 +5318,7 @@ const sharedSubscribeTransactions = createSharedSubscription<any[]>((targetId, e
   return onSnapshot(q1, (snap) => {
     const list: any[] = [];
     snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
-    list.sort((a, b) => {
-      const tA = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : (a.createdAt ? new Date(a.createdAt).getTime() : 0);
-      const tB = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : (b.createdAt ? new Date(b.createdAt).getTime() : 0);
-      return tB - tA;
-    });
+    list.sort((a, b) => getSortTimeMsForComplex(b, cleanId) - getSortTimeMsForComplex(a, cleanId));
     emit(list);
   }, (err) => {
     console.warn(`[Firestore] Error escuchando transacciones (complexId: ${cleanId}):`, err);
@@ -5393,9 +5443,13 @@ export async function createOperationWithInitialPayment(
 
   return await runTransaction(db, async (t) => {
     // --- FASE 1: LECTURAS (TODAS ESTRICTAMENTE ANTES DE CUALQUIER ESCRITURA) ---
-    const counterSnap = await t.get(counterRef);
-    const opIdemSnap = opIdemRef ? await t.get(opIdemRef) : null;
-    const paymentIdemSnaps = await Promise.all(paymentIdemRefs.map(item => t.get(item.ref)));
+    const compRef = doc(db, COMPLEJOS_COLLECTION, params.complexId);
+    const [counterSnap, compSnap, opIdemSnap, ...paymentIdemSnaps] = await Promise.all([
+      t.get(counterRef),
+      t.get(compRef),
+      opIdemRef ? t.get(opIdemRef) : Promise.resolve(null),
+      ...paymentIdemRefs.map(item => t.get(item.ref))
+    ]);
     const userSnap = userRef ? await t.get(userRef) : null;
     const bookingSnap = bookingRef ? await t.get(bookingRef) : null;
 
@@ -5513,11 +5567,13 @@ export async function createOperationWithInitialPayment(
     const currentAccountDebtAmount = ccResult.assignedToCurrentAccount ? ccResult.debtToAssign : 0;
 
     // 2.6 Generación de código de ticket secuencial sin colisiones
+    const complexTz = resolveComplexTimeZoneForSync(params.complexId, compSnap.exists() ? compSnap.data() : null);
+    const nowParts = getComplexNowParts(complexTz);
     const { prefix, seqKey } = getSequenceConfig(params.operationType);
     const counterData = counterSnap.exists() ? counterSnap.data() : {};
     const currentSeq = Number(counterData[seqKey] || 0);
     const nextSeq = currentSeq + 1;
-    const currentYear = new Date().getFullYear().toString().slice(-2);
+    const currentYear = String(nowParts.year).slice(-2);
     const ticketCode = formatTicketCode(prefix, currentYear, nextSeq);
 
     // --- FASE 3: ESCRITURAS ATÓMICAS (DESPUÉS DE TODAS LAS LECTURAS) ---
@@ -5687,9 +5743,8 @@ export async function createOperationWithInitialPayment(
     }
 
     // 3.4 Descuento atómico de stock y registro inmutable de inventario con PEPS (FIFO)
-    const now = new Date();
-    const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const hoursStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const dateStr = nowParts.ymd;
+    const hoursStr = nowParts.hhmm;
 
     for (const [prodId, { ref: prodRef, requestedQty }] of productSnaps.entries()) {
       const fifoResult = fifoResultsMap.get(prodId)!;
@@ -6085,11 +6140,16 @@ export async function registerHistoricalDebtPayment(
   const userRef = doc(db, USERS_COLLECTION, params.userId);
   const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, params.complexId);
 
+  const compRef = doc(db, COMPLEJOS_COLLECTION, params.complexId);
+
   return await runTransaction(db, async (t) => {
     // --- FASE 1: LECTURAS (TODAS ANTES DE CUALQUIER ESCRITURA) ---
-    const idemSnap = await t.get(idemRef);
-    const userSnap = await t.get(userRef);
-    const counterSnap = await t.get(counterRef);
+    const [idemSnap, userSnap, counterSnap, compSnap] = await Promise.all([
+      t.get(idemRef),
+      t.get(userRef),
+      t.get(counterRef),
+      t.get(compRef)
+    ]);
 
     // --- FASE 2: VALIDACIONES Y CÁLCULOS DETERMINISTAS ---
     // 2.1 Validación de idempotencia
@@ -6140,10 +6200,11 @@ export async function registerHistoricalDebtPayment(
     }
 
     // 2.4 Generación de código de recibo secuencial para abonos (Prefijo 'D')
+    const complexTz = resolveComplexTimeZoneForSync(params.complexId, compSnap.exists() ? compSnap.data() : null);
     const counterData = counterSnap.exists() ? counterSnap.data() : {};
     const currentSeq = Number(counterData.historical_debt_sequence || 0);
     const nextSeq = currentSeq + 1;
-    const currentYear = new Date().getFullYear().toString().slice(-2);
+    const currentYear = String(getComplexNowParts(complexTz).year).slice(-2);
     const ticketCode = formatTicketCode('D', currentYear, nextSeq);
 
     // --- FASE 3: ESCRITURAS ATÓMICAS (DESPUÉS DE TODAS LAS LECTURAS) ---
@@ -6251,9 +6312,11 @@ export async function executeManualFinanceTransaction(params: {
 
   return await runTransaction(db, async (t) => {
     const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
-    const [existingIdemSnap, counterSnap] = await Promise.all([
+    const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
+    const [existingIdemSnap, counterSnap, compSnap] = await Promise.all([
       t.get(idemRef),
-      t.get(counterRef)
+      t.get(counterRef),
+      t.get(compRef)
     ]);
 
     if (existingIdemSnap.exists()) {
@@ -6271,12 +6334,13 @@ export async function executeManualFinanceTransaction(params: {
       }
     }
 
+    const complexTz = resolveComplexTimeZoneForSync(targetId, compSnap.exists() ? compSnap.data() : null);
     const isIncome = params.type === 'income';
     const seqKey = isIncome ? 'pos_sale_sequence' : 'expense_sequence';
     const prefix = isIncome ? 'T' : 'E';
     const counterData = counterSnap.exists() ? counterSnap.data() : {};
     const nextSeq = Number(counterData[seqKey] || 0) + 1;
-    const currentYear = new Date().getFullYear().toString().slice(-2);
+    const currentYear = String(getComplexNowParts(complexTz).year).slice(-2);
     const ticketCode = formatTicketCode(prefix, currentYear, nextSeq);
 
     const operationId = generateUUID();
@@ -6424,6 +6488,7 @@ export async function cancelOperationWithSettlement(
 
     // Lectura de complejo y locks multi-día si corresponde a una reserva
     let lockEntries: Array<{ ref: ReturnType<typeof doc>; snap: any }> = [];
+    let resolvedCompData: Record<string, any> | null = null;
     if (opData.bookingId && bookingSnap && bookingSnap.exists()) {
       const bData = bookingSnap.data();
       const normalizedComplexId = String(bData.complexId || params.complexId || '').trim();
@@ -6431,6 +6496,7 @@ export async function cancelOperationWithSettlement(
       if (normalizedComplexId && courtId) {
         const compSnap = await t.get(doc(db, COMPLEJOS_COLLECTION, normalizedComplexId));
         const compData = compSnap.exists() ? compSnap.data() : null;
+        resolvedCompData = compData;
         const schedule = normalizeComplexSchedule(compData);
         const affectedCourts = getOverlappingCourtIdsFromList(compData, courtId);
         const calendarDates = resolveLockCalendarDatesForBooking(bData, schedule);
@@ -6469,6 +6535,10 @@ export async function cancelOperationWithSettlement(
         return { pId, qty, ref: pRef, snap: pSnap };
       })
     );
+    if (!resolvedCompData && productEntries.length > 0 && params.complexId) {
+      const compSnap = await t.get(doc(db, COMPLEJOS_COLLECTION, params.complexId));
+      resolvedCompData = compSnap.exists() ? compSnap.data() : null;
+    }
 
     // --- FASE 2: VALIDACIONES Y CÁLCULOS DETERMINISTAS ---
     if ((opData as any)?.createdSource === 'jogo' || (bookingSnap && bookingSnap.exists() && bookingSnap.data()?.createdSource === 'jogo')) {
@@ -6628,9 +6698,10 @@ export async function cancelOperationWithSettlement(
     }
 
     // 3.5 Restaurar/revertir inventario PEPS si se cancela una venta POS o una compra
-    const now = new Date();
-    const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const hoursStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const cancelComplexTz = resolveComplexTimeZoneForSync(params.complexId, resolvedCompData);
+    const nowParts = getComplexNowParts(cancelComplexTz);
+    const dateStr = nowParts.ymd;
+    const hoursStr = nowParts.hhmm;
 
     for (const pEntry of productEntries) {
       if (!pEntry.snap.exists()) continue;
@@ -6705,20 +6776,10 @@ const sharedSubscribeOperations = createSharedSubscription<OperationDocument[]>(
   const colRef = collection(db, OPERATIONS_COLLECTION);
   const q1 = query(colRef, where('complexId', '==', cleanId));
 
-  const parseTime = (item: any) => {
-    const v = item?.createdAt || item?.date;
-    if (!v) return 0;
-    if (typeof v?.toDate === 'function') return v.toDate().getTime();
-    if (typeof v?.toMillis === 'function') return v.toMillis();
-    if (v instanceof Date) return v.getTime();
-    const t = new Date(v).getTime();
-    return isNaN(t) ? 0 : t;
-  };
-
   return onSnapshot(q1, (snap) => {
     const list: OperationDocument[] = [];
     snap.forEach((d) => list.push({ id: d.id, ...d.data() } as OperationDocument));
-    list.sort((a, b) => parseTime(b) - parseTime(a));
+    list.sort((a, b) => getSortTimeMsForComplex(b, cleanId) - getSortTimeMsForComplex(a, cleanId));
     emit(list);
   }, (err) => {
     console.warn(`[Firestore] Error escuchando operaciones (complexId: ${cleanId}):`, err);
@@ -6755,20 +6816,10 @@ const sharedSubscribeFinancialMovements = createSharedSubscription<FinancialMove
   const colRef = collection(db, FINANCIAL_MOVEMENTS_COLLECTION);
   const q1 = query(colRef, where('complexId', '==', cleanId));
 
-  const parseTime = (item: any) => {
-    const v = item?.createdAt || item?.date;
-    if (!v) return 0;
-    if (typeof v?.toDate === 'function') return v.toDate().getTime();
-    if (typeof v?.toMillis === 'function') return v.toMillis();
-    if (v instanceof Date) return v.getTime();
-    const t = new Date(v).getTime();
-    return isNaN(t) ? 0 : t;
-  };
-
   return onSnapshot(q1, (snap) => {
     const list: FinancialMovementDocument[] = [];
     snap.forEach((d) => list.push({ id: d.id, ...d.data() } as FinancialMovementDocument));
-    list.sort((a, b) => parseTime(b) - parseTime(a));
+    list.sort((a, b) => getSortTimeMsForComplex(b, cleanId) - getSortTimeMsForComplex(a, cleanId));
     emit(list);
   }, (err) => {
     console.warn(`[Firestore] Error escuchando movimientos (complexId: ${cleanId}):`, err);

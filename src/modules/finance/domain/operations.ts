@@ -30,7 +30,8 @@ export function unifyOperations(params: UnifyOperationsParams): UnifiedOperation
     targetIds,
     operations,
     bookings,
-    legacyTransactions = []
+    legacyTransactions = [],
+    temporalContext
   } = params;
 
   const resolver = buildClientResolver(params.clientResolver);
@@ -42,7 +43,8 @@ export function unifyOperations(params: UnifyOperationsParams): UnifiedOperation
     targetIds,
     operations,
     bookingsMap,
-    resolver
+    resolver,
+    temporalContext
   });
 
   // 2. Transacciones históricas de /transactions no migradas ni duplicadas
@@ -52,7 +54,8 @@ export function unifyOperations(params: UnifyOperationsParams): UnifiedOperation
     legacyTransactions,
     processedOpIds: directResult.processedOpIds,
     processedLegacyIds: directResult.processedLegacyIds,
-    resolver
+    resolver,
+    temporalContext
   });
 
   // 3. Reservas virtuales desde /bookings sin documento en /operations ni en /transactions
@@ -62,7 +65,8 @@ export function unifyOperations(params: UnifyOperationsParams): UnifiedOperation
     operations,
     legacyTransactions,
     bookings,
-    resolver
+    resolver,
+    temporalContext
   });
 
   // Deduplicación final por id conservando la primera ocurrencia y ordenamiento estable descendente.

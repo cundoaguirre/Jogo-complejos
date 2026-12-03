@@ -11,10 +11,14 @@ import {
   type RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
 import {
+  collection,
   doc,
   getDoc,
+  getDocs,
+  query,
   setDoc,
   setLogLevel,
+  where,
 } from 'firebase/firestore';
 import { buildBookingLockDocId } from '../../src/lib/bookingLockProtocol';
 import { zonedDateTimeToUtcMs } from '../../src/shared/temporal';
@@ -645,7 +649,8 @@ test('AGENDA TEMPORAL PERSISTENCE REAL (FIRESTORE EMULATOR)', async (t) => {
     ]);
 
     // Intentar crear reserva en c2 2026-05-10 00:30-01:30 (operational 2026-05-09 00:30):
-    // debe activar LegacyBookingSeedRequiredError, hidratar lock acotado desde leg_post_night y rechazar por conflicto!
+    // debe activar LegacyBookingSeedRequiredError, reconstruir leg_post_night en memoria dentro de la transacción,
+    // detectar el conflicto y abortar la transacción sin dejar escrituras parciales en Firestore.
     await assert.rejects(
       () =>
         fsSync.createBookingInFirestore({
@@ -664,9 +669,59 @@ test('AGENDA TEMPORAL PERSISTENCE REAL (FIRESTORE EMULATOR)', async (t) => {
       /Conflicto de turno/i
     );
 
-    const seededLock = await getDoc(doc(db, 'booking_locks', buildBookingLockDocId(COMPLEX_ID, 'c2', '2026-05-10')));
+    const lockDocRef = doc(db, 'booking_locks', buildBookingLockDocId(COMPLEX_ID, 'c2', '2026-05-10'));
+    const abortedLock = await getDoc(lockDocRef);
+    assert.equal(abortedLock.exists(), false);
+
+    const rejectedBookings = await getDocs(
+      query(
+        collection(db, 'bookings'),
+        where('complexId', '==', COMPLEX_ID),
+        where('userName', '==', 'Intento Doble Reserva')
+      )
+    );
+    assert.equal(rejectedBookings.size, 0);
+
+    // Una reserva contigua válida post-medianoche (01:30-02:00 del Sábado 2026-05-09 -> 2026-05-10)
+    // sí debe confirmar su transacción y persistir el lock v2 hidratado con leg_post_night y la nueva reserva.
+    const contiguousBookingId = await fsSync.createBookingInFirestore({
+      complexId: COMPLEX_ID,
+      courtId: 'c2',
+      courtName: 'Cancha 2',
+      date: '2026-05-09',
+      startTime: '01:30',
+      endTime: '02:00',
+      durationMinutes: 30,
+      price: 14000,
+      deposit: 0,
+      userId: clientId,
+      userName: 'Reserva Post Medianoche Válida',
+    });
+
+    const seededLock = await getDoc(lockDocRef);
     assert.equal(seededLock.exists(), true);
+    assert.equal(seededLock.data()?.lockProtocolVersion, 2);
     assert.ok(seededLock.data()?.bookings['leg_post_night']);
+    assert.ok(seededLock.data()?.bookings[contiguousBookingId]);
+
+    // Con el lock v2 ya persistido, un nuevo intento en 00:30-01:30 sigue rechazándose por conflicto.
+    await assert.rejects(
+      () =>
+        fsSync.createBookingInFirestore({
+          complexId: COMPLEX_ID,
+          courtId: 'c2',
+          courtName: 'Cancha 2',
+          date: '2026-05-09',
+          startTime: '00:30',
+          endTime: '01:30',
+          durationMinutes: 60,
+          price: 24000,
+          deposit: 0,
+          userId: clientId,
+          userName: 'Segundo Intento Doble Reserva',
+        }),
+      /Conflicto de turno/i
+    );
 
     // Mientras tanto, editar notas / cobro sobre la reserva histórica de un martes hoy cerrado debe PERMITIRSE
     await fsSync.updateBookingInFirestore('leg_closed_tuesday', {

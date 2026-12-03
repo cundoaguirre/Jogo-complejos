@@ -10,6 +10,10 @@ import type {
   RawMovementSource,
   RawOperationSource
 } from '../../src/modules/finance/types/finance.types';
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  extractCalendarYmdInTimeZone
+} from '../../src/shared/temporal';
 
 function deepFreeze<T>(obj: T): T {
   if (obj && typeof obj === 'object' && !(obj instanceof Date)) {
@@ -292,7 +296,10 @@ test('JOGO SAAS — FINANZAS: UNIFICACIÓN DE MOVIMIENTOS DE CAJA', async (t) =>
     const uMovs2 = unifyMovements({ targetId: COMPLEX_A, targetIds: [COMPLEX_A], financialMovements: rawMovs });
 
     assert.deepEqual(uMovs1.map(m => m.id), ['mov_paid_precedence', 'mov_invalid_date']);
-    assert.equal(uMovs1[0].date?.getDate(), 18);
+    assert.equal(
+      extractCalendarYmdInTimeZone(uMovs1[0].date, DEFAULT_COMPLEX_TIMEZONE),
+      '2026-04-18'
+    );
     assert.equal(uMovs1[1].date, null);
     assert.equal(uMovs1[1].hasValidDate, false);
     assert.deepEqual(

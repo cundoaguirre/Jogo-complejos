@@ -224,15 +224,26 @@ export function getVenueScheduleWindow(
       ? 1440
       : closeParsed.minutesFromMidnight
     : 1440;
-  const crossesMidnight = closeMin < 1440 && closeMin < startMin;
+  const hasEqualOpenClose =
+    startParsed.ok &&
+    closeParsed.ok &&
+    (startParsed.rawHhmm === closeParsed.rawHhmm ||
+      startParsed.minutesFromMidnight === closeMin);
+  const scheduleDays = Object.values(schedule.days);
+  const allExplicitDaysClosedOrInvalid =
+    schedule.source !== 'default' && scheduleDays.every((d) => !d.isOpen || !d.isValid);
+  const crossesMidnight =
+    !hasEqualOpenClose && !allExplicitDaysClosedOrInvalid && closeMin < 1440 && closeMin < startMin;
   const closeAbsMin = crossesMidnight ? closeMin + 1440 : closeMin;
+  const isOpen =
+    !hasEqualOpenClose && !allExplicitDaysClosedOrInvalid && closeAbsMin > startMin;
 
   return {
-    isOpen: closeAbsMin > startMin,
-    startMin,
-    closeAbsMin,
+    isOpen,
+    startMin: isOpen ? startMin : 0,
+    closeAbsMin: isOpen ? closeAbsMin : 0,
     crossesMidnight,
-    slots: buildHalfHourSlotsFromMinuteRange(startMin, closeAbsMin),
+    slots: isOpen ? buildHalfHourSlotsFromMinuteRange(startMin, closeAbsMin) : [],
     openAtMs: null,
     closeAtMs: null,
     timeZone: schedule.timeZone,

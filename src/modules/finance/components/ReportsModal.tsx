@@ -1,9 +1,16 @@
 import React, { useMemo, useState } from 'react';
-import { format, startOfWeek } from 'date-fns';
-import { es } from 'date-fns/locale';
 import { Download, FileText, Loader2, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { downloadUnifiedWeeklyReportPdf } from '../../../lib/weeklyReportPdfGenerator';
+import {
+  addDaysToYmd,
+  addMonthsToYmd,
+  formatCalendarDateEs,
+  getComplexNowParts,
+  getDaysInMonth,
+  getWeekBoundsYmd,
+  resolveTemporalTimeZone
+} from '../../../shared/temporal';
 
 export interface ReportsModalProps {
   isOpen: boolean;
@@ -33,18 +40,16 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
   const [activeTab, setActiveTab] = useState<'weekly' | 'monthly'>('weekly');
   const [downloadingWeek, setDownloadingWeek] = useState<string | null>(null);
   const [downloadingMonth, setDownloadingMonth] = useState<string | null>(null);
+  const complexTimeZone = resolveTemporalTimeZone(venueProfile);
 
-  // Generate last 8 weeks (Monday to Sunday)
+  // Generate last 8 weeks (Monday to Sunday) in the complex's IANA timezone
   const weeks = useMemo(() => {
     const list = [];
-    const now = new Date();
-    // Monday of current week
-    const currentMonday = startOfWeek(now, { weekStartsOn: 1 });
+    const todayYmd = getComplexNowParts(complexTimeZone).ymd;
+    const currentWeek = getWeekBoundsYmd(todayYmd, 1);
     for (let i = 0; i < 8; i++) {
-      const mon = new Date(currentMonday.getTime() - i * 7 * 86400000);
-      const sun = new Date(mon.getTime() + 6 * 86400000);
-      const startStr = format(mon, 'yyyy-MM-dd');
-      const endStr = format(sun, 'yyyy-MM-dd');
+      const startStr = addDaysToYmd(currentWeek.startYmd, -i * 7);
+      const endStr = addDaysToYmd(startStr, 6);
       const key = `${startStr}_${endStr}`;
 
       let badgeLabel = '';
@@ -56,36 +61,37 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
         badgeLabel = 'Semana anterior';
         badgeColor = 'bg-[#062EFC]/10 text-[#062EFC] dark:bg-[#062EFC]/20 dark:text-[#6680FF] font-semibold';
       } else {
-        badgeLabel = `Semana ${format(mon, 'dd/MM')}`;
+        badgeLabel = `Semana ${formatCalendarDateEs(startStr, 'dd_mm')}`;
       }
 
       list.push({
         key,
         startStr,
         endStr,
-        label: `${format(mon, 'dd/MM')} al ${format(sun, 'dd/MM/yyyy')}`,
+        label: `${formatCalendarDateEs(startStr, 'dd_mm')} al ${formatCalendarDateEs(endStr, 'dd_mm_yyyy')}`,
         badgeLabel,
         badgeColor,
         isCurrent: i === 0
       });
     }
     return list;
-  }, []);
+  }, [complexTimeZone]);
 
-  // Generate last 6 months
+  // Generate last 6 months in the complex's IANA timezone
   const months = useMemo(() => {
     const list = [];
-    const currentDate = new Date();
+    const todayYmd = getComplexNowParts(complexTimeZone).ymd;
+    const firstOfCurrentMonth = `${todayYmd.slice(0, 7)}-01`;
     for (let i = 0; i < 6; i++) {
-      const d = new Date(currentDate.getFullYear(), currentDate.getMonth() - i, 1);
+      const monthFirstYmd = addMonthsToYmd(firstOfCurrentMonth, -i);
+      const id = monthFirstYmd.slice(0, 7);
       list.push({
-        id: format(d, 'yyyy-MM'),
-        label: format(d, 'MMMM yyyy', { locale: es }),
-        date: d
+        id,
+        label: formatCalendarDateEs(monthFirstYmd, 'month_year_heading').toLowerCase()
       });
     }
     return list;
-  }, []);
+  }, [complexTimeZone]);
 
   const handleDownloadWeeklyReport = async (w: { startStr: string; endStr: string; key: string }) => {
     if (downloadingWeek || !complexId) return;
@@ -118,7 +124,7 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
 
       const [year, month] = monthId.split('-').map(Number);
       const startDateStr = `${monthId}-01`;
-      const lastDay = new Date(year, month, 0).getDate();
+      const lastDay = getDaysInMonth(year, month);
       const endDateStr = `${monthId}-${String(lastDay).padStart(2, '0')}`;
 
       await downloadUnifiedWeeklyReportPdf({

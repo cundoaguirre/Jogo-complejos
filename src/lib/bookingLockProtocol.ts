@@ -1,6 +1,7 @@
 import {
   addDaysToYmd,
   getCalendarDatesInRange,
+  getTodayYmdInTimeZone,
   isValidYmd,
   normalizeComplexSchedule,
   parseClockTime,
@@ -188,6 +189,104 @@ export function buildUpdateBookingCandidateInput(
   }
 
   return merged;
+}
+
+export interface UpdateBookingTemporalPlan {
+  hasTemporalPatch: boolean;
+  slotChanged: boolean;
+  courtChanged: boolean;
+  wasReactivated: boolean;
+  shouldCheckSlotAndWindow: boolean;
+  resolvedPersistence: ResolvedBookingPersistence | null;
+  errorReason?: string;
+}
+
+/**
+ * Evalúa si una actualización de reserva modifica realmente el intervalo o la cancha,
+ * permitiendo editar estado, notas o cobros de reservas históricas/legacy sin
+ * bloquear por cierres posteriores del complejo ni exigir metadatos ausentes en el documento original.
+ */
+export function resolveUpdateBookingTemporalPlan(params: {
+  curr: Record<string, any>;
+  patch: Record<string, any>;
+  schedule: NormalizedComplexSchedule;
+  oldCourtId: string;
+  newCourtId: string;
+  wasCancelled: boolean;
+  isCancelled: boolean;
+}): UpdateBookingTemporalPlan {
+  const { curr, patch, schedule, oldCourtId, newCourtId, wasCancelled, isCancelled } = params;
+
+  const oldTemporal = resolveExistingBookingTemporal(curr, schedule);
+  const effectiveOldTemporal =
+    !oldTemporal.valid && oldTemporal.reason === 'MISSING_END_OR_DURATION'
+      ? resolveExistingBookingTemporal({ ...curr, durationMinutes: 60 }, schedule)
+      : oldTemporal;
+
+  const candidateInput = buildUpdateBookingCandidateInput(curr, patch);
+  const candidateResolved = resolveBookingForPersistence(candidateInput, schedule, {
+    enforceOperationalWindow: false,
+  });
+
+  const hasTemporalPatch = Boolean(
+    patch.date !== undefined ||
+      patch.startTime !== undefined ||
+      patch.endTime !== undefined ||
+      patch.durationMinutes !== undefined ||
+      patch.startAt !== undefined ||
+      patch.endAt !== undefined ||
+      patch.startAtMs !== undefined ||
+      patch.endAtMs !== undefined
+  );
+
+  const courtChanged = oldCourtId !== newCourtId;
+  const wasReactivated = wasCancelled && !isCancelled;
+
+  const slotChanged = hasTemporalPatch
+    ? !effectiveOldTemporal.valid ||
+      !isResolvedBookingPersistence(candidateResolved) ||
+      effectiveOldTemporal.startAtMs !== candidateResolved.temporal.startAtMs ||
+      effectiveOldTemporal.endAtMs !== candidateResolved.temporal.endAtMs
+    : false;
+
+  const shouldCheckSlotAndWindow = !isCancelled && (slotChanged || courtChanged || wasReactivated);
+
+  if (shouldCheckSlotAndWindow) {
+    const strictResolved = resolveBookingForPersistence(candidateInput, schedule, {
+      enforceOperationalWindow: true,
+    });
+    if (!isResolvedBookingPersistence(strictResolved)) {
+      return {
+        hasTemporalPatch,
+        slotChanged,
+        courtChanged,
+        wasReactivated,
+        shouldCheckSlotAndWindow,
+        resolvedPersistence: null,
+        errorReason:
+          'reason' in strictResolved ? strictResolved.reason : 'Reserva temporalmente inválida.',
+      };
+    }
+    return {
+      hasTemporalPatch,
+      slotChanged,
+      courtChanged,
+      wasReactivated,
+      shouldCheckSlotAndWindow,
+      resolvedPersistence: strictResolved,
+    };
+  }
+
+  return {
+    hasTemporalPatch,
+    slotChanged,
+    courtChanged,
+    wasReactivated,
+    shouldCheckSlotAndWindow,
+    resolvedPersistence: isResolvedBookingPersistence(candidateResolved)
+      ? candidateResolved
+      : null,
+  };
 }
 
 function findMatchingOperationalWindowForBooking(
@@ -717,7 +816,7 @@ export function planBookingLockMutations(params: {
           shouldWrite: true,
         });
       }
-    } else if (oldKeySet.has(lockKey)) {
+    } else if (oldKeySet.has(lockKey) && (isCancelled || newKeySet.size > 0)) {
       const hadEntry = Boolean(nextMap[bookingId]);
       if (hadEntry) {
         delete nextMap[bookingId];
@@ -795,7 +894,7 @@ export function resolveBookingMatchTemporalFields(
     b.date ||
     (b.start_time && String(b.start_time).includes('T')
       ? String(b.start_time).split('T')[0]
-      : new Date().toISOString().split('T')[0]);
+      : getTodayYmdInTimeZone(schedule.timeZone));
 
   const parsedStart = parseClockTime(fallbackStartHour);
   const parsedEnd = parseClockTime(fallbackEndHour);

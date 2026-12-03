@@ -1,12 +1,14 @@
-import {
-  isSameDay,
-  isSameWeek,
-  isSameMonth,
-  subWeeks,
-  subMonths,
-} from 'date-fns';
 import type { Match } from '../../types';
-import { safeParseDate } from '../../App';
+import {
+  extractCalendarYmdInTimeZone,
+  formatTimeInTimeZone,
+  getWeekdayIndexFromYmd,
+  parseClockTime,
+  resolveComplexPeriodRange,
+  resolveTemporalTimeZone,
+  type ComplexPeriodKey,
+  type TemporalContext,
+} from '../../shared/temporal';
 
 export const DAYS_OF_WEEK = [
   { key: 1, label: 'Lun', full: 'Lunes' },
@@ -78,29 +80,41 @@ export interface BreakdownItem {
   color: string;
 }
 
-export function extractStartMinutes(b: Match): number | null {
-  const rawTime =
-    b.startTime ||
-    (b.start_time && String(b.start_time).includes('T')
-      ? String(b.start_time).split('T')[1].substring(0, 5)
-      : '');
-  if (!rawTime) return null;
-  const parts = String(rawTime).trim().split(':');
-  const h = parseInt(parts[0], 10);
-  const m = parts.length > 1 ? parseInt(parts[1], 10) : 0;
-  if (isNaN(h) || h < 0 || h > 23) return null;
-  const safeMin = isNaN(m) || m < 0 || m > 59 ? 0 : m;
-  return h * 60 + safeMin;
+export function extractStartMinutes(
+  b: Match,
+  context?: TemporalContext
+): number | null {
+  if (b.startTime) {
+    const parsed = parseClockTime(String(b.startTime).trim());
+    if (parsed.ok && !parsed.is2400) {
+      return parsed.minutesFromMidnight;
+    }
+  }
+  const resolvedTime = formatTimeInTimeZone(
+    (b as any).startAt ?? b.start_time,
+    context,
+    ''
+  );
+  if (!resolvedTime) return null;
+  const parsed = parseClockTime(resolvedTime);
+  if (parsed.ok && !parsed.is2400) {
+    return parsed.minutesFromMidnight;
+  }
+  return null;
 }
 
-export function extractStartHour(b: Match): number | null {
-  const mins = extractStartMinutes(b);
+export function extractStartHour(
+  b: Match,
+  context?: TemporalContext
+): number | null {
+  const mins = extractStartMinutes(b, context);
   return mins === null ? null : Math.floor(mins / 60);
 }
 
 export function extractDurationMinutes(
   b: Match,
-  startMinutes: number | null
+  startMinutes: number | null,
+  context?: TemporalContext
 ): number {
   const explicitDur = Number(
     (b as any).durationMinutes ??
@@ -111,17 +125,18 @@ export function extractDurationMinutes(
     return explicitDur;
   }
 
-  const rawEnd =
-    (b as any).endTime ||
-    ((b as any).end_time && String((b as any).end_time).includes('T')
-      ? String((b as any).end_time).split('T')[1].substring(0, 5)
-      : (b as any).end_time || '');
+  let rawEnd = (b as any).endTime ? String((b as any).endTime).trim() : '';
+  if (!rawEnd && ((b as any).endAt !== undefined || (b as any).end_time)) {
+    rawEnd = formatTimeInTimeZone(
+      (b as any).endAt ?? (b as any).end_time,
+      context,
+      ''
+    );
+  }
   if (rawEnd && startMinutes !== null) {
-    const endParts = String(rawEnd).trim().split(':');
-    const eh = parseInt(endParts[0], 10);
-    const em = endParts.length > 1 ? parseInt(endParts[1], 10) : 0;
-    if (!isNaN(eh) && eh >= 0 && eh <= 23) {
-      let endMin = eh * 60 + (isNaN(em) || em < 0 || em > 59 ? 0 : em);
+    const parsedEnd = parseClockTime(rawEnd);
+    if (parsedEnd.ok) {
+      let endMin = parsedEnd.is2400 ? 24 * 60 : parsedEnd.minutesFromMidnight;
       if (endMin <= startMinutes) endMin += 24 * 60;
       const diff = endMin - startMinutes;
       if (diff > 0 && diff <= 12 * 60) {
@@ -174,6 +189,8 @@ export function computeDemandAnalytics(params: {
   selectedCourtIds: string[];
   courtColorMap: Map<string, string>;
   complexName: string;
+  now?: Date;
+  nowMs?: number;
 }) {
   const {
     bookings,
@@ -185,26 +202,39 @@ export function computeDemandAnalytics(params: {
     selectedCourtIds,
     courtColorMap,
     complexName,
+    now,
+    nowMs: nowMsParam,
   } = params;
 
-  const now = new Date();
-  const prevWeekRef = subWeeks(now, 1);
-  const prevMonthRef = subMonths(now, 1);
+  const complexTz = resolveTemporalTimeZone(venue);
+  const nowMs =
+    typeof nowMsParam === 'number' && Number.isFinite(nowMsParam)
+      ? nowMsParam
+      : now instanceof Date && Number.isFinite(now.getTime())
+        ? now.getTime()
+        : Date.now();
+
+  const periodKeyMap: Partial<Record<PeriodFilter, ComplexPeriodKey>> = {
+    today: 'today',
+    week: 'this_week',
+    prev_week: 'last_week',
+    month: 'this_month',
+    prev_month: 'last_month',
+  };
+  const mappedPeriodKey = periodKeyMap[filter];
+  const periodRange = mappedPeriodKey
+    ? resolveComplexPeriodRange(mappedPeriodKey, complexTz, nowMs, 1).current
+    : null;
 
   const byPeriodAll = bookings.filter((b) => {
     if (!b) return false;
-    const bDateStr =
-      b.date || (b.start_time ? String(b.start_time).split('T')[0] : '');
-    const bDate = safeParseDate(bDateStr ? `${bDateStr}T12:00:00` : b.date);
-    if (!bDate) return false;
-
-    if (filter === 'today') return isSameDay(bDate, now);
-    if (filter === 'week') return isSameWeek(bDate, now, { weekStartsOn: 1 });
-    if (filter === 'prev_week')
-      return isSameWeek(bDate, prevWeekRef, { weekStartsOn: 1 });
-    if (filter === 'month') return isSameMonth(bDate, now);
-    if (filter === 'prev_month') return isSameMonth(bDate, prevMonthRef);
-    return true;
+    const bDateYmd = extractCalendarYmdInTimeZone(
+      b.date || (b as any).operationalDate || (b as any).startAt || b.start_time || b.startTime,
+      complexTz
+    );
+    if (!bDateYmd) return false;
+    if (!periodRange) return true;
+    return bDateYmd >= periodRange.startYmd && bDateYmd <= periodRange.endYmd;
   });
 
   const targetCourts =
@@ -310,7 +340,7 @@ export function computeDemandAnalytics(params: {
       if (!b) return false;
       const st = String(b.status || '').toLowerCase().trim();
       if (st === 'cancelado' || st === 'cancelled') return false;
-      const m = extractStartMinutes(b);
+      const m = extractStartMinutes(b, complexTz);
       return m !== null && m >= 12 * 60;
     });
 
@@ -323,9 +353,9 @@ export function computeDemandAnalytics(params: {
     if (!b) return;
     const st = String(b.status || '').toLowerCase().trim();
     if (st === 'cancelado' || st === 'cancelled') return;
-    const startMin = extractStartMinutes(b);
+    const startMin = extractStartMinutes(b, complexTz);
     if (startMin === null) return;
-    const durMin = extractDurationMinutes(b, startMin);
+    const durMin = extractDurationMinutes(b, startMin, complexTz);
     const displayStart = toDisplayStartMinutes(startMin);
     const displayEnd = displayStart + durMin;
     const firstHour = Math.floor(displayStart / 60);
@@ -353,10 +383,11 @@ export function computeDemandAnalytics(params: {
   let complexRev = 0;
 
   filteredBookings.forEach((b) => {
-    const bDateStr =
-      b.date || (b.start_time ? String(b.start_time).split('T')[0] : '');
-    const bDate = safeParseDate(bDateStr ? `${bDateStr}T12:00:00` : b.date);
-    const startMin = extractStartMinutes(b);
+    const bDateStr = extractCalendarYmdInTimeZone(
+      b.date || (b as any).operationalDate || (b as any).startAt || b.start_time || b.startTime,
+      complexTz
+    );
+    const startMin = extractStartMinutes(b, complexTz);
     const isJogo = String(b.createdSource || '').toLowerCase() === 'jogo';
     const revenue = getBookingRevenue(b);
 
@@ -368,13 +399,13 @@ export function computeDemandAnalytics(params: {
       complexRev += revenue;
     }
 
-    if (bDate) {
-      const dayKey = bDate.getDay();
+    if (bDateStr) {
+      const dayKey = getWeekdayIndexFromYmd(bDateStr);
       dayTotals.set(dayKey, (dayTotals.get(dayKey) || 0) + 1);
       dayRevenues.set(dayKey, (dayRevenues.get(dayKey) || 0) + revenue);
 
       if (startMin !== null) {
-        const durMin = extractDurationMinutes(b, startMin);
+        const durMin = extractDurationMinutes(b, startMin, complexTz);
         const displayStart = toDisplayStartMinutes(startMin);
         const displayEnd = displayStart + durMin;
 
@@ -412,7 +443,7 @@ export function computeDemandAnalytics(params: {
         }
 
         const dSet = dayDateSets.get(dayKey) || new Set<string>();
-        if (bDateStr) dSet.add(bDateStr);
+        dSet.add(bDateStr);
         dayDateSets.set(dayKey, dSet);
       }
     }

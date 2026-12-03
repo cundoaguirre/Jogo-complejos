@@ -28,7 +28,7 @@ export const areCourtsMutuallyBlocked = (
 };
 
 export function getCourtDefaultDuration(court?: any): number {
-  const saved = Number(court?.defaultDurationMinutes);
+  const saved = Number(court?.defaultDurationMinutes ?? court?.defaultDuration);
   if (saved === 30 || saved === 60 || saved === 90) return saved;
   const sportText = String(court?.sport || court?.type || '').toLowerCase();
   if (sportText.includes('pádel') || sportText.includes('padel')) return 90;

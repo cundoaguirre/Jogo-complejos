@@ -8,6 +8,7 @@ import type {
   CajaBreakdownResult,
   ComplexFinancialSummary
 } from '../../../lib/financialMath';
+import type { TemporalContext } from '../../../shared/temporal';
 import type {
   CustomPeriodMode,
   FinancePeriodRange,
@@ -75,6 +76,7 @@ export interface CourtRateSource {
 }
 
 export interface VenueScheduleProfile {
+  timeZone?: string | null;
   weeklySchedule?: Record<string, WeeklyScheduleDayConfig>;
   hours?: ReadonlyArray<VenueHoursEntry>;
   openTime?: string;
@@ -137,6 +139,7 @@ export interface ComputeOperationalReportMetricsParams {
   bookings: ReadonlyArray<BookingMetricSource>;
   courts?: ReadonlyArray<CourtRateSource>;
   venueProfile?: VenueScheduleProfile | null;
+  temporalContext?: TemporalContext;
   startDateStr: string;
   endDateStr: string;
   periodType?: CustomPeriodMode;

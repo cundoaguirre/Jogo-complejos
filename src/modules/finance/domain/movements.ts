@@ -33,7 +33,8 @@ export function unifyMovements(params: UnifyMovementsParams): UnifiedMovementRec
     financialMovements,
     operations = [],
     legacyTransactions = [],
-    bookings = []
+    bookings = [],
+    temporalContext
   } = params;
 
   const resolver = buildClientResolver(params.clientResolver);
@@ -47,7 +48,8 @@ export function unifyMovements(params: UnifyMovementsParams): UnifiedMovementRec
     financialMovements,
     operationsMap,
     bookingsMap,
-    resolver
+    resolver,
+    temporalContext
   });
 
   // 1.2 Movimientos sintetizados (_mov_auto) desde /operations con cobro/pago real sin movimiento explícito
@@ -57,7 +59,8 @@ export function unifyMovements(params: UnifyMovementsParams): UnifiedMovementRec
     operations,
     bookingsMap,
     processedMovOperationIds: directResult.processedMovOperationIds,
-    resolver
+    resolver,
+    temporalContext
   });
 
   // 1.3 Movimientos históricos de /transactions no duplicados
@@ -68,7 +71,8 @@ export function unifyMovements(params: UnifyMovementsParams): UnifiedMovementRec
     financialMovements,
     legacyTransactions,
     processedMovOperationIds: directResult.processedMovOperationIds,
-    resolver
+    resolver,
+    temporalContext
   });
 
   // 1.4 Cobros heredados (_deposit_legacy) de /bookings sin movimiento ni operación previa
@@ -78,7 +82,8 @@ export function unifyMovements(params: UnifyMovementsParams): UnifiedMovementRec
     financialMovements,
     operations,
     bookings,
-    resolver
+    resolver,
+    temporalContext
   });
 
   // Deduplicación final por id conservando primera ocurrencia y orden descendente determinista.

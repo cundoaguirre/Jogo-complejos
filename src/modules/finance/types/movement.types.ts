@@ -3,6 +3,7 @@
  */
 
 import type { UnifiedFinancialMovementInput } from '../../../lib/financialMath';
+import type { TemporalContext } from '../../../shared/temporal';
 import type {
   RawBookingSource,
   RawLegacyTransactionSource,
@@ -21,6 +22,7 @@ export interface UnifyMovementsParams {
   legacyTransactions?: RawLegacyTransactionSource[];
   bookings?: RawBookingSource[];
   clientResolver?: UnifiedClientResolver;
+  temporalContext?: TemporalContext;
 }
 
 export interface UnifiedMovementRecord extends UnifiedFinancialMovementInput {

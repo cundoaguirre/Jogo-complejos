@@ -106,7 +106,7 @@ export function normalizeUnifiedCourt(c: any, idx: number) {
 
   const isCovered = Boolean(c?.is_roofed ?? c?.isCovered ?? false);
   const blockedCourts = Array.isArray(c?.blockedCourts) ? c.blockedCourts.map(String) : [];
-  const rawDefaultDur = Number(c?.defaultDurationMinutes);
+  const rawDefaultDur = Number(c?.defaultDurationMinutes ?? c?.defaultDuration);
   const defaultDurationMinutes =
     rawDefaultDur === 30 || rawDefaultDur === 60 || rawDefaultDur === 90
       ? rawDefaultDur

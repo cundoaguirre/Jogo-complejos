@@ -4,6 +4,11 @@
  * - `_deposit_legacy` desde `/bookings` activos pagados sin operación ni movimiento previo.
  */
 
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  resolveTemporalTimeZone,
+  type TemporalContext
+} from '../../../../shared/temporal';
 import type {
   RawBookingSource,
   RawLegacyTransactionSource,
@@ -32,6 +37,7 @@ export function adaptLegacyTransactionMovements(params: {
   legacyTransactions: ReadonlyArray<RawLegacyTransactionSource>;
   processedMovOperationIds: ReadonlySet<string>;
   resolver: UnifiedClientResolver;
+  temporalContext?: TemporalContext;
 }): UnifiedMovementRecord[] {
   const {
     targetId,
@@ -40,8 +46,10 @@ export function adaptLegacyTransactionMovements(params: {
     financialMovements,
     legacyTransactions,
     processedMovOperationIds,
-    resolver
+    resolver,
+    temporalContext = DEFAULT_COMPLEX_TIMEZONE
   } = params;
+  const tz = resolveTemporalTimeZone(temporalContext);
 
   const records: UnifiedMovementRecord[] = [];
   const modernOpIds = new Set(
@@ -76,7 +84,7 @@ export function adaptLegacyTransactionMovements(params: {
       t.paidAt,
       t.createdAt,
       t.date
-    ]);
+    ], tz);
 
     const txTypeLower = String(t.type || '').trim().toLowerCase();
     const isVenta = txTypeLower === 'venta' || txTypeLower === 'income';
@@ -186,6 +194,7 @@ export function adaptLegacyBookingMovements(params: {
   operations: ReadonlyArray<RawOperationSource>;
   bookings: ReadonlyArray<RawBookingSource>;
   resolver: UnifiedClientResolver;
+  temporalContext?: TemporalContext;
 }): UnifiedMovementRecord[] {
   const {
     targetId,
@@ -193,8 +202,10 @@ export function adaptLegacyBookingMovements(params: {
     financialMovements,
     operations,
     bookings,
-    resolver
+    resolver,
+    temporalContext = DEFAULT_COMPLEX_TIMEZONE
   } = params;
+  const tz = resolveTemporalTimeZone(temporalContext);
 
   const seenBookingMovs = collectCoveredBookingIds([financialMovements, operations]);
   const records: UnifiedMovementRecord[] = [];
@@ -222,7 +233,7 @@ export function adaptLegacyBookingMovements(params: {
         b.date,
         b.startTime,
         b.start_time
-      ]);
+      ], tz);
 
       const resolvedName = resolver.resolveName(b, null);
       const isFullSettlement = effectivePaid >= tot && tot > 0;

@@ -4,6 +4,12 @@
  * - `/bookings` (reservas virtuales heredadas) sin operación ni transacción equivalente.
  */
 
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  extractCalendarYmdInTimeZone,
+  resolveTemporalTimeZone,
+  type TemporalContext
+} from '../../../../shared/temporal';
 import type { OperationDocument } from '../../../../types';
 import type {
   RawBookingSource,
@@ -38,6 +44,7 @@ export function adaptLegacyTransactionOperations(params: {
   processedOpIds: ReadonlySet<string>;
   processedLegacyIds: ReadonlySet<string>;
   resolver: UnifiedClientResolver;
+  temporalContext?: TemporalContext;
 }): UnifiedOperationRecord[] {
   const {
     targetId,
@@ -45,8 +52,10 @@ export function adaptLegacyTransactionOperations(params: {
     legacyTransactions,
     processedOpIds,
     processedLegacyIds,
-    resolver
+    resolver,
+    temporalContext = DEFAULT_COMPLEX_TIMEZONE
   } = params;
+  const tz = resolveTemporalTimeZone(temporalContext);
   const records: UnifiedOperationRecord[] = [];
 
   for (const t of legacyTransactions) {
@@ -61,7 +70,7 @@ export function adaptLegacyTransactionOperations(params: {
       t.paidAt,
       t.createdAt,
       t.date
-    ]);
+    ], tz);
 
     const isGasto = isLegacyExpenseType(t.type);
 
@@ -179,6 +188,7 @@ export function adaptLegacyBookingOperations(params: {
   legacyTransactions: ReadonlyArray<RawLegacyTransactionSource>;
   bookings: ReadonlyArray<RawBookingSource>;
   resolver: UnifiedClientResolver;
+  temporalContext?: TemporalContext;
 }): UnifiedOperationRecord[] {
   const {
     targetId,
@@ -186,8 +196,10 @@ export function adaptLegacyBookingOperations(params: {
     operations,
     legacyTransactions,
     bookings,
-    resolver
+    resolver,
+    temporalContext = DEFAULT_COMPLEX_TIMEZONE
   } = params;
+  const tz = resolveTemporalTimeZone(temporalContext);
 
   const existingBookingIds = collectCoveredBookingIds([operations, legacyTransactions]);
   const records: UnifiedOperationRecord[] = [];
@@ -210,7 +222,7 @@ export function adaptLegacyBookingOperations(params: {
       b.date,
       b.startTime,
       b.start_time
-    ]);
+    ], tz);
 
     const { contractualTotal: rawTot, effectivePaid: paid } = resolveLegacyBookingPaidAmounts(b);
     const tot = isCancelledBooking ? paid : rawTot;
@@ -267,8 +279,8 @@ export function adaptLegacyBookingOperations(params: {
 
     const bDateStr =
       extractYmdDatePart(b.date) ||
-      extractYmdDatePart(b.start_time) ||
-      extractYmdDatePart(b.startTime) ||
+      extractCalendarYmdInTimeZone(b.start_time, tz) ||
+      extractCalendarYmdInTimeZone(b.startTime, tz) ||
       undefined;
 
     records.push({

@@ -1,9 +1,12 @@
-import { format, isSameDay } from 'date-fns';
-import { es } from 'date-fns/locale';
 import type {
   CajaBreakdownBucketKey,
   CajaBreakdownResult
 } from '../../../lib/financialMath';
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  formatTimelineGroupInTimeZone,
+  type TemporalContext
+} from '../../../shared/temporal';
 import type { Court } from '../../../types';
 import { computeTrend } from '../domain/period';
 import type { FinanceTrendResult } from '../types/finance.types';
@@ -416,19 +419,12 @@ export function resolveFinanceRowDisplay(
   };
 }
 
-export function formatTimelineGroupDate(d: Date): { key: string; label: string } {
-  const now = new Date();
-  if (isSameDay(d, now)) {
-    return { key: 'hoy', label: 'Hoy' };
-  }
-  const yesterday = new Date(now.getTime() - 24 * 3600 * 1000);
-  if (isSameDay(d, yesterday)) {
-    return { key: 'ayer', label: 'Ayer' };
-  }
-  const dayNum = d.getDate();
-  const rawMonth = format(d, 'MMMM', { locale: es });
-  const capitalizedMonth = rawMonth.charAt(0).toUpperCase() + rawMonth.slice(1);
-  return { key: format(d, 'yyyy-MM-dd'), label: `${dayNum} ${capitalizedMonth}` };
+export function formatTimelineGroupDate(
+  d: Date,
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+): { key: string; label: string } {
+  const grouped = formatTimelineGroupInTimeZone(d, context);
+  return { key: grouped.key, label: grouped.label };
 }
 
 export function formatPaymentMethodName(method?: string): string {

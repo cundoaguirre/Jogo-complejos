@@ -60,11 +60,17 @@ import {
   subscribeToExpenseEntities,
   saveExpenseEntityInFirestore,
   toggleExpenseEntityStatus,
-  deleteExpenseEntityInFirestore
+  deleteExpenseEntityInFirestore,
+  subscribeToVenueProfile
 } from '../lib/firestoreSync';
 import { playPurchaseSound } from '../lib/posAudio';
 import { cn } from '../lib/utils';
-import { isToday } from 'date-fns';
+import {
+  formatCalendarDateEs,
+  getTodayYmdInTimeZone,
+  parseTemporalValue,
+  resolveTemporalTimeZone,
+} from '../shared/temporal';
 import { CatalogInventorySection } from './CatalogInventorySection';
 import { useFirebase } from './FirebaseContext';
 
@@ -83,6 +89,16 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 }) => {
   const { isStaff } = useFirebase();
   const targetId = complexId || '';
+  const [venueProfile, setVenueProfile] = useState<any>(null);
+
+  useEffect(() => {
+    if (!targetId) return;
+    return subscribeToVenueProfile(targetId, (prof) => {
+      setVenueProfile(prof);
+    });
+  }, [targetId]);
+
+  const complexTimeZone = resolveTemporalTimeZone(venueProfile);
 
   // View state: 'categories' | 'products' | 'expenses'
   const [activeTab, setActiveTab] = useState<'categories' | 'products' | 'expenses'>(mode === 'gastos' ? 'expenses' : 'categories');
@@ -888,20 +904,9 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 
   const formatMovementDateShort = (dateStr: string, createdAt?: any) => {
     try {
-      let d: Date | null = null;
-      if (createdAt?.toDate) d = createdAt.toDate();
-      else if (createdAt?.seconds) d = new Date(createdAt.seconds * 1000);
-      else if (dateStr) {
-        const parts = dateStr.split('-');
-        if (parts.length === 3) {
-          d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-        } else {
-          d = new Date(dateStr);
-        }
-      }
-      if (!d || isNaN(d.getTime())) return dateStr || 'Reciente';
-      const months = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
-      return `${d.getDate()} de ${months[d.getMonth()]} ${d.getFullYear()}`;
+      const parsed = parseTemporalValue(createdAt ?? dateStr, complexTimeZone);
+      if (!parsed.valid || !parsed.calendarDate) return dateStr || 'Reciente';
+      return formatCalendarDateEs(parsed.calendarDate, 'short_month_year', dateStr || 'Reciente');
     } catch {
       return dateStr || 'Reciente';
     }
@@ -1160,18 +1165,15 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 
   // Helper to format movement date/time
   const formatMovementDate = (dateStr: string, timeStr: string, createdAt?: any) => {
-    if (!dateStr) return 'Reciente';
-    try {
-      const [y, m, d] = dateStr.split('-').map(Number);
-      const movementDate = new Date(y, m - 1, d);
-      const timePart = timeStr ? ` · ${timeStr}` : '';
-      if (isToday(movementDate)) {
-        return `Hoy${timePart}`;
-      }
-      return `${d}/${m}/${y}${timePart}`;
-    } catch {
-      return `${dateStr}${timeStr ? ` · ${timeStr}` : ''}`;
+    const parsed = parseTemporalValue(dateStr || createdAt, complexTimeZone);
+    if (!parsed.valid || !parsed.calendarDate) {
+      return dateStr ? `${dateStr}${timeStr ? ` · ${timeStr}` : ''}` : 'Reciente';
     }
+    const timePart = timeStr ? ` · ${timeStr}` : '';
+    if (parsed.calendarDate === getTodayYmdInTimeZone(complexTimeZone)) {
+      return `Hoy${timePart}`;
+    }
+    return `${formatCalendarDateEs(parsed.calendarDate, 'dd_mm_yyyy', parsed.calendarDate)}${timePart}`;
   };
 
   // Expense Handlers
@@ -2695,7 +2697,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                     {(() => {
                       const activeBatches = (Array.isArray(selectedProduct.batches) ? selectedProduct.batches : [])
                         .filter(b => Number(b.quantity || 0) > 0)
-                        .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
+                        .sort((a, b) => (parseTemporalValue(a.createdAt, complexTimeZone).utcMs ?? 0) - (parseTemporalValue(b.createdAt, complexTimeZone).utcMs ?? 0));
 
                       if (activeBatches.length === 0) {
                         return (

@@ -4,6 +4,11 @@
  * - `_mov_auto` desde `/operations` con cobro/pago real sin movimiento explícito.
  */
 
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  resolveTemporalTimeZone,
+  type TemporalContext
+} from '../../../../shared/temporal';
 import type {
   RawBookingSource,
   RawMovementSource,
@@ -116,6 +121,7 @@ export function adaptDirectMovements(params: {
   operationsMap: ReadonlyMap<string, RawOperationSource>;
   bookingsMap: ReadonlyMap<string, RawBookingSource>;
   resolver: UnifiedClientResolver;
+  temporalContext?: TemporalContext;
 }): DirectMovementsAdapterResult {
   const {
     targetId,
@@ -123,8 +129,10 @@ export function adaptDirectMovements(params: {
     financialMovements,
     operationsMap,
     bookingsMap,
-    resolver
+    resolver,
+    temporalContext = DEFAULT_COMPLEX_TIMEZONE
   } = params;
+  const tz = resolveTemporalTimeZone(temporalContext);
 
   const records: UnifiedMovementRecord[] = [];
   const processedMovOperationIds = new Set<string>();
@@ -140,7 +148,7 @@ export function adaptDirectMovements(params: {
       m.effectiveDate,
       m.createdAt,
       m.updatedAt
-    ]);
+    ], tz);
     const rawIdem = m.idempotencyKey ? String(m.idempotencyKey).trim() : '';
     const baseIdem = rawIdem ? rawIdem.replace(SPLIT_IDEMPOTENCY_SUFFIX_REGEX, '') : null;
 
@@ -236,6 +244,7 @@ export function adaptAutoMovementsFromOperations(params: {
   bookingsMap: ReadonlyMap<string, RawBookingSource>;
   processedMovOperationIds: Set<string>;
   resolver: UnifiedClientResolver;
+  temporalContext?: TemporalContext;
 }): UnifiedMovementRecord[] {
   const {
     targetId,
@@ -243,8 +252,10 @@ export function adaptAutoMovementsFromOperations(params: {
     operations,
     bookingsMap,
     processedMovOperationIds,
-    resolver
+    resolver,
+    temporalContext = DEFAULT_COMPLEX_TIMEZONE
   } = params;
+  const tz = resolveTemporalTimeZone(temporalContext);
 
   const records: UnifiedMovementRecord[] = [];
 
@@ -274,7 +285,7 @@ export function adaptAutoMovementsFromOperations(params: {
       op.effectiveDate,
       op.createdAt,
       op.updatedAt
-    ]);
+    ], tz);
 
     const linkedDoc =
       (op.bookingId !== undefined && op.bookingId !== null

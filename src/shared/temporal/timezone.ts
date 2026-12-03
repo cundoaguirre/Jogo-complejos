@@ -118,6 +118,101 @@ export function getWeekdayKeyFromYmd(ymd: string): WeekdayKey {
   return WEEKDAY_BY_JS_DAY[getWeekdayIndexFromYmd(ymd)];
 }
 
+export function resolveTemporalTimeZone(context?: unknown): string {
+  if (!context) return DEFAULT_COMPLEX_TIMEZONE;
+  if (typeof context === 'string') {
+    return resolveComplexTimeZone(context);
+  }
+  if (typeof context === 'object') {
+    const obj = context as {
+      timeZone?: unknown;
+      schedule?: { timeZone?: unknown } | null;
+    };
+    if (typeof obj.timeZone === 'string' && obj.timeZone.trim()) {
+      return resolveComplexTimeZone(obj.timeZone);
+    }
+    if (obj.schedule && typeof obj.schedule === 'object' && typeof obj.schedule.timeZone === 'string') {
+      return resolveComplexTimeZone(obj.schedule.timeZone);
+    }
+  }
+  return DEFAULT_COMPLEX_TIMEZONE;
+}
+
+export function getDaysInMonth(year: number, month: number): number {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+    throw new Error(`Año o mes inválido: ${year}-${month}`);
+  }
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+export function addMonthsToYmd(ymd: string, deltaMonths: number): string {
+  const parts = parseYmdParts(ymd);
+  if (!parts) {
+    throw new Error(`Fecha YYYY-MM-DD inválida: "${ymd}"`);
+  }
+  if (!Number.isInteger(deltaMonths)) {
+    throw new Error(`deltaMonths debe ser entero: ${deltaMonths}`);
+  }
+  const zeroBasedMonth = parts.month - 1 + deltaMonths;
+  const targetYear = parts.year + Math.floor(zeroBasedMonth / 12);
+  const targetMonth = (((zeroBasedMonth % 12) + 12) % 12) + 1;
+  const maxDay = getDaysInMonth(targetYear, targetMonth);
+  const clampedDay = Math.min(parts.day, maxDay);
+  return formatYmd(targetYear, targetMonth, clampedDay);
+}
+
+export function diffCalendarDaysYmd(targetYmd: string, baseYmd: string): number {
+  const a = parseYmdParts(targetYmd);
+  const b = parseYmdParts(baseYmd);
+  if (!a || !b) {
+    throw new Error(`Fechas YYYY-MM-DD inválidas para diferencia: "${targetYmd}" vs "${baseYmd}"`);
+  }
+  const aMs = Date.UTC(a.year, a.month - 1, a.day);
+  const bMs = Date.UTC(b.year, b.month - 1, b.day);
+  return Math.round((aMs - bMs) / 86_400_000);
+}
+
+export function getWeekBoundsYmd(
+  ymd: string,
+  weekStartsOn: 0 | 1 = 1
+): { startYmd: string; endYmd: string } {
+  const jsDay = getWeekdayIndexFromYmd(ymd);
+  const diff = (jsDay - weekStartsOn + 7) % 7;
+  const startYmd = addDaysToYmd(ymd, -diff);
+  const endYmd = addDaysToYmd(startYmd, 6);
+  return { startYmd, endYmd };
+}
+
+export function getMonthBoundsYmd(ymd: string): { startYmd: string; endYmd: string } {
+  const parts = parseYmdParts(ymd);
+  if (!parts) {
+    throw new Error(`Fecha YYYY-MM-DD inválida: "${ymd}"`);
+  }
+  const lastDay = getDaysInMonth(parts.year, parts.month);
+  return {
+    startYmd: formatYmd(parts.year, parts.month, 1),
+    endYmd: formatYmd(parts.year, parts.month, lastDay),
+  };
+}
+
+export function eachYmdInRange(startYmd: string, endYmd: string): string[] {
+  if (!isValidYmd(startYmd) || !isValidYmd(endYmd) || startYmd > endYmd) {
+    return [];
+  }
+  const totalDays = diffCalendarDaysYmd(endYmd, startYmd);
+  if (totalDays > 3660) {
+    throw new Error(`Rango de días calendario excesivo (${totalDays} días): ${startYmd}..${endYmd}`);
+  }
+  const result: string[] = [];
+  let cursor = startYmd;
+  for (let i = 0; i <= totalDays; i += 1) {
+    result.push(cursor);
+    if (cursor === endYmd) break;
+    cursor = addDaysToYmd(cursor, 1);
+  }
+  return result;
+}
+
 export function utcMsToZonedParts(
   utcMs: number,
   timeZone: string = DEFAULT_COMPLEX_TIMEZONE
@@ -169,6 +264,13 @@ export function getTodayYmdInTimeZone(
   nowMs: number = Date.now()
 ): string {
   return getCalendarDateFromInstant(nowMs, timeZone);
+}
+
+export function getComplexNowParts(
+  context?: unknown,
+  nowMs: number = Date.now()
+): ZonedDateTimeParts {
+  return utcMsToZonedParts(nowMs, resolveTemporalTimeZone(context));
 }
 
 function getTimeZoneOffsetMsAtUtc(utcMs: number, timeZone: string): number {

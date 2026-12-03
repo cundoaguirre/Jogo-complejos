@@ -23,10 +23,17 @@ import {
   resolveClientName, 
   resolveClientPhone,
   registerBookingPaymentInFirestore,
-  subscribeToExpenseEntities
+  subscribeToExpenseEntities,
+  subscribeToVenueProfile
 } from '../lib/firestoreSync';
 import { isUserHiddenForComplex } from '../lib/crmActivityIndex';
 import { cn } from '../lib/utils';
+import {
+  extractCalendarYmdInTimeZone,
+  formatCalendarDateEs,
+  formatTimeInTimeZone,
+  resolveTemporalTimeZone,
+} from '../shared/temporal';
 
 const DEFAULT_METHODS = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
 const STORAGE_PAYMENT_ORDER_KEY = 'jogo_payment_methods_order';
@@ -80,13 +87,11 @@ interface SettlePaymentRow {
   amount: number | '';
 }
 
-function formatBookingDateShort(dateStr?: string): string {
+function formatBookingDateShort(dateStr: string | undefined, complexTimeZone: string): string {
   if (!dateStr) return '';
-  const parts = dateStr.split('-');
-  if (parts.length === 3) {
-    const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-    const monthShorts = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
-    return `${d.getDate()} de ${monthShorts[d.getMonth()]}`;
+  const ymd = extractCalendarYmdInTimeZone(dateStr, complexTimeZone);
+  if (ymd) {
+    return formatCalendarDateEs(ymd, 'day_de_month_long', dateStr);
   }
   return dateStr;
 }
@@ -113,10 +118,21 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
   const [assignedClient, setAssignedClient] = useState<{ id?: string; name: string; phone?: string } | null>(null);
   const [isInitialLocked, setIsInitialLocked] = useState(false);
   const [expenseEntities, setExpenseEntities] = useState<ExpenseEntity[]>([]);
+  const [venueProfile, setVenueProfile] = useState<any>(null);
 
   // Drag controls for native mobile sheets
   const mainDragControls = useDragControls();
   const searchDropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const targetId = complexId || '';
+    if (!targetId) return;
+    return subscribeToVenueProfile(targetId, (prof) => {
+      setVenueProfile(prof);
+    });
+  }, [complexId]);
+
+  const complexTimeZone = resolveTemporalTimeZone(venueProfile);
 
   const normalizeOrderedMethodsList = (rawList: string[]): string[] => {
     const normalized = rawList.map((m: string) => {
@@ -580,11 +596,14 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
     if (isBooking) {
       const b = operation.originalDoc;
       const courtName = b?.courtName || b?.court_name || 'Cancha 1';
-      const start = b?.startTime || (b?.start_time && b.start_time.includes('T') ? b.start_time.split('T')[1].substring(0, 5) : '17:00');
-      const end = b?.endTime || (b?.end_time && b.end_time.includes('T') ? b.end_time.split('T')[1].substring(0, 5) : '18:00');
+      const start = b?.startTime || formatTimeInTimeZone(b?.startAt ?? b?.start_time, complexTimeZone, '17:00');
+      const end = b?.endTime || formatTimeInTimeZone(b?.endAt ?? b?.end_time, complexTimeZone, '18:00');
       const timeStr = `${start} a ${end}`;
-      const rawDate = b?.date || (b?.start_time ? String(b.start_time).split('T')[0] : '');
-      const dateClean = formatBookingDateShort(rawDate);
+      const rawDate =
+        b?.date ||
+        extractCalendarYmdInTimeZone(b?.startAt ?? b?.start_time, complexTimeZone) ||
+        '';
+      const dateClean = formatBookingDateShort(rawDate, complexTimeZone);
       return {
         line1: courtName,
         line2: timeStr,

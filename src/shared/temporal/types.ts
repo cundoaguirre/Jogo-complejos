@@ -169,3 +169,86 @@ export interface BookingWindowValidationResult {
   reason?: BookingWindowValidationReason;
   window: OperationalWindow;
 }
+
+export type TemporalContext =
+  | NormalizedComplexSchedule
+  | {
+      timeZone?: unknown;
+      schedule?: NormalizedComplexSchedule | Record<string, any> | null;
+    }
+  | string
+  | null
+  | undefined;
+
+export type ParsedTemporalKind =
+  | 'instant'
+  | 'naive_datetime'
+  | 'calendar_date'
+  | 'invalid';
+
+export interface ParsedTemporalValue {
+  valid: boolean;
+  kind: ParsedTemporalKind;
+  timeZone: string;
+  /** Milisegundos UTC reales del instante. Es null cuando kind === 'calendar_date' o 'invalid'. */
+  utcMs: number | null;
+  /** Fecha calendario YYYY-MM-DD en la zona horaria del complejo (o la fecha calendario literal si kind === 'calendar_date'). */
+  calendarDate: string | null;
+  /** Hora reloj HH:mm en la zona horaria del complejo. Es null cuando kind === 'calendar_date' o 'invalid'. */
+  clockTime: string | null;
+  hasExplicitTime: boolean;
+  hasExplicitOffset: boolean;
+  parts: ZonedDateTimeParts | null;
+  dstStatus?: LocalToUtcResolutionKind;
+}
+
+export interface ComplexDayBounds {
+  ymd: string;
+  timeZone: string;
+  startMs: number;
+  endMs: number;
+  exclusiveEndMs: number;
+}
+
+export interface ComplexDateRange {
+  startYmd: string;
+  endYmd: string;
+  timeZone: string;
+  startMs: number;
+  endMs: number;
+  exclusiveEndMs: number;
+}
+
+export type ComplexPeriodKey =
+  | 'today'
+  | 'this_week'
+  | 'last_week'
+  | 'this_month'
+  | 'last_month';
+
+export type ComplexCustomPeriodMode = 'weekly' | 'monthly' | 'custom';
+
+export interface ComplexPeriodRange {
+  current: ComplexDateRange;
+  previous: ComplexDateRange;
+  compareLabel: string;
+  timeZone: string;
+}
+
+export type CalendarDateFormatStyle =
+  | 'dd_mm'
+  | 'dd_mm_yyyy'
+  | 'dd_mm_yy'
+  | 'short_month'
+  | 'short_month_year'
+  | 'day_month_long'
+  | 'day_de_month_long'
+  | 'weekday_day_month_long'
+  | 'month_year_heading';
+
+export interface TimelineDayGroup {
+  key: string;
+  label: string;
+  ymd: string | null;
+}
+

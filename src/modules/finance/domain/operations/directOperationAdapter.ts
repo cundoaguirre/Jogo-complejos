@@ -2,6 +2,12 @@
  * Adaptador puro para operaciones transaccionales directas de `/operations`.
  */
 
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  extractCalendarYmdInTimeZone,
+  resolveTemporalTimeZone,
+  type TemporalContext
+} from '../../../../shared/temporal';
 import type {
   ExpenseEntityType,
   OperationDocument,
@@ -217,8 +223,17 @@ export function adaptDirectOperations(params: {
   operations: ReadonlyArray<RawOperationSource>;
   bookingsMap: ReadonlyMap<string, RawBookingSource>;
   resolver: UnifiedClientResolver;
+  temporalContext?: TemporalContext;
 }): DirectOperationsAdapterResult {
-  const { targetId, targetIds, operations, bookingsMap, resolver } = params;
+  const {
+    targetId,
+    targetIds,
+    operations,
+    bookingsMap,
+    resolver,
+    temporalContext = DEFAULT_COMPLEX_TIMEZONE
+  } = params;
+  const tz = resolveTemporalTimeZone(temporalContext);
   const records: UnifiedOperationRecord[] = [];
   const processedOpIds = new Set<string>();
   const processedLegacyIds = new Set<string>();
@@ -249,8 +264,8 @@ export function adaptDirectOperations(params: {
 
     const bookingDateRaw = isBooking
       ? extractYmdDatePart(linkedDoc?.date) ||
-        extractYmdDatePart(linkedDoc?.startTime) ||
-        extractYmdDatePart(linkedDoc?.start_time) ||
+        extractCalendarYmdInTimeZone(linkedDoc?.startTime, tz) ||
+        extractCalendarYmdInTimeZone(linkedDoc?.start_time, tz) ||
         extractYmdDatePart(op.bookingDate) ||
         extractYmdDatePart(op.date)
       : null;
@@ -263,7 +278,7 @@ export function adaptDirectOperations(params: {
       op.paidAt,
       op.updatedAt,
       bookingDateRaw
-    ]);
+    ], tz);
 
     const concept = resolveOperationConcept(op);
     const resolvedName = resolver.resolveName(op, linkedDoc);

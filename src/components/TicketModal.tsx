@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
   Store, 
@@ -16,9 +16,14 @@ import {
   History
 } from 'lucide-react';
 import type { OperationDocument, FinancialMovementDocument, User } from '../types';
-import { safeFormatDate } from '../lib/utils';
-import { es } from 'date-fns/locale';
-import { resolveClientName, resolveClientPhone } from '../lib/firestoreSync';
+import {
+  extractCalendarYmdInTimeZone,
+  formatCalendarDateEs,
+  formatInstantInTimeZoneEs,
+  formatTimeInTimeZone,
+  resolveTemporalTimeZone,
+} from '../shared/temporal';
+import { resolveClientName, resolveClientPhone, subscribeToVenueProfile } from '../lib/firestoreSync';
 
 export const JOGO_LOGO_URL = '/assets/aistudio/Photoroom-20260208_161338_e1bc74ca.png';
 
@@ -32,6 +37,7 @@ interface TicketModalProps {
     company?: string;
     phone?: string;
     address?: string;
+    timeZone?: string | null;
   };
   operatorName?: string;
   onRegisterPayment?: (op: OperationDocument) => void;
@@ -49,8 +55,22 @@ export const TicketModal: React.FC<TicketModalProps> = ({
   movements = [],
   venueProfile,
   users = [],
-  bookings = []
+  bookings = [],
+  complexId = ''
 }) => {
+  const [fallbackVenueProfile, setFallbackVenueProfile] = useState<any>(null);
+
+  useEffect(() => {
+    const targetComplexId = complexId || operation?.complexId || '';
+    if (!isOpen || venueProfile?.timeZone || !targetComplexId) return;
+    return subscribeToVenueProfile(targetComplexId, (prof) => {
+      setFallbackVenueProfile(prof);
+    });
+  }, [isOpen, venueProfile?.timeZone, complexId, operation?.complexId]);
+
+  const complexTimeZone = resolveTemporalTimeZone(
+    venueProfile || fallbackVenueProfile || { timeZone: (operation as any)?.timeZone }
+  );
   // Associated booking resolution
   const linkedBooking = useMemo(() => {
     if (!Array.isArray(bookings) || bookings.length === 0 || !operation) return null;
@@ -117,18 +137,15 @@ export const TicketModal: React.FC<TicketModalProps> = ({
   const complexPhone = venueProfile?.phone || '';
 
   // Emission Dates
-  const emissionDate = operation?.createdAt?.toDate 
-    ? operation.createdAt.toDate() 
-    : (operation?.createdAt ? new Date(operation.createdAt) : new Date());
-
   const formattedCreationDate = useMemo(() => {
-    try {
-      const raw = safeFormatDate(emissionDate, "d MMM, yyyy, HH:mm", { locale: es });
-      return raw ? raw.replace(/\./g, '') : 'Reciente';
-    } catch {
-      return 'Reciente';
-    }
-  }, [emissionDate]);
+    const rawValue = operation?.createdAt ?? Date.now();
+    const formatted = formatInstantInTimeZoneEs(rawValue, complexTimeZone, {
+      style: 'short_month_year',
+      includeTime: true,
+      fallback: 'Reciente',
+    });
+    return formatted ? formatted.replace(/\./g, '') : 'Reciente';
+  }, [operation?.createdAt, complexTimeZone]);
 
   // Ticket code
   const cleanTicketCode = (operation?.ticketCode || operation?.id?.slice(0, 8) || '').replace(/^#/, '').toUpperCase();
@@ -217,28 +234,31 @@ export const TicketModal: React.FC<TicketModalProps> = ({
 
   const bookingTimeRange = useMemo(() => {
     const b = linkedBooking || (operation as any)?.originalDoc;
-    const start = b?.startTime || (b?.start_time && b.start_time.includes('T') ? b.start_time.split('T')[1].substring(0, 5) : '20:00');
-    const end = b?.endTime || (b?.end_time && b.end_time.includes('T') ? b.end_time.split('T')[1].substring(0, 5) : '21:00');
+    const start = b?.startTime || formatTimeInTimeZone(b?.startAt ?? b?.start_time, complexTimeZone, '20:00');
+    const end = b?.endTime || formatTimeInTimeZone(b?.endAt ?? b?.end_time, complexTimeZone, '21:00');
     const raw = `${start} a ${end}`;
     return raw.toLowerCase().startsWith('de ') ? raw : `De ${raw}`;
-  }, [linkedBooking, operation]);
+  }, [linkedBooking, operation, complexTimeZone]);
 
   const bookingDateFormatted = useMemo(() => {
     const b = linkedBooking || (operation as any)?.originalDoc;
-    const rawDate = b?.date || (b?.start_time ? String(b.start_time).split('T')[0] : '');
+    const rawDate =
+      b?.date ||
+      extractCalendarYmdInTimeZone(b?.startAt ?? b?.start_time, complexTimeZone) ||
+      '';
     if (rawDate) {
-      try {
-        const [year, month, day] = rawDate.split('-').map(Number);
-        const d = new Date(year, month - 1, day);
-        const formatted = safeFormatDate(d, "d MMM, yyyy", { locale: es });
-        return formatted ? formatted.replace(/\./g, '') : rawDate;
-      } catch {
-        return rawDate;
+      const ymd = extractCalendarYmdInTimeZone(rawDate, complexTimeZone);
+      if (ymd) {
+        return formatCalendarDateEs(ymd, 'short_month_year', rawDate);
       }
+      return rawDate;
     }
-    const formatted = safeFormatDate(emissionDate, "d MMM, yyyy", { locale: es });
+    const formatted = formatInstantInTimeZoneEs(operation?.createdAt ?? Date.now(), complexTimeZone, {
+      style: 'short_month_year',
+      fallback: '',
+    });
     return formatted ? formatted.replace(/\./g, '') : '';
-  }, [linkedBooking, operation, emissionDate]);
+  }, [linkedBooking, operation, complexTimeZone]);
 
   // Items
   const items = useMemo(() => {

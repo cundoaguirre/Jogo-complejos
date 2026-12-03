@@ -6,6 +6,11 @@ import type {
   RawLegacyTransactionSource,
   RawOperationSource
 } from '../../src/modules/finance/types/finance.types';
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  extractCalendarYmdInTimeZone,
+  formatTimeInTimeZone
+} from '../../src/shared/temporal';
 
 function deepFreeze<T>(obj: T): T {
   if (obj && typeof obj === 'object' && !(obj instanceof Date)) {
@@ -214,7 +219,7 @@ test('JOGO SAAS — FINANZAS: UNIFICACIÓN DE OPERACIONES (/operations, /transac
     assert.equal(virtPartial.amountPending, 18000);
     assert.equal(virtPartial.sourceKind, 'legacy_booking');
     assert.equal(virtPartial.hasExplicitTime, false);
-    assert.equal(virtPartial.date?.getHours(), 12);
+    assert.equal(formatTimeInTimeZone(virtPartial.date, DEFAULT_COMPLEX_TIMEZONE), '12:00');
 
     // Las tres formas de cancelación (status, paymentStatus, payment_status) anulan deuda sin inventar reembolsos
     for (const [id, deposit] of [
@@ -232,10 +237,10 @@ test('JOGO SAAS — FINANZAS: UNIFICACIÓN DE OPERACIONES (/operations, /transac
     const snakeOp = uOps.find(o => o.id === 'bk_snake_only-booking')!;
     assert.equal(snakeOp.hasValidDate, true);
     assert.equal(snakeOp.hasExplicitTime, true);
-    assert.equal(snakeOp.date?.getDate(), 16);
+    assert.equal(extractCalendarYmdInTimeZone(snakeOp.date, DEFAULT_COMPLEX_TIMEZONE), '2026-04-16');
 
     const camelOp = uOps.find(o => o.id === 'bk_camel_wins-booking')!;
-    assert.equal(camelOp.date?.getDate(), 17);
+    assert.equal(extractCalendarYmdInTimeZone(camelOp.date, DEFAULT_COMPLEX_TIMEZONE), '2026-04-17');
   });
 
   await t.test('Precedencia de fechas, fechas inválidas al final, deduplicación, inmutabilidad y determinismo', () => {
@@ -280,7 +285,10 @@ test('JOGO SAAS — FINANZAS: UNIFICACIÓN DE OPERACIONES (/operations, /transac
 
     assert.deepEqual(uOps1.map(o => o.id), ['op_newer', 'op_paid_at', 'op_invalid_date']);
     assert.equal(uOps1.find(o => o.id === 'op_paid_at')!.contractualAmount, 1000);
-    assert.equal(uOps1.find(o => o.id === 'op_paid_at')!.date?.getDate(), 10);
+    assert.equal(
+      extractCalendarYmdInTimeZone(uOps1.find(o => o.id === 'op_paid_at')!.date, DEFAULT_COMPLEX_TIMEZONE),
+      '2026-04-10'
+    );
 
     const invalidOp = uOps1.find(o => o.id === 'op_invalid_date')!;
     assert.equal(invalidOp.date, null);

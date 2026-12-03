@@ -23,17 +23,24 @@ import {
   resolveBookingGridOperationalDate,
   resolveGridEmptyCellPrefill,
 } from '../../src/modules/agenda/domain/agendaTemporalHelpers';
-import { getTodayLocalYMD } from '../../src/modules/agenda/formatters/agendaDisplayFormatters';
+import { getTodayLocalYMD, getWeekDaysArray } from '../../src/modules/agenda/formatters/agendaDisplayFormatters';
 import {
   canSwitchToCourtAtSlot,
   resolveModalInitialTemporalState,
 } from '../../src/modules/agenda/hooks/useCreateMatchModal';
 import {
+  buildBookingLockDocId,
+  buildBookingLockEntry,
+  buildLockDescriptors,
   normalizeLockEntryTemporal,
+  planBookingLockMutations,
   resolveBookingForPersistence,
   resolveBookingMatchTemporalFields,
+  resolveLockCalendarDatesForBooking,
+  resolveUpdateBookingTemporalPlan,
 } from '../../src/lib/bookingLockProtocol';
 import { calculateUserLifecycleMetrics, isBookingPlayed } from '../../src/lib/userMetrics';
+import { selectPlayedBookingIdsToSync } from '../../src/lib/weeklyBilling';
 import type { Match } from '../../src/types';
 
 function makeMatch(overrides: Partial<Match> & Record<string, any>): Match {
@@ -710,5 +717,439 @@ test('Agenda Temporal — Paso 2E: Reservas históricas y coherencia Agenda <-> 
       }),
       null
     );
+  });
+});
+
+test('Agenda Temporal — Paso 2 Regresiones Integradas (A–E)', async (t) => {
+  await t.test('R1 (B). getVenueScheduleWindow sin dateYmd rechaza 00:00–00:00 y semanas totalmente cerradas', () => {
+    const zeroEqual = getVenueScheduleWindow({
+      openTime: '00:00',
+      closeTime: '00:00',
+    });
+    assert.equal(zeroEqual.isOpen, false);
+    assert.deepEqual(zeroEqual.slots, []);
+
+    const allClosed = getVenueScheduleWindow({
+      hours: [
+        { day: 'Lunes', open: false, start: '14:00', end: '22:00' },
+        { day: 'Martes', open: false, start: '14:00', end: '22:00' },
+        { day: 'Miércoles', open: false, start: '14:00', end: '22:00' },
+        { day: 'Jueves', open: false, start: '14:00', end: '22:00' },
+        { day: 'Viernes', open: false, start: '14:00', end: '22:00' },
+        { day: 'Sábado', open: false, start: '14:00', end: '22:00' },
+        { day: 'Domingo', open: false, start: '14:00', end: '22:00' },
+      ],
+    });
+    assert.equal(allClosed.isOpen, false);
+    assert.deepEqual(allClosed.slots, []);
+  });
+
+  await t.test('R2 (C). Turno 23:00–01:00 (120m cruzando medianoche): persistencia, grilla, locks [D, D+1] y colisión inter-jornada', () => {
+    const schedule = normalizeComplexSchedule({
+      timeZone: 'America/Argentina/Buenos_Aires',
+      hours: [
+        { day: 'Sábado', open: true, start: '18:00', end: '02:00' },
+        { day: 'Domingo', open: true, start: '10:00', end: '22:00' },
+      ],
+    });
+    const sat = '2026-05-09';
+    const sun = '2026-05-10';
+
+    // Creación 23:00–01:00 (2 horas) vía endTime o durationMinutes: 120
+    const persisted = resolveBookingForPersistence(
+      { courtId: 'c1', date: sat, startTime: '23:00', endTime: '01:00' },
+      schedule
+    );
+    assert.equal(persisted.ok, true);
+    if (!persisted.ok) return;
+
+    assert.equal(persisted.persistedDurationMinutes, 120);
+    assert.equal(persisted.persistedEndTime, '01:00');
+    assert.deepEqual(persisted.temporal.calendarDatesSpanned, [sat, sun]);
+
+    // Grilla del Sábado muestra el turno en 2026-05-09 con 120 min, y NO lo filtra hacia Domingo 2026-05-10
+    const matchObj = makeMatch({
+      id: 'm_2h',
+      courtId: 'c1',
+      court_id: 'c1',
+      date: sat,
+      startTime: '23:00',
+      endTime: '01:00',
+      durationMinutes: 120,
+      startAtMs: persisted.temporal.startAtMs!,
+      endAtMs: persisted.temporal.endAtMs!,
+    });
+    const satMatches = getActiveMatchesForOperationalDate([matchObj], sat, schedule);
+    const sunMatches = getActiveMatchesForOperationalDate([matchObj], sun, schedule);
+    assert.equal(satMatches.length, 1);
+    assert.equal(satMatches[0].temporal.durationMinutes, 120);
+    assert.equal(sunMatches.length, 0);
+
+    // Turno post-medianoche 00:30–01:30 guardado con date=D o date=D+1 pertenece a la jornada Sábado
+    const postMidnightAsD = makeMatch({
+      id: 'm_post_d',
+      date: sat,
+      startTime: '00:30',
+      endTime: '01:30',
+      durationMinutes: 60,
+    });
+    const postMidnightAsDPlus1 = makeMatch({
+      id: 'm_post_d1',
+      date: sun,
+      startTime: '00:30',
+      endTime: '01:30',
+      durationMinutes: 60,
+    });
+    assert.equal(resolveBookingGridOperationalDate(postMidnightAsD, schedule), sat);
+    assert.equal(resolveBookingGridOperationalDate(postMidnightAsDPlus1, schedule), sat);
+    assert.equal(getActiveMatchesForOperationalDate([postMidnightAsD, postMidnightAsDPlus1], sat, schedule).length, 2);
+    assert.equal(getActiveMatchesForOperationalDate([postMidnightAsD, postMidnightAsDPlus1], sun, schedule).length, 0);
+
+    // Locks adquiridos para [sat, sun] bloquean 23:30-00:30 y 00:30-01:30, y permiten contiguo 01:00-02:00
+    const lockDesc = buildLockDescriptors('cx_1', ['c1'], persisted.temporal.calendarDatesSpanned);
+    const entry = buildBookingLockEntry({
+      bookingId: 'm_2h',
+      courtId: 'c1',
+      courtName: 'Cancha 1',
+      userName: 'Cliente',
+      status: 'confirmado',
+      resolved: persisted,
+    });
+    const locksMap = {
+      [buildBookingLockDocId('cx_1', 'c1', sat)]: {
+        exists: true,
+        data: { lockProtocolVersion: 2, bookings: { m_2h: entry } },
+      },
+      [buildBookingLockDocId('cx_1', 'c1', sun)]: {
+        exists: true,
+        data: { lockProtocolVersion: 2, bookings: { m_2h: entry } },
+      },
+    };
+
+    const overlapPost = resolveBookingForPersistence(
+      { courtId: 'c1', date: sat, startTime: '00:30', durationMinutes: 60 },
+      schedule
+    );
+    assert.equal(overlapPost.ok, true);
+    if (overlapPost.ok) {
+      const conflictPlan = planBookingLockMutations({
+        bookingId: 'm_other',
+        complexId: 'cx_1',
+        isCancelled: false,
+        oldDescriptors: [],
+        newDescriptors: buildLockDescriptors('cx_1', ['c1'], overlapPost.temporal.calendarDatesSpanned),
+        newLockEntry: buildBookingLockEntry({
+          bookingId: 'm_other',
+          courtId: 'c1',
+          courtName: 'Cancha 1',
+          userName: 'Otro',
+          status: 'confirmado',
+          resolved: overlapPost,
+        }),
+        targetStartAtMs: overlapPost.temporal.startAtMs,
+        targetEndAtMs: overlapPost.temporal.endAtMs,
+        targetCourtName: 'Cancha 1',
+        lockSnapshotsByKey: locksMap,
+        affectedCourtsByLockCourtId: { c1: ['c1'] },
+        legacySeedBookings: [],
+        schedule,
+      });
+      assert.match(conflictPlan.conflictError || '', /Conflicto de turno/);
+    }
+
+    const contiguous = resolveBookingForPersistence(
+      { courtId: 'c1', date: sat, startTime: '01:00', durationMinutes: 60 },
+      schedule
+    );
+    assert.equal(contiguous.ok, true);
+    if (contiguous.ok) {
+      const okPlan = planBookingLockMutations({
+        bookingId: 'm_contig',
+        complexId: 'cx_1',
+        isCancelled: false,
+        oldDescriptors: [],
+        newDescriptors: buildLockDescriptors('cx_1', ['c1'], contiguous.temporal.calendarDatesSpanned),
+        newLockEntry: buildBookingLockEntry({
+          bookingId: 'm_contig',
+          courtId: 'c1',
+          courtName: 'Cancha 1',
+          userName: 'Contig',
+          status: 'confirmado',
+          resolved: contiguous,
+        }),
+        targetStartAtMs: contiguous.temporal.startAtMs,
+        targetEndAtMs: contiguous.temporal.endAtMs,
+        targetCourtName: 'Cancha 1',
+        lockSnapshotsByKey: locksMap,
+        affectedCourtsByLockCourtId: { c1: ['c1'] },
+        legacySeedBookings: [],
+        schedule,
+      });
+      assert.equal(okPlan.conflictError, undefined);
+      assert.equal(okPlan.mutations.length, 1);
+    }
+    assert.deepEqual(resolveLockCalendarDatesForBooking(matchObj, schedule), [sat, sun]);
+    void lockDesc;
+  });
+
+  await t.test('R3 (C). Colisión cruzada entre jornadas operativas distintas (D 23:30–01:30 vs D+1 00:30–01:30)', () => {
+    const sunday00Schedule = normalizeComplexSchedule({
+      timeZone: 'America/Argentina/Buenos_Aires',
+      hours: [
+        { day: 'Sábado', open: true, start: '18:00', end: '00:00' },
+        { day: 'Domingo', open: true, start: '00:00', end: '05:00' },
+      ],
+    });
+    const satMs = zonedDateTimeToUtcMs('2026-05-09', '23:30', sunday00Schedule.timeZone).utcMs!;
+    const prevNightCarryOver = [
+      makeMatch({
+        id: 'b_prev_night',
+        courtId: 'c1',
+        court_id: 'c1',
+        date: '2026-05-09',
+        startTime: '23:30',
+        endTime: '01:30',
+        durationMinutes: 120,
+        startAtMs: satMs,
+        endAtMs: satMs + 120 * 60_000,
+      }),
+    ];
+
+    assert.equal(
+      isCourtOccupiedAtBookingTime({
+        courtId: 'c1',
+        date: '2026-05-10',
+        time: '00:30',
+        durationMinutes: 60,
+        existingBookings: prevNightCarryOver,
+        courts: [{ id: 'c1', name: 'C1' }],
+        venue: sunday00Schedule,
+      }),
+      true
+    );
+
+    const sunHours = getAvailableBookingHours({
+      allHalfHourSlots: getVenueHalfHourSlots(sunday00Schedule, '2026-05-10'),
+      durationMinutes: 60,
+      date: '2026-05-10',
+      courtId: 'c1',
+      existingBookings: prevNightCarryOver,
+      courts: [{ id: 'c1', name: 'C1' }],
+      venue: sunday00Schedule,
+    });
+    assert.equal(sunHours.includes('00:00'), false);
+    assert.equal(sunHours.includes('00:30'), false);
+    assert.equal(sunHours.includes('01:00'), false);
+    assert.equal(sunHours.includes('01:30'), true);
+  });
+
+  await t.test('R4 (D & E). syncPlayedBookings (selectPlayedBookingIdsToSync) respeta TZ no-AR, DST y cruce de medianoche', () => {
+    const madridVenue = {
+      timeZone: 'Europe/Madrid',
+      hours: [
+        { day: 'Sábado', open: true, start: '18:00', end: '02:00' },
+        { day: 'Domingo', open: true, start: '01:00', end: '22:00' },
+      ],
+    };
+    const sat = '2026-05-09';
+    const sun = '2026-05-10';
+
+    const bookings = [
+      // Cruza medianoche 23:30 -> 00:30 Madrid
+      makeMatch({
+        id: 'cross',
+        complexId: 'cx_es',
+        date: sat,
+        startTime: '23:30',
+        endTime: '00:30',
+        durationMinutes: 60,
+        status: 'confirmado',
+      }),
+      // Post-medianoche guardado con date = sat -> 00:30 -> 01:30 Madrid
+      makeMatch({
+        id: 'post',
+        complexId: 'cx_es',
+        date: sat,
+        startTime: '00:30',
+        endTime: '01:30',
+        durationMinutes: 60,
+        status: 'confirmado',
+      }),
+      // Legacy sin endTime con durationMinutes 90 (22:00 -> 23:30)
+      makeMatch({
+        id: 'leg90',
+        complexId: 'cx_es',
+        date: sat,
+        startTime: '22:00',
+        endTime: undefined as any,
+        end_time: undefined as any,
+        durationMinutes: 90,
+        status: 'confirmado',
+      }),
+      // Cancelado / otro complejo -> nunca se marca jugado
+      makeMatch({
+        id: 'canc',
+        complexId: 'cx_es',
+        date: sat,
+        startTime: '18:00',
+        endTime: '19:00',
+        status: 'cancelado',
+      }),
+      makeMatch({
+        id: 'other_cx',
+        complexId: 'cx_other',
+        date: sat,
+        startTime: '18:00',
+        endTime: '19:00',
+        status: 'confirmado',
+      }),
+    ];
+
+    // Sábado 23:45 Madrid (en Argentina son 18:45):
+    // - leg90 (terminó 23:30 Madrid) SÍ debe sincronizarse (sin esperar a 23:59 ni a hora AR!)
+    // - cross (23:30-00:30) está en juego -> NO debe sincronizarse
+    // - post (00:30-01:30 del domingo) aún no empezó -> NO debe sincronizarse
+    const sat2345Madrid = new Date(zonedDateTimeToUtcMs(sat, '23:45', 'Europe/Madrid').utcMs!);
+    assert.deepEqual(
+      selectPlayedBookingIdsToSync('cx_es', bookings, madridVenue, sat2345Madrid),
+      ['leg90']
+    );
+
+    // Domingo 00:35 Madrid -> leg90 y cross ya terminaron; post sigue en juego
+    const sun0035Madrid = new Date(zonedDateTimeToUtcMs(sun, '00:35', 'Europe/Madrid').utcMs!);
+    assert.deepEqual(
+      selectPlayedBookingIdsToSync('cx_es', bookings, madridVenue, sun0035Madrid, new Set(['leg90'])),
+      ['cross']
+    );
+
+    // DST Spring-Forward 2026-03-29: 01:00 + 90m termina a las 03:30 hora local Madrid
+    const dstMatch = [
+      makeMatch({
+        id: 'dst_spring',
+        complexId: 'cx_es',
+        date: '2026-03-29',
+        startTime: '01:00',
+        endTime: '03:30',
+        durationMinutes: 90,
+        status: 'confirmado',
+      }),
+    ];
+    const madrid0315 = new Date(zonedDateTimeToUtcMs('2026-03-29', '03:15', 'Europe/Madrid').utcMs!);
+    const madrid0330 = new Date(zonedDateTimeToUtcMs('2026-03-29', '03:30', 'Europe/Madrid').utcMs!);
+    assert.deepEqual(selectPlayedBookingIdsToSync('cx_es', dstMatch, madridVenue, madrid0315), []);
+    assert.deepEqual(selectPlayedBookingIdsToSync('cx_es', dstMatch, madridVenue, madrid0330), ['dst_spring']);
+
+    // getWeekDaysArray mantiene isToday correcto ante rollover entre AR y Madrid
+    const instantRollover = Date.UTC(2026, 4, 10, 1, 30, 0); // 2026-05-09 22:30 AR / 2026-05-10 03:30 Madrid
+    const arWeek = getWeekDaysArray('2026-05-09', 'America/Argentina/Buenos_Aires', instantRollover);
+    const esWeek = getWeekDaysArray('2026-05-10', 'Europe/Madrid', instantRollover);
+    assert.equal(arWeek.find((d) => d.isToday)?.dateStr, '2026-05-09');
+    assert.equal(esWeek.find((d) => d.isToday)?.dateStr, '2026-05-10');
+  });
+
+  await t.test('R5 (E). resolveUpdateBookingTemporalPlan + locks preservan historial legacy y ediciones no-temporales en día cerrado', () => {
+    const schedule = normalizeComplexSchedule({
+      timeZone: 'America/Argentina/Buenos_Aires',
+      hours: [{ day: 'Martes', open: false, start: '18:00', end: '22:00' }],
+    });
+    const closedTuesday = '2026-05-05';
+    const legacyNoEndNoDur = {
+      id: 'b_leg_min',
+      complexId: 'cx_1',
+      courtId: 'c1',
+      date: closedTuesday,
+      startTime: '15:00',
+      status: 'confirmado',
+    };
+
+    // Caso 1: Actualización solo de estado ('confirmado' -> 'jugado') en legacy sin endTime/durationMinutes
+    const statusOnlyPlan = resolveUpdateBookingTemporalPlan({
+      curr: legacyNoEndNoDur,
+      patch: { status: 'jugado' },
+      schedule,
+      oldCourtId: 'c1',
+      newCourtId: 'c1',
+      wasCancelled: false,
+      isCancelled: false,
+    });
+    assert.equal(statusOnlyPlan.shouldCheckSlotAndWindow, false);
+    assert.equal(statusOnlyPlan.errorReason, undefined);
+
+    // planBookingLockMutations NO elimina el lock preexistente si isCancelled=false y resolvedPersistence=null
+    const lockId = buildBookingLockDocId('cx_1', 'c1', closedTuesday);
+    const lockPlanKeep = planBookingLockMutations({
+      bookingId: 'b_leg_min',
+      complexId: 'cx_1',
+      isCancelled: false,
+      oldDescriptors: buildLockDescriptors('cx_1', ['c1'], [closedTuesday]),
+      newDescriptors: [],
+      newLockEntry: null,
+      targetStartAtMs: null,
+      targetEndAtMs: null,
+      targetCourtName: 'Cancha 1',
+      lockSnapshotsByKey: {
+        [lockId]: {
+          exists: true,
+          data: {
+            bookings: {
+              b_leg_min: { bookingId: 'b_leg_min', startTime: '15:00', status: 'confirmado' },
+            },
+          },
+        },
+      },
+      affectedCourtsByLockCourtId: { c1: ['c1'] },
+      legacySeedBookings: [],
+      schedule,
+      checkConflicts: false,
+    });
+    assert.equal(lockPlanKeep.mutations.length, 0);
+
+    // Caso 2: Guardado desde modal (envía slot sin modificar usando fallback 60m) en día cerrado -> permitido
+    const modalUnchangedPlan = resolveUpdateBookingTemporalPlan({
+      curr: legacyNoEndNoDur,
+      patch: {
+        date: closedTuesday,
+        startTime: '15:00',
+        endTime: '16:00',
+        durationMinutes: 60,
+        notes: 'Pago completo',
+      },
+      schedule,
+      oldCourtId: 'c1',
+      newCourtId: 'c1',
+      wasCancelled: false,
+      isCancelled: false,
+    });
+    assert.equal(modalUnchangedPlan.slotChanged, false);
+    assert.equal(modalUnchangedPlan.shouldCheckSlotAndWindow, false);
+    assert.equal(modalUnchangedPlan.errorReason, undefined);
+    assert.equal(modalUnchangedPlan.resolvedPersistence?.ok, true);
+
+    // Caso 3: Cambiar realmente horario/duración o reactivar desde cancelado en día cerrado -> rechazado
+    const movedOnClosed = resolveUpdateBookingTemporalPlan({
+      curr: legacyNoEndNoDur,
+      patch: { startTime: '16:00' },
+      schedule,
+      oldCourtId: 'c1',
+      newCourtId: 'c1',
+      wasCancelled: false,
+      isCancelled: false,
+    });
+    assert.equal(movedOnClosed.slotChanged, true);
+    assert.equal(movedOnClosed.shouldCheckSlotAndWindow, true);
+    assert.ok(movedOnClosed.errorReason);
+
+    const reactivatedOnClosed = resolveUpdateBookingTemporalPlan({
+      curr: { ...legacyNoEndNoDur, durationMinutes: 60, status: 'cancelado' },
+      patch: { status: 'confirmado' },
+      schedule,
+      oldCourtId: 'c1',
+      newCourtId: 'c1',
+      wasCancelled: true,
+      isCancelled: false,
+    });
+    assert.equal(reactivatedOnClosed.wasReactivated, true);
+    assert.equal(reactivatedOnClosed.shouldCheckSlotAndWindow, true);
+    assert.ok(reactivatedOnClosed.errorReason);
   });
 });

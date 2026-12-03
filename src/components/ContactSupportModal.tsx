@@ -11,7 +11,8 @@ import type { SupportTicket } from '../types';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { doc, setDoc } from 'firebase/firestore';
 import { useFirebase } from './FirebaseContext';
-import { createSupportTicketInFirestore, subscribeToSupportTickets } from '../lib/firestoreSync';
+import { createSupportTicketInFirestore, getCachedVenueProfile, subscribeToSupportTickets } from '../lib/firestoreSync';
+import { formatInstantInTimeZoneEs, resolveTemporalTimeZone } from '../shared/temporal';
 
 interface ContactSupportModalProps {
   isOpen: boolean;
@@ -124,7 +125,8 @@ export const ContactSupportModal: React.FC<ContactSupportModalProps> = ({
       msg += `\n━━━━━━━━━━━━━━━━━━━━━\n`;
       msg += `🛠️ *Diagnóstico Técnico:*\n`;
       msg += `• Pantalla: ${diag.screenWidth}x${diag.screenHeight}px\n`;
-      msg += `• Fecha/Hora: ${new Date().toLocaleString('es-AR')}\n`;
+      const complexTz = resolveTemporalTimeZone(effectiveComplexId ? getCachedVenueProfile(effectiveComplexId) : null);
+      msg += `• Fecha/Hora: ${formatInstantInTimeZoneEs(Date.now(), complexTz, { style: 'dd_mm_yyyy', includeTime: true })}\n`;
       msg += `• Modo: ${isDarkMode ? 'Nocturno' : 'Claro'}\n`;
     }
 
@@ -732,10 +734,13 @@ export const ContactSupportModal: React.FC<ContactSupportModalProps> = ({
 
                       <div className="flex items-center justify-between text-[10px] text-gray-400 pt-1 border-t border-gray-100 dark:border-slate-700/60">
                         <span>
-                          {new Date(ticket.created_at).toLocaleString('es-AR', {
-                            dateStyle: 'medium',
-                            timeStyle: 'short'
-                          })} • {ticket.module}
+                          {formatInstantInTimeZoneEs(
+                            ticket.created_at,
+                            resolveTemporalTimeZone(
+                              effectiveComplexId ? getCachedVenueProfile(effectiveComplexId) : null
+                            ),
+                            { style: 'short_month_year', includeTime: true }
+                          )} • {ticket.module}
                         </span>
 
                         <div className="flex items-center gap-2">

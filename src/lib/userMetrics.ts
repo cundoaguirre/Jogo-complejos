@@ -6,11 +6,14 @@
 import {
   addDaysToYmd,
   classifyBookingTemporalState,
+  extractCalendarYmdInTimeZone,
   isValidYmd,
   normalizeComplexSchedule,
   parseClockTime,
+  parseYmdParts,
   resolveBookingTemporal,
   resolveOperationalWindow,
+  resolveTemporalTimeZone,
   type BookingTemporalContext,
 } from '../shared/temporal';
 
@@ -54,56 +57,60 @@ export interface ParsedYMD {
 }
 
 /**
- * Parsea con precisión fechas en strings ("YYYY-MM-DD", ISO o DD/MM/YYYY) o Date
- * a tupla { year, month, day } sin desfases horarios de zona/DST.
+ * Parsea con precisión fechas en strings ("YYYY-MM-DD", ISO o DD/MM/YYYY), Timestamp o Date
+ * a tupla { year, month, day } en la zona horaria del complejo sin desfases horarios de dispositivo/DST.
  */
-export function parseYMD(val: any): ParsedYMD | null {
+export function parseYMD(
+  val: any,
+  temporalContext?: BookingTemporalContext
+): ParsedYMD | null {
   if (!val) return null;
 
   if (typeof val === 'object' && val !== null && 'year' in val && 'month' in val && 'day' in val) {
     return val as ParsedYMD;
   }
 
-  if (val instanceof Date && !isNaN(val.getTime())) {
-    return {
-      year: val.getFullYear(),
-      month: val.getMonth() + 1,
-      day: val.getDate()
-    };
-  }
-
-  const str = String(val).trim();
-
-  // YYYY-MM-DD o YYYY-MM-DDTHH:mm...
-  const ymdMatch = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (ymdMatch) {
-    return {
-      year: parseInt(ymdMatch[1], 10),
-      month: parseInt(ymdMatch[2], 10),
-      day: parseInt(ymdMatch[3], 10)
-    };
-  }
+  const tz = resolveTemporalTimeZone(temporalContext);
 
   // DD/MM/YYYY o DD/MM/YY
-  const dmyMatch = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})/);
-  if (dmyMatch) {
-    let year = parseInt(dmyMatch[3], 10);
-    if (year < 100) year += 2000;
-    return {
-      year,
-      month: parseInt(dmyMatch[2], 10),
-      day: parseInt(dmyMatch[1], 10)
-    };
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    const dmyMatch = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+    if (dmyMatch) {
+      let year = parseInt(dmyMatch[3], 10);
+      if (year < 100) year += 2000;
+      const month = parseInt(dmyMatch[2], 10);
+      const day = parseInt(dmyMatch[1], 10);
+      return { year, month, day };
+    }
   }
 
-  // Intentar parse estándar
-  const d = new Date(str);
-  if (!isNaN(d.getTime())) {
-    return {
-      year: d.getFullYear(),
-      month: d.getMonth() + 1,
-      day: d.getDate()
-    };
+  const calendarYmd = extractCalendarYmdInTimeZone(val, tz);
+  if (calendarYmd) {
+    const parts = parseYmdParts(calendarYmd);
+    if (parts) return parts;
+  }
+
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    // Compatibilidad con cadenas no padded YYYY-M-D sin offset ni sufijo de zona
+    const ymdMatch = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:$|T|\s)/);
+    if (ymdMatch && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+      return {
+        year: parseInt(ymdMatch[1], 10),
+        month: parseInt(ymdMatch[2], 10),
+        day: parseInt(ymdMatch[3], 10),
+      };
+    }
+
+    const parsedMs = Date.parse(trimmed);
+    if (Number.isFinite(parsedMs)) {
+      const fallbackYmd = extractCalendarYmdInTimeZone(parsedMs, tz);
+      if (fallbackYmd) {
+        const parts = parseYmdParts(fallbackYmd);
+        if (parts) return parts;
+      }
+    }
   }
 
   return null;
@@ -128,8 +135,11 @@ export function differenceInCalendarDays(ymd1: ParsedYMD, ymd2: ParsedYMD): numb
 /**
  * Formatea a "DD/MM/YY" (ej. "12/09/26")
  */
-export function formatDDMMYY(val: any): string {
-  const ymd = parseYMD(val);
+export function formatDDMMYY(
+  val: any,
+  temporalContext?: BookingTemporalContext
+): string {
+  const ymd = parseYMD(val, temporalContext);
   if (!ymd) return '-';
   const dd = String(ymd.day).padStart(2, '0');
   const mm = String(ymd.month).padStart(2, '0');
@@ -229,7 +239,7 @@ export function calculateUserLifecycleMetrics(
   organizedBookings?: RawBooking[],
   temporalContext?: BookingTemporalContext
 ): UserLifecycleMetrics {
-  const todayYMD = parseYMD(systemDate)!;
+  const todayYMD = parseYMD(systemDate, temporalContext) || parseYMD(Date.now(), temporalContext)!;
 
   // Reservas organizadas por el usuario (respetando la definición de reservas propias vs invitaciones)
   const targetOrganized = organizedBookings !== undefined
@@ -259,7 +269,7 @@ export function calculateUserLifecycleMetrics(
 
   // A. Adquisición (T_adq)
   const rawAdq = user.acquisitionDate || user.acquisition_date || user.createdAt || user.created_at || user.registrationDate || user.registration_date;
-  let adqYMD = parseYMD(rawAdq);
+  let adqYMD = parseYMD(rawAdq, temporalContext);
 
   // Si no hay partidos jugados, inicializar métricas según especificación
   if (playedBookings.length === 0) {
@@ -288,11 +298,18 @@ export function calculateUserLifecycleMetrics(
   }
 
   // Fechas de partidos jugados ordenadas cronológicamente
+  const tz = resolveTemporalTimeZone(temporalContext);
   const bookingDates: { raw: string; ymd: ParsedYMD; ms: number }[] = [];
   for (const b of playedBookings) {
-    const dateStr = b.date || (b.startTime ? String(b.startTime).split('T')[0] : (b.start_time ? String(b.start_time).split('T')[0] : null));
+    const cleanDate = typeof b.date === 'string' && isValidYmd(b.date.trim()) ? b.date.trim() : null;
+    const resolvedTemporal = !cleanDate ? resolveBookingTemporal(b, temporalContext) : null;
+    const dateStr =
+      cleanDate ||
+      resolvedTemporal?.operationalDate ||
+      resolvedTemporal?.startCalendarDate ||
+      extractCalendarYmdInTimeZone((b as any).startAt ?? b.startTime ?? b.start_time, tz);
     if (dateStr) {
-      const ymd = parseYMD(dateStr);
+      const ymd = parseYMD(dateStr, temporalContext);
       if (ymd) {
         bookingDates.push({ raw: dateStr, ymd, ms: toMidnightUtcMs(ymd) });
       }

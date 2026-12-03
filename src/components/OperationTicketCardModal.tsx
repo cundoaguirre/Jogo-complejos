@@ -22,7 +22,15 @@ import {
   DollarSign
 } from 'lucide-react';
 import type { OperationDocument, FinancialMovementDocument, User } from '../types';
-import { cn, safeFormatDate } from '../lib/utils';
+import { cn } from '../lib/utils';
+import {
+  extractCalendarYmdInTimeZone,
+  formatCalendarDateEs,
+  formatRelativeCreationHeaderInTimeZone,
+  formatTimeInTimeZone,
+  parseTemporalValue,
+  resolveTemporalTimeZone,
+} from '../shared/temporal';
 import { 
   updateBookingInFirestore, 
   permanentlyDeleteFinancialRecordInFirestore, 
@@ -56,11 +64,11 @@ interface OperationTicketCardModalProps {
   zIndexClass?: string;
 }
 
-function formatRelativeTime(dateInput: any): string {
+function formatRelativeTime(dateInput: any, complexTimeZone: string): string {
   if (!dateInput) return 'hace un momento';
-  const d = dateInput?.toDate ? dateInput.toDate() : new Date(dateInput);
-  if (isNaN(d.getTime())) return 'hace un momento';
-  const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+  const parsed = parseTemporalValue(dateInput, complexTimeZone);
+  if (!parsed.valid || parsed.utcMs === null) return 'hace un momento';
+  const diffSec = Math.floor((Date.now() - parsed.utcMs) / 1000);
   if (diffSec < 60) return 'hace 1 min';
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `hace ${diffMin} min`;
@@ -73,37 +81,18 @@ function formatRelativeTime(dateInput: any): string {
   return `hace ${diffMonths} ${diffMonths === 1 ? 'mes' : 'meses'}`;
 }
 
-function formatHeaderCreationDate(dateInput: any): string {
-  if (!dateInput) return '';
-  const d = dateInput?.toDate ? dateInput.toDate() : new Date(dateInput);
-  if (isNaN(d.getTime())) return '';
-  const now = new Date();
-  const timeStr = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  
-  const isSameCalendarDay = (a: Date, b: Date) => 
-    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-
-  if (isSameCalendarDay(d, now)) {
-    return `Creada hoy, ${timeStr}`;
-  }
-  const yesterday = new Date(now.getTime() - 24 * 3600 * 1000);
-  if (isSameCalendarDay(d, yesterday)) {
-    return `Creada ayer, ${timeStr}`;
-  }
-  const monthNames = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
-  return `Creada el ${d.getDate()} de ${monthNames[d.getMonth()]}, ${d.getFullYear()}`;
+function formatHeaderCreationDate(dateInput: any, complexTimeZone: string): string {
+  return formatRelativeCreationHeaderInTimeZone(dateInput, complexTimeZone, Date.now(), '');
 }
 
 /**
  * Formato estricto para fechas de reservas: "D Mes, YYYY" (ej: "23 Oct, 2026") sin día de semana.
  */
-function formatBookingDateClean(dateStr?: string): string {
+function formatBookingDateClean(dateStr: string | undefined, complexTimeZone: string): string {
   if (!dateStr) return '';
-  const parts = dateStr.split('-');
-  if (parts.length === 3) {
-    const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-    const monthShorts = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-    return `${d.getDate()} ${monthShorts[d.getMonth()]}, ${d.getFullYear()}`;
+  const ymd = extractCalendarYmdInTimeZone(dateStr, complexTimeZone);
+  if (ymd) {
+    return formatCalendarDateEs(ymd, 'short_month_year', dateStr);
   }
   return dateStr;
 }
@@ -146,13 +135,17 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
 
   // Subscribe to venue profile
   useEffect(() => {
-    if (!complexId) return;
-    const targetId = complexId;
+    const targetId = complexId || operation?.complexId || '';
+    if (!targetId) return;
     const unsub = subscribeToVenueProfile(targetId, (prof) => {
       setVenueProfile(prof);
     });
     return () => unsub();
-  }, [complexId]);
+  }, [complexId, operation?.complexId]);
+
+  const complexTimeZone = resolveTemporalTimeZone(
+    venueProfile || { timeZone: (operation as any)?.timeZone }
+  );
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -278,17 +271,20 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
   const bookingDateFormatted = useMemo(() => {
     if (!isBooking) return '';
     const b = associatedBooking || (operation as any)?.originalDoc;
-    const rawDate = b?.date || (b?.start_time ? String(b.start_time).split('T')[0] : '') || safeFormatDate(operation?.createdAt, 'yyyy-MM-dd');
-    return formatBookingDateClean(rawDate);
-  }, [isBooking, associatedBooking, operation]);
+    const rawDate =
+      b?.date ||
+      extractCalendarYmdInTimeZone(b?.startAt ?? b?.start_time ?? operation?.createdAt, complexTimeZone) ||
+      '';
+    return formatBookingDateClean(rawDate, complexTimeZone);
+  }, [isBooking, associatedBooking, operation, complexTimeZone]);
 
   const bookingTimeRange = useMemo(() => {
     if (!isBooking) return '';
     const b = associatedBooking || (operation as any)?.originalDoc;
-    const start = b?.startTime || (b?.start_time && b.start_time.includes('T') ? b.start_time.split('T')[1].substring(0, 5) : '17:00');
-    const end = b?.endTime || (b?.end_time && b.end_time.includes('T') ? b.end_time.split('T')[1].substring(0, 5) : '18:00');
+    const start = b?.startTime || formatTimeInTimeZone(b?.startAt ?? b?.start_time, complexTimeZone, '17:00');
+    const end = b?.endTime || formatTimeInTimeZone(b?.endAt ?? b?.end_time, complexTimeZone, '18:00');
     return `${start} a ${end}`;
-  }, [isBooking, associatedBooking, operation]);
+  }, [isBooking, associatedBooking, operation, complexTimeZone]);
 
   // Organizer display name
   const bookingOrganizerName = useMemo(() => {
@@ -489,6 +485,7 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
     const ticketData: TicketImageData = {
       ticketCode: cleanTicketCode,
       creationDate: operation.createdAt,
+      timeZone: complexTimeZone,
       complexName: venueProfile?.name || venueProfile?.company || 'Complejo Deportivo',
       complexPhone: venueProfile?.phone || '',
       operationType: isBooking ? 'Reserva de Cancha' : isSale ? 'Venta de Mostrador' : isPurchase ? 'Compra de Mercadería' : 'Gasto Operativo',
@@ -660,7 +657,7 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
                     </span>
                   </div>
                   <div className="text-xs text-white/80 font-normal mt-0.5">
-                    {formatHeaderCreationDate(operation.createdAt)}
+                    {formatHeaderCreationDate(operation.createdAt, complexTimeZone)}
                   </div>
                 </div>
 
@@ -747,7 +744,7 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
                       )}
                     </div>
                     <div className="shrink-0 text-xs text-gray-400 font-normal">
-                      {formatRelativeTime(operation.createdAt)}
+                      {formatRelativeTime(operation.createdAt, complexTimeZone)}
                     </div>
                   </div>
                 </div>

@@ -26,6 +26,7 @@ interface DemandHeatmapModalProps {
   complexName?: string;
   bookings?: Match[];
   courts?: any[];
+  venueProfile?: any;
 }
 
 export const DemandHeatmapModal: React.FC<DemandHeatmapModalProps> = ({
@@ -34,6 +35,7 @@ export const DemandHeatmapModal: React.FC<DemandHeatmapModalProps> = ({
   complexName = 'Complejo',
   bookings: propBookings,
   courts: propCourts,
+  venueProfile,
 }) => {
   const [filter, setFilter] = useState<PeriodFilter>('all');
   const [selectedSports, setSelectedSports] = useState<string[]>([]);
@@ -51,7 +53,7 @@ export const DemandHeatmapModal: React.FC<DemandHeatmapModalProps> = ({
     'played' | 'cancelled' | null
   >(null);
 
-  const [venue, setVenue] = useState<any>(null);
+  const [venue, setVenue] = useState<any>(venueProfile ?? null);
   const [subBookings, setSubBookings] = useState<Match[]>([]);
   const [subCourts, setSubCourts] = useState<any[]>([]);
 
@@ -171,13 +173,15 @@ export const DemandHeatmapModal: React.FC<DemandHeatmapModalProps> = ({
     );
   }, [effectiveCourts, selectedSports]);
 
+  const effectiveVenue = venue || venueProfile;
+
   const analytics = useMemo(
     () =>
       computeDemandAnalytics({
         bookings,
         effectiveCourts,
         visibleCourts,
-        venue,
+        venue: effectiveVenue,
         filter,
         selectedSports,
         selectedCourtIds,
@@ -188,7 +192,7 @@ export const DemandHeatmapModal: React.FC<DemandHeatmapModalProps> = ({
       bookings,
       effectiveCourts,
       visibleCourts,
-      venue,
+      effectiveVenue,
       filter,
       selectedSports,
       selectedCourtIds,

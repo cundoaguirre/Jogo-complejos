@@ -4,6 +4,7 @@
 
 import type { OperationDocument } from '../../../types';
 import type { UnifiedFinancialOperationInput } from '../../../lib/financialMath';
+import type { TemporalContext } from '../../../shared/temporal';
 import type {
   RawBookingSource,
   RawLegacyTransactionSource,
@@ -19,6 +20,7 @@ export interface UnifyOperationsParams {
   bookings: RawBookingSource[];
   legacyTransactions?: RawLegacyTransactionSource[];
   clientResolver?: UnifiedClientResolver;
+  temporalContext?: TemporalContext;
 }
 
 export interface UnifiedOperationRecord extends UnifiedFinancialOperationInput {

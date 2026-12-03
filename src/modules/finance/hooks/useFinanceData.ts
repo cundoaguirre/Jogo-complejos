@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from 'react';
-import { format } from 'date-fns';
 import { useFirebase } from '../../../components/FirebaseContext';
 import { resolveClientName, resolveClientPhone } from '../../../lib/firestoreSync';
+import { formatTimeInTimeZone, resolveTemporalTimeZone } from '../../../shared/temporal';
 import type { Court, FinancialMovementDocument, OperationDocument } from '../../../types';
 import { unifyMovements } from '../domain/movements';
 import { unifyOperations } from '../domain/operations';
@@ -277,6 +277,11 @@ export function useFinanceData({
     return map;
   }, [effectiveBookings]);
 
+  const complexTimeZone = useMemo(
+    () => resolveTemporalTimeZone(venueProfile),
+    [venueProfile]
+  );
+
   // 1. SECCIÓN MOVIMIENTOS: Libro diario de dinero real (unificación centralizada)
   const unifiedMovements = useMemo(() => {
     return unifyMovements({
@@ -286,11 +291,12 @@ export function useFinanceData({
       operations,
       legacyTransactions,
       bookings: effectiveBookings,
+      temporalContext: complexTimeZone,
       clientResolver: {
         resolveName: (doc, linkedDoc) => resolveClientName(doc, users, linkedDoc)
       }
     });
-  }, [targetId, targetIds, financialMovements, operations, legacyTransactions, effectiveBookings, users]);
+  }, [targetId, targetIds, financialMovements, operations, legacyTransactions, effectiveBookings, complexTimeZone, users]);
 
   const combinedMovements = useMemo(() => {
     return unifiedMovements.map((m) => {
@@ -313,12 +319,13 @@ export function useFinanceData({
       operations,
       bookings: effectiveBookings,
       legacyTransactions,
+      temporalContext: complexTimeZone,
       clientResolver: {
         resolveName: (doc, linkedDoc) => resolveClientName(doc, users, linkedDoc),
         resolvePhone: (doc, linkedDoc) => resolveClientPhone(doc, users, linkedDoc)
       }
     });
-  }, [targetId, targetIds, operations, effectiveBookings, legacyTransactions, users]);
+  }, [targetId, targetIds, operations, effectiveBookings, legacyTransactions, complexTimeZone, users]);
 
   const findOperationByMovementOpId = useCallback(
     (opId?: string | null): OperationDocument | null => {
@@ -337,8 +344,8 @@ export function useFinanceData({
   const effectiveFinancePeriod: FinancePeriod = !isOwner ? 'today' : financePeriod;
 
   const periodRange = useMemo(() => {
-    return getPeriodRange(effectiveFinancePeriod);
-  }, [effectiveFinancePeriod]);
+    return getPeriodRange(effectiveFinancePeriod, new Date(), complexTimeZone);
+  }, [effectiveFinancePeriod, complexTimeZone]);
 
   const { current: currentRange } = periodRange;
 
@@ -385,7 +392,9 @@ export function useFinanceData({
     if (activeSection === 'movements') {
       filteredCombinedMovements.forEach((m) => {
         const d = m.date;
-        const { key, label } = d ? formatTimelineGroupDate(d) : { key: 'sin-fecha', label: 'Sin fecha' };
+        const { key, label } = d
+          ? formatTimelineGroupDate(d, complexTimeZone)
+          : { key: 'sin-fecha', label: 'Sin fecha' };
         if (!groupMap.has(key)) {
           const groupObj: FinanceTimelineGroup = { key, label, items: [] };
           groupMap.set(key, groupObj);
@@ -415,14 +424,16 @@ export function useFinanceData({
           flow: m.flow,
           isExpense: m.flow === 'expense',
           isCancelled: Boolean(display.isCancelled),
-          time: d && m.hasExplicitTime ? format(d, 'HH:mm') : '—',
+          time: d && m.hasExplicitTime ? formatTimeInTimeZone(d, complexTimeZone, '—') : '—',
           operationId: m.operationId
         });
       });
     } else {
       filteredCombinedOperations.forEach((op) => {
         const d = op.date;
-        const { key, label } = d ? formatTimelineGroupDate(d) : { key: 'sin-fecha', label: 'Sin fecha' };
+        const { key, label } = d
+          ? formatTimelineGroupDate(d, complexTimeZone)
+          : { key: 'sin-fecha', label: 'Sin fecha' };
         if (!groupMap.has(key)) {
           const groupObj: FinanceTimelineGroup = { key, label, items: [] };
           groupMap.set(key, groupObj);
@@ -447,14 +458,14 @@ export function useFinanceData({
           flow: op.isExpense ? 'expense' : 'income',
           isExpense: Boolean(op.isExpense),
           isCancelled: Boolean(display.isCancelled),
-          time: d && op.hasExplicitTime ? format(d, 'HH:mm') : '—',
+          time: d && op.hasExplicitTime ? formatTimeInTimeZone(d, complexTimeZone, '—') : '—',
           originalDoc: op.originalDoc
         });
       });
     }
 
     return groups;
-  }, [activeSection, filteredCombinedMovements, filteredCombinedOperations, bookingsMap, operationsMap, effectiveCourts, users]);
+  }, [activeSection, filteredCombinedMovements, filteredCombinedOperations, bookingsMap, operationsMap, effectiveCourts, users, complexTimeZone]);
 
   return {
     targetId,

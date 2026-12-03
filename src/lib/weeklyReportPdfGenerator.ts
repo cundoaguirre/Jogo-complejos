@@ -20,6 +20,7 @@ import { unifyOperations } from '../modules/finance/domain/operations';
 import { unifyMovements } from '../modules/finance/domain/movements';
 import { buildFinanceViewSnapshot } from '../modules/finance/domain/summary';
 import { computeOperationalReportMetrics } from '../modules/finance/domain/reportMetrics';
+import { parseYmdParts, resolveTemporalTimeZone, type TemporalContext } from '../shared/temporal';
 import type {
   FinancePeriodRange,
   FinanceViewSnapshot,
@@ -103,14 +104,14 @@ async function loadLogoBase64(): Promise<LogoInfo | null> {
  */
 function formatPeriodSubheader(startDateStr: string, endDateStr: string): string {
   const months = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
-  const [sY, sM, sD] = startDateStr.split('-').map(Number);
-  const [eY, eM, eD] = endDateStr.split('-').map(Number);
-  if (!sY || !eY) return `${startDateStr} al ${endDateStr}`;
+  const startParts = parseYmdParts(startDateStr);
+  const endParts = parseYmdParts(endDateStr);
+  if (!startParts || !endParts) return `${startDateStr} al ${endDateStr}`;
 
-  const sMonth = months[sM - 1] || '';
-  const eMonth = months[eM - 1] || '';
+  const sMonth = months[startParts.month - 1] || '';
+  const eMonth = months[endParts.month - 1] || '';
 
-  return `${sD} de ${sMonth} al ${eD} de ${eMonth}, ${eY}`;
+  return `${startParts.day} de ${sMonth} al ${endParts.day} de ${eMonth}, ${endParts.year}`;
 }
 
 /**
@@ -182,6 +183,7 @@ export interface BuildUnifiedReportSnapshotParams {
   legacyTransactions?: any[];
   venueProfile?: any;
   courts?: any[];
+  temporalContext?: TemporalContext;
 }
 
 export interface UnifiedReportSnapshotData {
@@ -210,17 +212,20 @@ export function buildUnifiedReportSnapshotData(
     movements = [],
     legacyTransactions = [],
     venueProfile = null,
-    courts = []
+    courts = [],
+    temporalContext
   } = params;
 
-  const range = parseYmdRangeToPeriod(startDateStr, endDateStr, periodType);
+  const complexTimeZone = resolveTemporalTimeZone(temporalContext ?? venueProfile);
+  const range = parseYmdRangeToPeriod(startDateStr, endDateStr, periodType, complexTimeZone);
 
   const unifiedOperations = unifyOperations({
     targetId,
     targetIds,
     operations,
     bookings,
-    legacyTransactions
+    legacyTransactions,
+    temporalContext: complexTimeZone
   });
 
   const unifiedMovements = unifyMovements({
@@ -229,7 +234,8 @@ export function buildUnifiedReportSnapshotData(
     financialMovements: movements,
     operations,
     legacyTransactions,
-    bookings
+    bookings,
+    temporalContext: complexTimeZone
   });
 
   const snapshot = buildFinanceViewSnapshot({
@@ -245,6 +251,7 @@ export function buildUnifiedReportSnapshotData(
     bookings,
     courts,
     venueProfile,
+    temporalContext: complexTimeZone,
     startDateStr,
     endDateStr,
     periodType

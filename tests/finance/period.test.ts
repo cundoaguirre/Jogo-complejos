@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  utcMsToZonedParts
+} from '../../src/shared/temporal';
+import {
   extractLocalYmd,
   filterByDateRange,
   getPeriodRange,
@@ -16,21 +20,23 @@ function assertLocalBounds(
   minutes: number,
   seconds: number,
   ms: number,
-  label: string
+  label: string,
+  tz: string = DEFAULT_COMPLEX_TIMEZONE
 ) {
-  assert.equal(actual.getFullYear(), year, `${label} year`);
-  assert.equal(actual.getMonth(), month1Based - 1, `${label} month`);
-  assert.equal(actual.getDate(), day, `${label} day`);
-  assert.equal(actual.getHours(), hours, `${label} hours`);
-  assert.equal(actual.getMinutes(), minutes, `${label} minutes`);
-  assert.equal(actual.getSeconds(), seconds, `${label} seconds`);
-  assert.equal(actual.getMilliseconds(), ms, `${label} ms`);
+  const zoned = utcMsToZonedParts(actual.getTime(), tz);
+  assert.equal(zoned.year, year, `${label} year`);
+  assert.equal(zoned.month, month1Based, `${label} month`);
+  assert.equal(zoned.day, day, `${label} day`);
+  assert.equal(zoned.hour, hours, `${label} hours`);
+  assert.equal(zoned.minute, minutes, `${label} minutes`);
+  assert.equal(zoned.second, seconds, `${label} seconds`);
+  assert.equal(((actual.getTime() % 1000) + 1000) % 1000, ms, `${label} ms`);
 }
 
 test('JOGO SAAS — FINANZAS 2D.2a: domain/period.ts', async (t) => {
   await t.test('getPeriodRange preserva límites calendario sin aritmética fija en ms', () => {
     // Cruce de cambio de año en this_month (enero 2026 -> diciembre 2025)
-    const jan = new Date(2026, 0, 15, 16, 45, 0, 0);
+    const jan = new Date('2026-01-15T16:45:00-03:00');
     const rMonth = getPeriodRange('this_month', jan);
     assertLocalBounds(rMonth.current.start, 2026, 1, 1, 0, 0, 0, 0, 'jan current.start');
     assertLocalBounds(rMonth.current.end, 2026, 1, 31, 23, 59, 59, 999, 'jan current.end');
@@ -38,13 +44,13 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/period.ts', async (t) => {
     assertLocalBounds(rMonth.previous.end, 2025, 12, 31, 23, 59, 59, 999, 'dec previous.end');
 
     // Día de cambio de mes en año bisiesto (1 de marzo 2024 -> 29 de febrero 2024)
-    const mar1Leap = new Date(2024, 2, 1, 8, 0, 0, 0);
+    const mar1Leap = new Date('2024-03-01T08:00:00-03:00');
     const rTodayLeap = getPeriodRange('today', mar1Leap);
     assertLocalBounds(rTodayLeap.previous.start, 2024, 2, 29, 0, 0, 0, 0, 'feb29 prev.start');
     assertLocalBounds(rTodayLeap.previous.end, 2024, 2, 29, 23, 59, 59, 999, 'feb29 prev.end');
 
     // Fechas cercanas a transición DST típica de marzo/octubre en US/EU (sin desvío de día)
-    const dstMarch = new Date(2026, 2, 9, 1, 0, 0, 0); // día posterior al 2do domingo de marzo US
+    const dstMarch = new Date('2026-03-09T01:00:00-03:00'); // día posterior al 2do domingo de marzo US
     const rDstWeek = getPeriodRange('this_week', dstMarch);
     assertLocalBounds(rDstWeek.current.start, 2026, 3, 9, 0, 0, 0, 0, 'dst week cur.start');
     assertLocalBounds(rDstWeek.current.end, 2026, 3, 15, 23, 59, 59, 999, 'dst week cur.end');
@@ -96,18 +102,18 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/period.ts', async (t) => {
     assert.equal(extractLocalYmd(null), null);
     assert.equal(extractLocalYmd('no-es-fecha'), null);
 
-    // 22:30 local explícito jamás debe correrse al día siguiente
-    const lateLocal = new Date(2026, 3, 15, 22, 30, 0, 0);
+    // 22:30 hora del complejo jamás debe correrse al día siguiente
+    const lateLocal = new Date('2026-04-15T22:30:00-03:00');
     assert.equal(extractLocalYmd(lateLocal), '2026-04-15');
 
     // Timestamp tipo Firestore
-    const tsLate = { toDate: () => new Date(2026, 3, 15, 23, 45, 0, 0) };
+    const tsLate = { toDate: () => new Date('2026-04-15T23:45:00-03:00') };
     assert.equal(extractLocalYmd(tsLate), '2026-04-15');
 
     // ISO local sin sufijo Z (22:30)
     assert.equal(extractLocalYmd('2026-04-15T22:30:00'), '2026-04-15');
 
-    // { seconds } coincide exactamente con la fecha local del Date correspondiente
+    // { seconds } coincide exactamente con la fecha en la zona horaria del complejo
     const epochSec = Math.floor(lateLocal.getTime() / 1000);
     assert.equal(extractLocalYmd({ seconds: epochSec }), '2026-04-15');
   });
@@ -115,13 +121,13 @@ test('JOGO SAAS — FINANZAS 2D.2a: domain/period.ts', async (t) => {
   await t.test('filterByDateRange aplica límites inclusivos, excluye inválidas y no muta el arreglo original', () => {
     const range = parseYmdRangeToPeriod('2026-04-13', '2026-04-19', 'weekly').current;
     const records = [
-      { id: 'before', date: new Date(2026, 3, 12, 23, 59, 59, 999), hasValidDate: true },
-      { id: 'exact-start', date: new Date(2026, 3, 13, 0, 0, 0, 0), hasValidDate: true },
-      { id: 'mid', date: new Date(2026, 3, 15, 22, 30, 0, 0), hasValidDate: true },
-      { id: 'exact-end', date: new Date(2026, 3, 19, 23, 59, 59, 999), hasValidDate: true },
-      { id: 'after', date: new Date(2026, 3, 20, 0, 0, 0, 0), hasValidDate: true },
+      { id: 'before', date: new Date('2026-04-12T23:59:59.999-03:00'), hasValidDate: true },
+      { id: 'exact-start', date: new Date('2026-04-13T00:00:00.000-03:00'), hasValidDate: true },
+      { id: 'mid', date: new Date('2026-04-15T22:30:00.000-03:00'), hasValidDate: true },
+      { id: 'exact-end', date: new Date('2026-04-19T23:59:59.999-03:00'), hasValidDate: true },
+      { id: 'after', date: new Date('2026-04-20T00:00:00.000-03:00'), hasValidDate: true },
       { id: 'null-date', date: null, hasValidDate: false },
-      { id: 'flagged-invalid', date: new Date(2026, 3, 15, 12, 0, 0, 0), hasValidDate: false }
+      { id: 'flagged-invalid', date: new Date('2026-04-15T12:00:00.000-03:00'), hasValidDate: false }
     ];
     const snapshot = [...records];
 

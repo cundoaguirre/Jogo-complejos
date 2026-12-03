@@ -5,6 +5,11 @@
  */
 
 import { normalizePhoneNumber } from '../../../lib/crmActivityIndex';
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  resolveTemporalTimeZone,
+  type TemporalContext
+} from '../../../shared/temporal';
 import type { OperationDocument } from '../../../types';
 import type {
   RawBookingSource,
@@ -36,6 +41,7 @@ export interface BuildPlayerCommercialOperationsParams {
   bookings: ReadonlyArray<RawBookingSource>;
   normUserPhone?: string;
   formatDate?: (dateVal: any, timeFallback?: string) => string;
+  temporalContext?: TemporalContext;
 }
 
 export interface PlayerCommercialOperationItem {
@@ -55,12 +61,14 @@ export interface PlayerCommercialOperationItem {
   paymentStatus: string;
 }
 
-function getDateMillis(val: any): number {
+function getDateMillis(
+  val: any,
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+): number {
   if (!val) return 0;
-  const parsed = parseFinanceDate(val);
+  const parsed = parseFinanceDate(val, context);
   if (parsed) return parsed.date.getTime();
-  const t = new Date(val).getTime();
-  return Number.isNaN(t) ? 0 : t;
+  return 0;
 }
 
 export function buildPlayerCommercialOperations(
@@ -72,8 +80,10 @@ export function buildPlayerCommercialOperations(
     operations,
     legacyTransactions,
     bookings,
-    formatDate
+    formatDate,
+    temporalContext = DEFAULT_COMPLEX_TIMEZONE
   } = params;
+  const tz = resolveTemporalTimeZone(temporalContext);
 
   if (!user) return [];
 
@@ -154,7 +164,8 @@ export function buildPlayerCommercialOperations(
     targetIds,
     operations: [...operations],
     bookings: [...bookings],
-    legacyTransactions: [...legacyTransactions]
+    legacyTransactions: [...legacyTransactions],
+    temporalContext: tz
   });
 
   const list: PlayerCommercialOperationItem[] = [];
@@ -268,6 +279,6 @@ export function buildPlayerCommercialOperations(
     });
   }
 
-  list.sort((a, b) => getDateMillis(b.rawDate) - getDateMillis(a.rawDate));
+  list.sort((a, b) => getDateMillis(b.rawDate, tz) - getDateMillis(a.rawDate, tz));
   return list;
 }

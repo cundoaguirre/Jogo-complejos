@@ -1,9 +1,14 @@
-import { safeFormatDate } from './utils';
-import { es } from 'date-fns/locale';
+import {
+  extractCalendarYmdInTimeZone,
+  formatCalendarDateEs,
+  formatInstantInTimeZoneEs,
+  resolveTemporalTimeZone,
+} from '../shared/temporal';
 
 export interface TicketImageData {
   ticketCode: string;
   creationDate: any;
+  timeZone?: string | null;
   complexName: string;
   complexPhone?: string;
   operationType: string;
@@ -484,10 +489,12 @@ export async function generateThermalTicketBlob(data: TicketImageData): Promise<
   }
 
   // Creation date in format d MMM, yyyy, HH:mm in unified gray #6b7280
-  const emissionDate = data.creationDate?.toDate 
-    ? data.creationDate.toDate() 
-    : (data.creationDate ? new Date(data.creationDate) : new Date());
-  const rawCreation = safeFormatDate(emissionDate, "d MMM, yyyy, HH:mm", { locale: es });
+  const complexTimeZone = resolveTemporalTimeZone(data.timeZone);
+  const rawCreation = formatInstantInTimeZoneEs(
+    data.creationDate ?? Date.now(),
+    complexTimeZone,
+    { style: 'short_month_year', includeTime: true, fallback: 'Reciente' }
+  );
   const formattedCreationDate = rawCreation ? rawCreation.replace(/\./g, '') : 'Reciente';
 
   ctx.fillStyle = '#6b7280';
@@ -581,15 +588,9 @@ export async function generateThermalTicketBlob(data: TicketImageData): Promise<
 
     // Fila 2: Calendar icon + match date in d MMM, yyyy en #a8aeb8 (gris 370, 10px)
     let formattedBookingDate = data.bookingInfo?.date || '';
-    if (formattedBookingDate.includes('-')) {
-      try {
-        const [year, month, day] = formattedBookingDate.split('-').map(Number);
-        const d = new Date(year, month - 1, day);
-        const raw = safeFormatDate(d, "d MMM, yyyy", { locale: es });
-        formattedBookingDate = raw ? raw.replace(/\./g, '') : formattedBookingDate;
-      } catch {
-        // Keep raw
-      }
+    const bookingYmd = extractCalendarYmdInTimeZone(formattedBookingDate, complexTimeZone);
+    if (bookingYmd) {
+      formattedBookingDate = formatCalendarDateEs(bookingYmd, 'short_month_year', formattedBookingDate);
     }
     ctx.textAlign = 'left';
     drawCalendarIcon(ctx, leftX, y, 13, '#a8aeb8');

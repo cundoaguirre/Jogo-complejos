@@ -5,7 +5,15 @@
  * Independiente de React, Firestore y jsPDF.
  */
 
-import { eachDayOfInterval, format } from 'date-fns';
+import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  eachYmdInRange,
+  extractCalendarYmdInTimeZone,
+  formatCalendarDateEs,
+  getWeekdayIndexFromYmd,
+  resolveTemporalTimeZone,
+  type TemporalContext
+} from '../../../shared/temporal';
 import type {
   BookingMetricSource,
   ComputeOperationalReportMetricsParams,
@@ -19,7 +27,7 @@ import type {
   WeeklyScheduleDayConfig
 } from '../types/finance.types';
 import { parseFinanceDate, resolveFinanceDateFromCandidates } from './dateParsing';
-import { extractLocalYmd, parseYmdRangeToPeriod } from './period';
+import { parseYmdRangeToPeriod } from './period';
 import {
   matchesStrictComplexScope,
   normalizeTargetComplexIds
@@ -150,17 +158,24 @@ function parseBookingClockSpanMinutes(startStr: string, endStr: string): number 
  * período (o sin horario programado) distorsionen ocupación, horas jugadas o gráficos.
  */
 export function resolveScheduledBookingDate(
-  booking: BookingMetricSource
+  booking: BookingMetricSource,
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
 ): ResolvedFinanceDate {
-  return resolveFinanceDateFromCandidates([
-    booking.date,
-    booking.startTime,
-    booking.start_time,
-    booking.start
-  ]);
+  return resolveFinanceDateFromCandidates(
+    [
+      booking.date,
+      booking.startTime,
+      booking.start_time,
+      booking.start
+    ],
+    context
+  );
 }
 
-function calculateBookingDurationMinutes(booking: BookingMetricSource): number {
+function calculateBookingDurationMinutes(
+  booking: BookingMetricSource,
+  context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
+): number {
   const explicitDuration = Number(booking.durationMinutes ?? booking.duration);
   if (Number.isFinite(explicitDuration) && explicitDuration > 0) {
     return explicitDuration;
@@ -176,8 +191,8 @@ function calculateBookingDurationMinutes(booking: BookingMetricSource): number {
     }
   }
 
-  const startParsed = parseFinanceDate(startCandidate);
-  const endParsed = parseFinanceDate(endCandidate);
+  const startParsed = parseFinanceDate(startCandidate, context);
+  const endParsed = parseFinanceDate(endCandidate, context);
   if (startParsed && endParsed) {
     const diffMinutes = Math.round(
       (endParsed.date.getTime() - startParsed.date.getTime()) / 60000
@@ -218,13 +233,13 @@ export function calculatePeriodCapacityHours(
   venueProfile: VenueScheduleProfile | null | undefined,
   startDateStr: string,
   endDateStr: string,
-  courtsCount: number
+  courtsCount: number,
+  context?: TemporalContext
 ): number {
-  const range = parseYmdRangeToPeriod(startDateStr, endDateStr, 'custom');
-  const calendarDays = eachDayOfInterval({
-    start: range.current.start,
-    end: range.current.end
-  });
+  const resolvedContext = context ?? venueProfile ?? DEFAULT_COMPLEX_TIMEZONE;
+  // Valida rango con la misma regla estricta que el período del reporte
+  parseYmdRangeToPeriod(startDateStr, endDateStr, 'custom', resolvedContext);
+  const calendarDaysYmd = eachYmdInRange(startDateStr.trim(), endDateStr.trim());
 
   const count = Math.max(1, Number.isFinite(courtsCount) ? courtsCount : 1);
   let totalVenueHours = 0;
@@ -238,8 +253,8 @@ export function calculatePeriodCapacityHours(
     const scheduleMap = buildWeeklyScheduleMap(venueProfile.weeklySchedule);
     if (scheduleMap.size > 0) {
       hasConfiguredSchedule = true;
-      for (const dayDate of calendarDays) {
-        const weekdayKey = CANONICAL_WEEKDAYS_BY_JS_DAY[dayDate.getDay()];
+      for (const dayYmd of calendarDaysYmd) {
+        const weekdayKey = CANONICAL_WEEKDAYS_BY_JS_DAY[getWeekdayIndexFromYmd(dayYmd)];
         const dayCfg = scheduleMap.get(weekdayKey);
         if (!dayCfg) continue;
         const openStr = dayCfg.open || dayCfg.start || '';
@@ -289,8 +304,8 @@ export function calculatePeriodCapacityHours(
 
     if (hoursByDay.size > 0) {
       hasConfiguredSchedule = true;
-      for (const dayDate of calendarDays) {
-        const weekdayKey = CANONICAL_WEEKDAYS_BY_JS_DAY[dayDate.getDay()];
+      for (const dayYmd of calendarDaysYmd) {
+        const weekdayKey = CANONICAL_WEEKDAYS_BY_JS_DAY[getWeekdayIndexFromYmd(dayYmd)];
         const dayCfg = hoursByDay.get(weekdayKey);
         if (!dayCfg) continue;
         if (!dayCfg.isClosed && dayCfg.open && dayCfg.close) {
@@ -300,7 +315,7 @@ export function calculatePeriodCapacityHours(
     } else if (fallbackOpenDays > 0) {
       hasConfiguredSchedule = true;
       const avgDailyHours = fallbackOpenSum / fallbackOpenDays;
-      totalVenueHours = avgDailyHours * calendarDays.length;
+      totalVenueHours = avgDailyHours * calendarDaysYmd.length;
     } else if (hasHourEntries) {
       hasConfiguredSchedule = true;
     }
@@ -314,10 +329,10 @@ export function calculatePeriodCapacityHours(
       const open = rawOpen || '14:00';
       const close = rawClose || '00:00';
       const daily = parseHoursFromTimes(open, close);
-      totalVenueHours = daily * calendarDays.length;
+      totalVenueHours = daily * calendarDaysYmd.length;
     } else {
       const daily = parseHoursFromTimes('14:00', '00:00');
-      totalVenueHours = daily * calendarDays.length;
+      totalVenueHours = daily * calendarDaysYmd.length;
     }
   }
 
@@ -368,11 +383,12 @@ export function isJogoAttributedBooking(booking: BookingMetricSource): boolean {
 
 function buildReportChartSeries(params: {
   mode: CustomPeriodMode;
-  startDate: Date;
-  endDate: Date;
+  startDateStr: string;
+  endDateStr: string;
+  timeZone: string;
   scheduledEntries: ReadonlyArray<{ booking: BookingMetricSource; scheduledDate: Date }>;
 }): ReportChartSeries {
-  const { mode, startDate, endDate, scheduledEntries } = params;
+  const { mode, startDateStr, endDateStr, timeZone, scheduledEntries } = params;
 
   if (mode === 'monthly') {
     const labels = ['Sem 1', 'Sem 2', 'Sem 3', 'Sem 4', 'Sem 5'];
@@ -380,7 +396,7 @@ function buildReportChartSeries(params: {
     const counts = [0, 0, 0, 0, 0];
 
     for (const entry of scheduledEntries) {
-      const localYmd = extractLocalYmd(entry.scheduledDate);
+      const localYmd = extractCalendarYmdInTimeZone(entry.scheduledDate, timeZone);
       if (!localYmd) continue;
       const dayNum = Number(localYmd.split('-')[2]);
       if (!Number.isFinite(dayNum) || dayNum < 1) continue;
@@ -407,26 +423,23 @@ function buildReportChartSeries(params: {
   }
 
   if (mode === 'custom') {
-    const days = eachDayOfInterval({ start: startDate, end: endDate });
+    const dayYmds = eachYmdInRange(startDateStr.trim(), endDateStr.trim());
     const countByYmd = new Map<string, number>();
-    for (const d of days) {
-      countByYmd.set(format(d, 'yyyy-MM-dd'), 0);
+    for (const ymd of dayYmds) {
+      countByYmd.set(ymd, 0);
     }
 
     for (const entry of scheduledEntries) {
-      const localYmd = extractLocalYmd(entry.scheduledDate);
+      const localYmd = extractCalendarYmdInTimeZone(entry.scheduledDate, timeZone);
       if (!localYmd || !countByYmd.has(localYmd)) continue;
       countByYmd.set(localYmd, (countByYmd.get(localYmd) ?? 0) + 1);
     }
 
-    const points: ReportChartPoint[] = days.map((d) => {
-      const ymd = format(d, 'yyyy-MM-dd');
-      return {
-        key: ymd,
-        label: format(d, 'dd/MM'),
-        count: countByYmd.get(ymd) ?? 0
-      };
-    });
+    const points: ReportChartPoint[] = dayYmds.map((ymd) => ({
+      key: ymd,
+      label: formatCalendarDateEs(ymd, 'dd_mm'),
+      count: countByYmd.get(ymd) ?? 0
+    }));
 
     return {
       mode,
@@ -440,7 +453,9 @@ function buildReportChartSeries(params: {
   // 'weekly'
   const counts = [0, 0, 0, 0, 0, 0, 0];
   for (const entry of scheduledEntries) {
-    const jsDay = entry.scheduledDate.getDay(); // 0=Dom, 1=Lun..6=Sab
+    const localYmd = extractCalendarYmdInTimeZone(entry.scheduledDate, timeZone);
+    if (!localYmd) continue;
+    const jsDay = getWeekdayIndexFromYmd(localYmd); // 0=Dom, 1=Lun..6=Sab
     const idx = jsDay === 0 ? 6 : jsDay - 1;
     if (idx >= 0 && idx < 7) {
       counts[idx]++;
@@ -473,13 +488,15 @@ export function computeOperationalReportMetrics(
     bookings,
     courts = [],
     venueProfile = null,
+    temporalContext,
     startDateStr,
     endDateStr,
     periodType = 'weekly',
     defaultCourtPrice = 15000
   } = params;
 
-  const periodRange = parseYmdRangeToPeriod(startDateStr, endDateStr, periodType);
+  const timeZone = resolveTemporalTimeZone(temporalContext ?? venueProfile);
+  const periodRange = parseYmdRangeToPeriod(startDateStr, endDateStr, periodType, timeZone);
   const startMs = periodRange.current.start.getTime();
   const endMs = periodRange.current.end.getTime();
 
@@ -499,7 +516,7 @@ export function computeOperationalReportMetrics(
       seenIds.add(bId);
     }
 
-    const resolved = resolveScheduledBookingDate(booking);
+    const resolved = resolveScheduledBookingDate(booking, timeZone);
     if (!resolved.hasValidDate || !resolved.date) continue;
 
     const t = resolved.date.getTime();
@@ -516,7 +533,7 @@ export function computeOperationalReportMetrics(
   const cancelledBookings = periodBookings.filter((b) => isEntityCancelled(b));
 
   const rawPlayedHours = activeBookings.reduce(
-    (sum, b) => sum + calculateBookingDurationMinutes(b) / 60,
+    (sum, b) => sum + calculateBookingDurationMinutes(b, timeZone) / 60,
     0
   );
   const totalPlayedHours = Math.round(rawPlayedHours);
@@ -527,7 +544,8 @@ export function computeOperationalReportMetrics(
     venueProfile,
     startDateStr,
     endDateStr,
-    courtsCount
+    courtsCount,
+    timeZone
   );
   const emptyAvailableHours = Math.max(0, totalCapacityHours - totalPlayedHours);
   const occupancyRate =
@@ -562,8 +580,9 @@ export function computeOperationalReportMetrics(
 
   const chartSeries = buildReportChartSeries({
     mode: periodType,
-    startDate: periodRange.current.start,
-    endDate: periodRange.current.end,
+    startDateStr,
+    endDateStr,
+    timeZone,
     scheduledEntries
   });
 

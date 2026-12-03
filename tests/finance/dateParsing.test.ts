@@ -1,24 +1,28 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_COMPLEX_TIMEZONE,
+  utcMsToZonedParts
+} from '../../src/shared/temporal';
+import {
   extractYmdDatePart,
   parseFinanceDate,
   resolveFinanceDateFromCandidates
 } from '../../src/modules/finance/domain/dateParsing';
 
 test('JOGO SAAS — FINANZAS: parseo de fechas, YMD y precedencia de candidatos', async (t) => {
-  await t.test('parseFinanceDate soporta Date, Timestamp, seconds, epoch ms, ISO con TZ y YYYY-MM-DD local', () => {
-    const d = new Date(2026, 3, 15, 18, 45, 0, 0);
+  await t.test('parseFinanceDate soporta Date, Timestamp, seconds, epoch ms, ISO con TZ y YYYY-MM-DD en TZ del complejo', () => {
+    const d = new Date('2026-04-15T18:45:00-03:00');
     const parsedDate = parseFinanceDate(d);
     assert.ok(parsedDate);
     assert.equal(parsedDate.hasExplicitTime, true);
     assert.equal(parsedDate.date.getTime(), d.getTime());
 
-    const tsObj = { toDate: () => new Date(2026, 3, 15, 19, 10, 0, 0) };
+    const tsObj = { toDate: () => new Date('2026-04-15T19:10:00-03:00') };
     const parsedTs = parseFinanceDate(tsObj);
     assert.ok(parsedTs);
     assert.equal(parsedTs.hasExplicitTime, true);
-    assert.equal(parsedTs.date.getHours(), 19);
+    assert.equal(utcMsToZonedParts(parsedTs.date.getTime(), DEFAULT_COMPLEX_TIMEZONE).hour, 19);
 
     const secMs = Date.UTC(2026, 3, 15, 15, 0, 0);
     const parsedSec = parseFinanceDate({ seconds: Math.floor(secMs / 1000) });
@@ -39,11 +43,12 @@ test('JOGO SAAS — FINANZAS: parseo de fechas, YMD y precedencia de candidatos'
     const parsedYmd = parseFinanceDate('2026-04-15');
     assert.ok(parsedYmd);
     assert.equal(parsedYmd.hasExplicitTime, false);
-    assert.equal(parsedYmd.date.getFullYear(), 2026);
-    assert.equal(parsedYmd.date.getMonth(), 3);
-    assert.equal(parsedYmd.date.getDate(), 15);
-    assert.equal(parsedYmd.date.getHours(), 12);
-    assert.equal(parsedYmd.date.getMinutes(), 0);
+    const ymdZoned = utcMsToZonedParts(parsedYmd.date.getTime(), DEFAULT_COMPLEX_TIMEZONE);
+    assert.equal(ymdZoned.year, 2026);
+    assert.equal(ymdZoned.month, 4);
+    assert.equal(ymdZoned.day, 15);
+    assert.equal(ymdZoned.hour, 12);
+    assert.equal(ymdZoned.minute, 0);
   });
 
   await t.test('parseFinanceDate y resolveFinanceDateFromCandidates rechazan inválidas sin fallback a new Date()', () => {
@@ -72,7 +77,10 @@ test('JOGO SAAS — FINANZAS: parseo de fechas, YMD y precedencia de candidatos'
     ]);
     assert.equal(firstValid.hasValidDate, true);
     assert.equal(firstValid.hasExplicitTime, false);
-    assert.equal(firstValid.date?.getDate(), 10);
+    assert.equal(
+      firstValid.date ? utcMsToZonedParts(firstValid.date.getTime(), DEFAULT_COMPLEX_TIMEZONE).day : null,
+      10
+    );
   });
 
   await t.test('extractYmdDatePart normaliza prefijos YYYY-MM-DD y descarta entradas inválidas', () => {
