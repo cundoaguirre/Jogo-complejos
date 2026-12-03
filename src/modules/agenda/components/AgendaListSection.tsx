@@ -77,7 +77,7 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
         return (
           <div
             key={sec.key}
-            className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-[0_0_1px_rgba(0,0,0,0.05)] overflow-hidden"
+            className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none overflow-hidden"
           >
             <button
               type="button"
