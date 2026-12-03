@@ -5676,9 +5676,11 @@ export default function App() {
     <POSCartProvider complexId={activeComplexId}>
       <div className={cn(
         "flex w-full h-[100dvh] overflow-hidden font-sans text-slate-900 dark:text-slate-100 transition-colors",
-        (activeTab === 'finance' || activeTab === 'schedule')
+        activeTab === 'finance'
           ? "bg-[#FAFAFA] dark:bg-slate-950"
-          : "bg-white dark:bg-slate-950"
+          : activeTab === 'schedule'
+            ? "bg-[#F4F5F7] dark:bg-slate-950"
+            : "bg-white dark:bg-slate-950"
       )}>
       {isOwner && (
         <Sidebar 
@@ -5715,7 +5717,12 @@ export default function App() {
           {(activeTab === 'finance' || activeTab === 'schedule') && (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-x-0 top-0 h-20 md:h-24 -z-10 bg-[#FAFAFA]/95 dark:bg-slate-950/95 backdrop-blur-[6px] [mask-image:linear-gradient(to_bottom,black_0%,black_58%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_bottom,black_0%,black_58%,transparent_100%)]"
+              className={cn(
+                "pointer-events-none absolute inset-x-0 top-0 h-20 md:h-24 -z-10 backdrop-blur-[6px] [mask-image:linear-gradient(to_bottom,black_0%,black_58%,transparent_100%)] [-webkit-mask-image:linear-gradient(to_bottom,black_0%,black_58%,transparent_100%)]",
+                activeTab === 'schedule'
+                  ? "bg-[#F4F5F7]/95 dark:bg-slate-950/95"
+                  : "bg-[#FAFAFA]/95 dark:bg-slate-950/95"
+              )}
             />
           )}
           <div className={cn("flex items-center gap-3 sm:gap-3.5 min-w-0", (activeTab === 'finance' || activeTab === 'schedule') && "pointer-events-auto")}>
@@ -5879,9 +5886,11 @@ export default function App() {
             "flex-1 relative", 
             activeTab === 'users' 
               ? "bg-[#f4f5f7] dark:bg-slate-900 pt-0 px-2 sm:px-4 md:px-6 pb-16 lg:pb-3 flex flex-col min-h-0 overflow-hidden" 
-              : (activeTab === 'finance' || activeTab === 'schedule')
+              : activeTab === 'finance'
                 ? "bg-[#FAFAFA] dark:bg-slate-950 pt-16 md:pt-20 px-3 md:px-6 pb-0 overflow-y-auto flex flex-col"
-                : "bg-[#f0f2f5] dark:bg-slate-900 pt-0 px-3 md:px-6 pb-24 lg:pb-6 overflow-y-auto" 
+                : activeTab === 'schedule'
+                  ? "bg-[#F4F5F7] dark:bg-slate-950 pt-16 md:pt-20 px-3 md:px-6 pb-0 overflow-y-auto flex flex-col"
+                  : "bg-[#f0f2f5] dark:bg-slate-900 pt-0 px-3 md:px-6 pb-24 lg:pb-6 overflow-y-auto" 
           )}
         >
           {activationSuccessBanner && (

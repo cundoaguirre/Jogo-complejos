@@ -14,7 +14,7 @@ export const AgendaCourtSelectorCard: React.FC<AgendaCourtSelectorCardProps> = (
   onToggleCourt,
 }) => {
   return (
-    <div className="shrink-0 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-[0_0_1px_rgba(0,0,0,0.05)] px-2 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+    <div className="shrink-0 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-none px-2 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
       {courts.map((court, cIdx) => {
         const isSelected = selectedCourtIds.some((id) => String(id) === String(court.id));
         return (

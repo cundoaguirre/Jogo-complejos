@@ -71,7 +71,7 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
   ];
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3 pb-24 lg:pb-0">
       {sections.map((sec) => {
         const isCollapsed = Boolean(collapsedSections[sec.key]);
         return (

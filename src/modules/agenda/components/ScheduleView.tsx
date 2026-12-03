@@ -316,7 +316,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   );
 
   return (
-    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col space-y-3 relative pb-24 lg:pb-8">
+    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col space-y-3 relative pb-0 lg:pb-8">
       {/* Selector de vista Calendario | Lista */}
       <AgendaViewSelector
         viewMode={viewMode}
@@ -391,7 +391,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               onTouchMove={handleTouchMove}
               onTouchEnd={handleTouchEnd}
               style={{ touchAction: 'pan-x pan-y' }}
-              className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-[0_0_1px_rgba(0,0,0,0.05)] p-3 sm:p-4 overflow-hidden select-none relative flex flex-col"
+              className="flex-1 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-[0_0_3px_rgba(0,0,0,0.05)] p-3 sm:p-4 pb-24 lg:pb-4 overflow-hidden select-none relative flex flex-col"
             >
               {(!gridTimeline.isOpenDay && !gridTimeline.isHistoricalClosedDay) || gridTimeline.hourRows.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-20 text-[#999494]">

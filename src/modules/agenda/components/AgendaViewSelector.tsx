@@ -45,7 +45,7 @@ export const AgendaViewSelector: React.FC<AgendaViewSelectorProps> = ({
       </div>
 
       {viewMode === 'calendar' && (
-        <div className="hidden sm:flex items-center gap-1 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-[0_0_1px_rgba(0,0,0,0.05)] px-2 py-1">
+        <div className="hidden sm:flex items-center gap-1 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-none px-2 py-1">
           <button
             type="button"
             onClick={() => onZoomStep(-8)}

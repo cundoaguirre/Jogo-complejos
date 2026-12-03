@@ -23,7 +23,7 @@ export const AgendaWeekSelectorCard: React.FC<AgendaWeekSelectorCardProps> = ({
   onSelectDate,
 }) => {
   return (
-    <div className="shrink-0 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-[0_0_1px_rgba(0,0,0,0.05)] p-3.5 sm:p-4 space-y-3">
+    <div className="shrink-0 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-none p-3.5 sm:p-4 space-y-3">
       <div className="flex items-center justify-between px-1">
         <button
           type="button"
