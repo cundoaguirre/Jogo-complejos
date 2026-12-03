@@ -5676,7 +5676,9 @@ export default function App() {
     <POSCartProvider complexId={activeComplexId}>
       <div className={cn(
         "flex w-full h-[100dvh] overflow-hidden font-sans text-slate-900 dark:text-slate-100 transition-colors",
-        (activeTab === 'finance' || activeTab === 'schedule') ? "bg-[#FAFAFA] dark:bg-slate-950" : "bg-white dark:bg-slate-950"
+        (activeTab === 'finance' || activeTab === 'schedule')
+          ? "bg-[#FAFAFA] dark:bg-slate-950"
+          : "bg-white dark:bg-slate-950"
       )}>
       {isOwner && (
         <Sidebar 

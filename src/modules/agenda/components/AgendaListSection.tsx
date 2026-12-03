@@ -71,13 +71,13 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
   ];
 
   return (
-    <div className="space-y-3 pb-28 lg:pb-0">
+    <div className="space-y-3">
       {sections.map((sec) => {
         const isCollapsed = Boolean(collapsedSections[sec.key]);
         return (
           <div
             key={sec.key}
-            className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-none overflow-hidden"
+            className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-[0_0_1px_rgba(0,0,0,0.05)] overflow-hidden"
           >
             <button
               type="button"

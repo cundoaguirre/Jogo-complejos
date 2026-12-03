@@ -316,8 +316,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   );
 
   return (
-    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col space-y-3 relative pb-0">
-      {/* Selector de vista Calendario | Lista sobre lienzo #FAFAFA */}
+    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col space-y-3 relative pb-24 lg:pb-8">
+      {/* Selector de vista Calendario | Lista */}
       <AgendaViewSelector
         viewMode={viewMode}
         onChangeViewMode={setViewMode}
@@ -327,7 +327,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
       {/* Manejo de Canchas Vacías */}
       {isCourtsLoaded && courts.length === 0 ? (
-        <div className="bg-[#FFFFFF] dark:bg-slate-900 border-0 shadow-none rounded-[6px] p-8 md:p-12 text-center my-2">
+        <div className="bg-[#FFFFFF] dark:bg-slate-900 border-0 shadow-[0_0_1px_rgba(0,0,0,0.05)] rounded-[6px] p-8 md:p-12 text-center my-2">
           <div className="w-14 h-14 rounded-2xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto mb-4">
             <AlertCircle size={28} />
           </div>
@@ -348,7 +348,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
           )}
         </div>
       ) : (
-        <div className="lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start flex-1">
+        <div className="flex flex-col lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start flex-1">
           {/* COLUMNA IZQUIERDA: CALENDARIO */}
           <div
             className={cn(
@@ -391,7 +391,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               onTouchMove={handleTouchMove}
               onTouchEnd={handleTouchEnd}
               style={{ touchAction: 'pan-x pan-y' }}
-              className="flex-1 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-none p-3 sm:p-4 pb-36 overflow-hidden select-none relative flex flex-col"
+              className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 shadow-[0_0_1px_rgba(0,0,0,0.05)] p-3 sm:p-4 overflow-hidden select-none relative flex flex-col"
             >
               {(!gridTimeline.isOpenDay && !gridTimeline.isHistoricalClosedDay) || gridTimeline.hourRows.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-20 text-[#999494]">
