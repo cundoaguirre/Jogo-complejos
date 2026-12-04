@@ -179,6 +179,33 @@ export function computeNiceYAxis(maxValue: number): {
   };
 }
 
+const DEMAND_PERIOD_KEY_MAP: Partial<Record<PeriodFilter, ComplexPeriodKey>> = {
+  today: 'today',
+  week: 'this_week',
+  prev_week: 'last_week',
+  month: 'this_month',
+  prev_month: 'last_month',
+};
+
+export function resolveDemandPeriodRange(
+  filter: PeriodFilter,
+  venue: any,
+  nowMs?: number
+): { startDate: string; endDate: string; timeZone: string } | null {
+  const complexTz = resolveTemporalTimeZone(venue);
+  const mappedPeriodKey = DEMAND_PERIOD_KEY_MAP[filter];
+  if (!mappedPeriodKey) return null;
+
+  const effectiveNowMs =
+    typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const resolved = resolveComplexPeriodRange(mappedPeriodKey, complexTz, effectiveNowMs, 1).current;
+  return {
+    startDate: resolved.startYmd,
+    endDate: resolved.endYmd,
+    timeZone: complexTz,
+  };
+}
+
 export function computeDemandAnalytics(params: {
   bookings: Match[];
   effectiveCourts: any[];
@@ -214,14 +241,7 @@ export function computeDemandAnalytics(params: {
         ? now.getTime()
         : Date.now();
 
-  const periodKeyMap: Partial<Record<PeriodFilter, ComplexPeriodKey>> = {
-    today: 'today',
-    week: 'this_week',
-    prev_week: 'last_week',
-    month: 'this_month',
-    prev_month: 'last_month',
-  };
-  const mappedPeriodKey = periodKeyMap[filter];
+  const mappedPeriodKey = DEMAND_PERIOD_KEY_MAP[filter];
   const periodRange = mappedPeriodKey
     ? resolveComplexPeriodRange(mappedPeriodKey, complexTz, nowMs, 1).current
     : null;

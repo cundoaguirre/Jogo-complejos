@@ -33,6 +33,13 @@ export {
   type PurgeLocalFinanceRecordParams,
   type UseFinanceSubscriptionsOptions
 } from './hooks/useFinanceSubscriptions';
+export {
+  useFinanceChartData,
+  type FinanceChartDataState,
+  type UseFinanceChartDataParams,
+  type UseFinanceChartDataResult,
+  type VenueTimeZoneResolver
+} from './hooks/useFinanceChartData';
 
 export {
   cleanFinanceText,
@@ -59,4 +66,14 @@ export { unifyMovements } from './domain/movements';
 export { buildFinanceViewSnapshot } from './domain/summary';
 export { buildPlayerCommercialOperations } from './domain/playerOperations';
 export { computeOperationalReportMetrics } from './domain/reportMetrics';
+export {
+  MONTHS_SHORT_CAP,
+  computeFinanceIncomeChartData,
+  resolveFinanceChartPeriodRange,
+  type ComputeFinanceIncomeChartParams,
+  type ComputeFinanceIncomeChartResult,
+  type FinanceChartDateBounds,
+  type FinanceChartPeriod,
+  type FinanceChartPoint
+} from './domain/incomeChart';
 export type * from './types/finance.types';

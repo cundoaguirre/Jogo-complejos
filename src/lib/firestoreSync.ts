@@ -84,6 +84,52 @@ import {
   type LockKeyDescriptor,
   type ResolvedBookingPersistence,
 } from './bookingLockProtocol';
+import {
+  formatBookingToMatch,
+  isGenericClientPlaceholder,
+  resolveClientName,
+  resolveClientPhone,
+  setComplexDocCacheReader,
+} from './bookings/bookingMapper';
+import { invalidateBookingsCache } from './bookings';
+export {
+  formatBookingToMatch,
+  isGenericClientPlaceholder,
+  resolveClientName,
+  resolveClientPhone,
+  BookingQueryError,
+  DEFAULT_BOOKING_CACHE_TTL_MS,
+  DEFAULT_BOOKING_PAGE_SIZE,
+  MAX_BOOKING_PAGE_SIZE,
+  fetchBookingById,
+  fetchBookingsInDateRange,
+  fetchBookingsPage,
+  getBookingsCacheStats,
+  getCachedBookingsCoveringRange,
+  invalidateBookingsCache,
+  markBookingsCacheStale,
+  subscribeToBookingsInDateRange,
+  type BookingCacheLookupResult,
+  type BookingCacheStats,
+  type BookingCoverageStatus,
+  type BookingDataFreshness,
+  type BookingDataSource,
+  type BookingPageCursor,
+  type BookingQueryAdapter,
+  type BookingQueryDateRange,
+  type BookingQueryErrorCode,
+  type BookingQueryOperation,
+  type BookingRangeCoverage,
+  type FetchBookingByIdOptions,
+  type FetchBookingsInDateRangeOptions,
+  type FetchBookingsInDateRangeResult,
+  type FetchBookingsPageParams,
+  type FetchBookingsPageResult,
+  type GetCachedBookingsCoveringRangeOptions,
+  type SubscribeToBookingsInDateRangeCallback,
+  type SubscribeToBookingsInDateRangeMeta,
+  type SubscribeToBookingsInDateRangeOptions,
+} from './bookings';
 
 export const COMPLEJOS_COLLECTION = 'complejos';
 export const BOOKINGS_COLLECTION = 'bookings';
@@ -224,6 +270,8 @@ export const subscribeToComplejoDoc = createSharedSubscription<{ exists: boolean
     }
   }
 );
+
+setComplexDocCacheReader((targetId) => subscribeToComplejoDoc.getCached(targetId));
 
 export const NON_MONETARY_PAYMENT_METHODS = new Set([
   'pendiente',
@@ -394,314 +442,6 @@ export function calculateDurationMinutes(startTime: string, endTime: string): nu
   let diff = (eh * 60 + (em || 0)) - (sh * 60 + (sm || 0));
   if (diff <= 0) diff += 24 * 60; // Crosses midnight
   return diff;
-}
-
-/**
- * Valores considerados genéricos o placeholders que deben ser ignorados para buscar el nombre real.
- */
-const PLACEHOLDER_NAMES = new Set([
-  'nn',
-  'n/n',
-  'cliente',
-  'cliente mostrador',
-  'cliente registrado',
-  'cliente no identificado',
-  'no identificado',
-  'sin identificar',
-  'anónimo',
-  'anonimo',
-  'sin nombre',
-  'anonymous',
-  'consumidor final'
-]);
-
-export function isGenericClientPlaceholder(name?: string | null): boolean {
-  if (!name || typeof name !== 'string') return true;
-  const clean = name.trim().toLowerCase();
-  return clean === '' || clean === 'nn' || clean === 'n/n' || PLACEHOLDER_NAMES.has(clean);
-}
-
-/**
- * Resuelve de forma unificada y determinista el nombre real del cliente para operaciones,
- * reservas, ventas POS, movimientos y tickets según el orden de prioridad estricto:
- * 1. Nombre explícito en el documento o registro vinculado (ignorando placeholders).
- * 2. Búsqueda por identificador (userId, clientId, host_id, etc.) en el padrón de usuarios (users).
- * 3. Búsqueda por teléfono en el padrón de usuarios si está disponible.
- * 4. Respaldo taxativo final: 'NN'.
- */
-export function resolveClientName(
-  docOrRecord?: any,
-  users?: Array<{ id?: string | number; name?: string; phone?: string; [key: string]: any }> | null,
-  linkedDocOrBooking?: any
-): string {
-  if (!docOrRecord && !linkedDocOrBooking) return 'NN';
-
-  // 0. Si se provee la lista de usuarios del complejo, la ficha local tiene prioridad absoluta para mostrar el nombre
-  if (Array.isArray(users) && users.length > 0) {
-    const rawId = docOrRecord?.userId || docOrRecord?.clientId || docOrRecord?.host_id || docOrRecord?.user_id ||
-                  linkedDocOrBooking?.userId || linkedDocOrBooking?.clientId || linkedDocOrBooking?.host_id;
-    const rawCanon = docOrRecord?.canonicalId || docOrRecord?.canonicalUserId || linkedDocOrBooking?.canonicalId || linkedDocOrBooking?.canonicalUserId;
-    const rawHist = docOrRecord?.historicalId || linkedDocOrBooking?.historicalId;
-    const rawHistList = docOrRecord?.historicalIds || linkedDocOrBooking?.historicalIds;
-    const rawPhone = docOrRecord?.userPhone || docOrRecord?.clientPhone || docOrRecord?.host_phone || docOrRecord?.phone ||
-                     linkedDocOrBooking?.userPhone || linkedDocOrBooking?.clientPhone || linkedDocOrBooking?.phone;
-    const rawEmail = docOrRecord?.userEmail || docOrRecord?.clientEmail || docOrRecord?.email ||
-                     linkedDocOrBooking?.userEmail || linkedDocOrBooking?.clientEmail || linkedDocOrBooking?.email;
-
-    const matchedUser = findMatchingLocalUser(users as User[], {
-      id: rawId,
-      canonicalId: rawCanon,
-      historicalId: rawHist,
-      historicalIds: rawHistList,
-      phone: rawPhone,
-      email: rawEmail
-    });
-    if (matchedUser && matchedUser.name && !isGenericClientPlaceholder(matchedUser.name)) {
-      return matchedUser.name.trim();
-    }
-  }
-
-  // 1. Nombre explícito en el documento principal
-  const directFields = [
-    docOrRecord?.clientName,
-    docOrRecord?.userName,
-    docOrRecord?.host_name,
-    docOrRecord?.user_name,
-    docOrRecord?.customerName,
-    docOrRecord?.responsibleName,
-    docOrRecord?.name
-  ];
-
-  for (const field of directFields) {
-    if (typeof field === 'string' && !isGenericClientPlaceholder(field)) {
-      return field.trim();
-    }
-  }
-
-  // Nombre explícito en el documento vinculado (ej: booking u operación asociada)
-  if (linkedDocOrBooking) {
-    const linkedFields = [
-      linkedDocOrBooking?.clientName,
-      linkedDocOrBooking?.userName,
-      linkedDocOrBooking?.host_name,
-      linkedDocOrBooking?.user_name,
-      linkedDocOrBooking?.customerName,
-      linkedDocOrBooking?.responsibleName,
-      linkedDocOrBooking?.name
-    ];
-    for (const field of linkedFields) {
-      if (typeof field === 'string' && !isGenericClientPlaceholder(field)) {
-        return field.trim();
-      }
-    }
-  }
-
-  // 2. Búsqueda por ID en el padrón de usuarios (users)
-  const candidateIds = [
-    docOrRecord?.userId,
-    docOrRecord?.clientId,
-    docOrRecord?.host_id,
-    docOrRecord?.user_id,
-    linkedDocOrBooking?.userId,
-    linkedDocOrBooking?.clientId,
-    linkedDocOrBooking?.host_id,
-    linkedDocOrBooking?.user_id
-  ];
-
-  if (Array.isArray(users) && users.length > 0) {
-    for (const rawId of candidateIds) {
-      if (rawId !== undefined && rawId !== null) {
-        const idStr = String(rawId).trim();
-        if (idStr !== '' && idStr !== '0' && idStr !== 'anon' && idStr !== 'null' && idStr !== 'undefined') {
-          const found = users.find(u => String(u.id).trim() === idStr || String((u as any).userId).trim() === idStr);
-          if (found && typeof found.name === 'string' && !isGenericClientPlaceholder(found.name)) {
-            return found.name.trim();
-          }
-        }
-      }
-    }
-
-    // 3. Búsqueda secundaria por teléfono en padrón de usuarios
-    const candidatePhones = [
-      docOrRecord?.userPhone,
-      docOrRecord?.clientPhone,
-      docOrRecord?.host_phone,
-      docOrRecord?.phone,
-      linkedDocOrBooking?.userPhone,
-      linkedDocOrBooking?.clientPhone,
-      linkedDocOrBooking?.host_phone,
-      linkedDocOrBooking?.phone
-    ];
-    for (const rawPhone of candidatePhones) {
-      if (rawPhone && typeof rawPhone === 'string') {
-        const cleanPhone = rawPhone.replace(/\D/g, '');
-        if (cleanPhone.length >= 6) {
-          const found = users.find(u => u.phone && String(u.phone).replace(/\D/g, '').includes(cleanPhone));
-          if (found && typeof found.name === 'string' && !isGenericClientPlaceholder(found.name)) {
-            return found.name.trim();
-          }
-        }
-      }
-    }
-  }
-
-  // 4. Respaldo final: 'NN'
-  return 'NN';
-}
-
-/**
- * Resuelve de forma unificada el teléfono del cliente para el comprobante (ticket)
- */
-export function resolveClientPhone(
-  docOrRecord?: any,
-  users?: Array<{ id?: string | number; name?: string; phone?: string; [key: string]: any }> | null,
-  linkedDocOrBooking?: any
-): string {
-  if (!docOrRecord && !linkedDocOrBooking) return '';
-
-  const directPhones = [
-    docOrRecord?.userPhone,
-    docOrRecord?.clientPhone,
-    docOrRecord?.host_phone,
-    docOrRecord?.phone,
-    docOrRecord?.user_phone,
-    linkedDocOrBooking?.userPhone,
-    linkedDocOrBooking?.clientPhone,
-    linkedDocOrBooking?.host_phone,
-    linkedDocOrBooking?.phone,
-    linkedDocOrBooking?.user_phone
-  ];
-
-  for (const phone of directPhones) {
-    if (typeof phone === 'string' && phone.trim() !== '') {
-      return phone.trim();
-    }
-  }
-
-  const candidateIds = [
-    docOrRecord?.userId,
-    docOrRecord?.clientId,
-    docOrRecord?.host_id,
-    docOrRecord?.user_id,
-    linkedDocOrBooking?.userId,
-    linkedDocOrBooking?.clientId,
-    linkedDocOrBooking?.host_id,
-    linkedDocOrBooking?.user_id
-  ];
-
-  if (Array.isArray(users) && users.length > 0) {
-    for (const rawId of candidateIds) {
-      if (rawId !== undefined && rawId !== null) {
-        const idStr = String(rawId).trim();
-        if (idStr !== '' && idStr !== '0' && idStr !== 'anon' && idStr !== 'null' && idStr !== 'undefined') {
-          const found = users.find(u => String(u.id).trim() === idStr || String((u as any).userId).trim() === idStr);
-          if (found && typeof found.phone === 'string' && found.phone.trim() !== '') {
-            return found.phone.trim();
-          }
-        }
-      }
-    }
-  }
-
-  return '';
-}
-
-/**
- * Normalizes a booking from Firestore into the Match structure required by UI
- */
-export function formatBookingToMatch(b: any, users?: User[]): Match {
-  const targetComplexId = String(b.complexId || '').trim();
-  const cachedComp = targetComplexId ? subscribeToComplejoDoc.getCached(targetComplexId) : undefined;
-  const complexSchedule = cachedComp?.exists && cachedComp.data
-    ? normalizeComplexSchedule(cachedComp.data)
-    : normalizeComplexSchedule({ timeZone: b.timeZone });
-
-  const {
-    dateStr,
-    startHour,
-    endHour,
-    durationMinutes,
-    startIsoDate,
-    endIsoDate,
-    startAtMs,
-    endAtMs,
-  } = resolveBookingMatchTemporalFields(b, complexSchedule);
-
-  const price = Number(b.price ?? b.price_total ?? 0);
-  const deposit = Number(b.deposit ?? b.amount_paid ?? 0);
-
-  let payment_status = b.paymentStatus || b.payment_status || 'pending';
-  if (payment_status === 'pagado') payment_status = 'paid';
-  else if (payment_status === 'seña') payment_status = 'partial';
-  else if (payment_status === 'pendiente') payment_status = 'pending';
-  else if (deposit >= price && price > 0) payment_status = 'paid';
-  else if (deposit > 0) payment_status = 'partial';
-
-  const resolvedName = resolveClientName(b, users);
-  const resolvedPhone = resolveClientPhone(b, users);
-  const resolvedEmail = (b.userEmail || b.clientEmail || b.email || '').trim();
-  const rawUserId = b.userId || b.host_id || b.user_id || b.clientId || '';
-  const resolvedUserId = (rawUserId && String(rawUserId) !== '0') ? String(rawUserId) : undefined;
-
-  const resolvedSource: BookingCreatedSource = b.createdSource === 'jogo' ? 'jogo' : 'complejo';
-
-  return {
-    id: b.id,
-    court_id: b.courtId || b.court_id || (b.courtName ? b.courtName : '1'),
-    courtId: b.courtId || b.court_id || (b.courtName ? b.courtName : '1'),
-    complexId: b.complexId || '',
-    complexName: b.complexName || '',
-    date: dateStr,
-    startTime: startHour,
-    endTime: endHour,
-    start_time: `${startIsoDate}T${startHour.length === 5 ? `${startHour}:00` : startHour}`,
-    end_time: `${endIsoDate}T${endHour.length === 5 ? `${endHour}:00` : endHour}`,
-    ...(b.startAt !== undefined ? { startAt: b.startAt } : {}),
-    ...(b.endAt !== undefined ? { endAt: b.endAt } : {}),
-    ...(startAtMs !== undefined ? { startAtMs } : {}),
-    ...(endAtMs !== undefined ? { endAtMs } : {}),
-    durationMinutes,
-    host_id: resolvedUserId || resolvedPhone || (resolvedName !== 'NN' ? resolvedName : '0'),
-    userId: resolvedUserId,
-    host_name: resolvedName,
-    userName: resolvedName,
-    clientName: resolvedName,
-    host_phone: resolvedPhone,
-    userPhone: resolvedPhone,
-    clientPhone: resolvedPhone,
-    userEmail: resolvedEmail,
-    clientEmail: resolvedEmail,
-    court_name: b.courtName || b.court_name || 'Cancha',
-    courtName: b.courtName || b.court_name || 'Cancha',
-    price,
-    price_total: price,
-    deposit,
-    amount_paid: deposit,
-    payment_status,
-    paymentStatus: payment_status,
-    status: b.status === 'jugado' ? 'jugado' : (b.status === 'cancelado' ? 'cancelado' : (b.status || 'confirmado')),
-    notes: b.notes || '',
-    ownerId: b.ownerId || '',
-    adminId: b.adminId || '',
-    createdSource: resolvedSource,
-    cancelledSource: b.cancelledSource || (b.status === 'cancelado' && b.createdSource === 'complejo' ? 'complejo' : b.cancelledSource),
-    cancelledAt: b.cancelledAt || undefined,
-    cancellationReason: b.cancellationReason || undefined,
-    retainedAmount: Number(b.retainedAmount ?? 0),
-    totalRefunded: Number(b.totalRefunded ?? 0),
-    canonicalId: b.canonicalId || b.canonicalUserId || b.personId || b.erpUserId || undefined,
-    canonicalUserId: b.canonicalUserId || b.canonicalId || b.personId || b.erpUserId || undefined,
-    canonicalName: b.canonicalName || undefined,
-    personId: b.personId || b.canonicalId || undefined,
-    erpUserId: b.erpUserId || b.canonicalUserId || undefined,
-    historicalId: b.historicalId || b.historicalUserId || undefined,
-    historicalIds: Array.isArray(b.historicalIds) ? b.historicalIds : (b.historicalId ? [String(b.historicalId)] : undefined),
-    is_open: false,
-    mode: b.mode || 'complete',
-    max_players: b.max_players || 10,
-    player_count: b.player_count || 1,
-    players: b.players || []
-  };
 }
 
 // =========================================================================
@@ -1739,6 +1479,7 @@ export async function createBookingInFirestore(data: {
     }
   }
 
+  invalidateBookingsCache(targetComplexId);
   console.log('[Firestore] Reserva creada atómicamente sin colisiones en bookings/', newBookingId, finalPersistedDate, finalPersistedStartTime);
 
   if (resolvedUserId && resolvedUserId !== '0') {
@@ -2254,6 +1995,11 @@ export async function updateBookingInFirestore(
     }
   }
 
+  const affectedComplexId = String(resolvedBookingComplexId || patch.complexId || '').trim();
+  if (affectedComplexId) {
+    invalidateBookingsCache(affectedComplexId);
+  }
+
   // Lifecycle metrics synchronization
   const finalUserId = patch.userId;
   const finalPhone = patch.userPhone || patch.clientPhone;
@@ -2630,15 +2376,16 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
         );
       } else {
         const otherBookingsSnaps = await Promise.all(
-          complexCandidates.map(async (cid) => {
-            try {
-              return await getDocs(
-                query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', cid), where('userId', '==', strUserId), limit(2))
-              );
-            } catch {
-              return await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', cid)));
-            }
-          })
+          complexCandidates.map((cid) =>
+            getDocs(
+              query(
+                collection(db, BOOKINGS_COLLECTION),
+                where('complexId', '==', cid),
+                where('userId', '==', strUserId),
+                limit(2)
+              )
+            )
+          )
         );
         hasRemainingBooking = otherBookingsSnaps
           .flatMap(s => s.docs)
@@ -2685,6 +2432,10 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
       console.warn('[Firestore] Error checking/cleaning associated user:', err);
       await syncUserMetricsWithBookings(strUserId, cachedUserData?.phone, targetComplexId, cachedUserData);
     }
+  }
+
+  if (targetComplexId) {
+    invalidateBookingsCache(targetComplexId);
   }
 
   return { success: true, deletedUserId };
@@ -7709,7 +7460,7 @@ export async function registerBookingPaymentInFirestore(params: {
     : false;
 
   try {
-    return await runTransaction(db, async (t) => {
+    const txRes = await runTransaction(db, async (t) => {
       // 1. Lecturas
       const [bSnap, opSnap, idemSnap] = await Promise.all([
         t.get(bRef),
@@ -7932,6 +7683,8 @@ export async function registerBookingPaymentInFirestore(params: {
         movementId: movId
       };
     });
+    invalidateBookingsCache(targetComplexId);
+    return txRes;
   } catch (err) {
     if (isPermissionDeniedError(err)) {
       handleFirestoreError(err, FirestoreOpType.WRITE, `${BOOKINGS_COLLECTION}/${strBookingId}`);
@@ -8183,6 +7936,10 @@ export async function cancelBookingWithPolicy(
       refundMovementId
     };
   });
+
+  if (params.complexId) {
+    invalidateBookingsCache(params.complexId);
+  }
 
   if (userIdToSync) {
     try {

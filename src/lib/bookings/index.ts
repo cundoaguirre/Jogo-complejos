@@ -1,0 +1,76 @@
+export {
+  BookingQueryError,
+  type BookingCacheLookupResult,
+  type BookingCacheStats,
+  type BookingCoverageStatus,
+  type BookingDataFreshness,
+  type BookingDataSource,
+  type BookingPageCursor,
+  type BookingQueryAdapter,
+  type BookingQueryDateRange,
+  type BookingQueryErrorCode,
+  type BookingQueryErrorDetails,
+  type BookingQueryOperation,
+  type BookingRangeCoverage,
+  type BookingRawRecord,
+  type FetchBookingByIdOptions,
+  type FetchBookingsInDateRangeOptions,
+  type FetchBookingsInDateRangeResult,
+  type FetchBookingsPageParams,
+  type FetchBookingsPageResult,
+  type GetCachedBookingsCoveringRangeOptions,
+  type SubscribeToBookingsInDateRangeCallback,
+  type SubscribeToBookingsInDateRangeMeta,
+  type SubscribeToBookingsInDateRangeOptions,
+} from './bookingQueryTypes';
+
+export {
+  DEFAULT_BOOKING_PAGE_SIZE,
+  ISO_DATE_REGEX,
+  LEGACY_DATE_LIMITATION_REASON,
+  MAX_BOOKING_PAGE_SIZE,
+  assertValidBookingId,
+  assertValidComplexId,
+  assertValidDateRange,
+  assertValidOptionalDateBounds,
+  assertValidPageCursor,
+  assertValidPageSize,
+  buildBookingRangeKey,
+  computeMissingDateRanges,
+  doesRangeCover,
+  doRangesOverlap,
+  extractCanonicalBookingDate,
+  isValidIsoDate,
+  mergeDateRanges,
+  toBookingQueryError,
+} from './bookingRangeValidation';
+
+export {
+  formatBookingToMatch,
+  isGenericClientPlaceholder,
+  resolveClientName,
+  resolveClientPhone,
+  setComplexDocCacheReader,
+  type ComplexDocCacheReader,
+} from './bookingMapper';
+
+export {
+  DEFAULT_BOOKING_CACHE_TTL_MS,
+  MAX_RETAINED_ENTRIES_PER_COMPLEX,
+  getBookingsCacheStats,
+  getCachedBookingsCoveringRange,
+  invalidateBookingsCache,
+  markBookingsCacheStale,
+  registerRangeSubscription,
+  resetBookingsQueryStateForTests,
+  subscribeToBookingsCacheInvalidation,
+} from './bookingQueryCache';
+
+export {
+  BOOKINGS_COLLECTION_NAME,
+  defaultBookingQueryAdapter,
+  fetchBookingById,
+  fetchBookingsInDateRange,
+  fetchBookingsPage,
+  subscribeToBookingsInDateRange,
+} from './bookingQueries';

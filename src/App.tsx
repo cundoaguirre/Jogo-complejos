@@ -6176,7 +6176,7 @@ export default function App() {
             isDarkMode={isDarkMode} 
           />
         )}
-        {showDemandStats && <DemandHeatmapModal key="modal-demand-stats" onClose={() => setShowDemandStats(false)} complexId={activeComplexId} complexName={activeComplexName || activeComplex?.name || 'Complejo'} bookings={activeBookings} courts={courts} venueProfile={activeComplex ?? undefined} />}
+        {showDemandStats && <DemandHeatmapModal key="modal-demand-stats" onClose={() => setShowDemandStats(false)} complexId={activeComplexId} complexName={activeComplexName || activeComplex?.name || 'Complejo'} courts={courts} venueProfile={activeComplex ?? undefined} />}
         {showRetentionStats && <RetentionStats key="modal-retention-stats" onClose={() => setShowRetentionStats(false)} complexId={activeComplexId} />}
         {showFinanceChart && <FinanceChartModal key="modal-finance-chart" isOpen={showFinanceChart} onClose={() => setShowFinanceChart(false)} complexId={activeComplexId} />}
         {showReportsModal && <ReportsModal key="modal-reports" isOpen={showReportsModal} onClose={() => setShowReportsModal(false)} complexId={activeComplexId} complexName={activeComplexName} bookings={activeBookings} courts={courts} venueProfile={activeComplex ?? undefined} />}
