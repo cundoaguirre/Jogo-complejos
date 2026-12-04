@@ -3,9 +3,14 @@ import { useDragControls } from 'motion/react';
 import { useFirebase } from '../../../components/FirebaseContext';
 import { isUserHiddenForComplex } from '../../../lib/crmActivityIndex';
 import {
-  getCachedBookingsForComplex,
+  BookingQueryError,
+  getCachedBookingsCoveringRange,
+  subscribeToBookingsInDateRange,
+  type BookingQueryAdapter,
+  type BookingQueryDateRange,
+} from '../../../lib/bookings';
+import {
   getCachedVenueProfile,
-  subscribeToBookings,
   subscribeToVenueProfile,
 } from '../../../lib/firestoreSync';
 import {
@@ -18,10 +23,12 @@ import {
   getCourtPriceForDuration,
 } from '../../../lib/scheduleUtils';
 import {
+  isValidYmd,
   normalizeComplexSchedule,
   utcMsToZonedParts,
+  type NormalizedComplexSchedule,
 } from '../../../shared/temporal';
-import type { FinancialPaymentMethod } from '../../../types';
+import type { FinancialPaymentMethod, Match, User } from '../../../types';
 import {
   getAvailableBookingHours,
   getAvailableDurationsForSlot,
@@ -29,6 +36,7 @@ import {
   isCourtOccupiedAtBookingTime,
   resolveBookingTemporalForAgenda,
 } from '../domain/bookingAvailability';
+import { resolveModalAvailabilityRange } from '../domain/agendaQueryRanges';
 import { resolveBookingGridOperationalDate } from '../domain/agendaTemporalHelpers';
 import { getTodayLocalYMD } from '../formatters/agendaDisplayFormatters';
 import type {
@@ -306,6 +314,59 @@ function loadStoredPaymentMethodsOrder(): string[] {
   return [...DEFAULT_BOOKING_METHODS];
 }
 
+/**
+ * Suscripción acotada a `[D - 1, D + 1]` para evaluación de disponibilidad y conflictos
+ * en `CreateMatchModal`, reutilizando caché/listeners existentes y propagando errores explícitos.
+ */
+export function subscribeToModalAvailability(params: {
+  complexId: string;
+  targetDateStr: string;
+  schedule: NormalizedComplexSchedule;
+  users?: User[];
+  adapter?: BookingQueryAdapter;
+  onBookings: (bookings: Match[], range: BookingQueryDateRange) => void;
+  onError: (error: BookingQueryError, range: BookingQueryDateRange) => void;
+}): () => void {
+  const cleanComplexId = String(params.complexId || '').trim();
+  const range = resolveModalAvailabilityRange(params.targetDateStr, params.schedule);
+  if (!cleanComplexId) {
+    params.onBookings([], range);
+    return () => {};
+  }
+
+  try {
+    return subscribeToBookingsInDateRange(
+      cleanComplexId,
+      range.startDate,
+      range.endDate,
+      (bookings) => {
+        params.onBookings(bookings, range);
+      },
+      {
+        users: params.users,
+        adapter: params.adapter,
+        reuseCoveringListener: true,
+        onError: (queryErr) => {
+          params.onError(queryErr, range);
+        },
+      }
+    );
+  } catch (err) {
+    const queryErr =
+      err instanceof BookingQueryError
+        ? err
+        : new BookingQueryError(String(err), {
+            code: 'unknown',
+            operation: 'subscribe_range',
+            complexId: cleanComplexId,
+            range,
+            cause: err,
+          });
+    params.onError(queryErr, range);
+    return () => {};
+  }
+}
+
 export function useCreateMatchModal({
   isOpen,
   onClose,
@@ -315,6 +376,7 @@ export function useCreateMatchModal({
   onQuickAddUser,
   initialData,
   complexId = '',
+  bookingQueryAdapter,
 }: CreateMatchModalProps) {
   const { isStaff } = useFirebase();
 
@@ -337,12 +399,48 @@ export function useCreateMatchModal({
     notes: '',
   });
 
-  const [existingBookings, setExistingBookings] = useState<any[]>(() =>
-    complexId ? getCachedBookingsForComplex(complexId) ?? [] : []
-  );
   const [venue, setVenue] = useState<any>(() =>
     complexId ? getCachedVenueProfile(complexId) : null
   );
+  const complexSchedule = useMemo(() => normalizeComplexSchedule(venue), [venue]);
+
+  const initialResolvedTemporal = useMemo(
+    () =>
+      resolveModalInitialTemporalState({
+        initialData,
+        courts,
+        existingBookings: [],
+        venueProfile: venue,
+      }),
+    [initialData, courts, venue]
+  );
+
+  const availabilityTargetDate = isValidYmd(data.date)
+    ? String(data.date).trim()
+    : initialResolvedTemporal.initialDate;
+
+  const availabilityRange = useMemo(
+    () => resolveModalAvailabilityRange(availabilityTargetDate, complexSchedule),
+    [availabilityTargetDate, complexSchedule.timeZone]
+  );
+
+  const [existingBookings, setExistingBookings] = useState<any[]>(() => {
+    if (!complexId) return [];
+    const cached = getCachedBookingsCoveringRange(
+      complexId,
+      availabilityRange.startDate,
+      availabilityRange.endDate,
+      { users, includeStaleData: false }
+    );
+    return cached.coverage.isComplete ? cached.bookings : [];
+  });
+  const [isLoadingAvailability, setIsLoadingAvailability] = useState<boolean>(false);
+  const [availabilityError, setAvailabilityError] = useState<BookingQueryError | null>(null);
+  const [availabilityReloadSeq, setAvailabilityReloadSeq] = useState<number>(0);
+
+  const retryAvailability = useCallback(() => {
+    setAvailabilityReloadSeq((n) => n + 1);
+  }, []);
 
   const userSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [userSearch, setUserSearch] = useState('');
@@ -371,8 +469,6 @@ export function useCreateMatchModal({
   const bookingClientBoxRef = useRef<HTMLDivElement | null>(null);
   const bookingSheetDragControls = useDragControls();
 
-  const complexSchedule = useMemo(() => normalizeComplexSchedule(venue), [venue]);
-
   // Escuchar cambios de orden de métodos emitidos globalmente
   useEffect(() => {
     const handleOrderChange = () => {
@@ -399,31 +495,82 @@ export function useCreateMatchModal({
     );
   };
 
-  // Suscripciones en tiempo real a Firestore para horarios del complejo y turnos existentes
+  // Suscripción en tiempo real al perfil del complejo
   useEffect(() => {
     if (!complexId) {
       setVenue(null);
-      setExistingBookings([]);
       return;
     }
     const cachedVenue = getCachedVenueProfile(complexId);
     setVenue(cachedVenue || null);
-    const cachedBookings = getCachedBookingsForComplex(complexId);
-    if (cachedBookings) {
-      setExistingBookings(cachedBookings);
-    }
     if (!isOpen) return;
     const unsubVenue = subscribeToVenueProfile(complexId, (profile) => {
       if (profile) setVenue(profile);
     });
-    const unsubBookings = subscribeToBookings(complexId, (bList) => {
-      setExistingBookings(Array.isArray(bList) ? bList : []);
-    });
     return () => {
       unsubVenue();
-      unsubBookings();
     };
   }, [isOpen, complexId]);
+
+  // Suscripción acotada [D - 1, D + 1] para disponibilidad y conflictos sin descargar historial completo
+  useEffect(() => {
+    const cleanComplexId = String(complexId || '').trim();
+    if (!cleanComplexId) {
+      setExistingBookings([]);
+      setIsLoadingAvailability(false);
+      setAvailabilityError(null);
+      return;
+    }
+
+    const cached = getCachedBookingsCoveringRange(
+      cleanComplexId,
+      availabilityRange.startDate,
+      availabilityRange.endDate,
+      { users, includeStaleData: false }
+    );
+    if (cached.coverage.isComplete) {
+      setExistingBookings(cached.bookings);
+      setIsLoadingAvailability(false);
+    } else {
+      setExistingBookings([]);
+      setIsLoadingAvailability(Boolean(isOpen));
+    }
+    setAvailabilityError(null);
+
+    if (!isOpen) return;
+
+    let cancelled = false;
+    const unsubBookings = subscribeToModalAvailability({
+      complexId: cleanComplexId,
+      targetDateStr: availabilityTargetDate,
+      schedule: complexSchedule,
+      users,
+      adapter: bookingQueryAdapter,
+      onBookings: (bList) => {
+        if (cancelled) return;
+        setExistingBookings(Array.isArray(bList) ? bList : []);
+        setAvailabilityError(null);
+        setIsLoadingAvailability(false);
+      },
+      onError: (queryErr) => {
+        if (cancelled) return;
+        setAvailabilityError(queryErr);
+        setIsLoadingAvailability(false);
+      },
+    });
+
+    return () => {
+      cancelled = true;
+      unsubBookings();
+    };
+  }, [
+    isOpen,
+    complexId,
+    availabilityRange.startDate,
+    availabilityRange.endDate,
+    availabilityReloadSeq,
+    bookingQueryAdapter,
+  ]);
 
   const setModalData: React.Dispatch<React.SetStateAction<any>> = useCallback((updater) => {
     setData((prev: any) => {
@@ -636,8 +783,9 @@ export function useCreateMatchModal({
   }, [data.id, data.court_id, data.date, data.time, selectedDuration]);
 
   const getAvailableHours = useCallback(
-    (durationOverride?: number) =>
-      getAvailableBookingHours({
+    (durationOverride?: number) => {
+      if (availabilityError) return [];
+      return getAvailableBookingHours({
         allHalfHourSlots,
         durationMinutes: durationOverride ?? selectedDuration,
         date: data.date,
@@ -647,8 +795,10 @@ export function useCreateMatchModal({
         selectedCourt,
         courts,
         venue: complexSchedule,
-      }),
+      });
+    },
     [
+      availabilityError,
       allHalfHourSlots,
       selectedDuration,
       data.date,
@@ -720,6 +870,7 @@ export function useCreateMatchModal({
   // Sincronización reactiva cuando cambia fecha, cancha o configuración horaria del complejo
   useEffect(() => {
     if (!isOpen || !data.date || !data.court_id) return;
+    if (isLoadingAvailability || availabilityError) return;
     if (isUnchangedHistoricalSlot) return;
 
     if (!scheduleWindow.isOpen || allHalfHourSlots.length === 0) {
@@ -776,6 +927,8 @@ export function useCreateMatchModal({
     data.court_id,
     data.time,
     selectedDuration,
+    isLoadingAvailability,
+    availabilityError,
     isUnchangedHistoricalSlot,
     scheduleWindow.isOpen,
     allHalfHourSlots,
@@ -865,6 +1018,13 @@ export function useCreateMatchModal({
     const isCancelled = data.status === 'cancelado' || data.status === 'cancelled';
     if (isCancelled || isUnchangedHistoricalSlot) {
       return null;
+    }
+
+    if (availabilityError) {
+      return `No se pudo verificar la disponibilidad (${availabilityError.message}). Reintentá antes de guardar.`;
+    }
+    if (isLoadingAvailability) {
+      return 'Verificando disponibilidad para la fecha seleccionada...';
     }
 
     const persistedCheck = resolveBookingForPersistence(
@@ -1324,6 +1484,9 @@ export function useCreateMatchModal({
     allHalfHourSlots,
     displayHours,
     isClosedDay,
+    isLoadingAvailability,
+    availabilityError,
+    retryAvailability,
     isJogoCreated,
     endTimeStr,
     errorMessage,

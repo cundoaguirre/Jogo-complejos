@@ -6,7 +6,7 @@
  */
 
 import jsPDF from 'jspdf';
-import { collection, getDocs, query, where, doc as firestoreDoc, getDoc } from 'firebase/firestore';
+import { doc as firestoreDoc, getDoc } from 'firebase/firestore';
 import { db } from './firebase';
 import {
   subscribeToComplejoDoc,
@@ -15,6 +15,7 @@ import {
   getCachedFinancialMovementsForComplex,
   getCachedTransactionsForComplex
 } from './firestoreSync';
+import { fetchFinanceWindowData } from './financeQueries';
 import { parseYmdRangeToPeriod } from '../modules/finance/domain/period';
 import { unifyOperations } from '../modules/finance/domain/operations';
 import { unifyMovements } from '../modules/finance/domain/movements';
@@ -336,80 +337,106 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
     console.warn('[ReportPDF] Error resolving courts:', e);
   }
 
-  try {
-    if (!hasPropBookings && targetIds.length > 0) {
-      const bMap = new Map<string, any>();
-      for (const tId of targetIds) {
-        const cachedB = getCachedBookingsForComplex(tId);
-        if (Array.isArray(cachedB)) {
-          cachedB.forEach(b => bMap.set(String(b.id), b));
-        } else {
-          const qB = query(collection(db, 'bookings'), where('complexId', '==', tId));
-          const snapB = await getDocs(qB);
-          snapB.docs.forEach(d => bMap.set(d.id, { id: d.id, ...d.data() }));
-        }
+  const reportTimeZone = resolveTemporalTimeZone(venueProfile);
+  const reportRange = parseYmdRangeToPeriod(startDateStr, endDateStr, periodType, reportTimeZone);
+  const reportWindowStartMs = reportRange.previous.start.getTime();
+  const reportWindowEndMs = reportRange.current.end.getTime();
+
+  const windowFallbackNeededFor = {
+    bookings: false,
+    operations: false,
+    movements: false,
+    transactions: false
+  };
+
+  if (!hasPropBookings && targetIds.length > 0) {
+    const bMap = new Map<string, any>();
+    for (const tId of targetIds) {
+      const cachedB = getCachedBookingsForComplex(tId);
+      if (Array.isArray(cachedB)) {
+        cachedB.forEach(b => bMap.set(String(b.id), b));
+      } else {
+        windowFallbackNeededFor.bookings = true;
       }
-      bookings = Array.from(bMap.values());
     }
-  } catch (e) {
-    console.warn('[ReportPDF] Error fetching bookings:', e);
+    if (!windowFallbackNeededFor.bookings) bookings = Array.from(bMap.values());
   }
 
-  try {
-    if (!hasPropOperations && targetIds.length > 0) {
-      const oMap = new Map<string, any>();
-      for (const tId of targetIds) {
-        const cachedO = getCachedOperationsForComplex(tId);
-        if (Array.isArray(cachedO)) {
-          cachedO.forEach(o => oMap.set(String(o.id), o));
-        } else {
-          const qO = query(collection(db, 'operations'), where('complexId', '==', tId));
-          const snapO = await getDocs(qO);
-          snapO.docs.forEach(d => oMap.set(d.id, { id: d.id, ...d.data() }));
-        }
+  if (!hasPropOperations && targetIds.length > 0) {
+    const oMap = new Map<string, any>();
+    for (const tId of targetIds) {
+      const cachedO = getCachedOperationsForComplex(tId);
+      if (Array.isArray(cachedO)) {
+        cachedO.forEach(o => oMap.set(String(o.id), o));
+      } else {
+        windowFallbackNeededFor.operations = true;
       }
-      operations = Array.from(oMap.values());
     }
-  } catch (e) {
-    console.warn('[ReportPDF] Error fetching operations:', e);
+    if (!windowFallbackNeededFor.operations) operations = Array.from(oMap.values());
   }
 
-  try {
-    if (!hasPropMovements && targetIds.length > 0) {
-      const mMap = new Map<string, any>();
-      for (const tId of targetIds) {
-        const cachedM = getCachedFinancialMovementsForComplex(tId);
-        if (Array.isArray(cachedM)) {
-          cachedM.forEach(m => mMap.set(String(m.id), m));
-        } else {
-          const qM = query(collection(db, 'financial_movements'), where('complexId', '==', tId));
-          const snapM = await getDocs(qM);
-          snapM.docs.forEach(d => mMap.set(d.id, { id: d.id, ...d.data() }));
-        }
+  if (!hasPropMovements && targetIds.length > 0) {
+    const mMap = new Map<string, any>();
+    for (const tId of targetIds) {
+      const cachedM = getCachedFinancialMovementsForComplex(tId);
+      if (Array.isArray(cachedM)) {
+        cachedM.forEach(m => mMap.set(String(m.id), m));
+      } else {
+        windowFallbackNeededFor.movements = true;
       }
-      movements = Array.from(mMap.values());
     }
-  } catch (e) {
-    console.warn('[ReportPDF] Error fetching financial_movements:', e);
+    if (!windowFallbackNeededFor.movements) movements = Array.from(mMap.values());
   }
 
-  try {
-    if (!hasPropTransactions && targetIds.length > 0) {
-      const tMap = new Map<string, any>();
-      for (const tId of targetIds) {
-        const cachedT = getCachedTransactionsForComplex(tId);
-        if (Array.isArray(cachedT)) {
-          cachedT.forEach(t => tMap.set(String(t.id), t));
-        } else {
-          const qT = query(collection(db, 'transactions'), where('complexId', '==', tId));
-          const snapT = await getDocs(qT);
-          snapT.docs.forEach(d => tMap.set(d.id, { id: d.id, ...d.data() }));
-        }
+  if (!hasPropTransactions && targetIds.length > 0) {
+    const tMap = new Map<string, any>();
+    for (const tId of targetIds) {
+      const cachedT = getCachedTransactionsForComplex(tId);
+      if (Array.isArray(cachedT)) {
+        cachedT.forEach(t => tMap.set(String(t.id), t));
+      } else {
+        windowFallbackNeededFor.transactions = true;
       }
-      legacyTransactions = Array.from(tMap.values());
     }
-  } catch (e) {
-    console.warn('[ReportPDF] Error fetching transactions:', e);
+    if (!windowFallbackNeededFor.transactions) legacyTransactions = Array.from(tMap.values());
+  }
+
+  if (
+    targetIds.length > 0 &&
+    (windowFallbackNeededFor.bookings ||
+      windowFallbackNeededFor.operations ||
+      windowFallbackNeededFor.movements ||
+      windowFallbackNeededFor.transactions)
+  ) {
+    try {
+      const windowResults = await Promise.all(
+        targetIds.map(tId =>
+          fetchFinanceWindowData({
+            complexId: tId,
+            startMs: reportWindowStartMs,
+            endMs: reportWindowEndMs,
+            timeZone: reportTimeZone,
+            includeBookings: windowFallbackNeededFor.bookings,
+            includeLegacyTransactions: windowFallbackNeededFor.transactions
+          })
+        )
+      );
+      if (windowFallbackNeededFor.bookings) {
+        bookings = windowResults.flatMap(r => r.bookings);
+      }
+      if (windowFallbackNeededFor.operations) {
+        operations = windowResults.flatMap(r => r.operations);
+      }
+      if (windowFallbackNeededFor.movements) {
+        movements = windowResults.flatMap(r => r.financialMovements);
+      }
+      if (windowFallbackNeededFor.transactions) {
+        legacyTransactions = windowResults.flatMap(r => r.legacyTransactions);
+      }
+    } catch (e) {
+      console.error('[ReportPDF] Error fetching bounded finance window:', e);
+      throw e;
+    }
   }
 
   // ---------------------------------------------------------------------------

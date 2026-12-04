@@ -6,6 +6,10 @@
 
 import type React from 'react';
 import type {
+  BookingQueryAdapter,
+  BookingQueryError,
+} from '../../../lib/bookings';
+import type {
   NormalizedComplexSchedule,
   OperationalWindow,
   ResolvedBookingTemporal,
@@ -87,7 +91,11 @@ export interface ScheduleViewProps {
   users?: User[];
   onDayBookingsCountChange?: (count: number) => void;
   initialCourts?: Court[];
+  /** Solo para pruebas controladas; App.tsx ya no pasa activeBookings a Agenda. */
+  controlledBookings?: Match[];
+  /** @deprecated Alias legacy para pruebas controladas; no usar en producción. */
   initialBookings?: Match[];
+  bookingQueryAdapter?: BookingQueryAdapter;
 }
 
 export interface MatchListCardProps {
@@ -130,6 +138,10 @@ export interface AgendaListSectionConfig {
   emptyText: string;
   items: AgendaListSectionItem[];
   isMutedTitle?: boolean;
+  hasMore?: boolean;
+  isLoadingMore?: boolean;
+  onLoadMore?: () => void;
+  loadMoreLabel?: string;
 }
 
 export interface AgendaListGroupCardProps {
@@ -151,6 +163,15 @@ export interface AgendaListSectionProps {
   courtsCount: number;
   getMatchHostDisplayName: (match: Match) => string;
   onMatchClick: (match: Match) => void;
+  isLoading?: boolean;
+  error?: BookingQueryError | null;
+  onRetry?: () => void;
+  hasMorePast?: boolean;
+  hasMoreFuture?: boolean;
+  isLoadingMorePast?: boolean;
+  isLoadingMoreFuture?: boolean;
+  onLoadMorePast?: () => void;
+  onLoadMoreFuture?: () => void;
 }
 
 export interface CreateMatchModalProps {
@@ -165,6 +186,7 @@ export interface CreateMatchModalProps {
   onNavigate?: (tab: string) => void;
   onCancelBooking?: (booking: any) => void;
   onDeleteBooking?: (booking: any) => void;
+  bookingQueryAdapter?: BookingQueryAdapter;
 }
 
 export interface AgendaGridProps {
@@ -208,6 +230,9 @@ export interface BookingStepOneFormProps {
   onCourtChange: (newCourtId: string) => void;
   errorMessage: string | null;
   isClosedDay?: boolean;
+  isLoadingAvailability?: boolean;
+  availabilityError?: BookingQueryError | null;
+  onRetryAvailability?: () => void;
 }
 
 export interface DurationSelectorProps {

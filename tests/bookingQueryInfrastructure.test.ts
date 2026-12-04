@@ -770,13 +770,14 @@ test('ETAPA 1 — INFRAESTRUCTURA MODULAR DE CONSULTAS Y CACHÉ DE /bookings', a
     assert.equal(unsubCount, 1);
     assert.equal(shared.getCached('k1'), undefined);
 
-    // Verificar que firestore.indexes.json existe en la raíz y contiene únicamente los 2 índices de Etapa 1
+    // Verificar que firestore.indexes.json existe en la raíz y conserva los 2 índices de Etapa 1 para bookings
     const indexesPath = path.resolve(process.cwd(), 'firestore.indexes.json');
     assert.equal(fs.existsSync(indexesPath), true);
     const parsedIndexes = JSON.parse(fs.readFileSync(indexesPath, 'utf8'));
     assert.equal(Array.isArray(parsedIndexes.indexes), true);
-    assert.equal(parsedIndexes.indexes.length, 2);
-    assert.deepEqual(parsedIndexes.indexes[0], {
+    const bookingIndexes = parsedIndexes.indexes.filter((idx: any) => idx.collectionGroup === 'bookings');
+    assert.equal(bookingIndexes.length, 2);
+    assert.deepEqual(bookingIndexes[0], {
       collectionGroup: 'bookings',
       queryScope: 'COLLECTION',
       fields: [
@@ -784,7 +785,7 @@ test('ETAPA 1 — INFRAESTRUCTURA MODULAR DE CONSULTAS Y CACHÉ DE /bookings', a
         { fieldPath: 'date', order: 'ASCENDING' },
       ],
     });
-    assert.deepEqual(parsedIndexes.indexes[1], {
+    assert.deepEqual(bookingIndexes[1], {
       collectionGroup: 'bookings',
       queryScope: 'COLLECTION',
       fields: [

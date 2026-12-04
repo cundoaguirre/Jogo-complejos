@@ -244,6 +244,7 @@ export function useAgendaBookings({
     );
     return cached.coverage.isComplete ? cached.bookings : [];
   });
+  const [listLiveCoverage, setListLiveCoverage] = useState<BookingRangeCoverage | null>(null);
   const [isLoadingListLive, setIsLoadingListLive] = useState<boolean>(
     () => !isControlled && Boolean(cleanComplexId) && isListVisible
   );
@@ -273,10 +274,13 @@ export function useAgendaBookings({
   useEffect(() => {
     pastSeqRef.current += 1;
     futureSeqRef.current += 1;
+    setIsLoadingMorePast(false);
+    setIsLoadingMoreFuture(false);
     if (isControlled) return;
     if (!cleanComplexId) {
       setCalendarLiveBookings([]);
       setListLiveBookings([]);
+      setListLiveCoverage(null);
       setPastSlice(createEmptyAgendaPagedSlice());
       setFutureSlice(createEmptyAgendaPagedSlice());
       setCalendarError(null);
@@ -285,6 +289,29 @@ export function useAgendaBookings({
       setIsLoadingCalendar(false);
       setIsLoadingListLive(false);
       return;
+    }
+
+    const cachedCal = getCachedBookingsCoveringRange(
+      cleanComplexId,
+      calendarRange.startDate,
+      calendarRange.endDate,
+      { users, includeStaleData: false }
+    );
+    setCalendarLiveBookings(cachedCal.coverage.isComplete ? cachedCal.bookings : []);
+    setCalendarCoverage(cachedCal.coverage.isComplete ? cachedCal.coverage : null);
+
+    if (isListVisible) {
+      const cachedList = getCachedBookingsCoveringRange(
+        cleanComplexId,
+        listWindow.liveRange.startDate,
+        listWindow.liveRange.endDate,
+        { users, includeStaleData: false }
+      );
+      setListLiveBookings(cachedList.coverage.isComplete ? cachedList.bookings : []);
+      setListLiveCoverage(cachedList.coverage.isComplete ? cachedList.coverage : null);
+    } else {
+      setListLiveBookings([]);
+      setListLiveCoverage(null);
     }
 
     setCalendarError(null);
@@ -325,11 +352,9 @@ export function useAgendaBookings({
         (bookings, meta) => {
           if (cancelled || !isMountedRef.current) return;
           setListLiveBookings(bookings);
+          setListLiveCoverage(meta.coverage);
           setListLiveError(null);
           setIsLoadingListLive(false);
-          if (isAgendaRangeCoveredBy(meta.range, calendarRange)) {
-            setCalendarCoverage(meta.coverage);
-          }
         },
         {
           users,
@@ -414,6 +439,7 @@ export function useAgendaBookings({
         {
           users,
           adapter,
+          reuseCoveringListener: true,
           onError: (queryErr) => {
             if (cancelled || !isMountedRef.current) return;
             setCalendarError(queryErr);
@@ -511,12 +537,7 @@ export function useAgendaBookings({
   useEffect(() => {
     if (isControlled || !cleanComplexId || !isListVisible) return;
     return subscribeToBookingsCacheInvalidation(cleanComplexId, () => {
-      if (
-        pastSliceRef.current.items.length > 0 ||
-        futureSliceRef.current.items.length > 0
-      ) {
-        void fetchInitialListBoundaries();
-      }
+      void fetchInitialListBoundaries();
     });
   }, [isControlled, cleanComplexId, isListVisible, fetchInitialListBoundaries]);
 
@@ -636,6 +657,18 @@ export function useAgendaBookings({
     (listBookings.length === 0 &&
       (pastSlice.status === 'loading' || futureSlice.status === 'loading'));
 
+  const effectiveCalendarCoverage = useMemo<BookingRangeCoverage | null>(() => {
+    if (calendarCoveredByList && listLiveCoverage) {
+      return {
+        ...listLiveCoverage,
+        requestedRange: { ...calendarRange },
+        coveredRanges: [{ ...calendarRange }],
+        missingRanges: [],
+      };
+    }
+    return calendarCoverage;
+  }, [calendarCoveredByList, listLiveCoverage, calendarRange, calendarCoverage]);
+
   return {
     calendarBookings,
     listBookings,
@@ -652,7 +685,7 @@ export function useAgendaBookings({
     loadMorePastBookings,
     loadMoreFutureBookings,
     refresh,
-    calendarCoverage,
+    calendarCoverage: effectiveCalendarCoverage,
     excludesLegacyWithoutDate: true,
     legacyLimitationReason: LEGACY_DATE_LIMITATION_REASON,
   };

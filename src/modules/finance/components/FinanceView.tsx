@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useFirebase } from '../../../components/FirebaseContext';
 import { OperationTicketCardModal } from '../../../components/OperationTicketCardModal';
 import { POSModal } from '../../../components/POSModal';
@@ -13,6 +13,7 @@ import {
   useFinanceData,
   type FinanceTimelineItem
 } from '../hooks/useFinanceData';
+import { unifyOperations } from '../domain/operations';
 import type { FinancePeriod } from '../types/finance.types';
 import {
   DeleteFinanceRecordModal,
@@ -57,6 +58,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   const [cardModalOperation, setCardModalOperation] = useState<OperationDocument | null>(null);
   const [ticketModalMovements, setTicketModalMovements] = useState<FinancialMovementDocument[]>([]);
   const [settleModalTarget, setSettleModalTarget] = useState<any | null>(null);
+  const modalRequestSeqRef = useRef(0);
 
   const {
     targetId,
@@ -77,11 +79,22 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     setSearchQuery,
     financeSnapshot,
     groupedTimelineItems,
-    findOperationByMovementOpId
+    findOperationByMovementOpId,
+    loading,
+    loadingMore,
+    financeError,
+    hasMore,
+    loadMoreActiveSection,
+    retry,
+    resolveOperationById,
+    resolveMovementsForOperation,
+    resolveBookingById,
+    resolveTransactionById
   } = useFinanceData({
     complexId,
     bookings: parentBookings,
     courts: parentCourts,
+    users: parentUsers,
     financePeriod,
     includeExpenseCatalog: isManualTxModalOpen
   });
@@ -141,24 +154,78 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     }
   };
 
-  // Handle opening ticket from an operation or movement
-  const handleOpenTicket = (op: OperationDocument) => {
-    setTicketModalMovements(findAssociatedMovementsForOperation(op, financialMovements));
-    setTicketModalOperation(op);
+  // Hidrata bajo demanda la operación completa, sus movimientos asociados y su reserva vinculada
+  const openModalWithHydration = async (
+    op: OperationDocument,
+    mode: 'ticket' | 'card',
+    seq: number
+  ) => {
+    if (modalRequestSeqRef.current !== seq) return;
+    const initialMovs = findAssociatedMovementsForOperation(op, financialMovements);
+    setTicketModalMovements(initialMovs);
+    if (mode === 'ticket') {
+      setTicketModalOperation(op);
+    } else {
+      setCardModalOperation(op);
+    }
+
+    try {
+      const bookingIdToResolve =
+        op.bookingId || (op.id.endsWith('-booking') ? op.id.replace('-booking', '') : null);
+      const [hydratedMovs] = await Promise.all([
+        resolveMovementsForOperation(op),
+        bookingIdToResolve ? resolveBookingById(bookingIdToResolve) : Promise.resolve(null)
+      ]);
+      if (modalRequestSeqRef.current === seq) {
+        setTicketModalMovements(hydratedMovs);
+      }
+    } catch (err) {
+      console.error('Error hidratando detalle de operación financiera:', err);
+    }
   };
 
-  // Handle opening perforated operation card modal
-  const handleOpenOperationCard = (op: OperationDocument) => {
-    setTicketModalMovements(findAssociatedMovementsForOperation(op, financialMovements));
-    setCardModalOperation(op);
-  };
-
-  const handleSelectTimelineItem = (item: FinanceTimelineItem) => {
+  const handleSelectTimelineItem = async (item: FinanceTimelineItem) => {
+    const seq = ++modalRequestSeqRef.current;
     if (activeSection === 'movements') {
-      const op = findOperationByMovementOpId(item.operationId);
-      if (op) handleOpenTicket(op);
+      let op = findOperationByMovementOpId(item.operationId);
+      if (!op && item.operationId) {
+        op = await resolveOperationById(item.operationId).catch(() => null);
+        if (modalRequestSeqRef.current !== seq) return;
+        if (!op && item.operationId.endsWith('-booking')) {
+          const bk = await resolveBookingById(item.operationId).catch(() => null);
+          if (modalRequestSeqRef.current !== seq) return;
+          op =
+            findOperationByMovementOpId(item.operationId) ||
+            (bk
+              ? unifyOperations({
+                  targetId,
+                  targetIds: [targetId],
+                  operations: [],
+                  bookings: [bk],
+                  legacyTransactions: [],
+                })[0]?.originalDoc || null
+              : null);
+        } else if (!op) {
+          const tx = await resolveTransactionById(item.operationId).catch(() => null);
+          if (modalRequestSeqRef.current !== seq) return;
+          op =
+            findOperationByMovementOpId(item.operationId) ||
+            (tx
+              ? unifyOperations({
+                  targetId,
+                  targetIds: [targetId],
+                  operations: [],
+                  bookings: [],
+                  legacyTransactions: [tx],
+                })[0]?.originalDoc || null
+              : null);
+        }
+      }
+      if (op && modalRequestSeqRef.current === seq) {
+        await openModalWithHydration(op, 'ticket', seq);
+      }
     } else if (item.originalDoc) {
-      handleOpenOperationCard(item.originalDoc);
+      await openModalWithHydration(item.originalDoc, 'card', seq);
     }
   };
 
@@ -192,6 +259,12 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           onChangeSearchQuery={setSearchQuery}
           groupedTimelineItems={groupedTimelineItems}
           onSelectItem={handleSelectTimelineItem}
+          isLoading={loading}
+          isLoadingMore={loadingMore}
+          error={financeError}
+          hasMore={hasMore}
+          onLoadMore={loadMoreActiveSection}
+          onRetry={retry}
         />
       </div>
 
@@ -228,7 +301,10 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       {/* Modal de Tarjeta de Operación (Boleto Troquelado) */}
       <OperationTicketCardModal
         isOpen={Boolean(cardModalOperation)}
-        onClose={() => setCardModalOperation(null)}
+        onClose={() => {
+          modalRequestSeqRef.current += 1;
+          setCardModalOperation(null);
+        }}
         operation={cardModalOperation}
         movements={ticketModalMovements}
         users={effectiveUsers}
@@ -242,10 +318,12 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
           setSettleModalTarget(buildPendingSettleTargetFromOperation(op, player));
         }}
         onEditBooking={(b) => {
+          modalRequestSeqRef.current += 1;
           setCardModalOperation(null);
           onEditBooking?.(b);
         }}
         onDeleted={(concept) => {
+          modalRequestSeqRef.current += 1;
           if (cardModalOperation) {
             purgeLocalRecord({
               operationId: cardModalOperation.id,
@@ -260,7 +338,10 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       {/* Modal de Ticket de Venta */}
       <TicketModal
         isOpen={Boolean(ticketModalOperation)}
-        onClose={() => setTicketModalOperation(null)}
+        onClose={() => {
+          modalRequestSeqRef.current += 1;
+          setTicketModalOperation(null);
+        }}
         operation={ticketModalOperation}
         movements={ticketModalMovements}
         venueProfile={venueProfile}
@@ -270,6 +351,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         bookings={effectiveBookings}
         complexId={targetId}
         onDeleted={(concept) => {
+          modalRequestSeqRef.current += 1;
           if (ticketModalOperation) {
             purgeLocalRecord({
               operationId: ticketModalOperation.id,

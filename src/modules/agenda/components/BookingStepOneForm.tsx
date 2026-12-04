@@ -36,6 +36,9 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
   onCourtChange,
   errorMessage,
   isClosedDay = false,
+  isLoadingAvailability = false,
+  availabilityError = null,
+  onRetryAvailability,
 }) => {
   const formatDisplayDate = (ymd: string) => {
     if (!ymd) return 'Elige fecha';
@@ -243,10 +246,14 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
             value={data.time || ''}
             allSlots={allHalfHourSlots}
             availableSlots={displayHours}
-            disabled={!data.date || allHalfHourSlots.length === 0}
+            disabled={!data.date || allHalfHourSlots.length === 0 || Boolean(availabilityError)}
             placeholder={
               !data.date
                 ? 'Elige fecha'
+                : availabilityError
+                ? 'Error de disponibilidad'
+                : isLoadingAvailability
+                ? 'Cargando horarios...'
                 : isClosedDay
                 ? 'Día cerrado'
                 : displayHours.length === 0
@@ -293,6 +300,39 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
           />
         </div>
       </div>
+
+      {availabilityError && (
+        <div
+          role="alert"
+          className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-2xl text-red-700 dark:text-red-300 text-xs font-semibold flex items-start justify-between gap-2"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle size={16} className="shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+            <div className="space-y-0.5 min-w-0">
+              <span>No se pudo verificar la disponibilidad horaria: {availabilityError.message}</span>
+              {availabilityError.isMissingIndex && availabilityError.indexUrl && (
+                <a
+                  href={availabilityError.indexUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="block underline font-bold"
+                >
+                  Crear índice requerido en Firestore
+                </a>
+              )}
+            </div>
+          </div>
+          {onRetryAvailability && (
+            <button
+              type="button"
+              onClick={onRetryAvailability}
+              className="shrink-0 px-2.5 py-1 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] cursor-pointer"
+            >
+              Reintentar
+            </button>
+          )}
+        </div>
+      )}
 
       {errorMessage && (
         <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 rounded-2xl text-red-700 dark:text-red-300 text-xs font-semibold flex items-center gap-2">

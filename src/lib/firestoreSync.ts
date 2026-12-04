@@ -92,6 +92,7 @@ import {
   setComplexDocCacheReader,
 } from './bookings/bookingMapper';
 import { invalidateBookingsCache } from './bookings';
+import { invalidateFinanceCache } from './financeQueries';
 export {
   formatBookingToMatch,
   isGenericClientPlaceholder,
@@ -1480,6 +1481,7 @@ export async function createBookingInFirestore(data: {
   }
 
   invalidateBookingsCache(targetComplexId);
+  invalidateFinanceCache(targetComplexId);
   console.log('[Firestore] Reserva creada atómicamente sin colisiones en bookings/', newBookingId, finalPersistedDate, finalPersistedStartTime);
 
   if (resolvedUserId && resolvedUserId !== '0') {
@@ -1998,6 +2000,7 @@ export async function updateBookingInFirestore(
   const affectedComplexId = String(resolvedBookingComplexId || patch.complexId || '').trim();
   if (affectedComplexId) {
     invalidateBookingsCache(affectedComplexId);
+    invalidateFinanceCache(affectedComplexId);
   }
 
   // Lifecycle metrics synchronization
@@ -2364,6 +2367,10 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
         if (userExists) {
           await syncUserMetricsWithBookings(strUserId, uData?.phone, targetComplexId, uData);
         }
+        if (targetComplexId) {
+          invalidateBookingsCache(targetComplexId);
+          invalidateFinanceCache(targetComplexId);
+        }
         return { success: true, deletedUserId: null };
       }
 
@@ -2436,6 +2443,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
 
   if (targetComplexId) {
     invalidateBookingsCache(targetComplexId);
+    invalidateFinanceCache(targetComplexId);
   }
 
   return { success: true, deletedUserId };
@@ -3104,6 +3112,8 @@ export async function saveClientInFirestore(
 
       if (batchCount > 0) {
         await batch.commit();
+        invalidateBookingsCache(targetId);
+        invalidateFinanceCache(targetId);
       }
     } catch (propagateErr) {
       console.warn('[Firestore] Error propagando actualización de cliente:', propagateErr);
@@ -4022,7 +4032,7 @@ export async function executeExpenseOperation(params: {
   const cleanSupplier = (params.entityName || params.supplierName || cleanConcept || 'Proveedor').trim();
   const cleanCategory = (params.category || 'Gastos Generales').trim();
 
-  return await runTransaction(db, async (t) => {
+  const expenseResult = await runTransaction(db, async (t) => {
     // 1. Lecturas previas (idempotencia + correlativo secuencial con prefijo 'E' + complejo)
     const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
     const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
@@ -4042,7 +4052,8 @@ export async function executeExpenseOperation(params: {
           totalExpense: amount,
           totalPaid,
           amountPending,
-          paymentStatus
+          paymentStatus,
+          alreadyProcessed: true as const
         };
       }
       if (idemData.status === 'processing') {
@@ -4171,9 +4182,23 @@ export async function executeExpenseOperation(params: {
       totalExpense: amount,
       totalPaid,
       amountPending,
-      paymentStatus
+      paymentStatus,
+      alreadyProcessed: false as const
     };
   });
+
+  if (!(expenseResult as any).alreadyProcessed) {
+    invalidateFinanceCache(targetId);
+  }
+  return {
+    success: expenseResult.success,
+    operationId: expenseResult.operationId,
+    ticketCode: expenseResult.ticketCode,
+    totalExpense: expenseResult.totalExpense,
+    totalPaid: expenseResult.totalPaid,
+    amountPending: expenseResult.amountPending,
+    paymentStatus: expenseResult.paymentStatus
+  };
 }
 
 
@@ -4598,7 +4623,7 @@ export async function registerMerchandisePurchaseInFirestore(params: {
   const idemKey = params.idempotencyKey || `purchase_${params.productId}_${Date.now()}_${generateUUID().slice(0, 6)}`;
   const idemRef = doc(db, IDEMPOTENCY_COLLECTION, idemKey);
 
-  return await runTransaction(db, async (t) => {
+  const purchaseResult = await runTransaction(db, async (t) => {
     const prodRef = doc(db, PRODUCTS_COLLECTION, params.productId);
     const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
     const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
@@ -4622,7 +4647,8 @@ export async function registerMerchandisePurchaseInFirestore(params: {
           totalPaid,
           amountPending,
           newStock: Number(prodData.stock || 0),
-          batches: Array.isArray(prodData.batches) ? prodData.batches : []
+          batches: Array.isArray(prodData.batches) ? prodData.batches : [],
+          alreadyProcessed: true as const
         };
       }
       if (idemData.status === 'processing') {
@@ -4832,9 +4858,24 @@ export async function registerMerchandisePurchaseInFirestore(params: {
       totalPaid,
       amountPending,
       newStock,
-      batches: currentBatches
+      batches: currentBatches,
+      alreadyProcessed: false as const
     };
   });
+
+  if (!(purchaseResult as any).alreadyProcessed) {
+    invalidateFinanceCache(targetId);
+  }
+  return {
+    success: purchaseResult.success,
+    operationId: purchaseResult.operationId,
+    ticketCode: purchaseResult.ticketCode,
+    totalPurchase: purchaseResult.totalPurchase,
+    totalPaid: purchaseResult.totalPaid,
+    amountPending: purchaseResult.amountPending,
+    newStock: purchaseResult.newStock,
+    batches: purchaseResult.batches
+  };
 }
 
 /**
@@ -5052,6 +5093,9 @@ export async function settleFiadoTransaction(params: {
       console.warn(`[Firestore] Error al restar deuda del usuario ${targetUserId}:`, err);
     }
   }
+  if (txData?.complexId) {
+    invalidateFinanceCache(String(txData.complexId).trim());
+  }
 }
 
 /**
@@ -5192,7 +5236,8 @@ export async function createOperationWithInitialPayment(
     }
   }
 
-  return await runTransaction(db, async (t) => {
+  let updatedBooking = false;
+  const result = await runTransaction(db, async (t) => {
     // --- FASE 1: LECTURAS (TODAS ESTRICTAMENTE ANTES DE CUALQUIER ESCRITURA) ---
     const compRef = doc(db, COMPLEJOS_COLLECTION, params.complexId);
     const [counterSnap, compSnap, opIdemSnap, ...paymentIdemSnaps] = await Promise.all([
@@ -5556,6 +5601,7 @@ export async function createOperationWithInitialPayment(
         amount_paid: totalInitialPayAmount,
         updatedAt: serverTimestamp()
       });
+      updatedBooking = true;
     }
 
     return {
@@ -5569,6 +5615,15 @@ export async function createOperationWithInitialPayment(
       movementIds: createdMovementIds
     };
   });
+
+  if (!(result as any)?.alreadyProcessed && params.complexId) {
+    if (updatedBooking) {
+      invalidateBookingsCache(params.complexId);
+    }
+    invalidateFinanceCache(params.complexId);
+  }
+
+  return result;
 }
 
 function isPermissionDeniedError(err: unknown): boolean {
@@ -5677,8 +5732,9 @@ export async function registerOperationPayment(
     ? await precheckUserDocAccessible(preOp.opData?.userId, targetComplexId)
     : false;
 
+  let updatedBooking = false;
   try {
-    return await runTransaction(db, async (t) => {
+    const result = await runTransaction(db, async (t) => {
       // --- FASE 1: LECTURAS (TODAS ANTES DE CUALQUIER ESCRITURA) ---
       const idemSnap = await t.get(idemRef);
       const opSnap = await t.get(opRef);
@@ -5847,6 +5903,7 @@ export async function registerOperationPayment(
           idempotencyKeys: arrayUnion(params.idempotencyKey),
           updatedAt: serverTimestamp()
         });
+        updatedBooking = true;
       }
 
       return {
@@ -5860,6 +5917,15 @@ export async function registerOperationPayment(
         clearedCurrentAccountDebt: clearedDebt
       };
     });
+
+    if (!(result as any)?.alreadyProcessed && targetComplexId) {
+      if (updatedBooking) {
+        invalidateBookingsCache(targetComplexId);
+      }
+      invalidateFinanceCache(targetComplexId);
+    }
+
+    return result;
   } catch (err) {
     if (isPermissionDeniedError(err)) {
       handleFirestoreError(err, FirestoreOpType.WRITE, `${OPERATIONS_COLLECTION}/${params.operationId}`);
@@ -5893,7 +5959,7 @@ export async function registerHistoricalDebtPayment(
 
   const compRef = doc(db, COMPLEJOS_COLLECTION, params.complexId);
 
-  return await runTransaction(db, async (t) => {
+  const histResult = await runTransaction(db, async (t) => {
     // --- FASE 1: LECTURAS (TODAS ANTES DE CUALQUIER ESCRITURA) ---
     const [idemSnap, userSnap, counterSnap, compSnap] = await Promise.all([
       t.get(idemRef),
@@ -6019,6 +6085,11 @@ export async function registerHistoricalDebtPayment(
       remainingDebt: settle.remainingDebt
     };
   });
+
+  if (!histResult.alreadyProcessed) {
+    invalidateFinanceCache(params.complexId);
+  }
+  return histResult;
 }
 
 /**
@@ -6061,7 +6132,7 @@ export async function executeManualFinanceTransaction(params: {
   const idemKey = params.idempotencyKey || `manual_tx_${params.type}_${Date.now()}_${generateUUID().slice(0, 6)}`;
   const idemRef = doc(db, IDEMPOTENCY_COLLECTION, idemKey);
 
-  return await runTransaction(db, async (t) => {
+  const manualTxResult = await runTransaction(db, async (t) => {
     const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
     const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
     const [existingIdemSnap, counterSnap, compSnap] = await Promise.all([
@@ -6077,7 +6148,8 @@ export async function executeManualFinanceTransaction(params: {
           success: true,
           operationId: idemData.operationId,
           movementId: idemData.movementId || '',
-          ticketCode: idemData.ticketCode || ''
+          ticketCode: idemData.ticketCode || '',
+          alreadyProcessed: true as const
         };
       }
       if (idemData.status === 'processing') {
@@ -6193,9 +6265,20 @@ export async function executeManualFinanceTransaction(params: {
       success: true,
       operationId,
       movementId: builtMov.movId,
-      ticketCode
+      ticketCode,
+      alreadyProcessed: false as const
     };
   });
+
+  if (!(manualTxResult as any).alreadyProcessed) {
+    invalidateFinanceCache(targetId);
+  }
+  return {
+    success: manualTxResult.success,
+    operationId: manualTxResult.operationId,
+    movementId: manualTxResult.movementId,
+    ticketCode: manualTxResult.ticketCode
+  };
 }
 
 /**
@@ -6209,7 +6292,8 @@ export async function cancelOperationWithSettlement(
   const opRef = doc(db, OPERATIONS_COLLECTION, params.operationId);
   const idemRef = params.idempotencyKey ? doc(db, IDEMPOTENCY_COLLECTION, params.idempotencyKey) : null;
 
-  return await runTransaction(db, async (t) => {
+  let updatedBooking = false;
+  const result = await runTransaction(db, async (t) => {
     // --- FASE 1: LECTURAS ---
     const [opSnap, idemSnap] = await Promise.all([
       t.get(opRef),
@@ -6433,6 +6517,7 @@ export async function cancelOperationWithSettlement(
         cancelledAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       });
+      updatedBooking = true;
 
       for (const entry of lockEntries) {
         if (entry.snap.exists()) {
@@ -6513,6 +6598,15 @@ export async function cancelOperationWithSettlement(
       refundMovementId
     };
   });
+
+  if (params.complexId) {
+    if (updatedBooking) {
+      invalidateBookingsCache(params.complexId);
+    }
+    invalidateFinanceCache(params.complexId);
+  }
+
+  return result;
 }
 
 /**
@@ -6933,6 +7027,13 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
   }
 
   await deleteBatch.commit();
+  const targetInvalidateComplex = String(params.complexId || movDocData?.complexId || opDocData?.complexId || '').trim();
+  if (targetInvalidateComplex) {
+    if (bId) {
+      invalidateBookingsCache(targetInvalidateComplex);
+    }
+    invalidateFinanceCache(targetInvalidateComplex);
+  }
   return { success: true };
 }
 
@@ -7016,8 +7117,9 @@ export async function registerOperationPaymentsBatch(params: {
     ? await precheckUserDocAccessible(preOp.opData?.userId, targetComplexId)
     : false;
 
+  let updatedBooking = false;
   try {
-    return await runTransaction(db, async (t) => {
+    const result = await runTransaction(db, async (t) => {
       // 1. Lecturas
       const opSnap = await t.get(opRef);
       if (!opSnap.exists()) {
@@ -7170,6 +7272,7 @@ export async function registerOperationPaymentsBatch(params: {
           idempotencyKeys: arrayUnion(batchIdemKey),
           updatedAt: serverTimestamp()
         });
+        updatedBooking = true;
       }
 
       return {
@@ -7183,6 +7286,15 @@ export async function registerOperationPaymentsBatch(params: {
         clearedCurrentAccountDebt: clearedDebt
       };
     });
+
+    if (!(result as any)?.alreadyProcessed && targetComplexId) {
+      if (updatedBooking) {
+        invalidateBookingsCache(targetComplexId);
+      }
+      invalidateFinanceCache(targetComplexId);
+    }
+
+    return result;
   } catch (err) {
     if (isPermissionDeniedError(err)) {
       handleFirestoreError(err, FirestoreOpType.WRITE, `${OPERATIONS_COLLECTION}/${params.operationId}`);
@@ -7329,6 +7441,7 @@ export async function settleLegacyOrVirtualDebt(params: {
             });
           }
         }
+        invalidateBookingsCache(targetComplexId);
       }
     } catch (bErr) {
       console.warn('[Firestore] Error actualizando reserva:', bErr);
@@ -7392,6 +7505,7 @@ export async function settleLegacyOrVirtualDebt(params: {
       console.warn('[Firestore] Error actualizando deuda de usuario:', uErr);
     }
   }
+  invalidateFinanceCache(targetComplexId);
 }
 
 /**
@@ -7684,6 +7798,7 @@ export async function registerBookingPaymentInFirestore(params: {
       };
     });
     invalidateBookingsCache(targetComplexId);
+    invalidateFinanceCache(targetComplexId);
     return txRes;
   } catch (err) {
     if (isPermissionDeniedError(err)) {
@@ -7721,6 +7836,7 @@ export async function cancelBookingWithPolicy(
   const bRef = doc(db, BOOKINGS_COLLECTION, params.bookingId);
   const idemRef = params.idempotencyKey ? doc(db, IDEMPOTENCY_COLLECTION, params.idempotencyKey) : null;
   let userIdToSync: string | null = null;
+  let resolvedComplexIdForCache: string = String(params.complexId || '').trim();
 
   const result = await runTransaction(db, async (t) => {
     // 1. Lecturas (todas antes de cualquier escritura)
@@ -7774,6 +7890,9 @@ export async function cancelBookingWithPolicy(
 
     // Leer complejo y booking_locks multi-día en Fase 1 para liberarlos dentro de la transacción
     const targetComplexId = String(bData.complexId || params.complexId || '').trim();
+    if (targetComplexId) {
+      resolvedComplexIdForCache = targetComplexId;
+    }
     const courtId = String(bData.courtId || bData.court_id || 'c_1');
 
     let lockEntries: Array<{ ref: ReturnType<typeof doc>; snap: any }> = [];
@@ -7937,13 +8056,15 @@ export async function cancelBookingWithPolicy(
     };
   });
 
-  if (params.complexId) {
-    invalidateBookingsCache(params.complexId);
+  const complexToInvalidate = resolvedComplexIdForCache || String(params.complexId || '').trim();
+  if (complexToInvalidate && !result.alreadyProcessed) {
+    invalidateBookingsCache(complexToInvalidate);
+    invalidateFinanceCache(complexToInvalidate);
   }
 
   if (userIdToSync) {
     try {
-      syncUserMetricsWithBookings(userIdToSync, undefined, params.complexId);
+      syncUserMetricsWithBookings(userIdToSync, undefined, complexToInvalidate || params.complexId);
     } catch {}
   }
 

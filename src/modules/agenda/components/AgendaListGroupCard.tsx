@@ -28,7 +28,8 @@ export const AgendaListGroupCard: React.FC<AgendaListGroupCardProps> = ({
               : 'text-[#535353] dark:text-white'
           )}
         >
-          {section.title} ({section.items.length})
+          {section.title} ({section.items.length}
+          {section.hasMore ? '+' : ''})
         </h3>
         <ChevronDown
           size={16}
@@ -55,6 +56,18 @@ export const AgendaListGroupCard: React.FC<AgendaListGroupCardProps> = ({
                 onClick={() => onMatchClick(item.match)}
               />
             ))
+          )}
+          {section.hasMore && section.onLoadMore && (
+            <button
+              type="button"
+              onClick={section.onLoadMore}
+              disabled={Boolean(section.isLoadingMore)}
+              className="w-full py-3 px-4 text-center text-xs font-semibold text-[#129D44] hover:bg-black/[0.02] dark:hover:bg-slate-800/50 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {section.isLoadingMore
+                ? 'Cargando...'
+                : section.loadMoreLabel || 'Cargar más'}
+            </button>
           )}
         </div>
       )}

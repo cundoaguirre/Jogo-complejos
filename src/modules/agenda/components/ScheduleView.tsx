@@ -3,9 +3,7 @@ import { AlertCircle, Moon, Plus } from 'lucide-react';
 import { cn } from '../../../lib/utils';
 import { findMatchingLocalUser, isGenericPlaceholderName } from '../../../lib/crmActivityIndex';
 import {
-  getCachedBookingsForComplex,
   getCachedVenueProfile,
-  subscribeToBookings,
   subscribeToCourts,
   subscribeToVenueProfile
 } from '../../../lib/firestoreSync';
@@ -22,6 +20,7 @@ import {
   getActiveMatchesForOperationalDate,
   resolveAgendaGridTimeline
 } from '../domain/agendaTemporalHelpers';
+import { useAgendaBookings } from '../hooks/useAgendaBookings';
 import type {
   ScheduleViewMode,
   ScheduleViewProps
@@ -41,10 +40,33 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   users,
   onDayBookingsCountChange,
   initialCourts,
-  initialBookings
+  controlledBookings,
+  initialBookings,
+  bookingQueryAdapter
 }) => {
   // 1. Selector Dual de Vista: Calendario vs. Lista
   const [viewMode, setViewMode] = useState<ScheduleViewMode>('calendar');
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia('(min-width: 1024px)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia('(min-width: 1024px)');
+    setIsDesktopViewport(mq.matches);
+    const handler = (e: MediaQueryListEvent) => setIsDesktopViewport(e.matches);
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', handler);
+      return () => mq.removeEventListener('change', handler);
+    }
+    mq.addListener?.(handler);
+    return () => mq.removeListener?.(handler);
+  }, []);
 
   const getMatchHostDisplayName = useCallback((m: Match) => {
     if (users && users.length > 0) {
@@ -78,11 +100,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     getTodayLocalYMD(normalizeComplexSchedule(complexId ? getCachedVenueProfile(complexId) : null).timeZone)
   );
 
-  // Firestore snapshots en memoria inicializados con props o caché compartida
-  const [matches, setMatches] = useState<Match[]>(() => {
-    if (Array.isArray(initialBookings)) return initialBookings;
-    return complexId ? getCachedBookingsForComplex(complexId) ?? [] : [];
-  });
   const [courts, setCourts] = useState<Court[]>(() =>
     Array.isArray(initialCourts) ? initialCourts : []
   );
@@ -90,16 +107,13 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     () => Array.isArray(initialCourts) && initialCourts.length > 0
   );
 
-  // Sincronizar en memoria si llegan initialCourts/initialBookings desde App
+  // Sincronizar en memoria si llegan initialCourts desde App
   useEffect(() => {
     if (Array.isArray(initialCourts) && initialCourts.length > 0) {
       setCourts(initialCourts);
       setIsCourtsLoaded(true);
     }
-    if (Array.isArray(initialBookings) && initialBookings.length > 0) {
-      setMatches(initialBookings);
-    }
-  }, [initialCourts, initialBookings]);
+  }, [initialCourts]);
 
   // 1.3. Multiselección de Canchas en Grilla persistida en localStorage
   const [selectedCourtIds, setSelectedCourtIds] = useState<(string | number)[]>(() => {
@@ -183,7 +197,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     });
   };
 
-  // Firestore reactive subscriptions (Multi-tenant scoped to complexId, compartidas sin duplicar lecturas)
+  // Suscripciones acotadas de Agenda para canchas y perfil del complejo (las reservas se cargan vía useAgendaBookings)
   useEffect(() => {
     hasUserSelectedDateRef.current = false;
     if (!complexId) {
@@ -196,10 +210,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       setVenueProfile(cachedVenue);
       setSelectedDateStr(getTodayLocalYMD(normalizeComplexSchedule(cachedVenue).timeZone));
     }
-
-    const unsubBookings = subscribeToBookings(complexId, (bookingsList) => {
-      setMatches(Array.isArray(bookingsList) ? bookingsList : []);
-    });
 
     const unsubCourts = subscribeToCourts(complexId, (courtsList) => {
       const validCourts = Array.isArray(courtsList) ? courtsList : [];
@@ -225,7 +235,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     });
 
     return () => {
-      unsubBookings();
       unsubCourts();
       unsubVenue();
     };
@@ -257,6 +266,34 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     return () => clearInterval(timer);
   }, []);
 
+  const isListVisible = viewMode === 'list' || isDesktopViewport;
+  const effectiveControlledBookings = controlledBookings ?? initialBookings;
+
+  const {
+    calendarBookings,
+    listBookings,
+    isLoadingCalendar,
+    isLoadingList,
+    calendarError,
+    listError,
+    hasMorePast,
+    hasMoreFuture,
+    isLoadingMorePast,
+    isLoadingMoreFuture,
+    loadMorePastBookings,
+    loadMoreFutureBookings,
+    refresh: refreshAgendaBookings,
+  } = useAgendaBookings({
+    complexId,
+    selectedDateStr,
+    schedule: complexSchedule,
+    nowMs,
+    isListVisible,
+    controlledBookings: effectiveControlledBookings,
+    users,
+    adapter: bookingQueryAdapter,
+  });
+
   // Canchas activas filtradas para la proyección en paralelo
   const displayedCourts = useMemo(() => {
     const selected = courts.filter(c => selectedCourtIds.some(id => String(id) === String(c.id)));
@@ -271,8 +308,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
   // Partidos activos del día operativo seleccionado bajo criterio temporal compartido
   const dayActiveMatches = useMemo(
-    () => getActiveMatchesForOperationalDate(matches, selectedDateStr, complexSchedule),
-    [matches, selectedDateStr, complexSchedule]
+    () => getActiveMatchesForOperationalDate(calendarBookings, selectedDateStr, complexSchedule),
+    [calendarBookings, selectedDateStr, complexSchedule]
   );
 
   const dayBookingsCount = dayActiveMatches.length;
@@ -294,10 +331,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     [complexSchedule, selectedDateStr, dayActiveMatches, nowMs, slotHeight]
   );
 
-  // Clasificación cronológica unificada de partidos para la Vista Lista
+  // Clasificación cronológica unificada de partidos para la Vista Lista (sobre rango acotado + páginas por cursor)
   const { enJuego, proximos, jugados, cancelados } = useMemo(
-    () => classifyAndSortAgendaMatches(matches, complexSchedule, nowMs),
-    [matches, complexSchedule, nowMs]
+    () => classifyAndSortAgendaMatches(listBookings, complexSchedule, nowMs),
+    [listBookings, complexSchedule, nowMs]
   );
 
   const monthYearHeading = useMemo(
@@ -383,7 +420,43 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               style={{ touchAction: 'pan-x pan-y' }}
               className="flex-1 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none p-3 sm:p-4 pb-24 lg:pb-4 overflow-hidden select-none relative flex flex-col"
             >
-              {(!gridTimeline.isOpenDay && !gridTimeline.isHistoricalClosedDay) || gridTimeline.hourRows.length === 0 ? (
+              {calendarError && (
+                <div
+                  role="alert"
+                  className="mb-3 px-3 py-2.5 rounded-[6px] bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 text-xs flex items-start justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle size={15} className="shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                    <div className="space-y-0.5 min-w-0">
+                      <p className="font-semibold">No se pudieron cargar las reservas de esta semana</p>
+                      <p className="text-[11px] opacity-90 break-words">{calendarError.message}</p>
+                      {calendarError.isMissingIndex && calendarError.indexUrl && (
+                        <a
+                          href={calendarError.indexUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-block text-[11px] font-semibold underline"
+                        >
+                          Crear índice requerido en Firestore
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={refreshAgendaBookings}
+                    className="shrink-0 px-2.5 py-1 rounded-[6px] bg-[#129D44] hover:bg-[#099309] text-white font-bold text-[11px] cursor-pointer"
+                  >
+                    Reintentar
+                  </button>
+                </div>
+              )}
+
+              {calendarError && calendarBookings.length === 0 ? null : isLoadingCalendar && calendarBookings.length === 0 ? (
+                <div className="flex flex-col items-center justify-center py-20 text-[#999494] dark:text-slate-400 text-xs font-medium">
+                  Cargando reservas de la semana...
+                </div>
+              ) : (!gridTimeline.isOpenDay && !gridTimeline.isHistoricalClosedDay) || gridTimeline.hourRows.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-20 text-[#999494]">
                   <Moon size={44} className="mb-4 opacity-40 text-[#999494] dark:text-slate-600" />
                   <p className="font-bold text-base text-[#535353] dark:text-slate-300">
@@ -432,6 +505,15 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               courtsCount={courts.length}
               getMatchHostDisplayName={getMatchHostDisplayName}
               onMatchClick={onMatchClick}
+              isLoading={isLoadingList}
+              error={listError}
+              onRetry={refreshAgendaBookings}
+              hasMorePast={hasMorePast}
+              hasMoreFuture={hasMoreFuture}
+              isLoadingMorePast={isLoadingMorePast}
+              isLoadingMoreFuture={isLoadingMoreFuture}
+              onLoadMorePast={loadMorePastBookings}
+              onLoadMoreFuture={loadMoreFutureBookings}
             />
           </div>
         </div>

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { AlertCircle } from 'lucide-react';
 import type {
   AgendaListSectionConfig,
   AgendaListSectionProps,
@@ -18,6 +19,15 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
   courtsCount,
   getMatchHostDisplayName,
   onMatchClick,
+  isLoading = false,
+  error = null,
+  onRetry,
+  hasMorePast = false,
+  hasMoreFuture = false,
+  isLoadingMorePast = false,
+  isLoadingMoreFuture = false,
+  onLoadMorePast,
+  onLoadMoreFuture,
 }) => {
   const [internalCollapsedSections, setInternalCollapsedSections] =
     useState<AgendaSectionCollapseState>({
@@ -34,6 +44,9 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
       }));
     });
 
+  const totalLoadedItems =
+    enJuego.length + proximos.length + jugados.length + cancelados.length;
+
   const sections: AgendaListSectionConfig[] = [
     {
       key: 'en_juego',
@@ -48,6 +61,10 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
       title: 'Próximos',
       emptyText: 'No hay próximos partidos programados.',
       items: proximos,
+      hasMore: hasMoreFuture,
+      isLoadingMore: isLoadingMoreFuture,
+      onLoadMore: onLoadMoreFuture,
+      loadMoreLabel: 'Cargar más próximos',
     },
     {
       key: 'jugados',
@@ -55,6 +72,10 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
       title: 'Jugados',
       emptyText: 'No hay partidos disputados registrados.',
       items: jugados,
+      hasMore: hasMorePast,
+      isLoadingMore: isLoadingMorePast,
+      onLoadMore: onLoadMorePast,
+      loadMoreLabel: 'Cargar más anteriores',
     },
     {
       key: 'cancelados',
@@ -63,22 +84,72 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
       emptyText: 'No hay reservas canceladas.',
       items: cancelados,
       isMutedTitle: true,
+      hasMore: hasMorePast || hasMoreFuture,
+      isLoadingMore: hasMorePast ? isLoadingMorePast : isLoadingMoreFuture,
+      onLoadMore: hasMorePast ? onLoadMorePast : onLoadMoreFuture,
+      loadMoreLabel: hasMorePast
+        ? 'Cargar más anteriores'
+        : 'Cargar más próximos',
     },
   ];
 
   return (
     <div className="space-y-3 pb-24 lg:pb-0">
-      {sections.map((section) => (
-        <AgendaListGroupCard
-          key={section.key}
-          section={section}
-          isCollapsed={Boolean(collapsedSections[section.key])}
-          onToggle={() => handleToggleSection(section.key)}
-          courtsCount={courtsCount}
-          getMatchHostDisplayName={getMatchHostDisplayName}
-          onMatchClick={onMatchClick}
-        />
-      ))}
+      {error && (
+        <div
+          role="alert"
+          className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none p-4 text-xs text-red-700 dark:text-red-300 flex items-start justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertCircle size={16} className="shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+            <div className="space-y-1 min-w-0">
+              <p className="font-semibold text-[#535353] dark:text-white">
+                No se pudieron cargar las reservas de la lista
+              </p>
+              <p className="text-[11px] text-[#999494] dark:text-slate-400 break-words">
+                {error.message}
+              </p>
+              {error.isMissingIndex && error.indexUrl && (
+                <a
+                  href={error.indexUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-block text-[11px] font-semibold text-[#129D44] underline"
+                >
+                  Crear índice requerido en Firestore
+                </a>
+              )}
+            </div>
+          </div>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="shrink-0 px-3 py-1.5 rounded-[6px] bg-[#129D44] hover:bg-[#099309] text-white font-bold text-[11px] transition-colors cursor-pointer"
+            >
+              Reintentar
+            </button>
+          )}
+        </div>
+      )}
+
+      {isLoading && totalLoadedItems === 0 && !error ? (
+        <div className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none p-6 text-center text-xs text-[#999494] dark:text-slate-400">
+          Cargando reservas...
+        </div>
+      ) : error && totalLoadedItems === 0 ? null : (
+        sections.map((section) => (
+          <AgendaListGroupCard
+            key={section.key}
+            section={section}
+            isCollapsed={Boolean(collapsedSections[section.key])}
+            onToggle={() => handleToggleSection(section.key)}
+            courtsCount={courtsCount}
+            getMatchHostDisplayName={getMatchHostDisplayName}
+            onMatchClick={onMatchClick}
+          />
+        ))
+      )}
     </div>
   );
 };

@@ -2,7 +2,7 @@ import { useCallback, useMemo, useState } from 'react';
 import { useFirebase } from '../../../components/FirebaseContext';
 import { resolveClientName, resolveClientPhone } from '../../../lib/firestoreSync';
 import { formatTimeInTimeZone, resolveTemporalTimeZone } from '../../../shared/temporal';
-import type { Court, FinancialMovementDocument, OperationDocument } from '../../../types';
+import type { Court, OperationDocument } from '../../../types';
 import { unifyMovements } from '../domain/movements';
 import { unifyOperations } from '../domain/operations';
 import { getPeriodRange } from '../domain/period';
@@ -19,7 +19,13 @@ import {
   type FinanceRowDisplay
 } from '../formatters/financeDisplayFormatters';
 import type { FinancePeriod, UnifiedOperationRecord } from '../types/finance.types';
+import {
+  findAssociatedMovementsForOperation,
+  useFinanceQueries
+} from './useFinanceQueries';
 import { useFinanceSubscriptions } from './useFinanceSubscriptions';
+
+export { findAssociatedMovementsForOperation };
 
 export type FinanceSectionTab = 'movements' | 'operations';
 export type MovementFilterValue = 'all' | 'reservas' | 'mostrador' | 'income' | 'expense';
@@ -52,20 +58,9 @@ export interface UseFinanceDataParams {
   complexId?: string;
   bookings?: any[];
   courts?: Court[];
+  users?: any[];
   financePeriod?: FinancePeriod;
   includeExpenseCatalog?: boolean;
-}
-
-export function findAssociatedMovementsForOperation(
-  op: OperationDocument,
-  financialMovements: ReadonlyArray<FinancialMovementDocument>
-): FinancialMovementDocument[] {
-  return financialMovements.filter(
-    (m) =>
-      m.operationId === op.id ||
-      (op.bookingId && (m.bookingId === op.bookingId || m.operationId === `${op.bookingId}-booking`)) ||
-      (op.id.endsWith('-booking') && (m.bookingId === op.id.replace('-booking', '') || m.operationId === op.id))
-  );
 }
 
 export function buildPendingSettleTargetFromOperation(
@@ -204,6 +199,7 @@ export function useFinanceData({
   complexId = '',
   bookings: parentBookings,
   courts: parentCourts,
+  users: parentUsers,
   financePeriod = 'today',
   includeExpenseCatalog = false
 }: UseFinanceDataParams) {
@@ -212,19 +208,65 @@ export function useFinanceData({
   const targetIds = useMemo(() => (targetId ? [targetId] : []), [targetId]);
 
   const {
+    courts,
+    users: subscribedUsers,
+    venueProfile,
+    expenseCategories,
+    expenseItems
+  } = useFinanceSubscriptions(targetId, {
+    includeExpenseCatalog,
+    skipCourtsSubscription: Array.isArray(parentCourts),
+    skipUsersSubscription: Array.isArray(parentUsers) && parentUsers.length > 0
+  });
+
+  const users = useMemo(() => {
+    if (Array.isArray(parentUsers) && parentUsers.length > 0) return parentUsers;
+    return subscribedUsers;
+  }, [parentUsers, subscribedUsers]);
+
+  const complexTimeZone = useMemo(
+    () => resolveTemporalTimeZone(venueProfile),
+    [venueProfile]
+  );
+
+  // -------------------------------------------------------------------------
+  // Ventana temporal del período seleccionado + período comparable anterior
+  // -------------------------------------------------------------------------
+  const effectiveFinancePeriod: FinancePeriod = !isOwner ? 'today' : financePeriod;
+
+  const periodRange = useMemo(() => {
+    return getPeriodRange(effectiveFinancePeriod, new Date(), complexTimeZone);
+  }, [effectiveFinancePeriod, complexTimeZone]);
+
+  const { current: currentRange, previous: previousRange } = periodRange;
+
+  // -------------------------------------------------------------------------
+  // Consultas acotadas, pendientes históricos, paginación y lecturas puntuales
+  // -------------------------------------------------------------------------
+  const {
     operations,
     financialMovements,
     legacyTransactions,
-    rawBookings,
-    courts,
-    users,
-    venueProfile,
-    expenseCategories,
-    expenseItems,
-    purgeLocalRecord
-  } = useFinanceSubscriptions(targetId, {
-    includeExpenseCatalog,
-    skipCourtsSubscription: Array.isArray(parentCourts)
+    bookings: rawBookings,
+    loading,
+    loadingMore,
+    error: financeError,
+    hasMoreMovements,
+    hasMoreOperations,
+    loadMore,
+    retry,
+    refresh,
+    purgeLocalRecord,
+    resolveOperationById,
+    resolveMovementsForOperation,
+    resolveBookingById,
+    resolveTransactionById
+  } = useFinanceQueries({
+    complexId: targetId,
+    windowStartMs: previousRange.start.getTime(),
+    windowEndMs: currentRange.end.getTime(),
+    timeZone: complexTimeZone,
+    isOwner
   });
 
   const [activeSection, setActiveSection] = useState<FinanceSectionTab>('movements');
@@ -237,7 +279,7 @@ export function useFinanceData({
     return courts;
   }, [parentCourts, courts]);
 
-  // Combinación unificada de reservas
+  // Combinación unificada de reservas (parentBookings es opcional para compatibilidad externa)
   const effectiveBookings = useMemo(() => {
     const map = new Map<string, any>();
     if (Array.isArray(parentBookings)) {
@@ -276,11 +318,6 @@ export function useFinanceData({
     });
     return map;
   }, [effectiveBookings]);
-
-  const complexTimeZone = useMemo(
-    () => resolveTemporalTimeZone(venueProfile),
-    [venueProfile]
-  );
 
   // 1. SECCIÓN MOVIMIENTOS: Libro diario de dinero real (unificación centralizada)
   const unifiedMovements = useMemo(() => {
@@ -338,17 +375,7 @@ export function useFinanceData({
     [combinedOperations, operations]
   );
 
-  // -------------------------------------------------------------------------
-  // Métricas Financieras del Período Seleccionado vs Período Anterior (Snapshot de Dominio)
-  // -------------------------------------------------------------------------
-  const effectiveFinancePeriod: FinancePeriod = !isOwner ? 'today' : financePeriod;
-
-  const periodRange = useMemo(() => {
-    return getPeriodRange(effectiveFinancePeriod, new Date(), complexTimeZone);
-  }, [effectiveFinancePeriod, complexTimeZone]);
-
-  const { current: currentRange } = periodRange;
-
+  // Snapshot contable acotado estrictamente al rango del período seleccionado
   const financeSnapshot = useMemo(() => {
     return buildFinanceViewSnapshot({
       targetIds,
@@ -467,6 +494,16 @@ export function useFinanceData({
     return groups;
   }, [activeSection, filteredCombinedMovements, filteredCombinedOperations, bookingsMap, operationsMap, effectiveCourts, users, complexTimeZone]);
 
+  const hasMore = isOwner
+    ? activeSection === 'movements'
+      ? hasMoreMovements
+      : hasMoreOperations
+    : false;
+
+  const loadMoreActiveSection = useCallback(() => {
+    return loadMore(activeSection);
+  }, [loadMore, activeSection]);
+
   return {
     targetId,
     operations,
@@ -488,6 +525,20 @@ export function useFinanceData({
     setSearchQuery,
     financeSnapshot,
     groupedTimelineItems,
-    findOperationByMovementOpId
+    findOperationByMovementOpId,
+    loading,
+    loadingMore,
+    financeError,
+    hasMore,
+    hasMoreMovements,
+    hasMoreOperations,
+    loadMore,
+    loadMoreActiveSection,
+    retry,
+    refresh,
+    resolveOperationById,
+    resolveMovementsForOperation,
+    resolveBookingById,
+    resolveTransactionById
   };
 }

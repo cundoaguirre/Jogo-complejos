@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Receipt, Search, X } from 'lucide-react';
+import { AlertCircle, ExternalLink, Loader2, Receipt, RefreshCw, Search, X } from 'lucide-react';
+import type { FinanceQueryError } from '../../../lib/financeQueries';
 import { cn } from '../../../lib/utils';
 import type { FinanceRowDisplay } from '../formatters/financeDisplayFormatters';
 import type {
@@ -28,6 +29,12 @@ export interface FinanceTimelineSectionProps {
   onChangeSearchQuery: (query: string) => void;
   groupedTimelineItems: FinanceTimelineGroup[];
   onSelectItem: (item: FinanceTimelineItem) => void;
+  isLoading?: boolean;
+  isLoadingMore?: boolean;
+  error?: FinanceQueryError | null;
+  hasMore?: boolean;
+  onLoadMore?: () => void;
+  onRetry?: () => void;
 }
 
 const MOVEMENT_FILTER_OPTIONS: Array<{ value: MovementFilterValue; label: string }> = [
@@ -86,7 +93,13 @@ export const FinanceTimelineSection: React.FC<FinanceTimelineSectionProps> = ({
   searchQuery,
   onChangeSearchQuery,
   groupedTimelineItems,
-  onSelectItem
+  onSelectItem,
+  isLoading = false,
+  isLoadingMore = false,
+  error = null,
+  hasMore = false,
+  onLoadMore,
+  onRetry
 }) => {
   const [isFilterOpen, setIsFilterOpen] = useState(false);
   const filterMenuRef = useRef<HTMLDivElement>(null);
@@ -244,8 +257,54 @@ export const FinanceTimelineSection: React.FC<FinanceTimelineSectionProps> = ({
           )}
         </div>
 
+        {/* Error explícito de consulta (nunca degradar silenciosamente a vacío) */}
+        {error && (
+          <div
+            role="alert"
+            className="rounded-xl bg-red-50 dark:bg-red-950/30 p-3.5 text-xs text-red-700 dark:text-red-300 flex flex-col gap-2"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle size={15} className="shrink-0 mt-0.5" />
+              <div className="flex-1 min-w-0">
+                <p className="font-bold leading-snug">Error al cargar Finanzas</p>
+                <p className="mt-0.5 leading-snug break-words">{error.message}</p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 pl-5">
+              {error.isMissingIndex && error.indexUrl && (
+                <a
+                  href={error.indexUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-bold underline hover:opacity-80"
+                >
+                  <span>Crear índice en Firebase</span>
+                  <ExternalLink size={12} />
+                </a>
+              )}
+              {onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="inline-flex items-center gap-1 font-bold text-red-800 dark:text-red-200 hover:underline cursor-pointer"
+                >
+                  <RefreshCw size={12} />
+                  <span>Reintentar</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Timeline agrupado por fecha */}
-        {groupedTimelineItems.length === 0 ? (
+        {isLoading && groupedTimelineItems.length === 0 && !error ? (
+          <div className="text-center py-16 text-[#999494]" aria-live="polite">
+            <Loader2 size={28} className="mx-auto mb-2 animate-spin opacity-60" />
+            <p className="text-xs sm:text-sm font-normal text-[#999494] dark:text-slate-400">
+              Cargando registros financieros...
+            </p>
+          </div>
+        ) : !error && groupedTimelineItems.length === 0 ? (
           <div className="text-center py-16 text-[#999494]">
             <Receipt size={34} className="mx-auto mb-2 opacity-30" />
             <p className="text-sm font-bold text-[#535353] dark:text-slate-300">
@@ -339,6 +398,21 @@ export const FinanceTimelineSection: React.FC<FinanceTimelineSectionProps> = ({
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {/* Paginación bajo demanda para historial financiero */}
+        {hasMore && !error && onLoadMore && (
+          <div className="pt-2 flex justify-center">
+            <button
+              type="button"
+              disabled={isLoadingMore}
+              onClick={onLoadMore}
+              className="px-4 py-2 rounded-full bg-[#F4F5F7] hover:bg-[#EAECEF] dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-bold text-[#535353] dark:text-slate-200 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2"
+            >
+              {isLoadingMore && <Loader2 size={13} className="animate-spin" />}
+              <span>{isLoadingMore ? 'Cargando...' : 'Cargar más'}</span>
+            </button>
           </div>
         )}
       </div>

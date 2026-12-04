@@ -21,7 +21,33 @@ export { BookingStepOneForm } from './components/BookingStepOneForm';
 export { BookingStepTwoPayment } from './components/BookingStepTwoPayment';
 export { DurationSelector } from './components/DurationSelector';
 export { StartTimeStaggeredPicker } from './components/StartTimeStaggeredPicker';
-export { useCreateMatchModal } from './hooks/useCreateMatchModal';
+export {
+  useCreateMatchModal,
+  subscribeToModalAvailability,
+} from './hooks/useCreateMatchModal';
+export {
+  useAgendaBookings,
+  executeAgendaPagedStep,
+  createEmptyAgendaPagedSlice,
+  type AgendaPagedSliceState,
+  type ExecuteAgendaPagedStepParams,
+  type UseAgendaBookingsParams,
+  type UseAgendaBookingsResult,
+} from './hooks/useAgendaBookings';
+
+export {
+  AGENDA_LIST_PAST_DAYS,
+  AGENDA_LIST_FUTURE_DAYS,
+  AGENDA_LIST_PAGE_SIZE,
+  resolveAgendaCalendarWeekRange,
+  resolveModalAvailabilityRange,
+  resolveAgendaListLiveWindow,
+  isAgendaRangeCoveredBy,
+  filterMatchesToDateRange,
+  appendDeduplicatedBookings,
+  mergeAgendaBookingSources,
+  type AgendaListWindowBounds,
+} from './domain/agendaQueryRanges';
 
 export {
   getTodayLocalYMD,

@@ -45,6 +45,10 @@ import {
   ScheduleView,
   CreateMatchModal,
 } from './modules/agenda';
+import {
+  fetchBookingById,
+  subscribeToBookingsCacheInvalidation,
+} from './lib/bookings';
 import { doc, getDoc } from 'firebase/firestore';
 import { db, auth } from './lib/firebase';
 import { 
@@ -5125,10 +5129,36 @@ export default function App() {
     return formatCalendarDateEs(todayYmd, 'weekday_day_month_long');
   }, [activeComplex]);
 
-  // Memoized OperationDocument for selectedMatch in Agenda with live reactive lookup from activeBookings
+  // Sincronización puntual (1 doc) de selectedMatch cuando ocurre una mutación mientras está abierto en Agenda
+  const unifiedCrmUsersRef = useRef<User[]>([]);
+  const selectedMatchId = selectedMatch?.id ? String(selectedMatch.id) : '';
+  useEffect(() => {
+    if (!activeComplexId || !selectedMatchId) return;
+    let cancelled = false;
+    return subscribeToBookingsCacheInvalidation(activeComplexId, () => {
+      void fetchBookingById(activeComplexId, selectedMatchId, {
+        users: unifiedCrmUsersRef.current,
+      })
+        .then((fresh) => {
+          if (cancelled) return;
+          if (fresh) {
+            setSelectedMatch((prev) =>
+              prev && String(prev.id) === selectedMatchId ? fresh : prev
+            );
+          } else {
+            setSelectedMatch((prev) =>
+              prev && String(prev.id) === selectedMatchId ? null : prev
+            );
+          }
+        })
+        .catch(() => {});
+    });
+  }, [activeComplexId, selectedMatchId]);
+
+  // Memoized OperationDocument for selectedMatch in Agenda (desacoplado de activeBookings global)
   const selectedMatchOperation = useMemo<OperationDocument | null>(() => {
     if (!selectedMatch || !selectedMatch.id) return null;
-    const liveBooking = activeBookings.find(b => String(b.id) === String(selectedMatch.id)) || selectedMatch;
+    const liveBooking = selectedMatch;
     const bId = String(liveBooking.id);
     const tot = Number(liveBooking.price_total ?? liveBooking.price ?? 0);
     const paid = Number(liveBooking.amount_paid ?? liveBooking.deposit ?? 0);
@@ -5171,7 +5201,7 @@ export default function App() {
       metadata: { originalDoc: liveBooking },
       originalDoc: liveBooking
     };
-  }, [selectedMatch, activeBookings, activeComplexId, activeComplex]);
+  }, [selectedMatch, activeComplexId, activeComplex]);
 
   const [subcollectionObligations, setSubcollectionObligations] = useState<any[]>([]);
 
@@ -5260,6 +5290,7 @@ export default function App() {
   const { crmUsers: unifiedCrmUsers, userMetricsMap: unifiedUserMetricsMap } = useMemo(() => {
     return buildCrmActivityIndex(users, activeBookings, activeComplexId, new Date(), [], getHiddenClientsForComplex(activeComplexId), activeComplex);
   }, [users, activeBookings, activeComplexId, activeComplex]);
+  unifiedCrmUsersRef.current = unifiedCrmUsers;
 
   // Cálculo y sincronización de obligaciones semanales (Carril B: Turnos de Jogo)
   const weeklyObligations = useMemo(() => {
@@ -5916,7 +5947,6 @@ export default function App() {
                   key="view-schedule"
                   complexId={activeComplexId}
                   initialCourts={courts}
-                  initialBookings={activeBookings}
                   users={unifiedCrmUsers}
                   onMatchClick={setSelectedMatch} 
                   onNewBooking={(prefillData?: any) => {
@@ -5952,7 +5982,6 @@ export default function App() {
                 <FinanceView 
                   key="view-finance" 
                   complexId={activeComplexId} 
-                  bookings={activeBookings}
                   courts={courts}
                   users={unifiedCrmUsers}
                   onNavigateToUserProfile={handleUserClick} 
@@ -6000,7 +6029,7 @@ export default function App() {
             onClose={() => setSelectedMatch(null)} 
             operation={selectedMatchOperation}
             users={unifiedCrmUsers}
-            bookings={activeBookings}
+            bookings={selectedMatch ? [selectedMatch] : []}
             complexId={activeComplexId}
             onOpenFullTicket={(op) => {
               setAgendaTicketModalOp(op);
@@ -6054,7 +6083,7 @@ export default function App() {
             venueProfile={activeComplex ?? undefined}
             originSection="operations"
             users={unifiedCrmUsers}
-            bookings={activeBookings}
+            bookings={selectedMatch ? [selectedMatch] : []}
             complexId={activeComplexId}
             onRegisterPayment={(op) => {
               setAgendaTicketModalOp(null);
@@ -6089,7 +6118,7 @@ export default function App() {
             complexId={activeComplexId}
             operatorId={auth.currentUser?.uid || 'pos_operator'}
             users={unifiedCrmUsers}
-            bookings={activeBookings}
+            bookings={selectedMatch ? [selectedMatch] : []}
             onSuccess={() => {
               setAgendaSettleTarget(null);
             }}

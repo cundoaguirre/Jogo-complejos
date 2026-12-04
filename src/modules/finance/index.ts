@@ -34,6 +34,11 @@ export {
   type UseFinanceSubscriptionsOptions
 } from './hooks/useFinanceSubscriptions';
 export {
+  useFinanceQueries,
+  type UseFinanceQueriesParams,
+  type UseFinanceQueriesResult
+} from './hooks/useFinanceQueries';
+export {
   useFinanceChartData,
   type FinanceChartDataState,
   type UseFinanceChartDataParams,

@@ -36,6 +36,9 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
     allHalfHourSlots,
     displayHours,
     isClosedDay,
+    isLoadingAvailability,
+    availabilityError,
+    retryAvailability,
     isJogoCreated,
     endTimeStr,
     errorMessage,
@@ -89,7 +92,8 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
     (!data.host_id && !data.clientName) ||
     !data.date ||
     !data.time ||
-    !data.court_id;
+    !data.court_id ||
+    Boolean(availabilityError && !(data.status === 'cancelado' || data.status === 'cancelled'));
 
   return (
     <>
@@ -223,6 +227,9 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
                 onCourtChange={handleCourtChange}
                 errorMessage={errorMessage}
                 isClosedDay={isClosedDay}
+                isLoadingAvailability={isLoadingAvailability}
+                availabilityError={availabilityError}
+                onRetryAvailability={retryAvailability}
               />
 
               <div className="flex flex-col gap-2 px-4 sm:px-5 py-3.5 shrink-0 bg-[#f4f6f7] dark:bg-slate-900">
