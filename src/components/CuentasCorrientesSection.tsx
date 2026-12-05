@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { 
   Clock, 
   Search, 
@@ -16,26 +16,35 @@ import {
 import { motion, AnimatePresence } from 'framer-motion';
 import type { User as UserType } from '../types';
 import { 
-  subscribeToTransactions, 
   subscribeToClients,
   settleFiadoTransaction,
   resolveClientName 
 } from '../lib/firestoreSync';
+import {
+  fetchFinancePendingDebts,
+  subscribeToFinanceCacheInvalidation,
+  TRANSACTIONS_COLLECTION_NAME,
+  type FinanceQueryAdapter,
+} from '../lib/financeQueries';
+import { sharedEntityStore } from '../shared/data';
 
 interface CuentasCorrientesSectionProps {
   complexId?: string;
   onNavigateToPOS?: () => void;
+  financeQueryAdapter?: FinanceQueryAdapter;
 }
 
 export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> = ({
   complexId = '',
-  onNavigateToPOS
+  onNavigateToPOS,
+  financeQueryAdapter,
 }) => {
-  const targetId = complexId;
+  const targetId = String(complexId || '').trim();
 
   const [transactions, setTransactions] = useState<any[]>([]);
   const [clients, setClients] = useState<UserType[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [settleError, setSettleError] = useState<string | null>(null);
   
   // Settle modal state
   const [settlingTx, setSettlingTx] = useState<{
@@ -49,10 +58,59 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
   const [selectedSettlementMethod, setSelectedSettlementMethod] = useState<'efectivo' | 'transferencia' | 'tarjeta'>('efectivo');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Subscriptions
+  const loadPendingTransactions = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!targetId) {
+        setTransactions([]);
+        return;
+      }
+      try {
+        const res = await fetchFinancePendingDebts(targetId, {
+          includeLegacyBookings: false,
+          includeLegacyTransactions: true,
+          adapter: financeQueryAdapter,
+          signal,
+        });
+        if (signal?.aborted) return;
+        const merged = new Map<string, any>();
+        for (const tx of res.legacyTransactions || []) {
+          if (tx?.id) merged.set(String(tx.id), tx);
+        }
+        // También incorporar transacciones fiado ya presentes en EntityStore para el complejo
+        for (const cachedTx of sharedEntityStore.listEntities<any>(
+          targetId,
+          TRANSACTIONS_COLLECTION_NAME,
+          (t) =>
+            t.paymentStatus === 'fiado' ||
+            (Array.isArray(t.payments) && t.payments.some((p: any) => p.method === 'fiado' && p.amount > 0)),
+          { allowStale: false, minFidelity: 'raw', touchAccess: false }
+        )) {
+          if (cachedTx?.id && !merged.has(String(cachedTx.id))) {
+            merged.set(String(cachedTx.id), cachedTx);
+          }
+        }
+        setTransactions(Array.from(merged.values()));
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || signal?.aborted) return;
+        console.warn('[CuentasCorrientes] Error cargando deudas fiado acotadas:', err);
+      }
+    },
+    [targetId, financeQueryAdapter]
+  );
+
+  // Bounded pending debt fetch + client subscription + invalidation refresh (0 full /transactions snapshot)
   useEffect(() => {
-    const unsubTx = subscribeToTransactions(targetId, (txList) => {
-      setTransactions(txList);
+    if (!targetId) {
+      setTransactions([]);
+      setClients([]);
+      return;
+    }
+
+    const controller = new AbortController();
+    void loadPendingTransactions(controller.signal);
+
+    const unsubInvalidation = subscribeToFinanceCacheInvalidation(targetId, () => {
+      void loadPendingTransactions();
     });
 
     const unsubClients = subscribeToClients(targetId, (cList) => {
@@ -60,10 +118,11 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
     });
 
     return () => {
-      unsubTx();
+      controller.abort();
+      unsubInvalidation();
       unsubClients();
     };
-  }, [targetId]);
+  }, [targetId, loadPendingTransactions]);
 
   // Pending fiado transactions
   const pendingFiados = useMemo(() => {
@@ -104,6 +163,7 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
   const handleConfirmSettle = async () => {
     if (!settlingTx) return;
     setIsSubmitting(true);
+    setSettleError(null);
     try {
       await settleFiadoTransaction({
         transactionId: settlingTx.id,
@@ -115,7 +175,7 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
       setSettlingTx(null);
     } catch (err: any) {
       console.error('Error al saldar fiado:', err);
-      alert(`Error al saldar deuda: ${err?.message || 'Reintentá nuevamente.'}`);
+      setSettleError(err?.message || 'Reintentá nuevamente.');
     } finally {
       setIsSubmitting(false);
     }
@@ -329,6 +389,13 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
                   })}
                 </div>
               </div>
+
+              {settleError && (
+                <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300 font-medium flex items-center gap-2">
+                  <AlertCircle size={15} className="shrink-0" />
+                  <span>Error al saldar deuda: {settleError}</span>
+                </div>
+              )}
 
               <div className="pt-2 flex gap-2">
                 <button

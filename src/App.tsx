@@ -33,7 +33,7 @@ import {
   usePlayedBookingsSync,
   useWeeklyBilling,
 } from './modules/billing';
-import { useCrmBookings, useUserDetailBookings } from './modules/crm';
+import { useCrmBookings, useUserDetailBookings, useUserDetailFinance } from './modules/crm';
 import { useCohortBookings } from './modules/analytics';
 import { computeRetentionCohorts } from './lib/analyticsCohortQueries';
 import { createSaasInvitation } from './lib/invitations';
@@ -72,9 +72,6 @@ import {
   subscribeToVenueProfile,
   getCachedVenueProfile,
   saveVenueProfileInFirestore,
-  subscribeToTransactions,
-  subscribeToOperations,
-  subscribeToFinancialMovements,
   registerBookingPaymentInFirestore
 } from './lib/firestoreSync';
 import type { OperationDocument, FinancialMovementDocument, FinancialPaymentMethod } from './types';
@@ -577,10 +574,9 @@ const UserDetailModal = ({
   const [activeSection, setActiveSection] = useState<'Datos' | 'Historial' | 'Información'>('Datos');
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(user);
-  const [operations, setOperations] = useState<OperationDocument[]>([]);
-  const [financialMovements, setFinancialMovements] = useState<FinancialMovementDocument[]>([]);
-  const [legacyTransactions, setLegacyTransactions] = useState<any[]>([]);
-  const [venueProfile, setVenueProfile] = useState<any>(null);
+  const [venueProfile, setVenueProfile] = useState<any>(() =>
+    complexId ? getCachedVenueProfile(String(complexId).trim()) : null
+  );
   const [activeTooltip, setActiveTooltip] = useState<string | null>(null);
   const [pendingExpanded, setPendingExpanded] = useState(true);
   const [recentExpanded, setRecentExpanded] = useState(true);
@@ -681,55 +677,52 @@ const UserDetailModal = ({
     }
   }, [user, existingUsers]);
 
-  // Real-time subscriptions strictly scoped to active complex
+  const {
+    operations,
+    legacyTransactions,
+    loadMovementsForOperation,
+  } = useUserDetailFinance({
+    complexId,
+    user: currentUser,
+    bookings: resolvedBookings,
+    enabled: Boolean(currentUser && complexId),
+  });
+
+  // Reutilizar venueProfile desde caché en memoria y suscribir solo si modal está abierto y falta en caché
   useEffect(() => {
     const targetId = String(complexId || '').trim();
-    if (!targetId) return;
-
-    const unsubOps = subscribeToOperations(targetId, (ops) => {
-      setOperations(Array.isArray(ops) ? ops : []);
-    });
-
-    const unsubMovs = subscribeToFinancialMovements(targetId, (movs) => {
-      setFinancialMovements(Array.isArray(movs) ? movs : []);
-    });
-
-    const unsubTxs = subscribeToTransactions(targetId, (txs) => {
-      setLegacyTransactions(Array.isArray(txs) ? txs : []);
-    });
-
+    if (!currentUser || !targetId) {
+      return;
+    }
+    const cached = getCachedVenueProfile(targetId);
+    if (cached) {
+      setVenueProfile(cached);
+      return;
+    }
     const unsubVenue = subscribeToVenueProfile(targetId, (prof) => {
       setVenueProfile(prof);
     });
-
     return () => {
-      unsubOps();
-      unsubMovs();
-      unsubTxs();
       unsubVenue();
     };
-  }, [complexId]);
+  }, [complexId, Boolean(currentUser)]);
 
-  // Open the exact operation ticket modal used in Finanzas
+  // Open the exact operation ticket modal used in Finanzas (lectura puntual bajo demanda)
   const handleOpenTicket = (op: OperationDocument) => {
-    const associatedMovements = financialMovements.filter(m => 
-      m.operationId === op.id || 
-      (op.bookingId && (m.bookingId === op.bookingId || m.operationId === `${op.bookingId}-booking`)) ||
-      (op.id.endsWith('-booking') && (m.bookingId === op.id.replace('-booking', '') || m.operationId === op.id))
-    );
-    setTicketModalMovements(associatedMovements);
+    setTicketModalMovements([]);
     setTicketModalOperation(op);
+    void loadMovementsForOperation(op).then((associatedMovements) => {
+      setTicketModalMovements(associatedMovements);
+    });
   };
 
-  // Open the perforated operation card modal
+  // Open the perforated operation card modal (lectura puntual bajo demanda)
   const handleOpenOperationCard = (op: OperationDocument) => {
-    const associatedMovements = financialMovements.filter(m => 
-      m.operationId === op.id || 
-      (op.bookingId && (m.bookingId === op.bookingId || m.operationId === `${op.bookingId}-booking`)) ||
-      (op.id.endsWith('-booking') && (m.bookingId === op.id.replace('-booking', '') || m.operationId === op.id))
-    );
-    setTicketModalMovements(associatedMovements);
+    setTicketModalMovements([]);
     setCardModalOperation(op);
+    void loadMovementsForOperation(op).then((associatedMovements) => {
+      setTicketModalMovements(associatedMovements);
+    });
   };
 
   if (!currentUser) return null;

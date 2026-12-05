@@ -12,3 +12,9 @@ export {
   type UseUserDetailBookingsParams,
   type UseUserDetailBookingsResult,
 } from './useUserDetailBookings';
+
+export {
+  useUserDetailFinance,
+  type UseUserDetailFinanceParams,
+  type UseUserDetailFinanceResult,
+} from './useUserDetailFinance';

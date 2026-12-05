@@ -18,6 +18,7 @@ import {
   type BookingTemporalContext,
   type TemporalContext,
 } from '../shared/temporal';
+import { sharedInFlightCoordinator } from '../shared/data';
 import type { Match, User } from '../types';
 import {
   BookingQueryError,
@@ -27,6 +28,7 @@ import {
   getCachedBookingsCoveringRange,
   getComplexCacheEpoch,
   markBookingsCacheStale,
+  patchBookingsInCache,
   storeBillingJogoBookingsCache,
   toBookingQueryError,
   assertValidComplexId,
@@ -440,11 +442,6 @@ interface InternalWeeklyBillingPayload {
   usedOverflowPagination: boolean;
 }
 
-const inFlightWeeklyJogoFetches = new WeakMap<
-  BookingQueryAdapter,
-  Map<string, Promise<InternalWeeklyBillingPayload>>
->();
-
 /**
  * Obtiene únicamente las reservas `createdSource === 'jogo'` relevantes para los períodos cerrados
  * del complejo activo, usando:
@@ -529,18 +526,16 @@ export async function fetchClosedPeriodJogoBookings(
   }
 
   const adapter = params?.adapter ?? defaultBookingQueryAdapter;
-  const dedupeKey = `${cleanComplexId}::${range.startDate}::${range.endDate}::${fastLimit}::${pageSize}`;
+  const dedupeKey = `weekly_jogo::${cleanComplexId}::${range.startDate}::${range.endDate}::${fastLimit}::${pageSize}`;
 
-  let adapterMap = inFlightWeeklyJogoFetches.get(adapter);
-  if (!adapterMap) {
-    adapterMap = new Map<string, Promise<InternalWeeklyBillingPayload>>();
-    inFlightWeeklyJogoFetches.set(adapter, adapterMap);
-  }
-
-  let sharedPromise = params?.forceRefresh ? undefined : adapterMap.get(dedupeKey);
-  if (!sharedPromise) {
-    const startEpoch = getComplexCacheEpoch(cleanComplexId);
-    sharedPromise = (async (): Promise<InternalWeeklyBillingPayload> => {
+  const payload = await sharedInFlightCoordinator.run<InternalWeeklyBillingPayload>({
+    scope: adapter,
+    key: dedupeKey,
+    signal: params?.signal,
+    forceNew: params?.forceRefresh,
+    abortMessage: 'Operación de reservas cancelada.',
+    task: async (ctx) => {
+      const startEpoch = getComplexCacheEpoch(cleanComplexId);
       try {
         const colRef = adapter.collection(adapter.db, 'bookings');
         const fastQuery = adapter.query(
@@ -570,11 +565,9 @@ export async function fetchClosedPeriodJogoBookings(
         if (hasOverflow) {
           strategy = 'doc_id_cursor_paginated';
           coversAllJogo = true;
-          collectedById.clear();
 
           // Nivel 2: paginación determinista por cursor de ID de documento sobre `complexId == X`.
-          // No requiere índices compuestos nuevos y recupera el 100% de turnos `jogo`,
-          // incluyendo reservas legacy sin campo `date` más allá de `fastLimit`.
+          // Conserva los registros recolectados en el lote inicial (sin .clear()) y fusiona por ID.
           const maxPages = Math.max(
             MAX_PAGINATION_PAGES,
             Math.ceil(MAX_OVERFLOW_PAGINATION_DOCS / pageSize)
@@ -583,6 +576,11 @@ export async function fetchClosedPeriodJogoBookings(
           let pageCounter = 0;
 
           do {
+            if (!ctx.hasActiveWaiters() || ctx.signal.aborted) {
+              throw Object.assign(new Error('Operación de reservas cancelada.'), {
+                name: 'AbortError',
+              });
+            }
             const page = await fetchComplexBookingsDocIdPage({
               adapter,
               complexId: cleanComplexId,
@@ -649,23 +647,17 @@ export async function fetchClosedPeriodJogoBookings(
           strategy,
           usedOverflowPagination: hasOverflow,
         };
-      } catch (err) {
+      } catch (err: any) {
+        if (err?.name === 'AbortError') throw err;
         throw toBookingQueryError(err, {
           operation: 'fetch_weekly_billing',
           complexId: cleanComplexId,
           range,
         });
-      } finally {
-        const currentMap = inFlightWeeklyJogoFetches.get(adapter);
-        if (currentMap?.get(dedupeKey) === sharedPromise) {
-          currentMap.delete(dedupeKey);
-        }
       }
-    })();
-    adapterMap.set(dedupeKey, sharedPromise);
-  }
+    },
+  });
 
-  const payload = await awaitWithAbortSignal(sharedPromise, params?.signal);
   throwIfAborted(params?.signal);
 
   const bookings = payload.rawDocs.map((raw) =>
@@ -957,11 +949,6 @@ function computeNextPendingBookingEndAtMs(
   return earliestEndMs;
 }
 
-const inFlightSyncByAdapter = new WeakMap<
-  BookingQueryAdapter,
-  Map<string, Promise<SyncPlayedBookingsFromFirestoreResult>>
->();
-
 /**
  * Orquestador desacoplado de `syncPlayedBookings`:
  * Obtiene únicamente candidatos elegibles desde Firestore mediante consultas acotadas,
@@ -1001,109 +988,106 @@ export async function syncPlayedBookingsFromFirestore(
   const nowMs = now instanceof Date && Number.isFinite(now.getTime()) ? now.getTime() : Date.now();
   const syncedSet = params?.syncedIds ?? getSyncedBookingIdsSet();
 
-  let adapterInFlight = inFlightSyncByAdapter.get(adapter);
-  if (!adapterInFlight) {
-    adapterInFlight = new Map<string, Promise<SyncPlayedBookingsFromFirestoreResult>>();
-    inFlightSyncByAdapter.set(adapter, adapterInFlight);
-  }
+  return sharedInFlightCoordinator.run<SyncPlayedBookingsFromFirestoreResult>({
+    scope: adapter,
+    key: `sync_played::${cleanComplexId}`,
+    signal: params?.signal,
+    abortMessage: 'Operación de reservas cancelada.',
+    task: async (ctx) => {
+      const fetchRes = await fetchCandidateBookingsForPlayedSync({
+        complexId: cleanComplexId,
+        temporalContext: params?.temporalContext,
+        now,
+        maxDate: params?.maxDate,
+        pageSize: params?.pageSize,
+        fastLimit: params?.fastLimit,
+        signal: ctx.signal,
+        adapter,
+      });
 
-  let runPromise = adapterInFlight.get(cleanComplexId);
-  if (!runPromise) {
-    runPromise = (async (): Promise<SyncPlayedBookingsFromFirestoreResult> => {
-      try {
-        const fetchRes = await fetchCandidateBookingsForPlayedSync({
-          complexId: cleanComplexId,
-          temporalContext: params?.temporalContext,
-          now,
-          maxDate: params?.maxDate,
-          pageSize: params?.pageSize,
-          fastLimit: params?.fastLimit,
-          signal: params?.signal,
-          adapter,
-        });
+      const toUpdate = selectPlayedBookingIdsToSync(
+        cleanComplexId,
+        fetchRes.candidates,
+        params?.temporalContext,
+        now,
+        syncedSet
+      );
 
-        const toUpdate = selectPlayedBookingIdsToSync(
-          cleanComplexId,
-          fetchRes.candidates,
-          params?.temporalContext,
-          now,
-          syncedSet
-        );
+      const updatedIds: string[] = [];
+      let failedCount = 0;
+      let writeError: unknown | null = null;
 
-        const updatedIds: string[] = [];
-        let failedCount = 0;
-        let writeError: unknown | null = null;
+      for (let i = 0; i < toUpdate.length; i += PLAYED_SYNC_BATCH_CHUNK_SIZE) {
+        const chunk = toUpdate.slice(i, i + PLAYED_SYNC_BATCH_CHUNK_SIZE);
+        const batch = batchAdapter.writeBatch(batchAdapter.db);
 
-        for (let i = 0; i < toUpdate.length; i += PLAYED_SYNC_BATCH_CHUNK_SIZE) {
-          const chunk = toUpdate.slice(i, i + PLAYED_SYNC_BATCH_CHUNK_SIZE);
-          const batch = batchAdapter.writeBatch(batchAdapter.db);
+        for (const bId of chunk) {
+          syncedSet.add(bId);
+          const bRef = batchAdapter.doc(batchAdapter.db, 'bookings', bId);
+          batch.update(bRef, {
+            status: 'jugado',
+            updatedAt: batchAdapter.serverTimestamp(),
+          });
+        }
 
+        try {
+          await batch.commit();
+          updatedIds.push(...chunk);
+        } catch (err) {
+          writeError = err;
+          failedCount += chunk.length;
+          console.warn('[WeeklyBilling] Error sincronizando reservas a jugado:', err);
           for (const bId of chunk) {
-            syncedSet.add(bId);
-            const bRef = batchAdapter.doc(batchAdapter.db, 'bookings', bId);
-            batch.update(bRef, {
-              status: 'jugado',
-              updatedAt: batchAdapter.serverTimestamp(),
-            });
+            syncedSet.delete(bId);
           }
-
-          try {
-            await batch.commit();
-            updatedIds.push(...chunk);
-          } catch (err) {
-            writeError = err;
-            failedCount += chunk.length;
-            console.warn('[WeeklyBilling] Error sincronizando reservas a jugado:', err);
-            for (const bId of chunk) {
-              syncedSet.delete(bId);
-            }
-            if (params?.throwOnWriteError) {
-              throw err;
-            }
-            break;
+          if (params?.throwOnWriteError) {
+            throw err;
           }
-        }
-
-        if (updatedIds.length > 0) {
-          console.log(
-            `[WeeklyBilling] Sincronizadas ${updatedIds.length} reservas a estado 'jugado' (consultados: ${fetchRes.metrics.docsRead}).`
-          );
-          if (params?.markCacheStaleOnWrite !== false) {
-            markBookingsCacheStale(cleanComplexId);
-          }
-        }
-
-        const updatedIdSet = new Set(updatedIds);
-        const nextPendingEndAtMs = computeNextPendingBookingEndAtMs(
-          fetchRes.candidates,
-          updatedIdSet,
-          params?.temporalContext,
-          nowMs
-        );
-
-        return {
-          syncedCount: updatedIds.length,
-          updatedIds,
-          nextPendingEndAtMs,
-          writeError,
-          metrics: {
-            ...fetchRes.metrics,
-            eligibleCount: toUpdate.length,
-            updatedCount: updatedIds.length,
-            failedCount,
-          },
-        };
-      } finally {
-        const currentMap = inFlightSyncByAdapter.get(adapter);
-        if (currentMap?.get(cleanComplexId) === runPromise) {
-          currentMap.delete(cleanComplexId);
+          break;
         }
       }
-    })();
-    adapterInFlight.set(cleanComplexId, runPromise);
-  }
 
-  return awaitWithAbortSignal(runPromise, params?.signal);
+      if (updatedIds.length > 0) {
+        console.log(
+          `[WeeklyBilling] Sincronizadas ${updatedIds.length} reservas a estado 'jugado' (consultados: ${fetchRes.metrics.docsRead}).`
+        );
+        const patchRes = patchBookingsInCache(
+          cleanComplexId,
+          updatedIds.map((bId) => ({ id: bId, patch: { status: 'jugado' } }))
+        );
+        if (params?.markCacheStaleOnWrite !== false) {
+          if (patchRes.affectedRanges.length > 0) {
+            for (const affectedRange of patchRes.affectedRanges) {
+              markBookingsCacheStale(cleanComplexId, affectedRange, { preserveEntityStore: true });
+            }
+          } else {
+            markBookingsCacheStale(cleanComplexId, undefined, { preserveEntityStore: true });
+          }
+        }
+      }
+
+      const updatedIdSet = new Set(updatedIds);
+      const nextPendingEndAtMs = computeNextPendingBookingEndAtMs(
+        fetchRes.candidates,
+        updatedIdSet,
+        params?.temporalContext,
+        nowMs
+      );
+
+      return {
+        syncedCount: updatedIds.length,
+        updatedIds,
+        nextPendingEndAtMs,
+        writeError,
+        metrics: {
+          ...fetchRes.metrics,
+          eligibleCount: toUpdate.length,
+          updatedCount: updatedIds.length,
+          failedCount,
+        },
+      };
+    },
+  });
 }
 
 // Helper interno reutilizado por el cálculo de lunes/domingo si se requiere en validaciones externas.

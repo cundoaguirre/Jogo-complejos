@@ -153,6 +153,7 @@ export interface UseAgendaBookingsParams {
   schedule: NormalizedComplexSchedule;
   nowMs: number;
   isListVisible: boolean;
+  isCalendarVisible?: boolean;
   controlledBookings?: Match[];
   users?: User[];
   adapter?: BookingQueryAdapter;
@@ -186,6 +187,7 @@ export function useAgendaBookings({
   schedule,
   nowMs,
   isListVisible,
+  isCalendarVisible = true,
   controlledBookings,
   users,
   adapter,
@@ -219,7 +221,7 @@ export function useAgendaBookings({
 
   const [calendarLiveBookings, setCalendarLiveBookings] = useState<Match[]>(() => {
     if (isControlled) return controlledBookings || [];
-    if (!cleanComplexId) return [];
+    if (!cleanComplexId || !isCalendarVisible) return [];
     const cached = getCachedBookingsCoveringRange(
       cleanComplexId,
       calendarRange.startDate,
@@ -229,7 +231,7 @@ export function useAgendaBookings({
     return cached.coverage.isComplete ? cached.bookings : [];
   });
   const [isLoadingCalendar, setIsLoadingCalendar] = useState<boolean>(
-    () => !isControlled && Boolean(cleanComplexId)
+    () => !isControlled && Boolean(cleanComplexId) && isCalendarVisible
   );
   const [calendarError, setCalendarError] = useState<BookingQueryError | null>(null);
   const [calendarCoverage, setCalendarCoverage] = useState<BookingRangeCoverage | null>(null);
@@ -400,9 +402,15 @@ export function useAgendaBookings({
   ]);
 
   // 2. Suscripción acotada de Calendario ([lunes - 1, domingo + 1]).
-  // Si la ventana viva de Lista ya cubre la semana del Calendario, reutiliza esa única suscripción.
+  // Solo se activa cuando Calendario está visible; si la ventana viva de Lista ya cubre la semana,
+  // reutiliza esa única suscripción.
   useEffect(() => {
-    if (isControlled || !cleanComplexId) return;
+    if (isControlled || !cleanComplexId || !isCalendarVisible) {
+      if (!isControlled && !isCalendarVisible) {
+        setIsLoadingCalendar(false);
+      }
+      return;
+    }
     if (calendarCoveredByList) {
       setCalendarError(listLiveError);
       setIsLoadingCalendar(isLoadingListLive);
@@ -473,6 +481,7 @@ export function useAgendaBookings({
   }, [
     isControlled,
     cleanComplexId,
+    isCalendarVisible,
     calendarCoveredByList,
     calendarRange.startDate,
     calendarRange.endDate,

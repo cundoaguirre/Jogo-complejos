@@ -37,6 +37,7 @@ export type {
 } from './operation.types';
 
 export type {
+  FinanceCoverageContext,
   UnifiedMovementRecord,
   UnifyMovementsParams
 } from './movement.types';

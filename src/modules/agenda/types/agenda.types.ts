@@ -96,6 +96,7 @@ export interface ScheduleViewProps {
   /** @deprecated Alias legacy para pruebas controladas; no usar en producción. */
   initialBookings?: Match[];
   bookingQueryAdapter?: BookingQueryAdapter;
+  initialViewMode?: ScheduleViewMode;
 }
 
 export interface MatchListCardProps {

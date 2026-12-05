@@ -1,4 +1,5 @@
 import {
+  cloneEntityData,
   sharedEntityStore,
   sharedQueryPageStore,
 } from '../../shared/data';
@@ -763,7 +764,81 @@ export function getCachedPendingDebts(params: {
   };
 }
 
-export function invalidateFinanceCache(complexId?: string): number {
+export type FinanceCacheCollectionName = 'operations' | 'financial_movements' | 'transactions';
+
+export interface InvalidateFinanceCacheOptions {
+  collections?: ReadonlyArray<FinanceCacheCollectionName>;
+  operationIds?: ReadonlyArray<string>;
+  bookingIds?: ReadonlyArray<string>;
+  timeWindowMs?: { startMs: number; endMs: number };
+  affectsPending?: boolean;
+  userIds?: ReadonlyArray<string>;
+  reason?: string;
+  bumpEntityEpochs?: boolean;
+}
+
+export function upsertFinanceEntityInCache(
+  complexId: string,
+  collection: FinanceCacheCollectionName,
+  record: FinanceRawRecord,
+  options?: { updatedAtMs?: number }
+): void {
+  const cleanComplexId = assertValidFinanceComplexId(complexId, 'cache_lookup');
+  const cleanId = String(record?.id ?? '').trim();
+  if (!cleanId) return;
+
+  sharedEntityStore.upsertEntity({
+    complexId: cleanComplexId,
+    collection,
+    documentId: cleanId,
+    data: cloneEntityData({ ...record, id: cleanId }),
+    provenance: 'mutation_patch',
+    fidelity: 'raw',
+    representation: 'firestore_raw',
+    updatedAtMs: options?.updatedAtMs ?? Date.now(),
+    forceOverwrite: true,
+  });
+}
+
+export function patchFinanceEntityInCache(
+  complexId: string,
+  collection: FinanceCacheCollectionName,
+  documentId: string,
+  patch: Record<string, any>,
+  options?: { updatedAtMs?: number }
+): void {
+  const cleanComplexId = assertValidFinanceComplexId(complexId, 'cache_lookup');
+  const cleanId = String(documentId ?? '').trim();
+  if (!cleanId) return;
+
+  sharedEntityStore.patchEntity({
+    complexId: cleanComplexId,
+    collection,
+    documentId: cleanId,
+    patch,
+    provenance: 'mutation_patch',
+    updatedAtMs: options?.updatedAtMs ?? Date.now(),
+  });
+}
+
+export function deleteFinanceEntityFromCache(
+  complexId: string,
+  collection: FinanceCacheCollectionName,
+  documentId: string,
+  reason = 'deleted'
+): boolean {
+  const cleanComplexId = assertValidFinanceComplexId(complexId, 'cache_lookup');
+  const cleanId = String(documentId ?? '').trim();
+  if (!cleanId) return false;
+  return sharedEntityStore.deleteEntity(cleanComplexId, collection, cleanId, reason);
+}
+
+const WINDOW_QUERY_PAD_MS = 24 * 60 * 60 * 1000;
+
+export function invalidateFinanceCache(
+  complexId?: string,
+  options?: InvalidateFinanceCacheOptions
+): number {
   let removed = 0;
 
   if (!complexId) {
@@ -787,25 +862,141 @@ export function invalidateFinanceCache(complexId?: string): number {
   }
 
   const cleanComplexId = assertValidFinanceComplexId(complexId, 'cache_lookup');
-  bumpFinanceCacheEpoch(cleanComplexId, true);
+  const isScoped = Boolean(
+    options &&
+      (options.collections ||
+        options.operationIds !== undefined ||
+        options.bookingIds !== undefined ||
+        options.timeWindowMs ||
+        options.affectsPending !== undefined ||
+        options.userIds !== undefined)
+  );
+
+  // En invalidaciones selectivas conservamos EntityStore y páginas no afectadas, subiendo
+  // únicamente writeGuardEpoch para bloquear escrituras tardías de fetches previos.
+  bumpFinanceCacheEpoch(cleanComplexId, isScoped ? Boolean(options?.bumpEntityEpochs) : true);
+
+  if (!isScoped || !options) {
+    removed += sharedQueryPageStore.invalidateQueries({
+      complexId: cleanComplexId,
+      collection: ['operations', 'financial_movements', 'transactions'],
+      mode: 'evict',
+    });
+    removed += sharedQueryPageStore.invalidateQueries({
+      complexId: cleanComplexId,
+      collection: 'bookings',
+      namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+      mode: 'evict',
+    });
+    removed += sharedQueryPageStore.invalidateQueries({
+      complexId: cleanComplexId,
+      collection: 'bookings',
+      namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+      mode: 'evict',
+    });
+
+    notifyFinanceInvalidation(cleanComplexId);
+    return removed;
+  }
+
+  const targetCollections = new Set<string>(
+    options.collections && options.collections.length > 0
+      ? options.collections
+      : ['operations', 'financial_movements', 'transactions']
+  );
+  const opIdSet =
+    options.operationIds !== undefined
+      ? new Set(options.operationIds.map((id) => String(id).trim()).filter(Boolean))
+      : null;
+  const userIdSet =
+    options.userIds !== undefined
+      ? new Set(options.userIds.map((id) => String(id).trim()).filter(Boolean))
+      : null;
+  const winFilter = options.timeWindowMs;
 
   removed += sharedQueryPageStore.invalidateQueries({
     complexId: cleanComplexId,
     collection: ['operations', 'financial_movements', 'transactions'],
     mode: 'evict',
+    predicate: (entry) => {
+      if (!targetCollections.has(entry.collection)) {
+        return false;
+      }
+
+      if (entry.namespace === FINANCE_QUERY_NAMESPACES.PENDING) {
+        return options.affectsPending !== false;
+      }
+
+      if (entry.namespace === FINANCE_QUERY_NAMESPACES.MOVEMENTS_BY_OPERATION) {
+        if (opIdSet !== null) {
+          const entryOpId = String(entry.filters?.operationId ?? '').trim();
+          return entryOpId !== '' && opIdSet.has(entryOpId);
+        }
+        return true;
+      }
+
+      if (entry.namespace === 'user_detail_finance') {
+        if (userIdSet !== null) {
+          if (userIdSet.size === 0) return false;
+          const entryUserId = String(entry.filters?.userId ?? '').trim();
+          if (entryUserId) {
+            return userIdSet.has(entryUserId);
+          }
+          return true;
+        }
+        return true;
+      }
+
+      if (entry.namespace === FINANCE_QUERY_NAMESPACES.WINDOW || entry.namespace === 'report_period') {
+        if (winFilter && entry.coverage.startMs !== undefined && entry.coverage.endMs !== undefined) {
+          const paddedStart = entry.coverage.startMs - WINDOW_QUERY_PAD_MS;
+          const paddedEnd = entry.coverage.endMs + WINDOW_QUERY_PAD_MS;
+          return winFilter.endMs >= paddedStart && winFilter.startMs <= paddedEnd;
+        }
+        return true;
+      }
+
+      if (entry.namespace === FINANCE_QUERY_NAMESPACES.HISTORY) {
+        if (winFilter && entry.coverage.endMs !== undefined) {
+          return winFilter.startMs <= entry.coverage.endMs + WINDOW_QUERY_PAD_MS;
+        }
+        return true;
+      }
+
+      return true;
+    },
   });
-  removed += sharedQueryPageStore.invalidateQueries({
-    complexId: cleanComplexId,
-    collection: 'bookings',
-    namespace: FINANCE_QUERY_NAMESPACES.PENDING,
-    mode: 'evict',
-  });
-  removed += sharedQueryPageStore.invalidateQueries({
-    complexId: cleanComplexId,
-    collection: 'bookings',
-    namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
-    mode: 'evict',
-  });
+
+  if (
+    options.affectsPending !== false &&
+    (targetCollections.has('transactions') || (options.bookingIds && options.bookingIds.length > 0))
+  ) {
+    removed += sharedQueryPageStore.invalidateQueries({
+      complexId: cleanComplexId,
+      collection: 'bookings',
+      namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+      mode: 'evict',
+    });
+  }
+
+  if (options.bookingIds && options.bookingIds.length > 0) {
+    removed += sharedQueryPageStore.invalidateQueries({
+      complexId: cleanComplexId,
+      collection: 'bookings',
+      namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+      mode: 'evict',
+      predicate: (entry) => {
+        if (winFilter && entry.coverage.startMs !== undefined && entry.coverage.endMs !== undefined) {
+          const paddedStart = entry.coverage.startMs - WINDOW_QUERY_PAD_MS;
+          const paddedEnd = entry.coverage.endMs + WINDOW_QUERY_PAD_MS;
+          if (winFilter.endMs < paddedStart || winFilter.startMs > paddedEnd) {
+            return false;
+          }
+        }
+        return true;
+      },
+    });
+  }
 
   notifyFinanceInvalidation(cleanComplexId);
   return removed;

@@ -24,7 +24,8 @@ import {
   resolveClientPhone,
   registerBookingPaymentInFirestore,
   subscribeToExpenseEntities,
-  subscribeToVenueProfile
+  subscribeToVenueProfile,
+  getCachedVenueProfile
 } from '../lib/firestoreSync';
 import { isUserHiddenForComplex } from '../lib/crmActivityIndex';
 import { cn } from '../lib/utils';
@@ -118,7 +119,22 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
   const [assignedClient, setAssignedClient] = useState<{ id?: string; name: string; phone?: string } | null>(null);
   const [isInitialLocked, setIsInitialLocked] = useState(false);
   const [expenseEntities, setExpenseEntities] = useState<ExpenseEntity[]>([]);
-  const [venueProfile, setVenueProfile] = useState<any>(null);
+  const [venueProfile, setVenueProfile] = useState<any>(() =>
+    complexId ? getCachedVenueProfile(complexId) : null
+  );
+
+  // Determine operation type upfront so subscriptions remain inactive unless needed and open
+  const isBooking = Boolean(
+    operation?.originalDoc?.operationType === 'court_booking' || 
+    operation?.bookingId || 
+    operation?.id.endsWith('-booking')
+  );
+  const isExpense = Boolean(
+    (operation as any)?.isExpense || 
+    operation?.originalDoc?.operationType === 'expense'
+  );
+  const isPurchase = Boolean(operation?.originalDoc?.operationType === 'purchase');
+  const isExpenseOrPurchase = isExpense || isPurchase;
 
   // Drag controls for native mobile sheets
   const mainDragControls = useDragControls();
@@ -126,11 +142,15 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
 
   useEffect(() => {
     const targetId = complexId || '';
-    if (!targetId) return;
+    if (!isOpen || !targetId) return;
+    const cached = getCachedVenueProfile(targetId);
+    if (cached) {
+      setVenueProfile(cached);
+    }
     return subscribeToVenueProfile(targetId, (prof) => {
       setVenueProfile(prof);
     });
-  }, [complexId]);
+  }, [isOpen, complexId]);
 
   const complexTimeZone = resolveTemporalTimeZone(venueProfile);
 
@@ -180,15 +200,18 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
     return () => window.removeEventListener('jogo_payment_methods_order_changed', handleOrderChange);
   }, []);
 
-  // Subscribe to real expense entities in Firestore
+  // Subscribe to real expense entities in Firestore only when open for expense/purchase
   useEffect(() => {
-    if (!complexId) return;
+    if (!isOpen || !complexId || !isExpenseOrPurchase) {
+      if (!isOpen) setExpenseEntities([]);
+      return;
+    }
     const targetId = complexId;
     const unsub = subscribeToExpenseEntities(targetId, (ents) => {
       setExpenseEntities(Array.isArray(ents) ? ents : []);
     });
     return () => unsub();
-  }, [complexId]);
+  }, [isOpen, complexId, isExpenseOrPurchase]);
 
   // Click outside to close client/entity search dropdown
   useEffect(() => {
@@ -206,19 +229,6 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
   }, [clientSearchOpen]);
 
   const totalDebt = Math.max(0, Number(operation?.amountPending ?? ((operation?.contractualAmount || 0) - (operation?.totalCollected || 0))));
-
-  // Determine operation type
-  const isBooking = Boolean(
-    operation?.originalDoc?.operationType === 'court_booking' || 
-    operation?.bookingId || 
-    operation?.id.endsWith('-booking')
-  );
-  const isExpense = Boolean(
-    (operation as any)?.isExpense || 
-    operation?.originalDoc?.operationType === 'expense'
-  );
-  const isPurchase = Boolean(operation?.originalDoc?.operationType === 'purchase');
-  const isExpenseOrPurchase = isExpense || isPurchase;
 
   // Initialize payment rows and client/entity when modal opens
   useEffect(() => {

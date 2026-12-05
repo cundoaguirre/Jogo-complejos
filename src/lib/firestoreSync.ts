@@ -92,12 +92,27 @@ import {
   setComplexDocCacheReader,
 } from './bookings/bookingMapper';
 import {
+  deleteBookingFromCache,
   extractCanonicalBookingDate,
   getCachedFullComplexBookings,
   invalidateBookingsCache,
   isValidIsoDate,
+  patchBookingsInCache,
+  upsertBookingInCache,
 } from './bookings';
-import { invalidateFinanceCache } from './financeQueries';
+import {
+  deleteFinanceEntityFromCache,
+  invalidateFinanceCache,
+  patchFinanceEntityInCache,
+} from './financeQueries';
+import { sharedEntityStore } from '../shared/data';
+
+function resolveBookingCanonicalDateForCache(
+  docData: Record<string, any> | null | undefined
+): string | null {
+  const iso = extractCanonicalBookingDate(docData);
+  return iso && isValidIsoDate(iso) ? iso : null;
+}
 export {
   formatBookingToMatch,
   isGenericClientPlaceholder,
@@ -1177,6 +1192,7 @@ export async function createBookingInFirestore(data: {
   let didFetchSeed = false;
   let finalPersistedDate = data.date;
   let finalPersistedStartTime = rawStartTime;
+  let finalActualCollected = deposit;
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -1226,6 +1242,7 @@ export async function createBookingInFirestore(data: {
           : null;
 
         const actualCollected = built ? built.totalAmount : (Array.isArray(data.payments) ? 0 : deposit);
+        finalActualCollected = actualCollected;
         const trackedKeys = built ? [idemKey] : [];
 
         const affectedCourts = getOverlappingCourtIdsFromList(compData, resolvedCourtId);
@@ -1441,12 +1458,51 @@ export async function createBookingInFirestore(data: {
     finalPersistedDate && isValidIsoDate(finalPersistedDate)
       ? { startDate: finalPersistedDate, endDate: finalPersistedDate }
       : undefined;
+  upsertBookingInCache(targetComplexId, {
+    id: newBookingId,
+    complexId: targetComplexId,
+    date: finalPersistedDate,
+    startTime: finalPersistedStartTime,
+    courtId: resolvedCourtId,
+    court_id: resolvedCourtId,
+    courtName: resolvedCourtName,
+    price,
+    deposit: finalActualCollected,
+    amount_paid: finalActualCollected,
+    status,
+    paymentStatus: finalActualCollected >= price && price > 0 ? 'pagado' : (finalActualCollected > 0 ? 'seña' : 'pendiente'),
+    payment_status: finalActualCollected >= price && price > 0 ? 'paid' : (finalActualCollected > 0 ? 'partial' : 'pending'),
+    userId: resolvedUserId,
+    host_id: resolvedUserId,
+    userName: resolvedUserName,
+    clientName: resolvedUserName,
+    host_name: resolvedUserName,
+    userPhone: bookingPhone,
+    clientPhone: bookingPhone,
+    createdSource: createdSourceTag,
+  });
   invalidateBookingsCache(targetComplexId, {
     ...(createdRange ? { range: createdRange } : {}),
+    bookingIds: [newBookingId],
     createdSource: createdSourceTag,
     reason: 'booking_created',
+    preserveEntityStore: true,
   });
-  invalidateFinanceCache(targetComplexId);
+  if (price > 0 || finalActualCollected > 0) {
+    const nowMs = Date.now();
+    const clientUid = (resolvedUserId && resolvedUserId !== '0' && !resolvedUserId.startsWith('derived_'))
+      ? [resolvedUserId]
+      : [];
+    invalidateFinanceCache(targetComplexId, {
+      collections: finalActualCollected > 0 ? ['operations', 'financial_movements'] : ['operations'],
+      operationIds: [`${newBookingId}-booking`],
+      bookingIds: [newBookingId],
+      timeWindowMs: { startMs: nowMs, endMs: nowMs },
+      affectsPending: finalActualCollected < price,
+      userIds: clientUid,
+      reason: 'booking_created',
+    });
+  }
   console.log('[Firestore] Reserva creada atómicamente sin colisiones en bookings/', newBookingId, finalPersistedDate, finalPersistedStartTime);
 
   if (resolvedUserId && resolvedUserId !== '0') {
@@ -1979,12 +2035,38 @@ export async function updateBookingInFirestore(
             endDate: validInvalidationDates[validInvalidationDates.length - 1],
           }
         : undefined;
+    const isDateOrTimeMutation = Boolean(
+      patch.date !== undefined ||
+        patch.startTime !== undefined ||
+        patch.start_time !== undefined ||
+        patch.duration !== undefined
+    );
+    const cachePatchPayload: Record<string, any> = { ...patch, updatedAt: new Date().toISOString() };
+    delete cachePatchPayload.payments;
+    delete cachePatchPayload.deltaPaid;
+    delete cachePatchPayload.deltaPayments;
+    patchBookingsInCache(affectedComplexId, [{ id: strBookingId, patch: cachePatchPayload }]);
     invalidateBookingsCache(affectedComplexId, {
       ...(updatedRange ? { range: updatedRange } : {}),
+      bookingIds: [strBookingId],
       createdSource: resolvedBookingCreatedSource,
       reason: 'booking_updated',
+      preserveEntityStore: true,
+      preservePageListOnUpdate: !isDateOrTimeMutation,
     });
-    invalidateFinanceCache(affectedComplexId);
+    const nowMs = Date.now();
+    const hasDeltaPayment = Boolean(patch.deltaPaid !== undefined || patch.deltaPayments !== undefined);
+    const touchedUsers = [patch.userId || previousUserIdForSync]
+      .filter((u): u is string => Boolean(u && String(u) !== '0' && !String(u).startsWith('derived_')));
+    invalidateFinanceCache(affectedComplexId, {
+      collections: hasDeltaPayment ? ['operations', 'financial_movements'] : ['operations'],
+      operationIds: [`${strBookingId}-booking`],
+      bookingIds: [strBookingId],
+      timeWindowMs: { startMs: nowMs, endMs: nowMs },
+      affectsPending: true,
+      userIds: touchedUsers,
+      reason: 'booking_updated',
+    });
   }
 
   // Lifecycle metrics synchronization
@@ -2091,6 +2173,8 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
   }
 
   const deletedOpIds = new Set<string>([directOpId]);
+  const deletedMovIds = new Set<string>();
+  const deletedTxIds = new Set<string>();
   const cachedOps = sharedSubscribeOperations.getCached(targetComplexId);
 
   if (cachedOps) {
@@ -2118,24 +2202,17 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
       batch.delete(directOpRef);
     }
 
-    try {
-      const runOpsQuery = async (cid: string) => {
-        try {
-          return await getDocs(
-            query(
-              collection(db, OPERATIONS_COLLECTION),
-              where('complexId', '==', cid),
-              where('bookingId', '==', strId)
-            )
-          );
-        } catch (qErr: any) {
-          if (qErr?.code === 'failed-precondition') {
-            return await getDocs(query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', cid)));
-          }
-          throw qErr;
-        }
-      };
+    const runOpsQuery = async (cid: string) => {
+      return await getDocs(
+        query(
+          collection(db, OPERATIONS_COLLECTION),
+          where('complexId', '==', cid),
+          where('bookingId', '==', strId)
+        )
+      );
+    };
 
+    try {
       const opSnaps = await Promise.all(complexCandidates.map(cid => runOpsQuery(cid)));
       opSnaps.forEach(snap => {
         snap.forEach(opDoc => {
@@ -2151,122 +2228,117 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
           }
         });
       });
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code === 'failed-precondition') {
+        throw new Error('La consulta acotada de operaciones por reserva requiere índice en Firestore; se abortó para evitar escaneo completo.');
+      }
       console.warn('[Firestore] Error querying operations to delete:', err);
     }
   }
 
-  // 4. Movimientos financieros: caché compartida primero (0 lecturas), luego queries acotadas por bookingId/operationId
+  // 4. Movimientos financieros: caché compartida primero (0 lecturas), luego queries acotadas por bookingId/operationId (sin escaneo completo)
   const cachedMovs = sharedSubscribeFinancialMovements.getCached(targetComplexId);
   if (cachedMovs) {
     cachedMovs.forEach(mD => {
       if (mD.bookingId === strId || (mD.operationId && deletedOpIds.has(String(mD.operationId)))) {
+        deletedMovIds.add(String(mD.id));
         if (mD.idempotencyKey) trackedIdemKeys.add(String(mD.idempotencyKey));
         batch.delete(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, mD.id));
       }
     });
   } else {
-    try {
-      const runMovsQuery = async (cid: string) => {
-        try {
-          const [byBooking, ...byOps] = await Promise.all([
-            getDocs(
-              query(
-                collection(db, FINANCIAL_MOVEMENTS_COLLECTION),
-                where('complexId', '==', cid),
-                where('bookingId', '==', strId)
-              )
-            ),
-            ...Array.from(deletedOpIds).map(opKey =>
-              getDocs(
-                query(
-                  collection(db, FINANCIAL_MOVEMENTS_COLLECTION),
-                  where('complexId', '==', cid),
-                  where('operationId', '==', opKey)
-                )
-              )
+    const runMovsQuery = async (cid: string) => {
+      const [byBooking, ...byOps] = await Promise.all([
+        getDocs(
+          query(
+            collection(db, FINANCIAL_MOVEMENTS_COLLECTION),
+            where('complexId', '==', cid),
+            where('bookingId', '==', strId)
+          )
+        ),
+        ...Array.from(deletedOpIds).map(opKey =>
+          getDocs(
+            query(
+              collection(db, FINANCIAL_MOVEMENTS_COLLECTION),
+              where('complexId', '==', cid),
+              where('operationId', '==', opKey)
             )
-          ]);
-          return [byBooking, ...byOps];
-        } catch (qErr: any) {
-          if (qErr?.code === 'failed-precondition') {
-            return [await getDocs(query(collection(db, FINANCIAL_MOVEMENTS_COLLECTION), where('complexId', '==', cid)))];
-          }
-          throw qErr;
-        }
-      };
+          )
+        )
+      ]);
+      return [byBooking, ...byOps];
+    };
 
+    try {
       const movSnapGroups = await Promise.all(complexCandidates.map(cid => runMovsQuery(cid)));
-      const seenMovIds = new Set<string>();
       movSnapGroups.flat().forEach(snap => {
         snap.forEach(mDoc => {
           const mD = mDoc.data();
           if (
-            !seenMovIds.has(mDoc.id) &&
+            !deletedMovIds.has(mDoc.id) &&
             (mD.bookingId === strId || (mD.operationId && deletedOpIds.has(String(mD.operationId))))
           ) {
-            seenMovIds.add(mDoc.id);
+            deletedMovIds.add(mDoc.id);
             if (mD.idempotencyKey) trackedIdemKeys.add(String(mD.idempotencyKey));
             batch.delete(mDoc.ref);
           }
         });
       });
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code === 'failed-precondition') {
+        throw new Error('La consulta acotada de movimientos financieros por reserva requiere índice en Firestore; se abortó para evitar escaneo completo.');
+      }
       console.warn('[Firestore] Error querying financial movements to delete:', err);
     }
   }
 
-  // 5. Transacciones históricas vinculadas: caché compartida primero (0 lecturas), luego queries acotadas
+  // 5. Transacciones históricas vinculadas: caché compartida primero (0 lecturas), luego queries acotadas (sin escaneo completo)
   const cachedTxs = sharedSubscribeTransactions.getCached(targetComplexId);
   if (cachedTxs) {
     cachedTxs.forEach(tD => {
       if (tD.bookingId === strId || (tD.operationId && deletedOpIds.has(String(tD.operationId)))) {
+        deletedTxIds.add(String(tD.id));
         batch.delete(doc(db, TRANSACTIONS_COLLECTION, tD.id));
       }
     });
   } else {
-    try {
-      const runTxQuery = async (cid: string) => {
-        try {
-          const [byBooking, ...byOps] = await Promise.all([
-            getDocs(
-              query(
-                collection(db, TRANSACTIONS_COLLECTION),
-                where('complexId', '==', cid),
-                where('bookingId', '==', strId)
-              )
-            ),
-            ...Array.from(deletedOpIds).map(opKey =>
-              getDocs(
-                query(
-                  collection(db, TRANSACTIONS_COLLECTION),
-                  where('complexId', '==', cid),
-                  where('operationId', '==', opKey)
-                )
-              )
+    const runTxQuery = async (cid: string) => {
+      const [byBooking, ...byOps] = await Promise.all([
+        getDocs(
+          query(
+            collection(db, TRANSACTIONS_COLLECTION),
+            where('complexId', '==', cid),
+            where('bookingId', '==', strId)
+          )
+        ),
+        ...Array.from(deletedOpIds).map(opKey =>
+          getDocs(
+            query(
+              collection(db, TRANSACTIONS_COLLECTION),
+              where('complexId', '==', cid),
+              where('operationId', '==', opKey)
             )
-          ]);
-          return [byBooking, ...byOps];
-        } catch (qErr: any) {
-          if (qErr?.code === 'failed-precondition') {
-            return [await getDocs(query(collection(db, TRANSACTIONS_COLLECTION), where('complexId', '==', cid)))];
-          }
-          throw qErr;
-        }
-      };
+          )
+        )
+      ]);
+      return [byBooking, ...byOps];
+    };
 
+    try {
       const txSnapGroups = await Promise.all(complexCandidates.map(cid => runTxQuery(cid)));
-      const seenTxIds = new Set<string>();
       txSnapGroups.flat().forEach(snap => {
         snap.forEach(tDoc => {
           const tD = tDoc.data();
-          if (!seenTxIds.has(tDoc.id) && (tD.bookingId === strId || (tD.operationId && deletedOpIds.has(String(tD.operationId))))) {
-            seenTxIds.add(tDoc.id);
+          if (!deletedTxIds.has(tDoc.id) && (tD.bookingId === strId || (tD.operationId && deletedOpIds.has(String(tD.operationId))))) {
+            deletedTxIds.add(tDoc.id);
             batch.delete(tDoc.ref);
           }
         });
       });
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code === 'failed-precondition') {
+        throw new Error('La consulta acotada de transacciones legacy por reserva requiere índice en Firestore; se abortó para evitar escaneo completo.');
+      }
       console.warn('[Firestore] Error querying legacy transactions to delete:', err);
     }
   }
@@ -2359,12 +2431,33 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
           await syncUserMetricsWithBookings(strUserId, uData?.phone, targetComplexId, uData);
         }
         if (targetComplexId) {
-          invalidateBookingsCache(targetComplexId, {
-            ...(deletedInvalidationRange ? { range: deletedInvalidationRange } : {}),
-            createdSource: deletedCreatedSource,
+          deleteBookingFromCache(targetComplexId, strId, {
+            knownDate: deletedBookingDate ?? undefined,
             reason: 'booking_deleted',
           });
-          invalidateFinanceCache(targetComplexId);
+          deletedOpIds.forEach((id) =>
+            deleteFinanceEntityFromCache(targetComplexId, 'operations', id, 'booking_deleted')
+          );
+          deletedMovIds.forEach((id) =>
+            deleteFinanceEntityFromCache(targetComplexId, 'financial_movements', id, 'booking_deleted')
+          );
+          deletedTxIds.forEach((id) =>
+            deleteFinanceEntityFromCache(targetComplexId, 'transactions', id, 'booking_deleted')
+          );
+          invalidateBookingsCache(targetComplexId, {
+            ...(deletedInvalidationRange ? { range: deletedInvalidationRange } : {}),
+            bookingIds: [strId],
+            createdSource: deletedCreatedSource,
+            reason: 'booking_deleted',
+            preserveEntityStore: true,
+          });
+          invalidateFinanceCache(targetComplexId, {
+            operationIds: Array.from(deletedOpIds),
+            bookingIds: [strId],
+            affectsPending: true,
+            userIds: userId && String(userId) !== '0' ? [String(userId)] : [],
+            reason: 'booking_deleted',
+          });
         }
         return { success: true, deletedUserId: null };
       }
@@ -2409,7 +2502,8 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
                   query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', cid), where('userId', '==', strUserId), limit(5))
                 );
               } catch {
-                return await getDocs(query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', cid)));
+                // Evitar escaneo completo ante fallo de índice/consulta
+                return { docs: [] as Array<{ id: string; data: () => Record<string, any> }> };
               }
             })
           );
@@ -2437,12 +2531,33 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
   }
 
   if (targetComplexId) {
-    invalidateBookingsCache(targetComplexId, {
-      ...(deletedInvalidationRange ? { range: deletedInvalidationRange } : {}),
-      createdSource: deletedCreatedSource,
+    deleteBookingFromCache(targetComplexId, strId, {
+      knownDate: deletedBookingDate ?? undefined,
       reason: 'booking_deleted',
     });
-    invalidateFinanceCache(targetComplexId);
+    deletedOpIds.forEach((id) =>
+      deleteFinanceEntityFromCache(targetComplexId, 'operations', id, 'booking_deleted')
+    );
+    deletedMovIds.forEach((id) =>
+      deleteFinanceEntityFromCache(targetComplexId, 'financial_movements', id, 'booking_deleted')
+    );
+    deletedTxIds.forEach((id) =>
+      deleteFinanceEntityFromCache(targetComplexId, 'transactions', id, 'booking_deleted')
+    );
+    invalidateBookingsCache(targetComplexId, {
+      ...(deletedInvalidationRange ? { range: deletedInvalidationRange } : {}),
+      bookingIds: [strId],
+      createdSource: deletedCreatedSource,
+      reason: 'booking_deleted',
+      preserveEntityStore: true,
+    });
+    invalidateFinanceCache(targetComplexId, {
+      operationIds: Array.from(deletedOpIds),
+      bookingIds: [strId],
+      affectsPending: true,
+      userIds: userId && String(userId) !== '0' ? [String(userId)] : [],
+      reason: 'booking_deleted',
+    });
   }
 
   return { success: true, deletedUserId };
@@ -3003,14 +3118,53 @@ export async function saveClientInFirestore(
       const batch = writeBatch(db);
       let batchCount = 0;
 
-      // A. Actualizar bookings del complejo (caché compartida primero; query canónica solo en frío)
+      const bookingPatchesForCache: Array<{ id: string; patch: Record<string, any> }> = [];
+      const bookingDatesForInvalidation: string[] = [];
+      const opIdsForInvalidation: string[] = [];
+
+      // A. Actualizar bookings del cliente (caché compartida primero; queries acotadas por cliente si cache miss)
       const cachedBookingsLookup = getCachedFullComplexBookings(targetId);
-      const bookingEntries: Array<{ id: string; data: any }> = cachedBookingsLookup.hit
-        ? cachedBookingsLookup.rawDocs.map((b) => ({ id: String(b.id), data: b }))
-        : (await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId)))).docs.map((d) => ({
-            id: d.id,
-            data: d.data(),
-          }));
+      let bookingEntries: Array<{ id: string; data: any }> = [];
+      if (cachedBookingsLookup.hit) {
+        bookingEntries = cachedBookingsLookup.rawDocs.map((b) => ({ id: String(b.id), data: b }));
+      } else {
+        const clientIdCandidates = Array.from(
+          new Set(
+            [finalClientId, String(oldIdVal ?? '')]
+              .map((s) => s.trim())
+              .filter((s) => s && s !== '0' && !s.startsWith('derived_'))
+          )
+        );
+        const phoneCandidates = Array.from(
+          new Set(
+            [oldPhoneVal ? String(oldPhoneVal).trim() : '', newPhone ? String(newPhone).trim() : '']
+              .filter(Boolean)
+          )
+        );
+        const targetedBookingQueries = [
+          ...clientIdCandidates.flatMap((cidVal) => [
+            query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId), where('userId', '==', cidVal), limit(200)),
+            query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId), where('host_id', '==', cidVal), limit(200)),
+          ]),
+          ...phoneCandidates.flatMap((pVal) => [
+            query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId), where('userPhone', '==', pVal), limit(200)),
+            query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId), where('clientPhone', '==', pVal), limit(200)),
+          ]),
+        ];
+        const byBookingId = new Map<string, any>();
+        const snaps = await Promise.all(
+          targetedBookingQueries.map((qRef) => getDocs(qRef).catch(() => null))
+        );
+        for (const s of snaps) {
+          if (!s) continue;
+          s.docs.forEach((d) => {
+            if (!byBookingId.has(d.id)) {
+              byBookingId.set(d.id, d.data());
+            }
+          });
+        }
+        bookingEntries = Array.from(byBookingId.entries()).map(([id, data]) => ({ id, data }));
+      }
 
       for (const { id: bId, data: bData } of bookingEntries) {
         let shouldUpdate = false;
@@ -3072,18 +3226,56 @@ export async function saveClientInFirestore(
 
         if (shouldUpdate && batchCount < 400) {
           batch.update(doc(db, BOOKINGS_COLLECTION, bId), bPatch);
+          bookingPatchesForCache.push({ id: bId, patch: bPatch });
+          const d = extractCanonicalBookingDate(bData);
+          if (d && isValidIsoDate(d)) bookingDatesForInvalidation.push(d);
           batchCount++;
         }
       }
 
-      // B. Actualizar operations del complejo (caché en memoria primero; query canónica solo en frío)
+      // B. Actualizar operations del cliente (caché/EntityStore primero; queries acotadas por cliente si cache miss)
       const cachedOps = sharedSubscribeOperations.getCached(targetId);
-      const opEntries: Array<{ id: string; data: any }> = cachedOps
-        ? cachedOps.map((op) => ({ id: String(op.id), data: op }))
-        : (await getDocs(query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId)))).docs.map((d) => ({
-            id: d.id,
-            data: d.data(),
-          }));
+      let opEntries: Array<{ id: string; data: any }> = [];
+      if (cachedOps) {
+        opEntries = cachedOps.map((op) => ({ id: String(op.id), data: op }));
+      } else {
+        const clientIdCandidates = Array.from(
+          new Set(
+            [finalClientId, String(oldIdVal ?? '')]
+              .map((s) => s.trim())
+              .filter((s) => s && s !== '0' && !s.startsWith('derived_'))
+          )
+        );
+        const phoneCandidates = Array.from(
+          new Set(
+            [oldPhoneVal ? String(oldPhoneVal).trim() : '', newPhone ? String(newPhone).trim() : '']
+              .filter(Boolean)
+          )
+        );
+        const targetedOpQueries = [
+          ...clientIdCandidates.flatMap((cidVal) => [
+            query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId), where('userId', '==', cidVal), limit(200)),
+            query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId), where('clientId', '==', cidVal), limit(200)),
+          ]),
+          ...phoneCandidates.flatMap((pVal) => [
+            query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId), where('userPhone', '==', pVal), limit(200)),
+            query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId), where('clientPhone', '==', pVal), limit(200)),
+          ]),
+        ];
+        const byOpId = new Map<string, any>();
+        const opSnaps = await Promise.all(
+          targetedOpQueries.map((qRef) => getDocs(qRef).catch(() => null))
+        );
+        for (const s of opSnaps) {
+          if (!s) continue;
+          s.docs.forEach((d) => {
+            if (!byOpId.has(d.id)) {
+              byOpId.set(d.id, d.data());
+            }
+          });
+        }
+        opEntries = Array.from(byOpId.entries()).map(([id, data]) => ({ id, data }));
+      }
 
       for (const { id: opId, data: opData } of opEntries) {
         const isOpMatch = (
@@ -3099,20 +3291,43 @@ export async function saveClientInFirestore(
           String(opData.clientPhone || '') === newPhone;
 
         if (isOpMatch && !opAlreadySynced && batchCount < 400) {
-          batch.update(doc(db, OPERATIONS_COLLECTION, opId), {
+          const opPatch = {
             userName: newName,
             clientName: newName,
             userPhone: newPhone,
             clientPhone: newPhone
-          });
+          };
+          batch.update(doc(db, OPERATIONS_COLLECTION, opId), opPatch);
+          patchFinanceEntityInCache(targetId, 'operations', opId, opPatch);
+          opIdsForInvalidation.push(opId);
           batchCount++;
         }
       }
 
       if (batchCount > 0) {
         await batch.commit();
-        invalidateBookingsCache(targetId);
-        invalidateFinanceCache(targetId);
+        if (bookingPatchesForCache.length > 0) {
+          patchBookingsInCache(targetId, bookingPatchesForCache);
+          const sortedDates = bookingDatesForInvalidation.sort();
+          invalidateBookingsCache(targetId, {
+            ...(sortedDates.length > 0
+              ? { range: { startDate: sortedDates[0], endDate: sortedDates[sortedDates.length - 1] } }
+              : {}),
+            bookingIds: bookingPatchesForCache.map((p) => p.id),
+            preserveEntityStore: true,
+            preservePageListOnUpdate: true,
+            reason: 'client_cascade_updated',
+          });
+        }
+        if (opIdsForInvalidation.length > 0) {
+          invalidateFinanceCache(targetId, {
+            collections: ['operations'],
+            operationIds: opIdsForInvalidation,
+            affectsPending: false,
+            userIds: [finalClientId],
+            reason: 'client_cascade_updated',
+          });
+        }
       }
     } catch (propagateErr) {
       console.warn('[Firestore] Error propagando actualización de cliente:', propagateErr);
@@ -4187,7 +4402,15 @@ export async function executeExpenseOperation(params: {
   });
 
   if (!(expenseResult as any).alreadyProcessed) {
-    invalidateFinanceCache(targetId);
+    const nowMs = Date.now();
+    invalidateFinanceCache(targetId, {
+      collections: ['operations', 'financial_movements'],
+      operationIds: [expenseResult.operationId],
+      timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+      affectsPending: Number(expenseResult.amountPending || 0) > 0,
+      userIds: [],
+      reason: 'execute_expense',
+    });
   }
   return {
     success: expenseResult.success,
@@ -4863,7 +5086,15 @@ export async function registerMerchandisePurchaseInFirestore(params: {
   });
 
   if (!(purchaseResult as any).alreadyProcessed) {
-    invalidateFinanceCache(targetId);
+    const nowMs = Date.now();
+    invalidateFinanceCache(targetId, {
+      collections: ['operations', 'financial_movements'],
+      operationIds: [purchaseResult.operationId],
+      timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+      affectsPending: Number(purchaseResult.amountPending || 0) > 0,
+      userIds: [],
+      reason: 'register_purchase',
+    });
   }
   return {
     success: purchaseResult.success,
@@ -4890,40 +5121,43 @@ export async function deleteProductInFirestore(
     throw new Error('complexId requerido para eliminar producto.');
   }
   try {
-    // Verificar si el producto tiene ventas históricas en transactions (caché primero)
+    // Verificar si el producto tiene ventas históricas sin escanear colecciones completas:
+    // 1) Caché / EntityStore primero (0 lecturas)
     let hasSales = false;
-    const cachedTxs = sharedSubscribeTransactions.getCached(targetId);
-    if (Array.isArray(cachedTxs)) {
+    const cachedTxs =
+      sharedSubscribeTransactions.getCached(targetId) ??
+      sharedEntityStore.listEntities<any>(targetId, 'transactions', undefined, { allowStale: true });
+    if (Array.isArray(cachedTxs) && cachedTxs.length > 0) {
       hasSales = cachedTxs.some((tx: any) =>
-        Array.isArray(tx.items) && tx.items.some((it: any) => it.productId === productId)
+        Array.isArray(tx.items) && tx.items.some((it: any) => it.productId === productId || it.id === productId)
       );
-    } else {
-      const qTx = query(collection(db, TRANSACTIONS_COLLECTION), where('complexId', '==', targetId));
-      const txSnap = await getDocs(qTx);
-      for (const d of txSnap.docs) {
-        const items = d.data().items;
-        if (Array.isArray(items) && items.some((it: any) => it.productId === productId)) {
-          hasSales = true;
-          break;
-        }
-      }
     }
 
     if (!hasSales) {
-      const cachedOps = sharedSubscribeOperations.getCached(targetId);
-      if (Array.isArray(cachedOps)) {
+      const cachedOps =
+        sharedSubscribeOperations.getCached(targetId) ??
+        sharedEntityStore.listEntities<any>(targetId, 'operations', undefined, { allowStale: true });
+      if (Array.isArray(cachedOps) && cachedOps.length > 0) {
         hasSales = cachedOps.some((op: any) =>
-          Array.isArray(op.items) && op.items.some((it: any) => it.productId === productId)
+          Array.isArray(op.items) && op.items.some((it: any) => it.productId === productId || it.id === productId)
         );
-      } else {
-        const qOp = query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId));
-        const opSnap = await getDocs(qOp);
-        for (const d of opSnap.docs) {
-          const items = d.data().items;
-          if (Array.isArray(items) && items.some((it: any) => it.productId === productId)) {
-            hasSales = true;
-            break;
-          }
+      }
+    }
+
+    // 2) Si no se detectó en caché, consultar únicamente movimientos de inventario del producto acotados (sin scan de complejo)
+    if (!hasSales) {
+      const qInvMov = query(
+        collection(db, INVENTORY_MOVEMENTS_COLLECTION),
+        where('complexId', '==', targetId),
+        where('productId', '==', productId),
+        limit(50)
+      );
+      const invSnap = await getDocs(qInvMov);
+      for (const d of invSnap.docs) {
+        const mType = String(d.data()?.type || '').toLowerCase();
+        if (mType === 'sale' || mType === 'pos_sale') {
+          hasSales = true;
+          break;
         }
       }
     }
@@ -5093,7 +5327,18 @@ export async function settleFiadoTransaction(params: {
     }
   }
   if (txData?.complexId) {
-    invalidateFinanceCache(String(txData.complexId).trim());
+    const cleanTxComplexId = String(txData.complexId).trim();
+    patchFinanceEntityInCache(cleanTxComplexId, 'transactions', params.transactionId, {
+      payments: updatedPayments,
+      paymentStatus: stillHasFiado ? 'fiado' : 'paid',
+    });
+    invalidateFinanceCache(cleanTxComplexId, {
+      collections: ['transactions'],
+      operationIds: [params.transactionId],
+      affectsPending: true,
+      userIds: targetUserId ? [String(targetUserId)] : [],
+      reason: 'settle_fiado_tx',
+    });
   }
 }
 
@@ -5236,6 +5481,7 @@ export async function createOperationWithInitialPayment(
   }
 
   let updatedBooking = false;
+  let bookingDateForCache: string | null = null;
   const result = await runTransaction(db, async (t) => {
     // --- FASE 1: LECTURAS (TODAS ESTRICTAMENTE ANTES DE CUALQUIER ESCRITURA) ---
     const compRef = doc(db, COMPLEJOS_COLLECTION, params.complexId);
@@ -5593,6 +5839,8 @@ export async function createOperationWithInitialPayment(
 
     // 3.6 Sincronizar documento de reserva si aplica
     if (bookingRef && bookingSnap && bookingSnap.exists()) {
+      const bExistingData = bookingSnap.data();
+      bookingDateForCache = resolveBookingCanonicalDateForCache(bExistingData);
       t.update(bookingRef, {
         paymentStatus: balances.paymentStatus,
         payment_status: balances.paymentStatus,
@@ -5616,10 +5864,39 @@ export async function createOperationWithInitialPayment(
   });
 
   if (!(result as any)?.alreadyProcessed && params.complexId) {
-    if (updatedBooking) {
-      invalidateBookingsCache(params.complexId);
+    const cleanOpComplexId = String(params.complexId).trim();
+    const opTargetBookingId = params.bookingId ? String(params.bookingId).trim() : null;
+    if (updatedBooking && opTargetBookingId) {
+      patchBookingsInCache(cleanOpComplexId, [
+        {
+          id: opTargetBookingId,
+          patch: {
+            paymentStatus: result.paymentStatus,
+            payment_status: result.paymentStatus,
+          },
+        },
+      ]);
+      invalidateBookingsCache(cleanOpComplexId, {
+        ...(bookingDateForCache
+          ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
+          : {}),
+        bookingIds: [opTargetBookingId],
+        createdSource: 'complejo',
+        preserveEntityStore: true,
+        preservePageListOnUpdate: true,
+        reason: 'operation_created',
+      });
     }
-    invalidateFinanceCache(params.complexId);
+    const nowMs = Date.now();
+    invalidateFinanceCache(cleanOpComplexId, {
+      collections: ['operations', 'financial_movements'],
+      operationIds: [result.operationId],
+      ...(opTargetBookingId ? { bookingIds: [opTargetBookingId] } : {}),
+      timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+      affectsPending: Number(result.amountPending || 0) > 0,
+      userIds: resolvedParamUserId && !isSyntheticUserId(resolvedParamUserId) ? [resolvedParamUserId] : [],
+      reason: 'operation_created',
+    });
   }
 
   return result;
@@ -5654,6 +5931,15 @@ async function precheckOperationExists(
   targetComplexId: string,
   operationId: string
 ): Promise<{ exists: boolean; opData: OperationDocument | null }> {
+  const cachedOp = sharedEntityStore.getEntity<OperationDocument>(
+    targetComplexId,
+    'operations',
+    String(operationId),
+    { allowStale: true }
+  );
+  if (cachedOp) {
+    return { exists: true, opData: cachedOp };
+  }
   const cachedOps = sharedSubscribeOperations.getCached(targetComplexId);
   if (Array.isArray(cachedOps)) {
     const found = cachedOps.find(o => String(o.id) === String(operationId)) || null;
@@ -5732,6 +6018,9 @@ export async function registerOperationPayment(
     : false;
 
   let updatedBooking = false;
+  let opBookingId: string | null = null;
+  let opUserId: string | null = null;
+  let bookingDateForCache: string | null = null;
   try {
     const result = await runTransaction(db, async (t) => {
       // --- FASE 1: LECTURAS (TODAS ANTES DE CUALQUIER ESCRITURA) ---
@@ -5743,6 +6032,10 @@ export async function registerOperationPayment(
       }
 
       const opData = opSnap.data() as OperationDocument;
+      opBookingId = opData.bookingId ? String(opData.bookingId).trim() : null;
+      opUserId = !isSyntheticUserId(opData.userId || opData.clientId)
+        ? String(opData.userId || opData.clientId).trim()
+        : null;
       const userRef = (opData.userId && Number(opData.currentAccountDebtAmount || 0) > 0 && canAccessUserDebt)
         ? doc(db, USERS_COLLECTION, String(opData.userId))
         : null;
@@ -5894,6 +6187,7 @@ export async function registerOperationPayment(
 
       // 3.5 Actualizar reserva asociada si existe
       if (bookingRef && bookingSnap && bookingSnap.exists()) {
+        bookingDateForCache = resolveBookingCanonicalDateForCache(bookingSnap.data());
         t.update(bookingRef, {
           paymentStatus: balances.paymentStatus,
           payment_status: balances.paymentStatus,
@@ -5913,15 +6207,52 @@ export async function registerOperationPayment(
         paymentStatus: balances.paymentStatus,
         amountPending: balances.amountPending,
         currentAccountDebtAmount: remainingOpDebt,
-        clearedCurrentAccountDebt: clearedDebt
+        clearedCurrentAccountDebt: clearedDebt,
+        totalCollected: balances.totalCollected,
+        netCollected: balances.netCollected,
       };
     });
 
     if (!(result as any)?.alreadyProcessed && targetComplexId) {
-      if (updatedBooking) {
-        invalidateBookingsCache(targetComplexId);
+      patchFinanceEntityInCache(targetComplexId, 'operations', params.operationId, {
+        totalCollected: (result as any).totalCollected,
+        netCollected: (result as any).netCollected,
+        amountPending: result.amountPending,
+        paymentStatus: result.paymentStatus,
+        currentAccountDebtAmount: result.currentAccountDebtAmount,
+      });
+      if (updatedBooking && opBookingId) {
+        patchBookingsInCache(targetComplexId, [
+          {
+            id: opBookingId,
+            patch: {
+              paymentStatus: result.paymentStatus,
+              payment_status: result.paymentStatus,
+              deposit: (result as any).totalCollected,
+              amount_paid: (result as any).totalCollected,
+            },
+          },
+        ]);
+        invalidateBookingsCache(targetComplexId, {
+          ...(bookingDateForCache
+            ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
+            : {}),
+          bookingIds: [opBookingId],
+          preserveEntityStore: true,
+          preservePageListOnUpdate: true,
+          reason: 'operation_payment',
+        });
       }
-      invalidateFinanceCache(targetComplexId);
+      const nowMs = Date.now();
+      invalidateFinanceCache(targetComplexId, {
+        collections: ['operations', 'financial_movements'],
+        operationIds: [params.operationId],
+        ...(opBookingId ? { bookingIds: [opBookingId] } : {}),
+        timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+        affectsPending: true,
+        userIds: opUserId ? [opUserId] : [],
+        reason: 'operation_payment',
+      });
     }
 
     return result;
@@ -6086,7 +6417,14 @@ export async function registerHistoricalDebtPayment(
   });
 
   if (!histResult.alreadyProcessed) {
-    invalidateFinanceCache(params.complexId);
+    const nowMs = Date.now();
+    invalidateFinanceCache(params.complexId, {
+      collections: ['financial_movements'],
+      timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+      affectsPending: false,
+      userIds: [String(params.userId)],
+      reason: 'historical_debt_payment',
+    });
   }
   return histResult;
 }
@@ -6270,7 +6608,15 @@ export async function executeManualFinanceTransaction(params: {
   });
 
   if (!(manualTxResult as any).alreadyProcessed) {
-    invalidateFinanceCache(targetId);
+    const nowMs = Date.now();
+    invalidateFinanceCache(targetId, {
+      collections: ['operations', 'financial_movements'],
+      operationIds: [manualTxResult.operationId],
+      timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+      affectsPending: false,
+      userIds: [],
+      reason: 'manual_finance_tx',
+    });
   }
   return {
     success: manualTxResult.success,
@@ -6292,6 +6638,9 @@ export async function cancelOperationWithSettlement(
   const idemRef = params.idempotencyKey ? doc(db, IDEMPOTENCY_COLLECTION, params.idempotencyKey) : null;
 
   let updatedBooking = false;
+  let opBookingId: string | null = null;
+  let opUserId: string | null = null;
+  let bookingDateForCache: string | null = null;
   const result = await runTransaction(db, async (t) => {
     // --- FASE 1: LECTURAS ---
     const [opSnap, idemSnap] = await Promise.all([
@@ -6304,11 +6653,16 @@ export async function cancelOperationWithSettlement(
     }
 
     const opData = opSnap.data() as OperationDocument;
+    opBookingId = opData.bookingId ? String(opData.bookingId).trim() : null;
+    opUserId = !isSyntheticUserId(opData.userId || opData.clientId)
+      ? String(opData.userId || opData.clientId).trim()
+      : null;
     if (idemSnap && idemSnap.exists() && idemSnap.data()?.status === 'completed') {
       return {
         success: true,
         paymentStatus: opData.paymentStatus,
-        refundMovementId: idemSnap.data()?.movementId
+        refundMovementId: idemSnap.data()?.movementId,
+        alreadyProcessed: true as const
       };
     }
 
@@ -6325,6 +6679,7 @@ export async function cancelOperationWithSettlement(
     let resolvedCompData: Record<string, any> | null = null;
     if (opData.bookingId && bookingSnap && bookingSnap.exists()) {
       const bData = bookingSnap.data();
+      bookingDateForCache = resolveBookingCanonicalDateForCache(bData);
       const normalizedComplexId = String(bData.complexId || params.complexId || '').trim();
       const courtId = String(bData.courtId || bData.court_id || 'c_1');
       if (normalizedComplexId && courtId) {
@@ -6594,15 +6949,56 @@ export async function cancelOperationWithSettlement(
     return {
       success: true,
       paymentStatus: balances.paymentStatus,
-      refundMovementId
+      refundMovementId,
+      retainedAmount: balances.retainedAmount,
+      totalRefunded: balances.totalRefunded,
     };
   });
 
-  if (params.complexId) {
-    if (updatedBooking) {
-      invalidateBookingsCache(params.complexId);
+  if (params.complexId && !(result as any)?.alreadyProcessed) {
+    const cleanCancelComplexId = String(params.complexId).trim();
+    patchFinanceEntityInCache(cleanCancelComplexId, 'operations', params.operationId, {
+      totalRefunded: (result as any).totalRefunded,
+      retainedAmount: (result as any).retainedAmount,
+      amountPending: 0,
+      paymentStatus: result.paymentStatus,
+      currentAccountDebtAmount: 0,
+    });
+    if (updatedBooking && opBookingId) {
+      patchBookingsInCache(cleanCancelComplexId, [
+        {
+          id: opBookingId,
+          patch: {
+            status: 'cancelado',
+            cancelledSource: 'complejo',
+            paymentStatus: result.paymentStatus,
+            payment_status: result.paymentStatus,
+            retainedAmount: (result as any).retainedAmount,
+            totalRefunded: (result as any).totalRefunded,
+          },
+        },
+      ]);
+      invalidateBookingsCache(cleanCancelComplexId, {
+        ...(bookingDateForCache
+          ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
+          : {}),
+        bookingIds: [opBookingId],
+        createdSource: 'complejo',
+        preserveEntityStore: true,
+        preservePageListOnUpdate: true,
+        reason: 'cancel_operation',
+      });
     }
-    invalidateFinanceCache(params.complexId);
+    const nowMs = Date.now();
+    invalidateFinanceCache(cleanCancelComplexId, {
+      collections: ['operations', 'financial_movements'],
+      operationIds: [params.operationId],
+      ...(opBookingId ? { bookingIds: [opBookingId] } : {}),
+      timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+      affectsPending: true,
+      userIds: opUserId ? [opUserId] : [],
+      reason: 'cancel_operation',
+    });
   }
 
   return result;
@@ -6788,10 +7184,23 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
     const finalBookingId = resolvedBookingId || opDocData?.bookingId || movDocData?.bookingId || opId?.replace('-booking', '');
     if (finalBookingId) {
       await permanentlyDeleteBookingInFirestore(finalBookingId);
-      if (movId && movExists) {
+      const targetDelComplex = String(params.complexId || movDocData?.complexId || opDocData?.complexId || '').trim();
+      const wasAlreadyCoveredByBookingCascade = Boolean(
+        movId &&
+        movDocData &&
+        (String(movDocData.bookingId || '').trim() === String(finalBookingId) ||
+          String(movDocData.operationId || '').trim() === `${finalBookingId}-booking`)
+      );
+      if (movId && movExists && !wasAlreadyCoveredByBookingCascade) {
         try {
-          await deleteDoc(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, movId));
+          const remainingMovSnap = await getDoc(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, movId));
+          if (remainingMovSnap.exists()) {
+            await deleteDoc(remainingMovSnap.ref);
+          }
         } catch {}
+      }
+      if (movId && targetDelComplex) {
+        deleteFinanceEntityFromCache(targetDelComplex, 'financial_movements', movId, 'booking_record_deleted');
       }
       return { success: true };
     }
@@ -6887,6 +7296,8 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
 
   // B.3. Eliminación de documentos en Firestore respetando firestore.rules (verificar existencia previa y queries acotadas al complejo)
   const deleteBatch = writeBatch(db);
+  const deletedFmIds = new Set<string>();
+  const deletedTxIds = new Set<string>();
 
   if (effectiveOpId) {
     if (opDocExists) {
@@ -6894,104 +7305,97 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
     }
     if (txDocExists) {
       deleteBatch.delete(doc(db, TRANSACTIONS_COLLECTION, String(effectiveOpId)));
+      deletedTxIds.add(String(effectiveOpId));
     }
 
-    // Documentos en financial_movements: caché en memoria primero (0 lecturas), luego query canónica
+    // Documentos en financial_movements: caché completo si existe o query canónica acotada (sin fallback de complejo completo)
     const cachedFm = sharedSubscribeFinancialMovements.getCached(targetComplexId);
     if (cachedFm) {
       cachedFm.forEach(mData => {
         if (String(mData.operationId || '') === String(effectiveOpId)) {
           if (mData.idempotencyKey) trackedIdemKeys.add(String(mData.idempotencyKey));
+          deletedFmIds.add(String(mData.id));
           deleteBatch.delete(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, mData.id));
         }
       });
     } else if (targetComplexId) {
       try {
-        let fmSnap;
-        try {
-          fmSnap = await getDocs(
-            query(
-              collection(db, FINANCIAL_MOVEMENTS_COLLECTION),
-              where('complexId', '==', targetComplexId),
-              where('operationId', '==', String(effectiveOpId))
-            )
-          );
-        } catch (qErr: any) {
-          if (qErr?.code === 'failed-precondition') {
-            fmSnap = await getDocs(query(collection(db, FINANCIAL_MOVEMENTS_COLLECTION), where('complexId', '==', targetComplexId)));
-          } else {
-            throw qErr;
-          }
-        }
+        const fmSnap = await getDocs(
+          query(
+            collection(db, FINANCIAL_MOVEMENTS_COLLECTION),
+            where('complexId', '==', targetComplexId),
+            where('operationId', '==', String(effectiveOpId))
+          )
+        );
         fmSnap.forEach(d => {
           const mData = d.data();
           if (String(mData.operationId || '') === String(effectiveOpId)) {
             if (mData.idempotencyKey) trackedIdemKeys.add(String(mData.idempotencyKey));
+            deletedFmIds.add(String(d.id));
             deleteBatch.delete(d.ref);
           }
         });
-      } catch {}
+      } catch (qErr: any) {
+        if (qErr?.code === 'failed-precondition') {
+          console.error('[Firestore] Índice faltante en financial_movements (complexId, operationId): abortando sin scan completo.');
+          throw qErr;
+        }
+      }
     }
 
-    // Documentos en inventory_movements acotados por operationId cuando aplica
+    // Documentos en inventory_movements acotados por operationId (sin fallback de complejo completo)
     if (targetComplexId) {
       try {
-        let imSnap;
-        try {
-          imSnap = await getDocs(
-            query(
-              collection(db, INVENTORY_MOVEMENTS_COLLECTION),
-              where('complexId', '==', targetComplexId),
-              where('operationId', '==', String(effectiveOpId))
-            )
-          );
-        } catch (qErr: any) {
-          if (qErr?.code === 'failed-precondition') {
-            imSnap = await getDocs(query(collection(db, INVENTORY_MOVEMENTS_COLLECTION), where('complexId', '==', targetComplexId)));
-          } else {
-            throw qErr;
-          }
-        }
+        const imSnap = await getDocs(
+          query(
+            collection(db, INVENTORY_MOVEMENTS_COLLECTION),
+            where('complexId', '==', targetComplexId),
+            where('operationId', '==', String(effectiveOpId))
+          )
+        );
         imSnap.forEach(d => {
           if (String(d.data().operationId || '') === String(effectiveOpId)) {
             deleteBatch.delete(d.ref);
           }
         });
-      } catch {}
+      } catch (qErr: any) {
+        if (qErr?.code === 'failed-precondition') {
+          console.error('[Firestore] Índice faltante en inventory_movements (complexId, operationId): abortando sin scan completo.');
+          throw qErr;
+        }
+      }
     }
 
-    // Documentos en transactions: caché en memoria primero (0 lecturas), luego query canónica
+    // Documentos en transactions: caché completo si existe o query canónica acotada (sin fallback de complejo completo)
     const cachedTxList = sharedSubscribeTransactions.getCached(targetComplexId);
     if (cachedTxList) {
       cachedTxList.forEach(tData => {
         if (String(tData.id) !== String(effectiveOpId) && String(tData.operationId || '') === String(effectiveOpId)) {
+          deletedTxIds.add(String(tData.id));
           deleteBatch.delete(doc(db, TRANSACTIONS_COLLECTION, tData.id));
         }
       });
     } else if (targetComplexId) {
       try {
-        let txSnap;
-        try {
-          txSnap = await getDocs(
-            query(
-              collection(db, TRANSACTIONS_COLLECTION),
-              where('complexId', '==', targetComplexId),
-              where('operationId', '==', String(effectiveOpId))
-            )
-          );
-        } catch (qErr: any) {
-          if (qErr?.code === 'failed-precondition') {
-            txSnap = await getDocs(query(collection(db, TRANSACTIONS_COLLECTION), where('complexId', '==', targetComplexId)));
-          } else {
-            throw qErr;
-          }
-        }
+        const txSnap = await getDocs(
+          query(
+            collection(db, TRANSACTIONS_COLLECTION),
+            where('complexId', '==', targetComplexId),
+            where('operationId', '==', String(effectiveOpId))
+          )
+        );
         txSnap.forEach(d => {
           if (String(d.id) !== String(effectiveOpId) && String(d.data().operationId || '') === String(effectiveOpId)) {
+            deletedTxIds.add(String(d.id));
             deleteBatch.delete(d.ref);
           }
         });
-      } catch {}
+      } catch (qErr: any) {
+        if (qErr?.code === 'failed-precondition') {
+          console.error('[Firestore] Índice faltante en transactions (complexId, operationId): abortando sin scan completo.');
+          throw qErr;
+        }
+      }
     }
   }
 
@@ -7021,17 +7425,40 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
     } catch {}
   }
 
-  if (movId && movExists) {
+  if (movId && movExists && !deletedFmIds.has(movId)) {
+    deletedFmIds.add(movId);
     deleteBatch.delete(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, movId));
   }
 
   await deleteBatch.commit();
   const targetInvalidateComplex = String(params.complexId || movDocData?.complexId || opDocData?.complexId || '').trim();
   if (targetInvalidateComplex) {
-    if (bId) {
-      invalidateBookingsCache(targetInvalidateComplex);
+    if (effectiveOpId && opDocExists) {
+      deleteFinanceEntityFromCache(targetInvalidateComplex, 'operations', String(effectiveOpId), 'financial_record_deleted');
     }
-    invalidateFinanceCache(targetInvalidateComplex);
+    for (const delFmId of deletedFmIds) {
+      deleteFinanceEntityFromCache(targetInvalidateComplex, 'financial_movements', delFmId, 'financial_record_deleted');
+    }
+    for (const delTxId of deletedTxIds) {
+      deleteFinanceEntityFromCache(targetInvalidateComplex, 'transactions', delTxId, 'financial_record_deleted');
+    }
+    if (bId) {
+      invalidateBookingsCache(targetInvalidateComplex, {
+        bookingIds: [bId],
+        reason: 'financial_record_deleted',
+      });
+    }
+    const delUserId = !isSyntheticUserId(opDocData?.userId || opDocData?.clientId || movDocData?.userId)
+      ? String(opDocData?.userId || opDocData?.clientId || movDocData?.userId).trim()
+      : null;
+    invalidateFinanceCache(targetInvalidateComplex, {
+      collections: ['operations', 'financial_movements', 'transactions'],
+      ...(effectiveOpId ? { operationIds: [String(effectiveOpId)] } : {}),
+      ...(bId ? { bookingIds: [bId] } : {}),
+      affectsPending: true,
+      userIds: delUserId ? [delUserId] : [],
+      reason: 'financial_record_deleted',
+    });
   }
   return { success: true };
 }
@@ -7117,6 +7544,9 @@ export async function registerOperationPaymentsBatch(params: {
     : false;
 
   let updatedBooking = false;
+  let opBookingId: string | null = null;
+  let opUserId: string | null = null;
+  let bookingDateForCache: string | null = null;
   try {
     const result = await runTransaction(db, async (t) => {
       // 1. Lecturas
@@ -7126,6 +7556,10 @@ export async function registerOperationPaymentsBatch(params: {
       }
 
       const opData = opSnap.data() as OperationDocument;
+      opBookingId = opData.bookingId ? String(opData.bookingId).trim() : null;
+      opUserId = !isSyntheticUserId(opData.userId || opData.clientId)
+        ? String(opData.userId || opData.clientId).trim()
+        : null;
       const userRef = (opData.userId && Number(opData.currentAccountDebtAmount || 0) > 0 && canAccessUserDebt)
         ? doc(db, USERS_COLLECTION, String(opData.userId))
         : null;
@@ -7263,6 +7697,7 @@ export async function registerOperationPaymentsBatch(params: {
 
       // Sincronizar reserva si aplica
       if (bookingRef && bookingSnap && bookingSnap.exists()) {
+        bookingDateForCache = resolveBookingCanonicalDateForCache(bookingSnap.data());
         t.update(bookingRef, {
           paymentStatus: balances.paymentStatus,
           payment_status: balances.paymentStatus,
@@ -7282,15 +7717,52 @@ export async function registerOperationPaymentsBatch(params: {
         paymentStatus: balances.paymentStatus,
         amountPending: balances.amountPending,
         currentAccountDebtAmount: remainingOpDebt,
-        clearedCurrentAccountDebt: clearedDebt
+        clearedCurrentAccountDebt: clearedDebt,
+        totalCollected: balances.totalCollected,
+        netCollected: balances.netCollected,
       };
     });
 
     if (!(result as any)?.alreadyProcessed && targetComplexId) {
-      if (updatedBooking) {
-        invalidateBookingsCache(targetComplexId);
+      patchFinanceEntityInCache(targetComplexId, 'operations', params.operationId, {
+        totalCollected: (result as any).totalCollected,
+        netCollected: (result as any).netCollected,
+        amountPending: result.amountPending,
+        paymentStatus: result.paymentStatus,
+        currentAccountDebtAmount: result.currentAccountDebtAmount,
+      });
+      if (updatedBooking && opBookingId) {
+        patchBookingsInCache(targetComplexId, [
+          {
+            id: opBookingId,
+            patch: {
+              paymentStatus: result.paymentStatus,
+              payment_status: result.paymentStatus,
+              deposit: (result as any).totalCollected,
+              amount_paid: (result as any).totalCollected,
+            },
+          },
+        ]);
+        invalidateBookingsCache(targetComplexId, {
+          ...(bookingDateForCache
+            ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
+            : {}),
+          bookingIds: [opBookingId],
+          preserveEntityStore: true,
+          preservePageListOnUpdate: true,
+          reason: 'operation_payments_batch',
+        });
       }
-      invalidateFinanceCache(targetComplexId);
+      const nowMs = Date.now();
+      invalidateFinanceCache(targetComplexId, {
+        collections: ['operations', 'financial_movements'],
+        operationIds: [params.operationId],
+        ...(opBookingId ? { bookingIds: [opBookingId] } : {}),
+        timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+        affectsPending: true,
+        userIds: opUserId ? [opUserId] : [],
+        reason: 'operation_payments_batch',
+      });
     }
 
     return result;
@@ -7400,12 +7872,14 @@ export async function settleLegacyOrVirtualDebt(params: {
   }
 
   // 2. Si es una reserva, actualizar documento en bookings
+  let bookingDateForCache: string | null = null;
   if (params.bookingId) {
     try {
       const bRef = doc(db, BOOKINGS_COLLECTION, params.bookingId);
       const bSnap = await getDoc(bRef);
       if (bSnap.exists()) {
         const bData = bSnap.data();
+        bookingDateForCache = resolveBookingCanonicalDateForCache(bData);
         const currentPaid = Number(bData.amount_paid || bData.deposit || 0);
         const newPaid = currentPaid + totalAmount;
         const totalPrice = Number(bData.price || bData.price_total || 0);
@@ -7429,18 +7903,47 @@ export async function settleLegacyOrVirtualDebt(params: {
           if (opSnap.exists()) {
             const opData = opSnap.data();
             const currentOpDebt = Math.max(0, Number(opData.currentAccountDebtAmount || 0));
+            const nextNet = newPaid - (opData.totalRefunded || 0);
+            const nextPending = Math.max(0, totalPrice - newPaid);
+            const nextOpDebt = Math.max(0, currentOpDebt - totalAmount);
             await updateDoc(opRef, {
               totalCollected: newPaid,
-              netCollected: newPaid - (opData.totalRefunded || 0),
-              amountPending: Math.max(0, totalPrice - newPaid),
-              currentAccountDebtAmount: Math.max(0, currentOpDebt - totalAmount),
+              netCollected: nextNet,
+              amountPending: nextPending,
+              currentAccountDebtAmount: nextOpDebt,
               paymentStatus: isPaid ? 'paid' : 'partial',
               idempotencyKeys: arrayUnion(settleIdemKey),
               updatedAt: serverTimestamp()
             });
+            patchFinanceEntityInCache(targetComplexId, 'operations', opDocId, {
+              totalCollected: newPaid,
+              netCollected: nextNet,
+              amountPending: nextPending,
+              currentAccountDebtAmount: nextOpDebt,
+              paymentStatus: isPaid ? 'paid' : 'partial',
+            });
           }
         }
-        invalidateBookingsCache(targetComplexId);
+        patchBookingsInCache(targetComplexId, [
+          {
+            id: params.bookingId,
+            patch: {
+              amount_paid: newPaid,
+              deposit: newPaid,
+              paymentStatus: isPaid ? 'paid' : 'partial',
+              payment_status: isPaid ? 'paid' : 'partial',
+            },
+          },
+        ]);
+        invalidateBookingsCache(targetComplexId, {
+          ...(bookingDateForCache
+            ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
+            : {}),
+          bookingIds: [String(params.bookingId)],
+          preserveEntityStore: true,
+          preservePageListOnUpdate: true,
+          reason: 'settle_legacy_debt',
+        });
       }
     } catch (bErr) {
       console.warn('[Firestore] Error actualizando reserva:', bErr);
@@ -7473,6 +7976,10 @@ export async function settleLegacyOrVirtualDebt(params: {
             paymentStatus: isFullyPaid ? 'paid' : 'partial',
             settledAt: serverTimestamp()
           });
+          patchFinanceEntityInCache(targetComplexId, 'transactions', params.operationId, {
+            payments: currentPayments,
+            paymentStatus: isFullyPaid ? 'paid' : 'partial',
+          });
         }
       }
     } catch (txErr) {
@@ -7504,7 +8011,18 @@ export async function settleLegacyOrVirtualDebt(params: {
       console.warn('[Firestore] Error actualizando deuda de usuario:', uErr);
     }
   }
-  invalidateFinanceCache(targetComplexId);
+  const nowMs = Date.now();
+  invalidateFinanceCache(targetComplexId, {
+    collections: params.bookingId
+      ? ['operations', 'financial_movements']
+      : ['operations', 'financial_movements', 'transactions'],
+    operationIds: [params.operationId],
+    ...(params.bookingId ? { bookingIds: [String(params.bookingId)] } : {}),
+    timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+    affectsPending: true,
+    userIds: settleClientId ? [settleClientId] : [],
+    reason: 'settle_legacy_debt',
+  });
 }
 
 /**
@@ -7572,6 +8090,8 @@ export async function registerBookingPaymentInFirestore(params: {
     ? await precheckUserDocAccessible(opUserHint, targetComplexId)
     : false;
 
+  let bookingDateForCache: string | null = null;
+  let resolvedClientIdForCache: string | null = null;
   try {
     const txRes = await runTransaction(db, async (t) => {
       // 1. Lecturas
@@ -7589,14 +8109,19 @@ export async function registerBookingPaymentInFirestore(params: {
       if (idemSnap.exists() && idemSnap.data()?.status === 'completed') {
         return {
           success: true,
-          movementId: idemSnap.data()?.movementId || ''
+          movementId: idemSnap.data()?.movementId || '',
+          alreadyProcessed: true as const
         };
       }
 
       const bData = bSnap.data();
+      bookingDateForCache = resolveBookingCanonicalDateForCache(bData);
       const opExists = Boolean(opSnap && opSnap.exists());
       const opDataExisting = opExists ? opSnap!.data() : null;
       const bookingClientId = bData.userId || bData.host_id || opDataExisting?.userId || null;
+      if (!isSyntheticUserId(bookingClientId)) {
+        resolvedClientIdForCache = String(bookingClientId).trim();
+      }
 
       let canReadUserNow = canReadOpUserDebt;
       const hasOpDebt = opExists && Number(opDataExisting?.currentAccountDebtAmount || 0) > 0;
@@ -7793,12 +8318,51 @@ export async function registerBookingPaymentInFirestore(params: {
 
       return {
         success: true,
-        movementId: movId
+        movementId: movId,
+        bookingPatch: bookingUpdatePayload,
+        opPatch: {
+          totalCollected: newPaid,
+          netCollected: opExists && opDataExisting ? newPaid - (opDataExisting.totalRefunded || 0) : newPaid,
+          amountPending: newPending,
+          paymentStatus: paymentStatusEn,
+          currentAccountDebtAmount: opExists ? remainingOpDebt : 0,
+        }
       };
     });
-    invalidateBookingsCache(targetComplexId);
-    invalidateFinanceCache(targetComplexId);
-    return txRes;
+    if (!(txRes as any)?.alreadyProcessed) {
+      if ((txRes as any).bookingPatch) {
+        const cleanPatch = { ...(txRes as any).bookingPatch };
+        delete cleanPatch.updatedAt;
+        delete cleanPatch.idempotencyKeys;
+        patchBookingsInCache(targetComplexId, [{ id: strBookingId, patch: cleanPatch }]);
+      }
+      if ((txRes as any).opPatch) {
+        patchFinanceEntityInCache(targetComplexId, 'operations', opDocId, (txRes as any).opPatch);
+      }
+      invalidateBookingsCache(targetComplexId, {
+        ...(bookingDateForCache
+          ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
+          : {}),
+        bookingIds: [strBookingId],
+        preserveEntityStore: true,
+        preservePageListOnUpdate: true,
+        reason: 'booking_payment',
+      });
+      const nowMs = Date.now();
+      invalidateFinanceCache(targetComplexId, {
+        collections: ['operations', 'financial_movements'],
+        operationIds: [opDocId],
+        bookingIds: [strBookingId],
+        timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+        affectsPending: true,
+        userIds: resolvedClientIdForCache ? [resolvedClientIdForCache] : [],
+        reason: 'booking_payment',
+      });
+    }
+    return {
+      success: txRes.success,
+      movementId: txRes.movementId
+    };
   } catch (err) {
     if (isPermissionDeniedError(err)) {
       handleFirestoreError(err, FirestoreOpType.WRITE, `${BOOKINGS_COLLECTION}/${strBookingId}`);
@@ -7836,6 +8400,7 @@ export async function cancelBookingWithPolicy(
   const idemRef = params.idempotencyKey ? doc(db, IDEMPOTENCY_COLLECTION, params.idempotencyKey) : null;
   let userIdToSync: string | null = null;
   let resolvedComplexIdForCache: string = String(params.complexId || '').trim();
+  let bookingDateForCache: string | null = null;
 
   const result = await runTransaction(db, async (t) => {
     // 1. Lecturas (todas antes de cualquier escritura)
@@ -7849,6 +8414,7 @@ export async function cancelBookingWithPolicy(
     }
 
     const bData = bSnap.data();
+    bookingDateForCache = resolveBookingCanonicalDateForCache(bData);
     if (bData?.createdSource === 'jogo') {
       throw new Error('Las reservas generadas por Jogo no pueden cancelarse ni eliminarse desde el complejo.');
     }
@@ -8057,8 +8623,46 @@ export async function cancelBookingWithPolicy(
 
   const complexToInvalidate = resolvedComplexIdForCache || String(params.complexId || '').trim();
   if (complexToInvalidate && !result.alreadyProcessed) {
-    invalidateBookingsCache(complexToInvalidate);
-    invalidateFinanceCache(complexToInvalidate);
+    patchBookingsInCache(complexToInvalidate, [
+      {
+        id: params.bookingId,
+        patch: {
+          status: 'cancelado',
+          cancelledSource: 'complejo',
+          paymentStatus: result.finalPaymentStatus,
+          payment_status: result.finalPaymentStatus,
+          amountPending: 0,
+          retainedAmount: result.retainedAmount,
+        },
+      },
+    ]);
+    patchFinanceEntityInCache(complexToInvalidate, 'operations', `${params.bookingId}-booking`, {
+      retainedAmount: result.retainedAmount,
+      amountPending: 0,
+      paymentStatus: result.finalPaymentStatus,
+      status: 'cancelado',
+      currentAccountDebtAmount: 0,
+    });
+    invalidateBookingsCache(complexToInvalidate, {
+      ...(bookingDateForCache
+        ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
+        : {}),
+      bookingIds: [params.bookingId],
+      createdSource: 'complejo',
+      preserveEntityStore: true,
+      preservePageListOnUpdate: true,
+      reason: 'cancel_booking_policy',
+    });
+    const nowMs = Date.now();
+    invalidateFinanceCache(complexToInvalidate, {
+      collections: ['operations', 'financial_movements'],
+      operationIds: [`${params.bookingId}-booking`],
+      bookingIds: [params.bookingId],
+      timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+      affectsPending: true,
+      userIds: userIdToSync && !isSyntheticUserId(userIdToSync) ? [userIdToSync] : [],
+      reason: 'cancel_booking_policy',
+    });
   }
 
   if (userIdToSync) {

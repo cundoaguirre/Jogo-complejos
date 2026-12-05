@@ -38,6 +38,7 @@ import {
   resolveClientPhone,
   formatPhoneForWhatsApp,
   subscribeToVenueProfile,
+  getCachedVenueProfile,
   isJogoBillingOperation
 } from '../lib/firestoreSync';
 import { shareOrDownloadTicketImage, TicketImageData } from '../lib/ticketImageGenerator';
@@ -126,22 +127,28 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
   const { isStaff } = useFirebase();
 
   // Venue profile subscription
-  const [venueProfile, setVenueProfile] = useState<any>(null);
+  const [venueProfile, setVenueProfile] = useState<any>(() =>
+    complexId || operation?.complexId ? getCachedVenueProfile(complexId || operation?.complexId || '') : null
+  );
 
   // Drag controls for native-feeling mobile sheet
   const dragControls = useDragControls();
   const menuRef = useRef<HTMLDivElement>(null);
   const searchModalRef = useRef<HTMLDivElement>(null);
 
-  // Subscribe to venue profile
+  // Subscribe to venue profile only while modal is open
   useEffect(() => {
     const targetId = complexId || operation?.complexId || '';
-    if (!targetId) return;
+    if (!isOpen || !targetId) return;
+    const cached = getCachedVenueProfile(targetId);
+    if (cached) {
+      setVenueProfile(cached);
+    }
     const unsub = subscribeToVenueProfile(targetId, (prof) => {
       setVenueProfile(prof);
     });
     return () => unsub();
-  }, [complexId, operation?.complexId]);
+  }, [isOpen, complexId, operation?.complexId]);
 
   const complexTimeZone = resolveTemporalTimeZone(
     venueProfile || { timeZone: (operation as any)?.timeZone }

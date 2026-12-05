@@ -44,7 +44,10 @@ import {
   type UseFinanceQueriesParams,
   type UseFinanceQueriesResult,
 } from '../src/modules/finance/hooks/useFinanceQueries';
-import type { NormalizedComplexSchedule } from '../src/shared/temporal';
+import {
+  normalizeComplexSchedule,
+  type NormalizedComplexSchedule,
+} from '../src/shared/temporal';
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
@@ -398,13 +401,11 @@ async function mountHookHarness<P, R>(
   };
 }
 
-const DEFAULT_TEST_SCHEDULE: NormalizedComplexSchedule = {
+const DEFAULT_TEST_SCHEDULE: NormalizedComplexSchedule = normalizeComplexSchedule({
   openTime: '08:00',
   closeTime: '23:00',
-  closeMinutes: 23 * 60,
-  crossesMidnight: false,
   timeZone: 'America/Argentina/Buenos_Aires',
-};
+});
 
 test('ETAPA 1.1 — Consolidación, Fidelidad, Retención, Concurrencia y Navegación Real de Hooks', async (t) => {
   const dom = setupMinimalDomForHooks();
@@ -985,6 +986,7 @@ test('ETAPA 1.1 — Consolidación, Fidelidad, Retención, Concurrencia y Navega
           { id: 'mov_h2', data: { complexId: 'fin_a', operationId: 'op_hist_2', effectiveDate: new FakeTimestamp(windowStartMs - 2 * 86400_000), amount: 2500 } },
           { id: 'mov_h3', data: { complexId: 'fin_a', operationId: 'op_hist_2', effectiveDate: new FakeTimestamp(windowStartMs - 3 * 86400_000), amount: 1500 } },
           { id: 'mov_h4', data: { complexId: 'fin_a', operationId: 'op_hist_2', effectiveDate: new FakeTimestamp(windowStartMs - 4 * 86400_000), amount: 1000 } },
+          { id: 'mov_h5', data: { complexId: 'fin_a', operationId: 'op_hist_2', effectiveDate: new FakeTimestamp(windowStartMs - 5 * 86400_000), amount: 500 } },
           { id: 'mov_b_1', data: { complexId: 'fin_b', operationId: 'op_b_1', effectiveDate: new FakeTimestamp(windowStartMs + 3600_000), amount: 9999 } },
         ],
         transactions: [],
@@ -1019,12 +1021,12 @@ test('ETAPA 1.1 — Consolidación, Fidelidad, Retención, Concurrencia y Navega
       assert.equal(f1.current.hasMoreOperations, false); // solo 2 ops históricas con pageSize=2
       assert.equal(f1.current.financialMovements.length, 3); // mov_win_1 + page0(mov_h1, mov_h2)
 
-      // Paginar movements independientemente (page 1 -> mov_h3, mov_h4)
+      // Paginar movements independientemente (page 1 -> mov_h3, mov_h4, manteniendo hasMoreMovements = true para página 2)
       await f1.runAct(async () => {
         await f1.current.loadMore('movements');
       });
       assert.equal(f1.current.financialMovements.length, 5);
-      assert.equal(f1.current.hasMoreMovements, false);
+      assert.equal(f1.current.hasMoreMovements, true);
       assert.equal(f1.current.operations.length, 3);
 
       // Resolver operación existente en caché -> 0 getDoc!
@@ -1047,8 +1049,16 @@ test('ETAPA 1.1 — Consolidación, Fidelidad, Retención, Concurrencia y Navega
       assert.equal(mock.calls.length, 0);
       assert.equal(f2.current.financialMovements.length, 5);
       assert.equal(f2.current.operations.length, 3);
-      assert.equal(f2.current.hasMoreMovements, false);
+      assert.equal(f2.current.hasMoreMovements, true);
       assert.equal(f2.current.hasMoreOperations, false);
+
+      // Continuar paginando movements desde el cursor restaurado recupera mov_h5 sin releer páginas 0-1
+      await f2.runAct(async () => {
+        await f2.current.loadMore('movements');
+      });
+      assert.equal(f2.current.financialMovements.length, 6);
+      assert.ok(f2.current.financialMovements.some((m) => m.id === 'mov_h5'));
+      assert.equal(f2.current.hasMoreMovements, false);
 
       // Cambio A -> B -> A aisla complejos y restaura A sin lecturas redundantes
       await f2.rerender({ ...propsFinA, complexId: 'fin_b' });
@@ -1059,7 +1069,7 @@ test('ETAPA 1.1 — Consolidación, Fidelidad, Retención, Concurrencia y Navega
       await f2.rerender(propsFinA);
       assert.equal(mock.calls.length, 0);
       assert.equal(f2.current.operations.some((o) => o.id === 'op_b_1'), false);
-      assert.equal(f2.current.financialMovements.length, 5);
+      assert.equal(f2.current.financialMovements.length, 6);
 
       // Mutación/eliminación sobre EntityStore se refleja en caché resuelto y evicción parcial invalida cleanly
       sharedEntityStore.patchEntity({

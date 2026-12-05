@@ -34,7 +34,8 @@ export function unifyMovements(params: UnifyMovementsParams): UnifiedMovementRec
     operations = [],
     legacyTransactions = [],
     bookings = [],
-    temporalContext
+    temporalContext,
+    coverageContext
   } = params;
 
   const resolver = buildClientResolver(params.clientResolver);
@@ -60,7 +61,8 @@ export function unifyMovements(params: UnifyMovementsParams): UnifiedMovementRec
     bookingsMap,
     processedMovOperationIds: directResult.processedMovOperationIds,
     resolver,
-    temporalContext
+    temporalContext,
+    coverageContext
   });
 
   // 1.3 Movimientos históricos de /transactions no duplicados
@@ -83,7 +85,8 @@ export function unifyMovements(params: UnifyMovementsParams): UnifiedMovementRec
     operations,
     bookings,
     resolver,
-    temporalContext
+    temporalContext,
+    coverageContext
   });
 
   // Deduplicación final por id conservando primera ocurrencia y orden descendente determinista.

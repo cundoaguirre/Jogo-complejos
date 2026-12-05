@@ -10,6 +10,7 @@ import {
   type TemporalContext
 } from '../../../../shared/temporal';
 import type {
+  FinanceCoverageContext,
   RawBookingSource,
   RawLegacyTransactionSource,
   RawMovementSource,
@@ -28,6 +29,14 @@ import {
   isEntityCancelled,
   isLegacyExpenseType
 } from '../shared/legacyClassification';
+
+function toCoverageIdSet(
+  input: ReadonlySet<string> | ReadonlyArray<string> | undefined
+): ReadonlySet<string> | null {
+  if (!input) return null;
+  if (input instanceof Set) return input;
+  return new Set(Array.from(input, (id) => String(id)));
+}
 
 export function adaptLegacyTransactionMovements(params: {
   targetId: string;
@@ -195,6 +204,7 @@ export function adaptLegacyBookingMovements(params: {
   bookings: ReadonlyArray<RawBookingSource>;
   resolver: UnifiedClientResolver;
   temporalContext?: TemporalContext;
+  coverageContext?: FinanceCoverageContext;
 }): UnifiedMovementRecord[] {
   const {
     targetId,
@@ -203,9 +213,16 @@ export function adaptLegacyBookingMovements(params: {
     operations,
     bookings,
     resolver,
-    temporalContext = DEFAULT_COMPLEX_TIMEZONE
+    temporalContext = DEFAULT_COMPLEX_TIMEZONE,
+    coverageContext
   } = params;
   const tz = resolveTemporalTimeZone(temporalContext);
+
+  const partiallyCoveredBookingSet = toCoverageIdSet(coverageContext?.partiallyCoveredBookingIds);
+  const verifiedLegacyBookingSet = toCoverageIdSet(coverageContext?.verifiedLegacyBookingIds);
+  const enforceVerifiedBooking = Boolean(
+    coverageContext?.hasUnloadedMovements || coverageContext?.hasUnloadedOperations
+  );
 
   const seenBookingMovs = collectCoveredBookingIds([financialMovements, operations]);
   const records: UnifiedMovementRecord[] = [];
@@ -219,6 +236,10 @@ export function adaptLegacyBookingMovements(params: {
 
     const bId = String(b.id);
     if (seenBookingMovs.has(bId)) continue;
+    if (partiallyCoveredBookingSet && partiallyCoveredBookingSet.has(bId)) continue;
+    if (enforceVerifiedBooking && !(verifiedLegacyBookingSet && verifiedLegacyBookingSet.has(bId))) {
+      continue;
+    }
 
     const { contractualTotal: tot, effectivePaid } = resolveLegacyBookingPaidAmounts(b);
 

@@ -42,31 +42,11 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   initialCourts,
   controlledBookings,
   initialBookings,
-  bookingQueryAdapter
+  bookingQueryAdapter,
+  initialViewMode = 'calendar',
 }) => {
-  // 1. Selector Dual de Vista: Calendario vs. Lista
-  const [viewMode, setViewMode] = useState<ScheduleViewMode>('calendar');
-  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-      return false;
-    }
-    return window.matchMedia('(min-width: 1024px)').matches;
-  });
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-      return;
-    }
-    const mq = window.matchMedia('(min-width: 1024px)');
-    setIsDesktopViewport(mq.matches);
-    const handler = (e: MediaQueryListEvent) => setIsDesktopViewport(e.matches);
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', handler);
-      return () => mq.removeEventListener('change', handler);
-    }
-    mq.addListener?.(handler);
-    return () => mq.removeListener?.(handler);
-  }, []);
+  // 1. Selector Dual de Vista: Calendario vs. Lista (estrictamente separado en desktop y mobile)
+  const [viewMode, setViewMode] = useState<ScheduleViewMode>(initialViewMode);
 
   const getMatchHostDisplayName = useCallback((m: Match) => {
     if (users && users.length > 0) {
@@ -266,7 +246,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     return () => clearInterval(timer);
   }, []);
 
-  const isListVisible = viewMode === 'list' || isDesktopViewport;
+  const isListVisible = viewMode === 'list';
+  const isCalendarVisible = viewMode === 'calendar';
   const effectiveControlledBookings = controlledBookings ?? initialBookings;
 
   const {
@@ -289,6 +270,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     schedule: complexSchedule,
     nowMs,
     isListVisible,
+    isCalendarVisible,
     controlledBookings: effectiveControlledBookings,
     users,
     adapter: bookingQueryAdapter,
@@ -375,14 +357,10 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
           )}
         </div>
       ) : (
-        <div className="flex flex-col lg:grid lg:grid-cols-12 lg:gap-5 lg:items-start flex-1">
-          {/* COLUMNA IZQUIERDA: CALENDARIO */}
-          <div
-            className={cn(
-              'space-y-3 lg:col-span-7',
-              viewMode === 'calendar' ? 'flex flex-col flex-1' : 'hidden lg:flex lg:flex-col'
-            )}
-          >
+        <div className="flex flex-col flex-1">
+          {/* VISTA CALENDARIO */}
+          {viewMode === 'calendar' && (
+          <div className="space-y-3 flex flex-col flex-1">
             {/* Tarjeta de Calendario Semanal */}
             <AgendaWeekSelectorCard
               monthYearHeading={monthYearHeading}
@@ -494,9 +472,11 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               )}
             </div>
           </div>
+          )}
 
-          {/* COLUMNA DERECHA: LISTA DE PARTIDOS */}
-          <div className={cn('lg:col-span-5', viewMode === 'list' ? 'block' : 'hidden lg:block')}>
+          {/* VISTA LISTA */}
+          {viewMode === 'list' && (
+          <div className="flex-1">
             <AgendaListSection
               enJuego={enJuego}
               proximos={proximos}
@@ -516,6 +496,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               onLoadMoreFuture={loadMoreFutureBookings}
             />
           </div>
+          )}
         </div>
       )}
 

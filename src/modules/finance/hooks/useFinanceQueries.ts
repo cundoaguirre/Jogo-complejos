@@ -19,6 +19,7 @@ import {
 } from '../../../lib/financeQueries';
 import { subscribeToBookingsCacheInvalidation } from '../../../lib/bookings';
 import type { FinancialMovementDocument, OperationDocument } from '../../../types';
+import type { FinanceCoverageContext } from '../types/finance.types';
 import type { PurgeLocalFinanceRecordParams } from './useFinanceSubscriptions';
 
 export function findAssociatedMovementsForOperation(
@@ -55,6 +56,7 @@ export interface UseFinanceQueriesResult {
   error: FinanceQueryError | null;
   hasMoreMovements: boolean;
   hasMoreOperations: boolean;
+  coverageContext: FinanceCoverageContext;
   lastUpdatedAtMs: number | null;
   loadMore: (target: 'movements' | 'operations') => Promise<void>;
   retry: () => void;
@@ -83,6 +85,9 @@ interface FinanceQueriesLoadedState {
   resolvedBookings: any[];
   hasMoreMovements: boolean;
   hasMoreOperations: boolean;
+  truncatedPendingPartialOpIds: string[];
+  truncatedLinkedBookingIds: string[];
+  verifiedHydratedMovOpIds: string[];
   lastUpdatedAtMs: number | null;
 }
 
@@ -104,6 +109,9 @@ function createEmptyLoadedState(scopedComplexId = ''): FinanceQueriesLoadedState
     resolvedBookings: [],
     hasMoreMovements: false,
     hasMoreOperations: false,
+    truncatedPendingPartialOpIds: [],
+    truncatedLinkedBookingIds: [],
+    verifiedHydratedMovOpIds: [],
     lastUpdatedAtMs: null,
   };
 }
@@ -131,6 +139,30 @@ function removeDeletedFromList<T extends Record<string, any>>(
 function resolveDocTimeMs(doc: Record<string, any> | null | undefined, timeZone?: string): number | null {
   if (!doc) return null;
   const candidates = [doc.createdAt, doc.effectiveDate, doc.paidAt, doc.updatedAt];
+  for (const cand of candidates) {
+    if (cand === undefined || cand === null || cand === '') continue;
+    const parsed = parseTemporalValue(cand, timeZone);
+    if (parsed.valid && parsed.utcMs !== null) {
+      return parsed.utcMs;
+    }
+  }
+  return null;
+}
+
+function resolveBookingCoverageTimeMs(
+  doc: Record<string, any> | null | undefined,
+  timeZone?: string
+): number | null {
+  if (!doc) return null;
+  const candidates = [
+    doc.createdAt,
+    doc.created_at,
+    doc.paidAt,
+    doc.updatedAt,
+    doc.date,
+    doc.startTime,
+    doc.start_time,
+  ];
   for (const cand of candidates) {
     if (cand === undefined || cand === null || cand === '') continue;
     const parsed = parseTemporalValue(cand, timeZone);
@@ -299,16 +331,19 @@ export function useFinanceQueries({
           if (m.ticketCode) loadedMovOpIds.add(String(m.ticketCode));
         }
 
-        const pendingPartialOpsToHydrate = pendingRes.operations
-          .filter((op) => {
-            const collected = Number(op.totalCollected ?? op.amount_paid ?? 0);
-            if (!(collected > 0) || !op.id) return false;
-            const opId = String(op.id);
-            if (loadedMovOpIds.has(opId)) return false;
-            if (op.ticketCode && loadedMovOpIds.has(String(op.ticketCode))) return false;
-            return true;
-          })
-          .slice(0, MAX_BATCH_HYDRATIONS);
+        const allPendingPartialOps = pendingRes.operations.filter((op) => {
+          const collected = Number(op.totalCollected ?? op.amount_paid ?? 0);
+          if (!(collected > 0) || !op.id) return false;
+          const opId = String(op.id);
+          if (loadedMovOpIds.has(opId)) return false;
+          if (op.ticketCode && loadedMovOpIds.has(String(op.ticketCode))) return false;
+          return true;
+        });
+        const pendingPartialOpsToHydrate = allPendingPartialOps.slice(0, MAX_BATCH_HYDRATIONS);
+        const truncatedPendingPartialOpIds = allPendingPartialOps
+          .slice(MAX_BATCH_HYDRATIONS)
+          .map((op) => String(op.id))
+          .filter((opId) => !hydratedMovOpIdsRef.current.has(opId));
 
         let hydratedPendingMovs: FinancialMovementDocument[] = [];
         if (pendingPartialOpsToHydrate.length > 0) {
@@ -447,9 +482,14 @@ export function useFinanceQueries({
         firstMovPageItems.forEach(collectBookingId);
         firstOpPageItems.forEach(collectBookingId);
 
+        const candidateBookingIdList = Array.from(candidateBookingIds);
+        const truncatedLinkedBookingIds = candidateBookingIdList
+          .slice(MAX_BATCH_HYDRATIONS)
+          .filter((bId) => !hydratedBookingIdsRef.current.has(bId));
+
         let resolvedExtraBookings: any[] = [];
-        if (candidateBookingIds.size > 0) {
-          const batchIds = Array.from(candidateBookingIds).slice(0, MAX_BATCH_HYDRATIONS);
+        if (candidateBookingIdList.length > 0) {
+          const batchIds = candidateBookingIdList.slice(0, MAX_BATCH_HYDRATIONS);
           const fetchedBookings = await Promise.all(
             batchIds.map((bId) =>
               fetchBookingById(targetId, bId, {
@@ -490,6 +530,9 @@ export function useFinanceQueries({
           ),
           hasMoreMovements: hasMoreMovs,
           hasMoreOperations: hasMoreOps,
+          truncatedPendingPartialOpIds,
+          truncatedLinkedBookingIds,
+          verifiedHydratedMovOpIds: Array.from(hydratedMovOpIdsRef.current),
           lastUpdatedAtMs: Date.now(),
         }));
         setError(null);
@@ -789,20 +832,26 @@ export function useFinanceQueries({
       }
 
       hydratedMovOpIdsRef.current.add(opId);
+      setState((prev) => {
+        if (prev.scopedComplexId !== activeComplex) return prev;
+        return {
+          ...prev,
+          resolvedMovements:
+            fetchedMovs.length > 0
+              ? mergeUniqueById(prev.resolvedMovements, fetchedMovs)
+              : prev.resolvedMovements,
+          truncatedPendingPartialOpIds: prev.truncatedPendingPartialOpIds.filter(
+            (id) => id !== opId
+          ),
+          verifiedHydratedMovOpIds: Array.from(hydratedMovOpIdsRef.current),
+        };
+      });
+
       if (fetchedMovs.length === 0) {
         return localMovs;
       }
 
-      const merged = mergeUniqueById(localMovs, fetchedMovs);
-      setState((prev) =>
-        prev.scopedComplexId === activeComplex
-          ? {
-              ...prev,
-              resolvedMovements: mergeUniqueById(prev.resolvedMovements, fetchedMovs),
-            }
-          : prev
-      );
-      return merged;
+      return mergeUniqueById(localMovs, fetchedMovs);
     },
     [targetId, financialMovements, timeZone, windowStartMs, adapter]
   );
@@ -825,16 +874,21 @@ export function useFinanceQueries({
       }
 
       hydratedBookingIdsRef.current.add(cleanId);
-      if (!fetched) return null;
-
       setState((prev) =>
         prev.scopedComplexId === activeComplex
           ? {
               ...prev,
-              resolvedBookings: mergeUniqueById(prev.resolvedBookings, [fetched]),
+              resolvedBookings: fetched
+                ? mergeUniqueById(prev.resolvedBookings, [fetched])
+                : prev.resolvedBookings,
+              truncatedLinkedBookingIds: prev.truncatedLinkedBookingIds.filter(
+                (id) => id !== cleanId
+              ),
             }
           : prev
       );
+      if (!fetched) return null;
+
       return fetched;
     },
     [targetId, bookings, bookingAdapter]
@@ -873,6 +927,51 @@ export function useFinanceQueries({
     [targetId, legacyTransactions, adapter]
   );
 
+  const coverageContext = useMemo<FinanceCoverageContext>(() => {
+    if (state.scopedComplexId !== targetId) {
+      return {
+        hasUnloadedMovements: false,
+        hasUnloadedOperations: false,
+      };
+    }
+
+    const truncatedOpSet = new Set(state.truncatedPendingPartialOpIds);
+    const truncatedBookingSet = new Set(state.truncatedLinkedBookingIds);
+
+    const verifiedOpIds = new Set<string>(state.verifiedHydratedMovOpIds);
+    for (const op of state.windowOperations) {
+      if (!op?.id) continue;
+      const opId = String(op.id);
+      if (truncatedOpSet.has(opId)) continue;
+      const opTimeMs = resolveDocTimeMs(op, timeZone);
+      if (opTimeMs !== null && opTimeMs >= windowStartMs) {
+        verifiedOpIds.add(opId);
+      }
+    }
+
+    const verifiedBookingIds = new Set<string>();
+    for (const b of state.windowBookings) {
+      if (!b || b.id === undefined || b.id === null) continue;
+      const bId = String(b.id);
+      if (truncatedBookingSet.has(bId)) continue;
+      const bTimeMs = resolveBookingCoverageTimeMs(b, timeZone);
+      if (bTimeMs !== null && bTimeMs >= windowStartMs) {
+        verifiedBookingIds.add(bId);
+      }
+    }
+
+    return {
+      hasUnloadedMovements:
+        state.hasMoreMovements || state.truncatedPendingPartialOpIds.length > 0,
+      hasUnloadedOperations:
+        state.hasMoreOperations || state.truncatedLinkedBookingIds.length > 0,
+      verifiedMovementOperationIds: verifiedOpIds,
+      partiallyCoveredOperationIds: state.truncatedPendingPartialOpIds,
+      verifiedLegacyBookingIds: verifiedBookingIds,
+      partiallyCoveredBookingIds: state.truncatedLinkedBookingIds,
+    };
+  }, [state, targetId, timeZone, windowStartMs]);
+
   return {
     operations,
     financialMovements,
@@ -883,6 +982,7 @@ export function useFinanceQueries({
     error,
     hasMoreMovements: state.hasMoreMovements,
     hasMoreOperations: state.hasMoreOperations,
+    coverageContext,
     lastUpdatedAtMs: state.lastUpdatedAtMs,
     loadMore,
     retry,

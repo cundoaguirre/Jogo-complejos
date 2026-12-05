@@ -61,7 +61,8 @@ import {
   saveExpenseEntityInFirestore,
   toggleExpenseEntityStatus,
   deleteExpenseEntityInFirestore,
-  subscribeToVenueProfile
+  subscribeToVenueProfile,
+  getCachedVenueProfile
 } from '../lib/firestoreSync';
 import { playPurchaseSound } from '../lib/posAudio';
 import { cn } from '../lib/utils';
@@ -89,14 +90,20 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 }) => {
   const { isStaff } = useFirebase();
   const targetId = complexId || '';
-  const [venueProfile, setVenueProfile] = useState<any>(null);
+  const [venueProfile, setVenueProfile] = useState<any>(() =>
+    targetId ? getCachedVenueProfile(targetId) : null
+  );
 
   useEffect(() => {
-    if (!targetId) return;
+    if (!isOpen || !targetId) return;
+    const cached = getCachedVenueProfile(targetId);
+    if (cached) {
+      setVenueProfile(cached);
+    }
     return subscribeToVenueProfile(targetId, (prof) => {
       setVenueProfile(prof);
     });
-  }, [targetId]);
+  }, [isOpen, targetId]);
 
   const complexTimeZone = resolveTemporalTimeZone(venueProfile);
 
@@ -341,9 +348,9 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
     setIsProductModalOpen(false);
   }, [targetId]);
 
-  // Subscribe to movements of currently viewed product within active complex
+  // Subscribe to movements of currently viewed product within active complex while open
   useEffect(() => {
-    if (!targetId || !selectedProduct?.id) {
+    if (!isOpen || !targetId || !selectedProduct?.id) {
       setProductMovements([]);
       return;
     }
@@ -353,7 +360,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
     });
 
     return () => unsubMovs();
-  }, [targetId, selectedProduct?.id]);
+  }, [isOpen, targetId, selectedProduct?.id]);
 
   // Reset tab and category context when opened
   useEffect(() => {

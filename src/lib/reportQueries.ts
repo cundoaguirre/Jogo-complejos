@@ -1,4 +1,9 @@
 import {
+  sharedEntityStore,
+  sharedInFlightCoordinator,
+  sharedQueryPageStore,
+} from '../shared/data';
+import {
   addDaysToYmd,
   extractCalendarYmdInTimeZone,
   resolveTemporalTimeZone,
@@ -32,6 +37,7 @@ import type { CustomPeriodMode, FinancePeriodRange } from '../modules/finance/ty
 
 export const DEFAULT_REPORT_BOOKINGS_PAGE_SIZE = 200;
 export const DEFAULT_REPORT_CACHE_TTL_MS = DEFAULT_FINANCE_CACHE_TTL_MS;
+export const REPORT_PERIOD_NAMESPACE = 'report_period';
 
 const MAX_REPORT_BOOKING_PAGES = 150;
 const MAX_REPORT_BOOKING_DOCS = 30_000;
@@ -47,6 +53,8 @@ export interface ReportPeriodQueryMetrics {
   financeFromCache: boolean;
   usedPagination: boolean;
   bookingCount: number;
+  hasTruncatedLinkedBookings?: boolean;
+  truncatedLinkedBookingCount?: number;
 }
 
 export interface FetchReportBookingsForPeriodParams {
@@ -76,6 +84,7 @@ export interface HydrateReportLinkedBookingsParams {
   bookings: ReadonlyArray<BookingRawRecord>;
   operations?: ReadonlyArray<Record<string, any>>;
   financialMovements?: ReadonlyArray<Record<string, any>>;
+  freshnessTtlMs?: number;
   signal?: AbortSignal;
   adapter?: BookingQueryAdapter;
 }
@@ -84,6 +93,8 @@ export interface HydrateReportLinkedBookingsResult {
   bookings: BookingRawRecord[];
   pointLookupCount: number;
   hydratedIds: string[];
+  hasTruncatedLinkedBookings: boolean;
+  truncatedCount: number;
 }
 
 export interface FetchReportPeriodDataParams {
@@ -112,52 +123,8 @@ export interface FetchReportPeriodDataResult {
   metrics: ReportPeriodQueryMetrics;
 }
 
-interface RetainedReportPeriodEntry {
-  key: string;
-  complexId: string;
-  bookingEpoch: number;
-  financeEpoch: number;
-  retainedAtMs: number;
-  bookings: BookingRawRecord[];
-  operations: FinanceRawRecord[];
-  financialMovements: FinanceRawRecord[];
-  legacyTransactions: FinanceRawRecord[];
-  range: FinancePeriodRange;
-  paddedDateRange: BookingQueryDateRange;
-}
-
-const retainedReportPeriodCache = new Map<string, RetainedReportPeriodEntry>();
 const MAX_RETAINED_REPORT_ENTRIES_PER_COMPLEX = 16;
-
-interface InFlightReportBookingsEntry {
-  waiters: number;
-  promise: Promise<Omit<FetchReportBookingsForPeriodResult, 'fromCache'>>;
-}
-
-interface InFlightReportPeriodEntry {
-  waiters: number;
-  promise: Promise<{
-    bookings: BookingRawRecord[];
-    operations: FinanceRawRecord[];
-    financialMovements: FinanceRawRecord[];
-    legacyTransactions: FinanceRawRecord[];
-    range: FinancePeriodRange;
-    paddedDateRange: BookingQueryDateRange;
-    bookingDocsRead: number;
-    bookingPagesFetched: number;
-    pointLookupCount: number;
-    bookingsFromCache: boolean;
-    financeFromCache: boolean;
-    usedPagination: boolean;
-  }>;
-}
-
-const inFlightReportBookingsByAdapter = new WeakMap<
-  BookingQueryAdapter,
-  Map<string, InFlightReportBookingsEntry>
->();
-
-const inFlightReportPeriodByKey = new Map<string, InFlightReportPeriodEntry>();
+const REPORT_INFLIGHT_SCOPE = {};
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -165,49 +132,6 @@ function throwIfAborted(signal?: AbortSignal): void {
       name: 'AbortError',
     });
   }
-}
-
-function awaitEntryWithAbort<T>(
-  entry: { waiters: number; promise: Promise<T> },
-  signal?: AbortSignal
-): Promise<T> {
-  if (!signal) {
-    return entry.promise.finally(() => {
-      entry.waiters = Math.max(0, entry.waiters - 1);
-    });
-  }
-  if (signal.aborted) {
-    entry.waiters = Math.max(0, entry.waiters - 1);
-    return Promise.reject(
-      Object.assign(new Error('Consulta de reporte cancelada.'), { name: 'AbortError' })
-    );
-  }
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      entry.waiters = Math.max(0, entry.waiters - 1);
-      reject(Object.assign(new Error('Consulta de reporte cancelada.'), { name: 'AbortError' }));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    entry.promise.then(
-      (val) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        entry.waiters = Math.max(0, entry.waiters - 1);
-        resolve(val);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        entry.waiters = Math.max(0, entry.waiters - 1);
-        reject(err);
-      }
-    );
-  });
 }
 
 export function computeReportWindowAndPaddedDateRange(params: {
@@ -243,18 +167,135 @@ export function computeReportWindowAndPaddedDateRange(params: {
 }
 
 function evictOverflowReportEntries(complexId: string): void {
-  const entries: RetainedReportPeriodEntry[] = [];
-  for (const entry of retainedReportPeriodCache.values()) {
-    if (entry.complexId === complexId) {
-      entries.push(entry);
+  const opEntries = sharedQueryPageStore.listQueries({
+    complexId,
+    collection: 'operations',
+    namespace: REPORT_PERIOD_NAMESPACE,
+  });
+  if (opEntries.length <= MAX_RETAINED_REPORT_ENTRIES_PER_COMPLEX) return;
+  const sorted = [...opEntries].sort((a, b) => (a.updatedAtMs ?? 0) - (b.updatedAtMs ?? 0));
+  const removeCount = sorted.length - MAX_RETAINED_REPORT_ENTRIES_PER_COMPLEX;
+  for (let i = 0; i < removeCount; i++) {
+    const periodKey = sorted[i].filters?.periodKey;
+    if (!periodKey) continue;
+    for (const col of ['operations', 'financial_movements', 'transactions', 'bookings'] as const) {
+      const target = sharedQueryPageStore.findQuery({
+        complexId,
+        collection: col,
+        namespace: REPORT_PERIOD_NAMESPACE,
+        filters: { periodKey },
+      });
+      if (target) {
+        sharedQueryPageStore.invalidateQueries({
+          complexId,
+          queryKeys: [target.queryKey],
+          mode: 'evict',
+        });
+      }
     }
   }
-  if (entries.length <= MAX_RETAINED_REPORT_ENTRIES_PER_COMPLEX) return;
-  entries.sort((a, b) => a.retainedAtMs - b.retainedAtMs);
-  const removeCount = entries.length - MAX_RETAINED_REPORT_ENTRIES_PER_COMPLEX;
-  for (let i = 0; i < removeCount; i++) {
-    retainedReportPeriodCache.delete(entries[i].key);
+}
+
+function getCachedReportPeriodData(params: {
+  complexId: string;
+  periodKey: string;
+  startDateStr: string;
+  endDateStr: string;
+  periodType: Exclude<CustomPeriodMode, 'custom'>;
+  timeZone: string;
+  freshnessTtlMs: number;
+}): FetchReportPeriodDataResult | null {
+  const { complexId, periodKey, freshnessTtlMs } = params;
+  const nowMs = Date.now();
+
+  const opsEntry = sharedQueryPageStore.findQuery({
+    complexId,
+    collection: 'operations',
+    namespace: REPORT_PERIOD_NAMESPACE,
+    filters: { periodKey },
+  });
+  const movsEntry = sharedQueryPageStore.findQuery({
+    complexId,
+    collection: 'financial_movements',
+    namespace: REPORT_PERIOD_NAMESPACE,
+    filters: { periodKey },
+  });
+  const txEntry = sharedQueryPageStore.findQuery({
+    complexId,
+    collection: 'transactions',
+    namespace: REPORT_PERIOD_NAMESPACE,
+    filters: { periodKey },
+  });
+  const bkEntry = sharedQueryPageStore.findQuery({
+    complexId,
+    collection: 'bookings',
+    namespace: REPORT_PERIOD_NAMESPACE,
+    filters: { periodKey },
+  });
+
+  if (!opsEntry || !movsEntry || !txEntry || !bkEntry) {
+    return null;
   }
+
+  for (const entry of [opsEntry, movsEntry, txEntry, bkEntry]) {
+    if (!sharedQueryPageStore.isFresh(entry, { freshnessTtlMs, nowMs })) {
+      return null;
+    }
+  }
+
+  const opsRes = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(opsEntry.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs,
+  });
+  const movsRes = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(movsEntry.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs,
+  });
+  const txRes = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(txEntry.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs,
+  });
+  const bkRes = sharedQueryPageStore.resolveEntriesStrict<BookingRawRecord>(bkEntry.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs,
+  });
+
+  if (!opsRes.isIntact || !movsRes.isIntact || !txRes.isIntact || !bkRes.isIntact) {
+    return null;
+  }
+
+  const { range, paddedDateRange } = computeReportWindowAndPaddedDateRange({
+    startDateStr: params.startDateStr,
+    endDateStr: params.endDateStr,
+    periodType: params.periodType,
+    timeZone: params.timeZone,
+  });
+
+  return {
+    bookings: bkRes.items,
+    operations: opsRes.items,
+    financialMovements: movsRes.items,
+    legacyTransactions: txRes.items,
+    range,
+    paddedDateRange,
+    metrics: {
+      docsRead: 0,
+      bookingDocsRead: 0,
+      bookingPagesFetched: 0,
+      pointLookupCount: 0,
+      fromCache: true,
+      bookingsFromCache: true,
+      financeFromCache: true,
+      usedPagination: false,
+      bookingCount: bkRes.items.length,
+      hasTruncatedLinkedBookings: Boolean(opsEntry.extraMeta?.hasTruncatedLinkedBookings),
+      truncatedLinkedBookingCount: Number(opsEntry.extraMeta?.truncatedLinkedBookingCount ?? 0),
+    },
+  };
 }
 
 /**
@@ -303,23 +344,16 @@ export async function fetchReportBookingsForPeriod(
   }
 
   const adapter = params?.adapter ?? defaultBookingQueryAdapter;
-  const dedupeKey = `${cleanComplexId}::${paddedDateRange.startDate}::${paddedDateRange.endDate}::${pageSize}`;
+  const dedupeKey = `report_bookings::${cleanComplexId}::${paddedDateRange.startDate}::${paddedDateRange.endDate}::${pageSize}`;
 
-  let adapterMap = inFlightReportBookingsByAdapter.get(adapter);
-  if (!adapterMap) {
-    adapterMap = new Map<string, InFlightReportBookingsEntry>();
-    inFlightReportBookingsByAdapter.set(adapter, adapterMap);
-  }
-
-  let entry = params?.forceRefresh ? undefined : adapterMap.get(dedupeKey);
-  if (!entry) {
-    const startEpoch = getComplexCacheEpoch(cleanComplexId);
-    const localEntry: InFlightReportBookingsEntry = {
-      waiters: 1,
-      promise: Promise.resolve(null as any),
-    };
-
-    localEntry.promise = (async () => {
+  const payload = await sharedInFlightCoordinator.run<Omit<FetchReportBookingsForPeriodResult, 'fromCache'>>({
+    scope: adapter,
+    key: dedupeKey,
+    signal: params?.signal,
+    forceNew: params?.forceRefresh,
+    abortMessage: 'Consulta de reservas de reporte cancelada.',
+    task: async (ctx) => {
+      const startEpoch = getComplexCacheEpoch(cleanComplexId);
       try {
         const byId = new Map<string, BookingRawRecord>();
         let cursor: BookingPageCursor | null = null;
@@ -332,7 +366,7 @@ export async function fetchReportBookingsForPeriod(
         );
 
         while (pagesFetched < maxPages) {
-          if (localEntry.waiters <= 0) {
+          if (!ctx.hasActiveWaiters() || ctx.signal.aborted) {
             throw Object.assign(new Error('Consulta de reservas de reporte cancelada.'), {
               name: 'AbortError',
             });
@@ -414,21 +448,10 @@ export async function fetchReportBookingsForPeriod(
           complexId: cleanComplexId,
           range: paddedDateRange,
         });
-      } finally {
-        const currentMap = inFlightReportBookingsByAdapter.get(adapter);
-        if (currentMap?.get(dedupeKey) === localEntry) {
-          currentMap.delete(dedupeKey);
-        }
       }
-    })();
+    },
+  });
 
-    entry = localEntry;
-    adapterMap.set(dedupeKey, entry);
-  } else {
-    entry.waiters += 1;
-  }
-
-  const payload = await awaitEntryWithAbort(entry, params?.signal);
   throwIfAborted(params?.signal);
 
   return {
@@ -485,19 +508,43 @@ export async function hydrateMissingReportLinkedBookings(
       bookings: Array.from(byId.values()),
       pointLookupCount: 0,
       hydratedIds: [],
+      hasTruncatedLinkedBookings: false,
+      truncatedCount: 0,
     };
   }
 
   const adapter = params.adapter ?? defaultBookingQueryAdapter;
-  const boundedMissing = missingIds.slice(0, MAX_REPORT_LINKED_BOOKING_LOOKUPS);
   const hydratedIds: string[] = [];
   let pointLookupCount = 0;
 
+  const uncachedMissingIds: string[] = [];
+  for (const bId of missingIds) {
+    throwIfAborted(params?.signal);
+    const cachedRaw = sharedEntityStore.getEntity<BookingRawRecord>(cleanComplexId, 'bookings', bId, {
+      freshnessTtlMs: params.freshnessTtlMs ?? DEFAULT_REPORT_CACHE_TTL_MS,
+      minFidelity: 'raw',
+      allowStale: false,
+    });
+    if (cachedRaw) {
+      byId.set(String(cachedRaw.id), cachedRaw);
+      hydratedIds.push(String(cachedRaw.id));
+    } else {
+      uncachedMissingIds.push(bId);
+    }
+  }
+
+  const boundedMissing = uncachedMissingIds.slice(0, MAX_REPORT_LINKED_BOOKING_LOOKUPS);
+  const truncatedCount = Math.max(0, uncachedMissingIds.length - boundedMissing.length);
+
   for (const bId of boundedMissing) {
     throwIfAborted(params?.signal);
+
     pointLookupCount += 1;
     try {
-      const fetched = await fetchBookingById(cleanComplexId, bId, { adapter });
+      const fetched = await fetchBookingById(cleanComplexId, bId, {
+        adapter,
+        freshnessTtlMs: params.freshnessTtlMs,
+      });
       throwIfAborted(params?.signal);
       if (fetched) {
         const rec = fetched as unknown as BookingRawRecord;
@@ -521,6 +568,8 @@ export async function hydrateMissingReportLinkedBookings(
     bookings: Array.from(byId.values()),
     pointLookupCount,
     hydratedIds,
+    hasTruncatedLinkedBookings: truncatedCount > 0,
+    truncatedCount,
   };
 }
 
@@ -530,8 +579,8 @@ export async function hydrateMissingReportLinkedBookings(
  * - Nunca usa el listener global ni cachés completos del complejo ni caché CRM.
  * - Combina ventana financiera acotada + reservas paginadas del rango + lookups puntuales de
  *   `bookingId` referenciados fuera del rango.
- * - Deduplica solicitudes concurrentes y reutiliza caché por período coherente con las
- *   invalidaciones de bookings y finanzas (`0` lecturas al regenerar o reabrir dentro del TTL).
+ * - Deduplica solicitudes concurrentes y reutiliza caché por período en `QueryPageStore` +
+ *   `EntityStore` coherente con las invalidaciones (`0` lecturas al regenerar o reabrir dentro del TTL).
  */
 export async function fetchReportPeriodData(
   params: FetchReportPeriodDataParams
@@ -558,141 +607,208 @@ export async function fetchReportPeriodData(
 
   const periodKey = `${cleanComplexId}::${periodType}::${params.startDateStr.trim()}::${params.endDateStr.trim()}::${resolvedTz}::${includeLegacyTransactions}`;
 
-  const bookingEpochNow = getComplexCacheEpoch(cleanComplexId);
-  const financeEpochNow = getFinanceCacheEpoch(cleanComplexId);
-
   if (!params.forceRefresh) {
-    const cachedPeriod = retainedReportPeriodCache.get(periodKey);
-    if (
-      cachedPeriod &&
-      cachedPeriod.bookingEpoch === bookingEpochNow &&
-      cachedPeriod.financeEpoch === financeEpochNow &&
-      freshnessTtlMs >= 0 &&
-      Date.now() - cachedPeriod.retainedAtMs <= freshnessTtlMs
-    ) {
-      return {
-        bookings: cachedPeriod.bookings.map((b) => ({ ...b })),
-        operations: cachedPeriod.operations.map((o) => ({ ...o })),
-        financialMovements: cachedPeriod.financialMovements.map((m) => ({ ...m })),
-        legacyTransactions: cachedPeriod.legacyTransactions.map((t) => ({ ...t })),
-        range: cachedPeriod.range,
-        paddedDateRange: { ...cachedPeriod.paddedDateRange },
-        metrics: {
-          docsRead: 0,
-          bookingDocsRead: 0,
-          bookingPagesFetched: 0,
-          pointLookupCount: 0,
-          fromCache: true,
-          bookingsFromCache: true,
-          financeFromCache: true,
-          usedPagination: false,
-          bookingCount: cachedPeriod.bookings.length,
-        },
-      };
+    const cachedPeriod = getCachedReportPeriodData({
+      complexId: cleanComplexId,
+      periodKey,
+      startDateStr: params.startDateStr,
+      endDateStr: params.endDateStr,
+      periodType,
+      timeZone: resolvedTz,
+      freshnessTtlMs,
+    });
+    if (cachedPeriod) {
+      return cachedPeriod;
     }
   }
 
-  let inFlightEntry = params.forceRefresh ? undefined : inFlightReportPeriodByKey.get(periodKey);
-  if (!inFlightEntry) {
-    const startBookingEpoch = bookingEpochNow;
-    const startFinanceEpoch = financeEpochNow;
+  const inFlightScope = params.bookingAdapter ?? params.financeAdapter ?? REPORT_INFLIGHT_SCOPE;
 
-    const localEntry: InFlightReportPeriodEntry = {
-      waiters: 1,
-      promise: Promise.resolve(null as any),
-    };
+  const payload = await sharedInFlightCoordinator.run<{
+    bookings: BookingRawRecord[];
+    operations: FinanceRawRecord[];
+    financialMovements: FinanceRawRecord[];
+    legacyTransactions: FinanceRawRecord[];
+    range: FinancePeriodRange;
+    paddedDateRange: BookingQueryDateRange;
+    bookingDocsRead: number;
+    bookingPagesFetched: number;
+    pointLookupCount: number;
+    bookingsFromCache: boolean;
+    financeFromCache: boolean;
+    usedPagination: boolean;
+    hasTruncatedLinkedBookings: boolean;
+    truncatedLinkedBookingCount: number;
+  }>({
+    scope: inFlightScope,
+    key: `report_period::${periodKey}`,
+    signal: params?.signal,
+    forceNew: params?.forceRefresh,
+    abortMessage: 'Consulta de reporte cancelada.',
+    task: async (ctx) => {
+      const startBookingEpoch = getComplexCacheEpoch(cleanComplexId);
+      const startFinanceEpoch = getFinanceCacheEpoch(cleanComplexId);
+      const startBookingEntityEpoch = sharedEntityStore.getCollectionEpoch(cleanComplexId, 'bookings');
+      const startOpsEntityEpoch = sharedEntityStore.getCollectionEpoch(cleanComplexId, 'operations');
+      const startMovEntityEpoch = sharedEntityStore.getCollectionEpoch(
+        cleanComplexId,
+        'financial_movements'
+      );
+      const startTxEntityEpoch = sharedEntityStore.getCollectionEpoch(cleanComplexId, 'transactions');
 
-    localEntry.promise = (async () => {
-      try {
-        const [financeRes, bookingsRes] = await Promise.all([
-          fetchFinanceWindowData({
-            complexId: cleanComplexId,
-            startMs: range.previous.start.getTime(),
-            endMs: range.current.end.getTime(),
-            timeZone: resolvedTz,
-            includeBookings: false,
-            includeLegacyTransactions,
-            forceRefresh: params.forceRefresh,
-            freshnessTtlMs,
-            adapter: params.financeAdapter,
-          }),
-          fetchReportBookingsForPeriod({
-            complexId: cleanComplexId,
-            startDateStr: params.startDateStr,
-            endDateStr: params.endDateStr,
-            periodType,
-            timeZone: resolvedTz,
-            pageSize,
-            forceRefresh: params.forceRefresh,
-            freshnessTtlMs,
-            adapter: params.bookingAdapter,
-          }),
-        ]);
-
-        if (localEntry.waiters <= 0) {
-          throw Object.assign(new Error('Consulta de reporte cancelada.'), {
-            name: 'AbortError',
-          });
-        }
-
-        const hydrated = await hydrateMissingReportLinkedBookings({
+      const [financeRes, bookingsRes] = await Promise.all([
+        fetchFinanceWindowData({
           complexId: cleanComplexId,
-          bookings: bookingsRes.bookings,
-          operations: financeRes.operations,
-          financialMovements: financeRes.financialMovements,
+          startMs: range.previous.start.getTime(),
+          endMs: range.current.end.getTime(),
+          timeZone: resolvedTz,
+          includeBookings: false,
+          includeLegacyTransactions,
+          forceRefresh: params.forceRefresh,
+          freshnessTtlMs,
+          signal: ctx.signal,
+          adapter: params.financeAdapter,
+        }),
+        fetchReportBookingsForPeriod({
+          complexId: cleanComplexId,
+          startDateStr: params.startDateStr,
+          endDateStr: params.endDateStr,
+          periodType,
+          timeZone: resolvedTz,
+          pageSize,
+          forceRefresh: params.forceRefresh,
+          freshnessTtlMs,
+          signal: ctx.signal,
           adapter: params.bookingAdapter,
+        }),
+      ]);
+
+      if (!ctx.hasActiveWaiters() || ctx.signal.aborted) {
+        throw Object.assign(new Error('Consulta de reporte cancelada.'), {
+          name: 'AbortError',
         });
-
-        const currentBookingEpoch = getComplexCacheEpoch(cleanComplexId);
-        const currentFinanceEpoch = getFinanceCacheEpoch(cleanComplexId);
-        if (
-          currentBookingEpoch === startBookingEpoch &&
-          currentFinanceEpoch === startFinanceEpoch
-        ) {
-          retainedReportPeriodCache.set(periodKey, {
-            key: periodKey,
-            complexId: cleanComplexId,
-            bookingEpoch: startBookingEpoch,
-            financeEpoch: startFinanceEpoch,
-            retainedAtMs: Date.now(),
-            bookings: hydrated.bookings.map((b) => ({ ...b })),
-            operations: financeRes.operations.map((o) => ({ ...o })),
-            financialMovements: financeRes.financialMovements.map((m) => ({ ...m })),
-            legacyTransactions: financeRes.legacyTransactions.map((t) => ({ ...t })),
-            range,
-            paddedDateRange,
-          });
-          evictOverflowReportEntries(cleanComplexId);
-        }
-
-        return {
-          bookings: hydrated.bookings,
-          operations: financeRes.operations,
-          financialMovements: financeRes.financialMovements,
-          legacyTransactions: financeRes.legacyTransactions,
-          range,
-          paddedDateRange,
-          bookingDocsRead: bookingsRes.docsRead,
-          bookingPagesFetched: bookingsRes.pagesFetched,
-          pointLookupCount: hydrated.pointLookupCount,
-          bookingsFromCache: bookingsRes.fromCache && hydrated.pointLookupCount === 0,
-          financeFromCache: financeRes.fromCache,
-          usedPagination: bookingsRes.usedPagination,
-        };
-      } finally {
-        if (inFlightReportPeriodByKey.get(periodKey) === localEntry) {
-          inFlightReportPeriodByKey.delete(periodKey);
-        }
       }
-    })();
 
-    inFlightEntry = localEntry;
-    inFlightReportPeriodByKey.set(periodKey, inFlightEntry);
-  } else {
-    inFlightEntry.waiters += 1;
-  }
+      const hydrated = await hydrateMissingReportLinkedBookings({
+        complexId: cleanComplexId,
+        bookings: bookingsRes.bookings,
+        operations: financeRes.operations,
+        financialMovements: financeRes.financialMovements,
+        freshnessTtlMs,
+        signal: ctx.signal,
+        adapter: params.bookingAdapter,
+      });
 
-  const payload = await awaitEntryWithAbort(inFlightEntry, params?.signal);
+      const currentBookingEpoch = getComplexCacheEpoch(cleanComplexId);
+      const currentFinanceEpoch = getFinanceCacheEpoch(cleanComplexId);
+      if (
+        currentBookingEpoch === startBookingEpoch &&
+        currentFinanceEpoch === startFinanceEpoch
+      ) {
+        const retainedAtMs = Date.now();
+        const timeCoverage = {
+          kind: 'time_window' as const,
+          startMs: range.previous.start.getTime(),
+          endMs: range.current.end.getTime(),
+        };
+        const bookingCoverage = {
+          kind: 'range' as const,
+          startDate: paddedDateRange.startDate,
+          endDate: paddedDateRange.endDate,
+          coveredRanges: [paddedDateRange],
+        };
+
+        sharedQueryPageStore.setCompleteResult({
+          descriptor: {
+            complexId: cleanComplexId,
+            collection: 'operations',
+            namespace: REPORT_PERIOD_NAMESPACE,
+            filters: { periodKey },
+          },
+          docs: financeRes.operations,
+          completeness: 'complete',
+          coverage: timeCoverage,
+          provenance: 'window_query',
+          fidelity: 'raw',
+          representation: 'firestore_raw',
+          updatedAtMs: retainedAtMs,
+          expectedEpoch: startOpsEntityEpoch,
+          extraMeta: {
+            periodKey,
+            hasTruncatedLinkedBookings: hydrated.hasTruncatedLinkedBookings,
+            truncatedLinkedBookingCount: hydrated.truncatedCount,
+          },
+        });
+        sharedQueryPageStore.setCompleteResult({
+          descriptor: {
+            complexId: cleanComplexId,
+            collection: 'financial_movements',
+            namespace: REPORT_PERIOD_NAMESPACE,
+            filters: { periodKey },
+          },
+          docs: financeRes.financialMovements,
+          completeness: 'complete',
+          coverage: timeCoverage,
+          provenance: 'window_query',
+          fidelity: 'raw',
+          representation: 'firestore_raw',
+          updatedAtMs: retainedAtMs,
+          expectedEpoch: startMovEntityEpoch,
+        });
+        sharedQueryPageStore.setCompleteResult({
+          descriptor: {
+            complexId: cleanComplexId,
+            collection: 'transactions',
+            namespace: REPORT_PERIOD_NAMESPACE,
+            filters: { periodKey },
+          },
+          docs: financeRes.legacyTransactions,
+          completeness: 'complete',
+          coverage: timeCoverage,
+          provenance: 'window_query',
+          fidelity: 'raw',
+          representation: 'firestore_raw',
+          updatedAtMs: retainedAtMs,
+          expectedEpoch: startTxEntityEpoch,
+        });
+        sharedQueryPageStore.setCompleteResult({
+          descriptor: {
+            complexId: cleanComplexId,
+            collection: 'bookings',
+            namespace: REPORT_PERIOD_NAMESPACE,
+            filters: { periodKey },
+          },
+          docs: hydrated.bookings,
+          completeness: 'complete',
+          coverage: bookingCoverage,
+          provenance: 'range_query',
+          fidelity: 'raw',
+          representation: 'firestore_raw',
+          updatedAtMs: retainedAtMs,
+          expectedEpoch: startBookingEntityEpoch,
+        });
+        evictOverflowReportEntries(cleanComplexId);
+      }
+
+      return {
+        bookings: hydrated.bookings,
+        operations: financeRes.operations,
+        financialMovements: financeRes.financialMovements,
+        legacyTransactions: financeRes.legacyTransactions,
+        range,
+        paddedDateRange,
+        bookingDocsRead: bookingsRes.docsRead,
+        bookingPagesFetched: bookingsRes.pagesFetched,
+        pointLookupCount: hydrated.pointLookupCount,
+        bookingsFromCache: bookingsRes.fromCache && hydrated.pointLookupCount === 0,
+        financeFromCache: financeRes.fromCache,
+        usedPagination: bookingsRes.usedPagination,
+        hasTruncatedLinkedBookings: hydrated.hasTruncatedLinkedBookings,
+        truncatedLinkedBookingCount: hydrated.truncatedCount,
+      };
+    },
+  });
+
   throwIfAborted(params?.signal);
 
   return {
@@ -712,11 +828,15 @@ export async function fetchReportPeriodData(
       financeFromCache: payload.financeFromCache,
       usedPagination: payload.usedPagination,
       bookingCount: payload.bookings.length,
+      hasTruncatedLinkedBookings: payload.hasTruncatedLinkedBookings,
+      truncatedLinkedBookingCount: payload.truncatedLinkedBookingCount,
     },
   };
 }
 
 export function resetReportQueriesStateForTests(): void {
-  retainedReportPeriodCache.clear();
-  inFlightReportPeriodByKey.clear();
+  sharedQueryPageStore.invalidateQueries({
+    namespace: REPORT_PERIOD_NAMESPACE,
+    mode: 'evict',
+  });
 }

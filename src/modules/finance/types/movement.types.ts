@@ -14,6 +14,15 @@ import type {
   UnifiedSourceKind
 } from './source.types';
 
+export interface FinanceCoverageContext {
+  hasUnloadedMovements?: boolean;
+  hasUnloadedOperations?: boolean;
+  verifiedMovementOperationIds?: ReadonlySet<string> | ReadonlyArray<string>;
+  partiallyCoveredOperationIds?: ReadonlySet<string> | ReadonlyArray<string>;
+  verifiedLegacyBookingIds?: ReadonlySet<string> | ReadonlyArray<string>;
+  partiallyCoveredBookingIds?: ReadonlySet<string> | ReadonlyArray<string>;
+}
+
 export interface UnifyMovementsParams {
   targetId: string;
   targetIds: string[];
@@ -23,6 +32,7 @@ export interface UnifyMovementsParams {
   bookings?: RawBookingSource[];
   clientResolver?: UnifiedClientResolver;
   temporalContext?: TemporalContext;
+  coverageContext?: FinanceCoverageContext;
 }
 
 export interface UnifiedMovementRecord extends UnifiedFinancialMovementInput {

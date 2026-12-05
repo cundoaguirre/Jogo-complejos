@@ -253,6 +253,7 @@ export function useFinanceData({
     error: financeError,
     hasMoreMovements,
     hasMoreOperations,
+    coverageContext,
     loadMore,
     retry,
     refresh,
@@ -329,11 +330,12 @@ export function useFinanceData({
       legacyTransactions,
       bookings: effectiveBookings,
       temporalContext: complexTimeZone,
+      coverageContext,
       clientResolver: {
         resolveName: (doc, linkedDoc) => resolveClientName(doc, users, linkedDoc)
       }
     });
-  }, [targetId, targetIds, financialMovements, operations, legacyTransactions, effectiveBookings, complexTimeZone, users]);
+  }, [targetId, targetIds, financialMovements, operations, legacyTransactions, effectiveBookings, complexTimeZone, coverageContext, users]);
 
   const combinedMovements = useMemo(() => {
     return unifiedMovements.map((m) => {

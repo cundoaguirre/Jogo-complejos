@@ -23,7 +23,7 @@ import {
   formatTimeInTimeZone,
   resolveTemporalTimeZone,
 } from '../shared/temporal';
-import { resolveClientName, resolveClientPhone, subscribeToVenueProfile } from '../lib/firestoreSync';
+import { getCachedVenueProfile, resolveClientName, resolveClientPhone, subscribeToVenueProfile } from '../lib/firestoreSync';
 
 export const JOGO_LOGO_URL = '/assets/aistudio/Photoroom-20260208_161338_e1bc74ca.png';
 
@@ -58,11 +58,19 @@ export const TicketModal: React.FC<TicketModalProps> = ({
   bookings = [],
   complexId = ''
 }) => {
-  const [fallbackVenueProfile, setFallbackVenueProfile] = useState<any>(null);
+  const [fallbackVenueProfile, setFallbackVenueProfile] = useState<any>(() => {
+    const targetComplexId = complexId || operation?.complexId || '';
+    return targetComplexId ? getCachedVenueProfile(targetComplexId) : null;
+  });
 
   useEffect(() => {
     const targetComplexId = complexId || operation?.complexId || '';
     if (!isOpen || venueProfile?.timeZone || !targetComplexId) return;
+    const cached = getCachedVenueProfile(targetComplexId);
+    if (cached) {
+      setFallbackVenueProfile(cached);
+      return;
+    }
     return subscribeToVenueProfile(targetComplexId, (prof) => {
       setFallbackVenueProfile(prof);
     });

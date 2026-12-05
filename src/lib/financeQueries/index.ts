@@ -34,17 +34,22 @@ export {
   DEFAULT_FINANCE_CACHE_TTL_MS,
   FINANCE_QUERY_NAMESPACES,
   MAX_RETAINED_FINANCE_WINDOWS_PER_COMPLEX,
+  deleteFinanceEntityFromCache,
   getCachedFinanceWindowCoveringRange,
   getCachedFinanceWindowSlicesCoveringRange,
   getCachedPendingDebts,
   getFinanceCacheEpoch,
   getFinanceCacheStats,
   invalidateFinanceCache,
+  patchFinanceEntityInCache,
   resetFinanceQueryStateForTests,
   storeRetainedFinanceWindow,
   storeRetainedPendingDebts,
   subscribeToFinanceCacheInvalidation,
+  upsertFinanceEntityInCache,
+  type FinanceCacheCollectionName,
   type FinanceWindowSlicesCacheLookupResult,
+  type InvalidateFinanceCacheOptions,
 } from './financeQueryCache';
 
 export {

@@ -10,6 +10,7 @@ import {
   type TemporalContext
 } from '../../../../shared/temporal';
 import type {
+  FinanceCoverageContext,
   RawBookingSource,
   RawMovementSource,
   RawOperationSource,
@@ -24,6 +25,14 @@ import { matchesComplexScope } from '../shared/complexScope';
 import { isOperationExpense } from '../shared/legacyClassification';
 
 const SPLIT_IDEMPOTENCY_SUFFIX_REGEX = /_pay_\d+$/;
+
+function toCoverageIdSet(
+  input: ReadonlySet<string> | ReadonlyArray<string> | undefined
+): ReadonlySet<string> | null {
+  if (!input) return null;
+  if (input instanceof Set) return input;
+  return new Set(Array.from(input, (id) => String(id)));
+}
 
 export function normalizeFlow(rawFlow: string | undefined): 'income' | 'expense' {
   return String(rawFlow || 'income').trim().toLowerCase() === 'expense' ? 'expense' : 'income';
@@ -245,6 +254,7 @@ export function adaptAutoMovementsFromOperations(params: {
   processedMovOperationIds: Set<string>;
   resolver: UnifiedClientResolver;
   temporalContext?: TemporalContext;
+  coverageContext?: FinanceCoverageContext;
 }): UnifiedMovementRecord[] {
   const {
     targetId,
@@ -253,9 +263,14 @@ export function adaptAutoMovementsFromOperations(params: {
     bookingsMap,
     processedMovOperationIds,
     resolver,
-    temporalContext = DEFAULT_COMPLEX_TIMEZONE
+    temporalContext = DEFAULT_COMPLEX_TIMEZONE,
+    coverageContext
   } = params;
   const tz = resolveTemporalTimeZone(temporalContext);
+
+  const partiallyCoveredOpSet = toCoverageIdSet(coverageContext?.partiallyCoveredOperationIds);
+  const verifiedMovOpSet = toCoverageIdSet(coverageContext?.verifiedMovementOperationIds);
+  const enforceVerifiedOp = Boolean(coverageContext?.hasUnloadedMovements);
 
   const records: UnifiedMovementRecord[] = [];
 
@@ -267,6 +282,25 @@ export function adaptAutoMovementsFromOperations(params: {
     if (collected <= 0) continue;
 
     const opId = String(op.id);
+    if (
+      partiallyCoveredOpSet &&
+      (partiallyCoveredOpSet.has(opId) ||
+        (op.ticketCode && partiallyCoveredOpSet.has(String(op.ticketCode))))
+    ) {
+      continue;
+    }
+
+    if (
+      enforceVerifiedOp &&
+      !(
+        verifiedMovOpSet &&
+        (verifiedMovOpSet.has(opId) ||
+          (op.ticketCode && verifiedMovOpSet.has(String(op.ticketCode))))
+      )
+    ) {
+      continue;
+    }
+
     if (
       processedMovOperationIds.has(opId) ||
       (op.ticketCode && processedMovOperationIds.has(String(op.ticketCode)))

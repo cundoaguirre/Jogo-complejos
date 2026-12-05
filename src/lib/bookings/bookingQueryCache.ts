@@ -992,9 +992,160 @@ export function storeUserDetailBookingsCache(params: {
   });
 }
 
+export interface InvalidateBookingsCacheOptions {
+  range?: BookingQueryDateRange;
+  bookingIds?: ReadonlyArray<string>;
+  reason?: string;
+  createdSource?: string;
+  preserveEntityStore?: boolean;
+  preservePageListOnUpdate?: boolean;
+}
+
+function updateActiveRangeListenersWithRecord(
+  complexId: string,
+  record: BookingRawRecord | null,
+  docId: string
+): void {
+  const docDate = record ? extractCanonicalBookingDate(record) : null;
+  for (const channel of activeListeners.values()) {
+    if (channel.complexId !== complexId) continue;
+    const idx = channel.lastRawDocs.findIndex((d) => String(d.id) === docId);
+    const fitsChannel = Boolean(
+      record &&
+        docDate &&
+        docDate >= channel.range.startDate &&
+        docDate <= channel.range.endDate
+    );
+    if (fitsChannel && record) {
+      const cloned = cloneEntityData(record);
+      if (idx >= 0) {
+        channel.lastRawDocs[idx] = cloned;
+      } else {
+        channel.lastRawDocs.push(cloned);
+      }
+    } else if (idx >= 0) {
+      channel.lastRawDocs.splice(idx, 1);
+    }
+  }
+}
+
+export function upsertBookingInCache(
+  complexId: string,
+  bookingRecord: BookingRawRecord,
+  options?: { updatedAtMs?: number }
+): void {
+  const cleanComplexId = assertValidComplexId(complexId, 'cache_lookup');
+  const cleanId = String(bookingRecord?.id ?? '').trim();
+  if (!cleanId) return;
+
+  const cloned = cloneEntityData({ ...bookingRecord, id: cleanId });
+  sharedEntityStore.upsertEntity({
+    complexId: cleanComplexId,
+    collection: 'bookings',
+    documentId: cleanId,
+    data: cloned,
+    provenance: 'mutation_patch',
+    fidelity: 'raw',
+    representation: 'firestore_raw',
+    updatedAtMs: options?.updatedAtMs ?? Date.now(),
+    forceOverwrite: true,
+  });
+  updateActiveRangeListenersWithRecord(cleanComplexId, cloned, cleanId);
+}
+
+export function patchBookingsInCache(
+  complexId: string,
+  patches: ReadonlyArray<{ id: string | number; patch: Record<string, any> }>,
+  options?: { updatedAtMs?: number }
+): { patchedIds: string[]; affectedRanges: BookingQueryDateRange[] } {
+  const cleanComplexId = assertValidComplexId(complexId, 'cache_lookup');
+  const nowMs = options?.updatedAtMs ?? Date.now();
+  const patchedIds: string[] = [];
+  const dates: string[] = [];
+
+  for (const item of patches) {
+    const cleanId = String(item?.id ?? '').trim();
+    if (!cleanId) continue;
+    const existing = sharedEntityStore.getEntity<BookingRawRecord>(
+      cleanComplexId,
+      'bookings',
+      cleanId,
+      { allowStale: true, touchAccess: false }
+    );
+    const oldDate = existing ? extractCanonicalBookingDate(existing) : null;
+    if (oldDate) dates.push(oldDate);
+
+    if (existing) {
+      const res = sharedEntityStore.patchEntity({
+        complexId: cleanComplexId,
+        collection: 'bookings',
+        documentId: cleanId,
+        patch: item.patch,
+        provenance: 'mutation_patch',
+        updatedAtMs: nowMs,
+      });
+      if (res.stored) {
+        const updated = sharedEntityStore.getEntity<BookingRawRecord>(
+          cleanComplexId,
+          'bookings',
+          cleanId,
+          { allowStale: true, touchAccess: false }
+        );
+        if (updated) {
+          const newDate = extractCanonicalBookingDate(updated);
+          if (newDate) dates.push(newDate);
+          updateActiveRangeListenersWithRecord(cleanComplexId, updated, cleanId);
+        }
+      }
+    } else {
+      const patchDate = extractCanonicalBookingDate(item.patch);
+      if (patchDate) dates.push(patchDate);
+    }
+
+    patchedIds.push(cleanId);
+  }
+
+  const validDates = Array.from(new Set(dates)).sort();
+  const affectedRanges =
+    validDates.length > 0
+      ? [{ startDate: validDates[0], endDate: validDates[validDates.length - 1] }]
+      : [];
+
+  return { patchedIds, affectedRanges };
+}
+
+export function deleteBookingFromCache(
+  complexId: string,
+  bookingId: string | number,
+  options?: { knownDate?: string; reason?: string }
+): { deletedDate: string | null } {
+  const cleanComplexId = assertValidComplexId(complexId, 'cache_lookup');
+  const cleanId = String(bookingId ?? '').trim();
+  if (!cleanId) return { deletedDate: options?.knownDate ?? null };
+
+  const existing = sharedEntityStore.getEntity<BookingRawRecord>(
+    cleanComplexId,
+    'bookings',
+    cleanId,
+    { allowStale: true, touchAccess: false }
+  );
+  const deletedDate =
+    options?.knownDate ?? (existing ? extractCanonicalBookingDate(existing) : null);
+
+  sharedEntityStore.deleteEntity(
+    cleanComplexId,
+    'bookings',
+    cleanId,
+    options?.reason ?? 'booking_deleted'
+  );
+  updateActiveRangeListenersWithRecord(cleanComplexId, null, cleanId);
+
+  return { deletedDate };
+}
+
 export function invalidateBookingsCache(
   complexId?: string,
-  options?: { range?: BookingQueryDateRange; reason?: string; createdSource?: string }
+  options?: InvalidateBookingsCacheOptions
 ): number {
   let removed = 0;
 
@@ -1021,23 +1172,33 @@ export function invalidateBookingsCache(
   const filterRange = options?.range
     ? assertValidDateRange(options.range.startDate, options.range.endDate, 'cache_lookup', cleanComplexId)
     : null;
+  const filterBookingIdSet =
+    options?.bookingIds && options.bookingIds.length > 0
+      ? new Set(options.bookingIds.map((id) => String(id).trim()).filter(Boolean))
+      : null;
+  const isScoped = Boolean(filterRange || (filterBookingIdSet && filterBookingIdSet.size > 0));
 
   // Invalidación total del complejo -> sube epoch en EntityStore para reservas;
-  // invalidación acotada por rango -> conserva entidades y rangos fuera de `filterRange`.
-  bumpComplexCacheEpoch(cleanComplexId, !filterRange);
+  // invalidación acotada por rango o IDs -> conserva entidades y rangos/páginas no afectados.
+  bumpComplexCacheEpoch(cleanComplexId, !isScoped);
 
-  if (filterRange) {
+  if (isScoped && !options?.preserveEntityStore) {
     sharedEntityStore.markEntitiesStale(cleanComplexId, 'bookings', (data) => {
-      const docDate = extractCanonicalBookingDate(data);
-      if (!docDate) return true;
-      return docDate >= filterRange.startDate && docDate <= filterRange.endDate;
+      if (filterBookingIdSet && filterBookingIdSet.size > 0) {
+        return filterBookingIdSet.has(String(data?.id ?? '').trim());
+      }
+      if (filterRange) {
+        const docDate = extractCanonicalBookingDate(data);
+        if (!docDate) return true;
+        return docDate >= filterRange.startDate && docDate <= filterRange.endDate;
+      }
+      return false;
     });
   }
 
   removed = sharedQueryPageStore.invalidateQueries({
     complexId: cleanComplexId,
     collection: 'bookings',
-    ...(filterRange ? { range: filterRange } : {}),
     mode: 'evict',
     predicate: (entry) => {
       if (entry.namespace === 'finance_pending') return false;
@@ -1047,6 +1208,46 @@ export function invalidateBookingsCache(
       ) {
         return false;
       }
+
+      if (!isScoped) {
+        return true;
+      }
+
+      if (options?.preservePageListOnUpdate) {
+        if (
+          entry.namespace === BOOKING_QUERY_NAMESPACES.PAGE ||
+          entry.namespace === BOOKING_QUERY_NAMESPACES.FULL_COMPLEX
+        ) {
+          return false;
+        }
+        if (entry.namespace === BOOKING_QUERY_NAMESPACES.BILLING_JOGO) {
+          return false;
+        }
+      }
+
+      if (filterRange) {
+        const cov = entry.coverage;
+        if (cov.kind === 'range' || cov.kind === 'time_window') {
+          if (cov.startDate && cov.endDate) {
+            return doRangesOverlap({ startDate: cov.startDate, endDate: cov.endDate }, filterRange);
+          }
+          return true;
+        }
+        if (cov.kind === 'paged_list') {
+          const boundStart = cov.startDate ?? '0000-01-01';
+          const boundEnd = cov.endDate ?? '9999-12-31';
+          return doRangesOverlap({ startDate: boundStart, endDate: boundEnd }, filterRange);
+        }
+        return true;
+      }
+
+      if (filterBookingIdSet && filterBookingIdSet.size > 0) {
+        if (entry.namespace === BOOKING_QUERY_NAMESPACES.RANGE || entry.namespace === BOOKING_QUERY_NAMESPACES.PAGE) {
+          return entry.docIds.some((id) => filterBookingIdSet.has(id));
+        }
+        return true;
+      }
+
       return true;
     },
   });
@@ -1066,7 +1267,8 @@ export function invalidateBookingsCache(
  */
 export function markBookingsCacheStale(
   complexId?: string,
-  range?: BookingQueryDateRange
+  range?: BookingQueryDateRange,
+  options?: { preserveEntityStore?: boolean }
 ): number {
   const cleanComplexId = complexId ? assertValidComplexId(complexId, 'cache_lookup') : undefined;
   const filterRange =
@@ -1078,7 +1280,7 @@ export function markBookingsCacheStale(
 
   bumpComplexCacheEpoch(cleanComplexId, false);
 
-  if (cleanComplexId) {
+  if (cleanComplexId && !options?.preserveEntityStore) {
     sharedEntityStore.markEntitiesStale(cleanComplexId, 'bookings', (data) => {
       if (!filterRange) return true;
       const docDate = extractCanonicalBookingDate(data);

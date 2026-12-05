@@ -16,7 +16,7 @@ export const AgendaViewSelector: React.FC<AgendaViewSelectorProps> = ({
   onZoomStep,
 }) => {
   return (
-    <div className="flex items-center justify-between px-0 relative lg:hidden">
+    <div className="flex items-center justify-between px-0 relative">
       <div className="flex items-center gap-5 sm:gap-6">
         <button
           type="button"

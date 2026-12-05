@@ -60,6 +60,7 @@ export {
   BOOKING_QUERY_NAMESPACES,
   DEFAULT_BOOKING_CACHE_TTL_MS,
   MAX_RETAINED_ENTRIES_PER_COMPLEX,
+  deleteBookingFromCache,
   getBookingsCacheStats,
   getCachedBillingJogoBookings,
   getCachedBookingsCoveringRange,
@@ -70,6 +71,7 @@ export {
   getComplexCacheEpoch,
   invalidateBookingsCache,
   markBookingsCacheStale,
+  patchBookingsInCache,
   registerRangeSubscription,
   resetBookingsQueryStateForTests,
   storeBillingJogoBookingsCache,
@@ -78,7 +80,9 @@ export {
   storeRetainedRangeSnapshot,
   storeUserDetailBookingsCache,
   subscribeToBookingsCacheInvalidation,
+  upsertBookingInCache,
   type FullComplexBookingsConsumer,
+  type InvalidateBookingsCacheOptions,
 } from './bookingQueryCache';
 
 export {
