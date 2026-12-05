@@ -1,5 +1,7 @@
 export {
   BookingQueryError,
+  type BookingBatchWriteAdapter,
+  type BookingCacheInvalidationEvent,
   type BookingCacheLookupResult,
   type BookingCacheStats,
   type BookingCoverageStatus,
@@ -55,15 +57,28 @@ export {
 } from './bookingMapper';
 
 export {
+  BOOKING_QUERY_NAMESPACES,
   DEFAULT_BOOKING_CACHE_TTL_MS,
   MAX_RETAINED_ENTRIES_PER_COMPLEX,
   getBookingsCacheStats,
+  getCachedBillingJogoBookings,
   getCachedBookingsCoveringRange,
+  getCachedCrmComplexBookings,
+  getCachedFullComplexBookings,
+  getCachedRawBookingsCoveringRange,
+  getCachedUserDetailBookings,
+  getComplexCacheEpoch,
   invalidateBookingsCache,
   markBookingsCacheStale,
   registerRangeSubscription,
   resetBookingsQueryStateForTests,
+  storeBillingJogoBookingsCache,
+  storeCrmComplexBookingsCache,
+  storeFullComplexBookingsCache,
+  storeRetainedRangeSnapshot,
+  storeUserDetailBookingsCache,
   subscribeToBookingsCacheInvalidation,
+  type FullComplexBookingsConsumer,
 } from './bookingQueryCache';
 
 export {
@@ -72,5 +87,7 @@ export {
   fetchBookingById,
   fetchBookingsInDateRange,
   fetchBookingsPage,
+  getCachedBookingPagedQuery,
   subscribeToBookingsInDateRange,
+  type CachedBookingPagedQuerySnapshot,
 } from './bookingQueries';

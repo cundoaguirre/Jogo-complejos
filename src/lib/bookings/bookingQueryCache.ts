@@ -1,3 +1,8 @@
+import {
+  cloneEntityData,
+  sharedEntityStore,
+  sharedQueryPageStore,
+} from '../../shared/data';
 import type { User } from '../../types';
 import { formatBookingToMatch } from './bookingMapper';
 import {
@@ -12,6 +17,7 @@ import {
   mergeDateRanges,
 } from './bookingRangeValidation';
 import type {
+  BookingCacheInvalidationEvent,
   BookingCacheLookupResult,
   BookingCacheStats,
   BookingQueryDateRange,
@@ -25,6 +31,13 @@ import type {
 
 export const DEFAULT_BOOKING_CACHE_TTL_MS = 5 * 60 * 1000;
 export const MAX_RETAINED_ENTRIES_PER_COMPLEX = 24;
+
+export const BOOKING_QUERY_NAMESPACES = {
+  RANGE: 'booking_range',
+  PAGE: 'booking_page',
+  BILLING_JOGO: 'booking_billing_jogo',
+  FULL_COMPLEX: 'booking_full_complex',
+} as const;
 
 interface ActiveRangeSubscriber {
   id: number;
@@ -47,15 +60,6 @@ interface ActiveRangeChannel {
   upstreamUnsub: (() => void) | null;
 }
 
-interface RetainedRangeEntry {
-  key: string;
-  complexId: string;
-  range: BookingQueryDateRange;
-  rawDocs: BookingRawRecord[];
-  retainedAtMs: number;
-  forcedStale: boolean;
-}
-
 interface CacheSegment {
   kind: 'active' | 'retained';
   range: BookingQueryDateRange;
@@ -74,15 +78,32 @@ export type StartUpstreamRangeFn = (handlers: {
   onSnapshotError: (error: BookingQueryError) => void;
 }) => () => void;
 
+export type FullComplexBookingsConsumer = 'crm' | 'user_detail' | 'analytics' | 'shared';
+
 const activeListeners = new Map<string, ActiveRangeChannel>();
-const retainedEntries = new Map<string, RetainedRangeEntry>();
-const cacheEpochByComplex = new Map<string, number>();
-const invalidationListeners = new Map<string, Set<() => void>>();
+const writeGuardEpochByComplex = new Map<string, number>();
+const invalidationListeners = new Map<string, Set<(event?: BookingCacheInvalidationEvent) => void>>();
 let nextSubscriberSeq = 1;
+
+sharedEntityStore.registerProtectedProvider(
+  'bookings_active_range_listeners',
+  'pinned',
+  (complexId, collection) => {
+    const out = new Set<string>();
+    if (collection !== 'bookings') return out;
+    for (const channel of activeListeners.values()) {
+      if (channel.complexId !== complexId || channel.lastError) continue;
+      for (const rec of channel.lastRawDocs) {
+        if (rec?.id) out.add(String(rec.id));
+      }
+    }
+    return out;
+  }
+);
 
 export function subscribeToBookingsCacheInvalidation(
   complexId: string,
-  callback: () => void
+  callback: (event?: BookingCacheInvalidationEvent) => void
 ): () => void {
   const cleanComplexId = assertValidComplexId(complexId, 'cache_lookup');
   let listeners = invalidationListeners.get(cleanComplexId);
@@ -101,12 +122,12 @@ export function subscribeToBookingsCacheInvalidation(
   };
 }
 
-function notifyCacheInvalidation(complexId?: string): void {
+function notifyCacheInvalidation(complexId?: string, event?: BookingCacheInvalidationEvent): void {
   if (!complexId) {
     for (const listeners of invalidationListeners.values()) {
       for (const cb of Array.from(listeners)) {
         try {
-          cb();
+          cb(event);
         } catch {}
       }
     }
@@ -116,30 +137,37 @@ function notifyCacheInvalidation(complexId?: string): void {
   if (!listeners) return;
   for (const cb of Array.from(listeners)) {
     try {
-      cb();
+      cb(event);
     } catch {}
   }
 }
 
 export function getComplexCacheEpoch(complexId: string): number {
-  return cacheEpochByComplex.get(complexId) ?? 0;
+  return writeGuardEpochByComplex.get(complexId) ?? 0;
 }
 
-function bumpComplexCacheEpoch(complexId?: string): void {
+function bumpComplexCacheEpoch(complexId?: string, bumpEntityEpoch = false): void {
   if (!complexId) {
-    for (const key of cacheEpochByComplex.keys()) {
-      cacheEpochByComplex.set(key, (cacheEpochByComplex.get(key) ?? 0) + 1);
+    const seen = new Set<string>(writeGuardEpochByComplex.keys());
+    for (const q of sharedQueryPageStore.listQueries({ collection: 'bookings' })) {
+      seen.add(q.complexId);
     }
-    for (const entry of retainedEntries.values()) {
-      cacheEpochByComplex.set(entry.complexId, (cacheEpochByComplex.get(entry.complexId) ?? 0) + 1);
+    for (const key of seen) {
+      writeGuardEpochByComplex.set(key, (writeGuardEpochByComplex.get(key) ?? 0) + 1);
+    }
+    if (bumpEntityEpoch) {
+      sharedEntityStore.bumpCollectionEpoch(undefined, 'bookings');
     }
     return;
   }
-  cacheEpochByComplex.set(complexId, (cacheEpochByComplex.get(complexId) ?? 0) + 1);
+  writeGuardEpochByComplex.set(complexId, (writeGuardEpochByComplex.get(complexId) ?? 0) + 1);
+  if (bumpEntityEpoch) {
+    sharedEntityStore.bumpCollectionEpoch(complexId, 'bookings');
+  }
 }
 
-function cloneRawRecords(records: BookingRawRecord[]): BookingRawRecord[] {
-  return records.map((r) => ({ ...r }));
+function cloneRawRecords(records: ReadonlyArray<BookingRawRecord>): BookingRawRecord[] {
+  return records.map((r) => cloneEntityData(r));
 }
 
 function buildRangeCoverage(params: {
@@ -169,43 +197,51 @@ function buildRangeCoverage(params: {
   };
 }
 
-function evictOverflowRetainedEntriesForComplex(complexId: string): void {
-  const entriesForComplex: RetainedRangeEntry[] = [];
-  for (const entry of retainedEntries.values()) {
-    if (entry.complexId === complexId) {
-      entriesForComplex.push(entry);
-    }
-  }
-  if (entriesForComplex.length <= MAX_RETAINED_ENTRIES_PER_COMPLEX) return;
-
-  entriesForComplex.sort((a, b) => a.retainedAtMs - b.retainedAtMs);
-  const toRemoveCount = entriesForComplex.length - MAX_RETAINED_ENTRIES_PER_COMPLEX;
-  for (let i = 0; i < toRemoveCount; i++) {
-    retainedEntries.delete(entriesForComplex[i].key);
-  }
-}
-
 function saveRetainedEntry(
   complexId: string,
   range: BookingQueryDateRange,
   rawDocs: BookingRawRecord[],
-  retainedAtMs: number
-): void {
-  const key = buildBookingRangeKey(complexId, range.startDate, range.endDate);
-  retainedEntries.set(key, {
-    key,
-    complexId,
-    range: { ...range },
-    rawDocs: cloneRawRecords(rawDocs),
-    retainedAtMs,
-    forcedStale: false,
+  retainedAtMs: number,
+  provenance: 'live_listener' | 'range_query' = 'range_query',
+  expectedEntityEpoch?: number
+): boolean {
+  const legacyKey = buildBookingRangeKey(complexId, range.startDate, range.endDate);
+  const res = sharedQueryPageStore.setCompleteResult({
+    descriptor: {
+      complexId,
+      collection: 'bookings',
+      namespace: BOOKING_QUERY_NAMESPACES.RANGE,
+      filters: {
+        startDate: range.startDate,
+        endDate: range.endDate,
+      },
+    },
+    docs: rawDocs,
+    coverage: {
+      kind: 'range',
+      startDate: range.startDate,
+      endDate: range.endDate,
+      coveredRanges: [{ ...range }],
+      missingRanges: [],
+      excludesLegacyWithoutDate: true,
+    },
+    provenance,
+    fidelity: 'raw',
+    representation: 'firestore_raw',
+    updatedAtMs: retainedAtMs,
+    expectedEpoch: expectedEntityEpoch,
+    extraMeta: {
+      legacyKey,
+      range: { ...range },
+    },
+    maxEntriesInNamespace: MAX_RETAINED_ENTRIES_PER_COMPLEX,
   });
-  evictOverflowRetainedEntriesForComplex(complexId);
+  return res.stored;
 }
 
 /**
  * Almacena un snapshot pasivo obtenido mediante consulta puntual acotada (`getDocs`),
- * respetando la invalidación concurrente mediante `expectedEpoch`.
+ * respetando la invalidación concurrente mediante `expectedEpoch` y `expectedEntityEpoch`.
  */
 export function storeRetainedRangeSnapshot(params: {
   complexId: string;
@@ -213,13 +249,20 @@ export function storeRetainedRangeSnapshot(params: {
   rawDocs: BookingRawRecord[];
   retainedAtMs: number;
   expectedEpoch?: number;
+  expectedEntityEpoch?: number;
 }): boolean {
-  const { complexId, range, rawDocs, retainedAtMs, expectedEpoch } = params;
+  const { complexId, range, rawDocs, retainedAtMs, expectedEpoch, expectedEntityEpoch } = params;
   if (expectedEpoch !== undefined && getComplexCacheEpoch(complexId) !== expectedEpoch) {
     return false;
   }
-  saveRetainedEntry(complexId, range, rawDocs, retainedAtMs);
-  return true;
+  return saveRetainedEntry(
+    complexId,
+    range,
+    rawDocs,
+    retainedAtMs,
+    'range_query',
+    expectedEntityEpoch
+  );
 }
 
 function buildDeliveryPayload(
@@ -282,6 +325,21 @@ function findActiveCoveringChannel(
     }
   }
   return bestChannel;
+}
+
+function isDocCoveredByOtherActiveListener(
+  complexId: string,
+  excludedKey: string,
+  docId: string
+): boolean {
+  for (const channel of activeListeners.values()) {
+    if (channel.key === excludedKey || channel.complexId !== complexId) continue;
+    if (!channel.hasSnapshot || channel.lastError) continue;
+    if (channel.lastRawDocs.some((d) => String(d.id) === docId)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -363,17 +421,35 @@ export function registerRangeSubscription(params: {
           const current = activeListeners.get(key);
           if (!current) return;
 
+          const prevIds = new Set(current.lastRawDocs.map((d) => String(d.id)));
+          const nextIds = new Set(payload.rawDocs.map((d) => String(d.id)));
+
           current.hasSnapshot = true;
           current.lastRawDocs = cloneRawRecords(payload.rawDocs);
           current.lastFromCache = payload.fromCache;
           current.lastReceivedAtMs = payload.receivedAtMs;
           current.lastError = null;
 
+          // Si un documento previamente observado en este canal vivo desapareció, eliminar de EntityStore
+          // cuando ningún otro listener activo lo contiene para propagar la eliminación a las queries.
+          for (const removedId of prevIds) {
+            if (nextIds.has(removedId)) continue;
+            if (!isDocCoveredByOtherActiveListener(current.complexId, key, removedId)) {
+              sharedEntityStore.deleteEntity(
+                current.complexId,
+                'bookings',
+                removedId,
+                'live_listener_removed'
+              );
+            }
+          }
+
           saveRetainedEntry(
             current.complexId,
             current.range,
             current.lastRawDocs,
-            payload.receivedAtMs
+            payload.receivedAtMs,
+            'live_listener'
           );
 
           const snapshotSubscribers = Array.from(current.subscribers);
@@ -445,11 +521,10 @@ export function registerRangeSubscription(params: {
   return unsubscribe;
 }
 
-function mergeRecordsAcrossSegments(
+function mergeRawRecordsAcrossSegments(
   segments: CacheSegment[],
-  requestedRange: BookingQueryDateRange,
-  users?: User[]
-) {
+  requestedRange: BookingQueryDateRange
+): BookingRawRecord[] {
   // Ordenar por prioridad descendente: listener activo primero, luego más reciente
   const sortedByPriority = [...segments].sort((a, b) => {
     if (a.kind !== b.kind) {
@@ -474,24 +549,20 @@ function mergeRecordsAcrossSegments(
       if (authoritativeSegment !== segment) continue;
 
       if (!recordsById.has(raw.id)) {
-        recordsById.set(raw.id, raw);
+        recordsById.set(raw.id, cloneEntityData(raw));
       }
     }
   }
 
-  return Array.from(recordsById.values()).map((raw) => formatBookingToMatch(raw, users));
+  return Array.from(recordsById.values());
 }
 
-/**
- * Consulta la caché en memoria para un complejo y rango temporal sin abrir listeners
- * ni leer Firestore. Distingue explícitamente cobertura completa, parcial, ausente o stale.
- */
-export function getCachedBookingsCoveringRange(
+export function getCachedRawBookingsCoveringRange(
   complexId: string,
   startDate: string,
   endDate: string,
-  options?: GetCachedBookingsCoveringRangeOptions
-): BookingCacheLookupResult {
+  options?: Omit<GetCachedBookingsCoveringRangeOptions, 'users'>
+): { rawRecords: BookingRawRecord[]; coverage: BookingRangeCoverage } {
   const cleanComplexId = assertValidComplexId(complexId, 'cache_lookup');
   const requestedRange = assertValidDateRange(startDate, endDate, 'cache_lookup', cleanComplexId);
   const nowMs = options?.nowMs ?? Date.now();
@@ -514,24 +585,54 @@ export function getCachedBookingsCoveringRange(
     });
   }
 
-  for (const entry of retainedEntries.values()) {
-    if (entry.complexId !== cleanComplexId) continue;
-    if (!doRangesOverlap(entry.range, requestedRange)) continue;
+  const retainedRangeQueries = sharedQueryPageStore.listQueries({
+    complexId: cleanComplexId,
+    collection: 'bookings',
+    namespace: BOOKING_QUERY_NAMESPACES.RANGE,
+  });
 
-    const isFresh =
-      !entry.forcedStale && freshnessTtlMs >= 0 && nowMs - entry.retainedAtMs <= freshnessTtlMs;
+  for (const entry of retainedRangeQueries) {
+    const start = entry.coverage.startDate;
+    const end = entry.coverage.endDate;
+    if (!start || !end) continue;
+    const entryRange: BookingQueryDateRange = { startDate: start, endDate: end };
+    if (!doRangesOverlap(entryRange, requestedRange)) continue;
 
-    const seg: CacheSegment = {
-      kind: 'retained',
-      range: entry.range,
-      rawDocs: entry.rawDocs,
-      timestampMs: entry.retainedAtMs,
-    };
+    const updatedAtMs = entry.updatedAtMs ?? 0;
+    const isFresh = sharedQueryPageStore.isFresh(entry, {
+      freshnessTtlMs,
+      nowMs,
+    });
 
     if (isFresh) {
-      freshRetainedSegments.push(seg);
-    } else {
-      staleRetainedSegments.push(seg);
+      const strictRes = sharedQueryPageStore.resolveEntriesStrict<BookingRawRecord>(entry.queryKey, {
+        allowStale: false,
+        minFidelity: 'raw',
+        nowMs,
+      });
+      if (strictRes.isIntact) {
+        freshRetainedSegments.push({
+          kind: 'retained',
+          range: entryRange,
+          rawDocs: strictRes.items,
+          timestampMs: updatedAtMs,
+        });
+        continue;
+      }
+    }
+
+    const staleRawDocs = sharedQueryPageStore.getResolvedItems<BookingRawRecord>(entry.queryKey, {
+      allowStale: true,
+      minFidelity: 'raw',
+      touchAccess: false,
+    });
+    if (staleRawDocs.length > 0 || entry.docIds.length === 0) {
+      staleRetainedSegments.push({
+        kind: 'retained',
+        range: entryRange,
+        rawDocs: staleRawDocs,
+        timestampMs: updatedAtMs,
+      });
     }
   }
 
@@ -541,8 +642,8 @@ export function getCachedBookingsCoveringRange(
     if (staleRetainedSegments.length > 0) {
       const latestStaleAt = Math.max(...staleRetainedSegments.map((s) => s.timestampMs));
       return {
-        bookings: options?.includeStaleData
-          ? mergeRecordsAcrossSegments(staleRetainedSegments, requestedRange, options?.users)
+        rawRecords: options?.includeStaleData
+          ? mergeRawRecordsAcrossSegments(staleRetainedSegments, requestedRange)
           : [],
         coverage: buildRangeCoverage({
           status: 'stale',
@@ -559,7 +660,7 @@ export function getCachedBookingsCoveringRange(
     }
 
     return {
-      bookings: [],
+      rawRecords: [],
       coverage: buildRangeCoverage({
         status: 'missing',
         isComplete: false,
@@ -601,7 +702,7 @@ export function getCachedBookingsCoveringRange(
     activeCoversAll || (hasActiveListener && freshRetainedSegments.length === 0) ? 'live' : 'fresh';
 
   return {
-    bookings: mergeRecordsAcrossSegments(usableSegments, requestedRange, options?.users),
+    rawRecords: mergeRawRecordsAcrossSegments(usableSegments, requestedRange),
     coverage: buildRangeCoverage({
       status: isComplete ? 'complete' : 'partial',
       isComplete,
@@ -617,38 +718,345 @@ export function getCachedBookingsCoveringRange(
 }
 
 /**
- * Invalida (elimina) entradas retenidas en caché para un complejo (o rango puntual dentro de ese complejo),
- * o para todos los complejos si no se especifica `complexId`.
- * No cierra listeners activos suscriptos por componentes vivos salvo que se indique explícitamente en tests.
+ * Consulta la caché en memoria para un complejo y rango temporal sin abrir listeners
+ * ni leer Firestore. Distingue explícitamente cobertura completa, parcial, ausente o stale.
  */
+export function getCachedBookingsCoveringRange(
+  complexId: string,
+  startDate: string,
+  endDate: string,
+  options?: GetCachedBookingsCoveringRangeOptions
+): BookingCacheLookupResult {
+  const rawLookup = getCachedRawBookingsCoveringRange(complexId, startDate, endDate, options);
+  return {
+    bookings: rawLookup.rawRecords.map((raw) => formatBookingToMatch(raw, options?.users)),
+    coverage: rawLookup.coverage,
+  };
+}
+
+export function getCachedBillingJogoBookings(
+  complexId: string,
+  requestedRange: BookingQueryDateRange,
+  options?: {
+    users?: any[];
+    complexDocData?: any;
+    freshnessTtlMs?: number;
+    nowMs?: number;
+  }
+): { hit: true; rawDocs: BookingRawRecord[]; retainedAtMs: number } | { hit: false } {
+  const cleanComplexId = assertValidComplexId(complexId, 'fetch_weekly_billing');
+  const range = assertValidDateRange(
+    requestedRange.startDate,
+    requestedRange.endDate,
+    'fetch_weekly_billing',
+    cleanComplexId
+  );
+  const entry = sharedQueryPageStore.findQuery({
+    complexId: cleanComplexId,
+    collection: 'bookings',
+    namespace: BOOKING_QUERY_NAMESPACES.BILLING_JOGO,
+  });
+  if (!entry) {
+    return { hit: false };
+  }
+
+  const ttlMs = options?.freshnessTtlMs ?? DEFAULT_BOOKING_CACHE_TTL_MS;
+  const nowMs = options?.nowMs ?? Date.now();
+  if (!sharedQueryPageStore.isFresh(entry, { freshnessTtlMs: ttlMs, nowMs })) {
+    return { hit: false };
+  }
+
+  const coversAllJogo = Boolean(entry.extraMeta?.coversAllJogo);
+  const coveredRange = entry.extraMeta?.coveredRange as BookingQueryDateRange | undefined;
+  const coversRequested =
+    coversAllJogo || (coveredRange ? doesRangeCover(coveredRange, range) : false);
+  if (!coversRequested) {
+    return { hit: false };
+  }
+
+  const strictRes = sharedQueryPageStore.resolveEntriesStrict<BookingRawRecord>(entry.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs,
+  });
+  if (!strictRes.isIntact) {
+    return { hit: false };
+  }
+
+  return {
+    hit: true,
+    rawDocs: strictRes.items,
+    retainedAtMs: entry.updatedAtMs ?? nowMs,
+  };
+}
+
+export function storeBillingJogoBookingsCache(params: {
+  complexId: string;
+  rawDocs: BookingRawRecord[];
+  coversAllJogo: boolean;
+  coveredRange: BookingQueryDateRange;
+  retainedAtMs?: number;
+  expectedEpoch?: number;
+  expectedEntityEpoch?: number;
+}): boolean {
+  const cleanComplexId = assertValidComplexId(params.complexId, 'fetch_weekly_billing');
+  if (
+    typeof params.expectedEpoch === 'number' &&
+    params.expectedEpoch !== getComplexCacheEpoch(cleanComplexId)
+  ) {
+    return false;
+  }
+  const validRange = assertValidDateRange(
+    params.coveredRange.startDate,
+    params.coveredRange.endDate,
+    'fetch_weekly_billing',
+    cleanComplexId
+  );
+
+  const retainedAtMs = params.retainedAtMs ?? Date.now();
+  const res = sharedQueryPageStore.setCompleteResult({
+    descriptor: {
+      complexId: cleanComplexId,
+      collection: 'bookings',
+      namespace: BOOKING_QUERY_NAMESPACES.BILLING_JOGO,
+    },
+    docs: params.rawDocs,
+    completeness: 'complete',
+    coverage: {
+      kind: params.coversAllJogo ? 'full_collection' : 'range',
+      startDate: validRange.startDate,
+      endDate: validRange.endDate,
+      coveredRanges: [validRange],
+    },
+    provenance: params.coversAllJogo ? 'full_collection_query' : 'range_query',
+    fidelity: 'raw',
+    representation: 'firestore_raw',
+    updatedAtMs: retainedAtMs,
+    expectedEpoch: params.expectedEntityEpoch,
+    extraMeta: {
+      coversAllJogo: Boolean(params.coversAllJogo),
+      coveredRange: validRange,
+    },
+  });
+  return res.stored;
+}
+
+export function getCachedFullComplexBookings(
+  complexId: string,
+  options?: {
+    operation?: 'fetch_crm_bookings' | 'fetch_user_detail_bookings' | 'fetch_analytics_bookings' | 'cache_lookup';
+    freshnessTtlMs?: number;
+    nowMs?: number;
+  }
+):
+  | {
+      hit: true;
+      rawDocs: BookingRawRecord[];
+      retainedAtMs: number;
+      sourceConsumer: FullComplexBookingsConsumer;
+    }
+  | { hit: false } {
+  const cleanComplexId = assertValidComplexId(complexId, options?.operation ?? 'cache_lookup');
+  const entry = sharedQueryPageStore.findQuery({
+    complexId: cleanComplexId,
+    collection: 'bookings',
+    namespace: BOOKING_QUERY_NAMESPACES.FULL_COMPLEX,
+  });
+  if (!entry || entry.completeness !== 'complete') {
+    return { hit: false };
+  }
+  const ttlMs = options?.freshnessTtlMs ?? DEFAULT_BOOKING_CACHE_TTL_MS;
+  const nowMs = options?.nowMs ?? Date.now();
+  if (!sharedQueryPageStore.isFresh(entry, { freshnessTtlMs: ttlMs, nowMs })) {
+    return { hit: false };
+  }
+
+  const strictRes = sharedQueryPageStore.resolveEntriesStrict<BookingRawRecord>(entry.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs,
+  });
+  if (!strictRes.isIntact) {
+    return { hit: false };
+  }
+
+  return {
+    hit: true,
+    rawDocs: strictRes.items,
+    retainedAtMs: entry.updatedAtMs ?? nowMs,
+    sourceConsumer: (entry.extraMeta?.sourceConsumer as FullComplexBookingsConsumer) ?? 'shared',
+  };
+}
+
+export function storeFullComplexBookingsCache(params: {
+  complexId: string;
+  rawDocs: BookingRawRecord[];
+  completeness?: 'complete' | 'partial';
+  sourceConsumer?: FullComplexBookingsConsumer;
+  operation?: 'fetch_crm_bookings' | 'fetch_user_detail_bookings' | 'fetch_analytics_bookings' | 'cache_lookup';
+  retainedAtMs?: number;
+  expectedEpoch?: number;
+  expectedEntityEpoch?: number;
+}): boolean {
+  const cleanComplexId = assertValidComplexId(params.complexId, params.operation ?? 'cache_lookup');
+  if (params.completeness === 'partial') {
+    // Nunca almacenar instantáneas incompletas en la caché compartida completa del complejo.
+    return false;
+  }
+  if (
+    typeof params.expectedEpoch === 'number' &&
+    params.expectedEpoch !== getComplexCacheEpoch(cleanComplexId)
+  ) {
+    return false;
+  }
+
+  const retainedAtMs = params.retainedAtMs ?? Date.now();
+  const res = sharedQueryPageStore.setCompleteResult({
+    descriptor: {
+      complexId: cleanComplexId,
+      collection: 'bookings',
+      namespace: BOOKING_QUERY_NAMESPACES.FULL_COMPLEX,
+    },
+    docs: params.rawDocs,
+    completeness: 'complete',
+    coverage: {
+      kind: 'full_collection',
+    },
+    provenance: 'full_collection_query',
+    fidelity: 'raw',
+    representation: 'firestore_raw',
+    updatedAtMs: retainedAtMs,
+    expectedEpoch: params.expectedEntityEpoch,
+    extraMeta: {
+      sourceConsumer: params.sourceConsumer ?? 'shared',
+    },
+  });
+  return res.stored;
+}
+
+export function getCachedCrmComplexBookings(
+  complexId: string,
+  options?: {
+    freshnessTtlMs?: number;
+    nowMs?: number;
+  }
+): { hit: true; rawDocs: BookingRawRecord[]; retainedAtMs: number } | { hit: false } {
+  const res = getCachedFullComplexBookings(complexId, {
+    operation: 'fetch_crm_bookings',
+    freshnessTtlMs: options?.freshnessTtlMs,
+    nowMs: options?.nowMs,
+  });
+  return res.hit ? { hit: true, rawDocs: res.rawDocs, retainedAtMs: res.retainedAtMs } : { hit: false };
+}
+
+export function storeCrmComplexBookingsCache(params: {
+  complexId: string;
+  rawDocs: BookingRawRecord[];
+  retainedAtMs?: number;
+  expectedEpoch?: number;
+}): boolean {
+  return storeFullComplexBookingsCache({
+    ...params,
+    completeness: 'complete',
+    sourceConsumer: 'crm',
+    operation: 'fetch_crm_bookings',
+  });
+}
+
+export function getCachedUserDetailBookings(
+  complexId: string,
+  options?: {
+    freshnessTtlMs?: number;
+    nowMs?: number;
+  }
+): { hit: true; rawDocs: BookingRawRecord[]; retainedAtMs: number } | { hit: false } {
+  const res = getCachedFullComplexBookings(complexId, {
+    operation: 'fetch_user_detail_bookings',
+    freshnessTtlMs: options?.freshnessTtlMs,
+    nowMs: options?.nowMs,
+  });
+  return res.hit ? { hit: true, rawDocs: res.rawDocs, retainedAtMs: res.retainedAtMs } : { hit: false };
+}
+
+export function storeUserDetailBookingsCache(params: {
+  complexId: string;
+  rawDocs: BookingRawRecord[];
+  retainedAtMs?: number;
+  expectedEpoch?: number;
+}): boolean {
+  return storeFullComplexBookingsCache({
+    ...params,
+    completeness: 'complete',
+    sourceConsumer: 'user_detail',
+    operation: 'fetch_user_detail_bookings',
+  });
+}
+
 export function invalidateBookingsCache(
   complexId?: string,
-  options?: { range?: BookingQueryDateRange }
+  options?: { range?: BookingQueryDateRange; reason?: string; createdSource?: string }
 ): number {
   let removed = 0;
 
   if (!complexId) {
-    bumpComplexCacheEpoch();
-    removed = retainedEntries.size;
-    retainedEntries.clear();
-    notifyCacheInvalidation();
+    bumpComplexCacheEpoch(undefined, true);
+    removed = sharedQueryPageStore.invalidateQueries({
+      collection: 'bookings',
+      mode: 'evict',
+      predicate: (entry) => entry.namespace !== 'finance_pending',
+    });
+    notifyCacheInvalidation(
+      undefined,
+      options?.reason || options?.createdSource
+        ? {
+            ...(options?.reason ? { reason: options.reason } : {}),
+            ...(options?.createdSource ? { createdSource: options.createdSource } : {}),
+          }
+        : undefined
+    );
     return removed;
   }
 
   const cleanComplexId = assertValidComplexId(complexId, 'cache_lookup');
-  bumpComplexCacheEpoch(cleanComplexId);
   const filterRange = options?.range
     ? assertValidDateRange(options.range.startDate, options.range.endDate, 'cache_lookup', cleanComplexId)
     : null;
 
-  for (const [key, entry] of retainedEntries.entries()) {
-    if (entry.complexId !== cleanComplexId) continue;
-    if (filterRange && !doRangesOverlap(entry.range, filterRange)) continue;
-    retainedEntries.delete(key);
-    removed += 1;
+  // Invalidación total del complejo -> sube epoch en EntityStore para reservas;
+  // invalidación acotada por rango -> conserva entidades y rangos fuera de `filterRange`.
+  bumpComplexCacheEpoch(cleanComplexId, !filterRange);
+
+  if (filterRange) {
+    sharedEntityStore.markEntitiesStale(cleanComplexId, 'bookings', (data) => {
+      const docDate = extractCanonicalBookingDate(data);
+      if (!docDate) return true;
+      return docDate >= filterRange.startDate && docDate <= filterRange.endDate;
+    });
   }
 
-  notifyCacheInvalidation(cleanComplexId);
+  removed = sharedQueryPageStore.invalidateQueries({
+    complexId: cleanComplexId,
+    collection: 'bookings',
+    ...(filterRange ? { range: filterRange } : {}),
+    mode: 'evict',
+    predicate: (entry) => {
+      if (entry.namespace === 'finance_pending') return false;
+      if (
+        options?.createdSource === 'complejo' &&
+        entry.namespace === BOOKING_QUERY_NAMESPACES.BILLING_JOGO
+      ) {
+        return false;
+      }
+      return true;
+    },
+  });
+
+  notifyCacheInvalidation(cleanComplexId, {
+    complexId: cleanComplexId,
+    ...(filterRange ? { range: filterRange } : {}),
+    ...(options?.reason ? { reason: options.reason } : {}),
+    ...(options?.createdSource ? { createdSource: options.createdSource } : {}),
+  });
   return removed;
 }
 
@@ -660,9 +1068,7 @@ export function markBookingsCacheStale(
   complexId?: string,
   range?: BookingQueryDateRange
 ): number {
-  let marked = 0;
   const cleanComplexId = complexId ? assertValidComplexId(complexId, 'cache_lookup') : undefined;
-  bumpComplexCacheEpoch(cleanComplexId);
   const filterRange =
     cleanComplexId && range
       ? assertValidDateRange(range.startDate, range.endDate, 'cache_lookup', cleanComplexId)
@@ -670,16 +1076,24 @@ export function markBookingsCacheStale(
         ? assertValidDateRange(range.startDate, range.endDate, 'cache_lookup')
         : undefined;
 
-  for (const entry of retainedEntries.values()) {
-    if (cleanComplexId && entry.complexId !== cleanComplexId) continue;
-    if (filterRange && !doRangesOverlap(entry.range, filterRange)) continue;
-    if (!entry.forcedStale) {
-      entry.forcedStale = true;
-      marked += 1;
-    }
+  bumpComplexCacheEpoch(cleanComplexId, false);
+
+  if (cleanComplexId) {
+    sharedEntityStore.markEntitiesStale(cleanComplexId, 'bookings', (data) => {
+      if (!filterRange) return true;
+      const docDate = extractCanonicalBookingDate(data);
+      if (!docDate) return true;
+      return docDate >= filterRange.startDate && docDate <= filterRange.endDate;
+    });
   }
 
-  return marked;
+  return sharedQueryPageStore.invalidateQueries({
+    ...(cleanComplexId ? { complexId: cleanComplexId } : {}),
+    collection: 'bookings',
+    ...(filterRange ? { range: filterRange } : {}),
+    mode: 'stale',
+    predicate: (entry) => entry.namespace !== 'finance_pending',
+  });
 }
 
 /**
@@ -696,11 +1110,15 @@ export function getBookingsCacheStats(complexId?: string): BookingCacheStats {
     activeSubscriberCount += channel.subscribers.size;
   }
 
-  const retainedKeys: string[] = [];
-  for (const entry of retainedEntries.values()) {
-    if (cleanComplexId && entry.complexId !== cleanComplexId) continue;
-    retainedKeys.push(entry.key);
-  }
+  const retainedRangeQueries = sharedQueryPageStore.listQueries({
+    ...(cleanComplexId ? { complexId: cleanComplexId } : {}),
+    collection: 'bookings',
+    namespace: BOOKING_QUERY_NAMESPACES.RANGE,
+  });
+
+  const retainedKeys = retainedRangeQueries.map(
+    (entry) => String(entry.extraMeta?.legacyKey ?? entry.queryKey)
+  );
 
   return {
     activeListenerCount: activeKeys.length,
@@ -726,8 +1144,10 @@ export function resetBookingsQueryStateForTests(): void {
     }
   }
   activeListeners.clear();
-  retainedEntries.clear();
-  cacheEpochByComplex.clear();
+  writeGuardEpochByComplex.clear();
   invalidationListeners.clear();
   nextSubscriberSeq = 1;
+
+  sharedQueryPageStore.clearScope(undefined, 'bookings');
+  sharedEntityStore.clearScope(undefined, 'bookings');
 }

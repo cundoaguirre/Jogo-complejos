@@ -11,6 +11,11 @@ import {
   startAfter,
   where,
 } from 'firebase/firestore';
+import {
+  sharedEntityStore,
+  sharedInFlightCoordinator,
+  sharedQueryPageStore,
+} from '../../shared/data';
 import { addDaysToYmd, parseTemporalValue } from '../../shared/temporal';
 import {
   BOOKINGS_COLLECTION_NAME,
@@ -21,11 +26,14 @@ import {
 } from '../bookings';
 import { db } from '../firebase';
 import {
-  getCachedFinanceWindowCoveringRange,
+  DEFAULT_FINANCE_CACHE_TTL_MS,
+  FINANCE_QUERY_NAMESPACES,
+  getCachedFinanceWindowSlicesCoveringRange,
   getCachedPendingDebts,
   getFinanceCacheEpoch,
   storeRetainedFinanceWindow,
   storeRetainedPendingDebts,
+  type FinanceWindowSlicesCacheLookupResult,
 } from './financeQueryCache';
 import {
   FinanceQueryError,
@@ -77,31 +85,6 @@ function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw Object.assign(new Error('Consulta financiera cancelada.'), { name: 'AbortError' });
   }
-}
-
-function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    return Promise.reject(
-      Object.assign(new Error('Consulta financiera cancelada.'), { name: 'AbortError' })
-    );
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(Object.assign(new Error('Consulta financiera cancelada.'), { name: 'AbortError' }));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (val) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(val);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      }
-    );
-  });
 }
 
 function extractScopedRawRecords(
@@ -195,15 +178,87 @@ async function queryDualTypeDateWindow(params: {
   }
 }
 
-const inFlightWindowFetches = new WeakMap<
-  FinanceQueryAdapter,
-  Map<string, Promise<Omit<FetchFinanceWindowResult, 'fromCache'>>>
->();
+function buildFinanceHistoryDescriptor(params: {
+  complexId: string;
+  target: 'movements' | 'operations';
+  beforeMs: number;
+  pageSize: number;
+  timeZone: string;
+}) {
+  const collectionName =
+    params.target === 'movements'
+      ? FINANCIAL_MOVEMENTS_COLLECTION_NAME
+      : OPERATIONS_COLLECTION_NAME;
+  const dateField = params.target === 'movements' ? 'effectiveDate' : 'createdAt';
+  return {
+    complexId: params.complexId,
+    collection: collectionName,
+    namespace: FINANCE_QUERY_NAMESPACES.HISTORY,
+    filters: {
+      target: params.target,
+      beforeMs: params.beforeMs,
+      timeZone: params.timeZone,
+    },
+    sort: [{ field: dateField, direction: 'desc' as const }],
+    pageSize: params.pageSize,
+  };
+}
 
-const inFlightPendingFetches = new WeakMap<
-  FinanceQueryAdapter,
-  Map<string, Promise<Omit<FetchFinancePendingDebtsResult, 'fromCache'>>>
->();
+export interface CachedFinanceHistorySnapshot {
+  items: FinanceRawRecord[];
+  nextCursor: FinanceHistoryCursor | null;
+  hasMore: boolean;
+  pagesLoaded: number;
+  completeness: 'none' | 'partial' | 'complete' | 'stale';
+}
+
+/**
+ * Recupera páginas y cursor de historial financiero desde `QueryPageStore` + `EntityStore`
+ * para preservar continuidad durante cambios de pestaña cuando sigue fresco.
+ */
+export function getCachedFinanceHistoryQuery(params: {
+  complexId: string;
+  target: 'movements' | 'operations';
+  beforeMs: number;
+  pageSize: number;
+  timeZone?: string;
+  freshnessTtlMs?: number;
+  nowMs?: number;
+}): CachedFinanceHistorySnapshot | null {
+  const cleanComplexId = assertValidFinanceComplexId(params.complexId, 'cache_lookup');
+  const timeZone = params.timeZone || 'America/Argentina/Buenos_Aires';
+  const descriptor = buildFinanceHistoryDescriptor({
+    complexId: cleanComplexId,
+    target: params.target,
+    beforeMs: params.beforeMs,
+    pageSize: params.pageSize,
+    timeZone,
+  });
+
+  const entry = sharedQueryPageStore.findQuery<FinanceHistoryCursor>(descriptor);
+  if (!entry || entry.pages.length === 0) return null;
+
+  const isFresh = sharedQueryPageStore.isFresh(entry, {
+    freshnessTtlMs: params.freshnessTtlMs ?? DEFAULT_FINANCE_CACHE_TTL_MS,
+    nowMs: params.nowMs,
+  });
+  if (!isFresh) return null;
+
+  const strictRes = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(entry.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs: params.nowMs,
+  });
+  if (!strictRes.isIntact) return null;
+
+  return {
+    items: strictRes.items,
+    nextCursor: entry.hasMore ? entry.nextCursor : null,
+    hasMore: entry.hasMore,
+    pagesLoaded: entry.pages.length,
+    completeness: entry.completeness,
+  };
+}
 
 /**
  * Consulta acotada de ventana temporal para el período actual + período comparable anterior.
@@ -226,8 +281,9 @@ export async function fetchFinanceWindowData(
   const includeBookings = params?.includeBookings !== false;
   const includeLegacyTransactions = params?.includeLegacyTransactions !== false;
 
+  let cachedSlices: FinanceWindowSlicesCacheLookupResult | null = null;
   if (!params?.forceRefresh) {
-    const cached = getCachedFinanceWindowCoveringRange({
+    const candidate = getCachedFinanceWindowSlicesCoveringRange({
       complexId: cleanComplexId,
       startMs: window.startMs,
       endMs: window.endMs,
@@ -236,78 +292,124 @@ export async function fetchFinanceWindowData(
       requireLegacyTransactions: includeLegacyTransactions,
       freshnessTtlMs: params?.freshnessTtlMs,
     });
-    if (cached.hit) {
+    if (candidate.hit && candidate.isCompleteForRequest) {
       return {
-        operations: cached.operations,
-        financialMovements: cached.financialMovements,
-        legacyTransactions: cached.legacyTransactions,
-        bookings: cached.bookings,
+        operations: candidate.operations ?? [],
+        financialMovements: candidate.financialMovements ?? [],
+        legacyTransactions: candidate.legacyTransactions ?? [],
+        bookings: candidate.bookings ?? [],
         window,
         fromCache: true,
-        receivedAtMs: cached.receivedAtMs,
+        receivedAtMs: candidate.receivedAtMs ?? Date.now(),
       };
+    }
+    if (candidate.hit) {
+      cachedSlices = candidate;
     }
   }
 
   const adapter = params?.adapter ?? defaultFinanceQueryAdapter;
   const bookingAdapter: BookingQueryAdapter = params?.bookingAdapter ?? defaultBookingQueryAdapter;
-  const reqKey = `${cleanComplexId}::${window.startMs}::${window.endMs}::${window.timeZone}::${includeBookings}::${includeLegacyTransactions}`;
+  const reqKey = `finance_window::${cleanComplexId}::${window.startMs}::${window.endMs}::${window.timeZone}::${includeBookings}::${includeLegacyTransactions}`;
 
-  let adapterMap = inFlightWindowFetches.get(adapter);
-  if (!adapterMap) {
-    adapterMap = new Map();
-    inFlightWindowFetches.set(adapter, adapterMap);
-  }
+  try {
+    const payload = await sharedInFlightCoordinator.run<Omit<FetchFinanceWindowResult, 'fromCache'>>({
+      scope: adapter,
+      key: reqKey,
+      signal: params?.signal,
+      forceNew: params?.forceRefresh,
+      abortMessage: 'Consulta financiera cancelada.',
+      task: async () => {
+        const requestStartedAtMs = Date.now();
+        const startEpoch = getFinanceCacheEpoch(cleanComplexId);
+        const startOpsEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          OPERATIONS_COLLECTION_NAME
+        );
+        const startMovEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          FINANCIAL_MOVEMENTS_COLLECTION_NAME
+        );
+        const startTxEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          TRANSACTIONS_COLLECTION_NAME
+        );
+        const startBookingEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          BOOKINGS_COLLECTION_NAME
+        );
+        const reusableSlices = cachedSlices;
 
-  let sharedPromise = params?.forceRefresh ? undefined : adapterMap.get(reqKey);
-  if (!sharedPromise) {
-    const startEpoch = getFinanceCacheEpoch(cleanComplexId);
-    sharedPromise = (async (): Promise<Omit<FetchFinanceWindowResult, 'fromCache'>> => {
-      try {
         const paddedStartYmd = addDaysToYmd(window.startDate, -1);
         const paddedEndYmd = addDaysToYmd(window.endDate, 1);
 
+        const canReuseCore = Boolean(
+          reusableSlices?.hit && reusableSlices.operations && reusableSlices.financialMovements
+        );
+        const canReuseTx = Boolean(
+          canReuseCore && includeLegacyTransactions && reusableSlices?.legacyTransactions !== null
+        );
+
         const [operations, financialMovements, legacyTransactions, bookingsRes] = await Promise.all([
-          queryDualTypeDateWindow({
-            adapter,
-            collectionName: OPERATIONS_COLLECTION_NAME,
-            dateField: 'createdAt',
-            complexId: cleanComplexId,
-            startMs: window.startMs,
-            endMs: window.endMs,
-            operation: 'fetch_window',
-          }),
-          queryDualTypeDateWindow({
-            adapter,
-            collectionName: FINANCIAL_MOVEMENTS_COLLECTION_NAME,
-            dateField: 'effectiveDate',
-            complexId: cleanComplexId,
-            startMs: window.startMs,
-            endMs: window.endMs,
-            operation: 'fetch_window',
-          }),
-          includeLegacyTransactions
-            ? queryDualTypeDateWindow({
+          canReuseCore
+            ? Promise.resolve(reusableSlices!.operations!)
+            : queryDualTypeDateWindow({
                 adapter,
-                collectionName: TRANSACTIONS_COLLECTION_NAME,
+                collectionName: OPERATIONS_COLLECTION_NAME,
                 dateField: 'createdAt',
                 complexId: cleanComplexId,
                 startMs: window.startMs,
                 endMs: window.endMs,
                 operation: 'fetch_window',
-              })
+              }),
+          canReuseCore
+            ? Promise.resolve(reusableSlices!.financialMovements!)
+            : queryDualTypeDateWindow({
+                adapter,
+                collectionName: FINANCIAL_MOVEMENTS_COLLECTION_NAME,
+                dateField: 'effectiveDate',
+                complexId: cleanComplexId,
+                startMs: window.startMs,
+                endMs: window.endMs,
+                operation: 'fetch_window',
+              }),
+          includeLegacyTransactions
+            ? canReuseTx
+              ? Promise.resolve(reusableSlices!.legacyTransactions!)
+              : queryDualTypeDateWindow({
+                  adapter,
+                  collectionName: TRANSACTIONS_COLLECTION_NAME,
+                  dateField: 'createdAt',
+                  complexId: cleanComplexId,
+                  startMs: window.startMs,
+                  endMs: window.endMs,
+                  operation: 'fetch_window',
+                })
             : Promise.resolve([]),
           includeBookings
-            ? fetchBookingsInDateRange(cleanComplexId, paddedStartYmd, paddedEndYmd, {
-                adapter: bookingAdapter,
-                forceRefresh: params?.forceRefresh,
-                freshnessTtlMs: params?.freshnessTtlMs,
-              })
+            ? reusableSlices?.includesBookings && reusableSlices.bookings !== null
+              ? Promise.resolve({ bookings: reusableSlices.bookings, fromCache: true })
+              : fetchBookingsInDateRange(cleanComplexId, paddedStartYmd, paddedEndYmd, {
+                  adapter: bookingAdapter,
+                  forceRefresh: params?.forceRefresh,
+                  freshnessTtlMs: params?.freshnessTtlMs,
+                })
             : Promise.resolve(null),
         ]);
 
         const bookings = bookingsRes ? (bookingsRes.bookings as FinanceRawRecord[]) : [];
-        const receivedAtMs = Date.now();
+        const bookingsFromCacheOnly = Boolean(
+          bookingsRes && 'fromCache' in bookingsRes && bookingsRes.fromCache
+        );
+        const allFromCache =
+          canReuseCore &&
+          (!includeLegacyTransactions || canReuseTx) &&
+          (!includeBookings || bookingsFromCacheOnly);
+
+        const effectiveRetainedAtMs =
+          allFromCache && reusableSlices?.receivedAtMs
+            ? reusableSlices.receivedAtMs
+            : requestStartedAtMs;
 
         storeRetainedFinanceWindow({
           complexId: cleanComplexId,
@@ -316,10 +418,15 @@ export async function fetchFinanceWindowData(
           financialMovements,
           legacyTransactions,
           bookings,
-          includesBookings: includeBookings,
-          includesLegacyTransactions: includeLegacyTransactions,
-          retainedAtMs: receivedAtMs,
+          includesBookings: includeBookings || Boolean(reusableSlices?.includesBookings),
+          includesLegacyTransactions:
+            includeLegacyTransactions || Boolean(reusableSlices?.includesLegacyTransactions),
+          retainedAtMs: effectiveRetainedAtMs,
           expectedEpoch: startEpoch,
+          expectedOpsEpoch: startOpsEpoch,
+          expectedMovEpoch: startMovEpoch,
+          expectedTxEpoch: startTxEpoch,
+          expectedBookingEpoch: startBookingEpoch,
         });
 
         return {
@@ -328,29 +435,23 @@ export async function fetchFinanceWindowData(
           legacyTransactions,
           bookings,
           window,
-          receivedAtMs,
+          receivedAtMs: effectiveRetainedAtMs,
         };
-      } catch (err) {
-        throw toFinanceQueryError(err, {
-          operation: 'fetch_window',
-          complexId: cleanComplexId,
-        });
-      } finally {
-        const current = inFlightWindowFetches.get(adapter);
-        if (current?.get(reqKey) === sharedPromise) {
-          current.delete(reqKey);
-        }
-      }
-    })();
-    adapterMap.set(reqKey, sharedPromise);
-  }
+      },
+    });
 
-  const payload = await awaitWithAbortSignal(sharedPromise, params?.signal);
-  throwIfAborted(params?.signal);
-  return {
-    ...payload,
-    fromCache: false,
-  };
+    throwIfAborted(params?.signal);
+    return {
+      ...payload,
+      fromCache: false,
+    };
+  } catch (err) {
+    if ((err as any)?.name === 'AbortError') throw err;
+    throw toFinanceQueryError(err, {
+      operation: 'fetch_window',
+      complexId: cleanComplexId,
+    });
+  }
 }
 
 /**
@@ -388,19 +489,30 @@ export async function fetchFinancePendingDebts(
   }
 
   const adapter = options?.adapter ?? defaultFinanceQueryAdapter;
-  const reqKey = `${cleanComplexId}::${includeLegacyBookings}::${includeLegacyTransactions}`;
+  const reqKey = `finance_pending::${cleanComplexId}::${includeLegacyBookings}::${includeLegacyTransactions}`;
 
-  let adapterMap = inFlightPendingFetches.get(adapter);
-  if (!adapterMap) {
-    adapterMap = new Map();
-    inFlightPendingFetches.set(adapter, adapterMap);
-  }
-
-  let sharedPromise = options?.forceRefresh ? undefined : adapterMap.get(reqKey);
-  if (!sharedPromise) {
-    const startEpoch = getFinanceCacheEpoch(cleanComplexId);
-    sharedPromise = (async (): Promise<Omit<FetchFinancePendingDebtsResult, 'fromCache'>> => {
-      try {
+  try {
+    const payload = await sharedInFlightCoordinator.run<Omit<FetchFinancePendingDebtsResult, 'fromCache'>>({
+      scope: adapter,
+      key: reqKey,
+      signal: options?.signal,
+      forceNew: options?.forceRefresh,
+      abortMessage: 'Consulta financiera de deudas pendientes cancelada.',
+      task: async () => {
+        const requestStartedAtMs = Date.now();
+        const startEpoch = getFinanceCacheEpoch(cleanComplexId);
+        const startOpsEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          OPERATIONS_COLLECTION_NAME
+        );
+        const startTxEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          TRANSACTIONS_COLLECTION_NAME
+        );
+        const startBookingEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          BOOKINGS_COLLECTION_NAME
+        );
         const opsCol = adapter.collection(adapter.db, OPERATIONS_COLLECTION_NAME);
         const opsQuery = adapter.query(
           opsCol,
@@ -470,7 +582,6 @@ export async function fetchFinancePendingDebts(
           legacyBkPromise,
         ]);
 
-        const receivedAtMs = Date.now();
         storeRetainedPendingDebts({
           complexId: cleanComplexId,
           operations,
@@ -478,32 +589,34 @@ export async function fetchFinancePendingDebts(
           legacyBookings,
           includesLegacyBookings: includeLegacyBookings,
           includesLegacyTransactions: includeLegacyTransactions,
-          retainedAtMs: receivedAtMs,
+          retainedAtMs: requestStartedAtMs,
           expectedEpoch: startEpoch,
+          expectedOpsEpoch: startOpsEpoch,
+          expectedTxEpoch: startTxEpoch,
+          expectedBookingEpoch: startBookingEpoch,
         });
 
         return {
           operations,
           legacyTransactions,
           legacyBookings,
-          receivedAtMs,
+          receivedAtMs: requestStartedAtMs,
         };
-      } finally {
-        const current = inFlightPendingFetches.get(adapter);
-        if (current?.get(reqKey) === sharedPromise) {
-          current.delete(reqKey);
-        }
-      }
-    })();
-    adapterMap.set(reqKey, sharedPromise);
-  }
+      },
+    });
 
-  const payload = await awaitWithAbortSignal(sharedPromise, options?.signal);
-  throwIfAborted(options?.signal);
-  return {
-    ...payload,
-    fromCache: false,
-  };
+    throwIfAborted(options?.signal);
+    return {
+      ...payload,
+      fromCache: false,
+    };
+  } catch (err) {
+    if ((err as any)?.name === 'AbortError') throw err;
+    throw toFinanceQueryError(err, {
+      operation: 'fetch_pending',
+      complexId: cleanComplexId,
+    });
+  }
 }
 
 function resolveHistoryEntrySortMs(
@@ -530,6 +643,7 @@ function resolveHistoryEntrySortMs(
  * Paginación por cursor (`DocumentSnapshot` + `startAfter`) sobre historial cronológico
  * de `/financial_movements` o `/operations`, soportando streams mixtos `Timestamp` e `ISO string`
  * con buffering exacto para garantizar 0 duplicados y 0 registros omitidos entre páginas.
+ * Integra `QueryPageStore` + `EntityStore` + `InFlightCoordinator`.
  */
 export async function fetchFinanceHistoryPage(
   params: FetchFinanceHistoryPageParams
@@ -555,172 +669,285 @@ export async function fetchFinanceHistoryPage(
   const validCursor = assertValidFinanceHistoryCursor(params.cursor, cleanComplexId, target);
   throwIfAborted(params.signal);
 
-  const adapter = params.adapter ?? defaultFinanceQueryAdapter;
   const collectionName: FinanceQueryCollection =
     target === 'movements' ? FINANCIAL_MOVEMENTS_COLLECTION_NAME : OPERATIONS_COLLECTION_NAME;
   const dateField = target === 'movements' ? 'effectiveDate' : 'createdAt';
   const timeZone = params.timeZone || 'America/Argentina/Buenos_Aires';
-
-  let tsCursor = validCursor ? validCursor.tsCursor : null;
-  let tsExhausted = validCursor ? validCursor.tsExhausted : false;
-  let tsBuffer: BufferedHistoryEntry[] = validCursor ? [...validCursor.tsBuffer] : [];
-
-  let isoCursor = validCursor ? validCursor.isoCursor : null;
-  let isoExhausted = validCursor ? validCursor.isoExhausted : false;
-  let isoBuffer: BufferedHistoryEntry[] = validCursor ? [...validCursor.isoBuffer] : [];
-
   const beforeMs = validCursor ? validCursor.beforeMs : params.beforeMs;
-  const excludeIds = params.excludeIds ?? new Set<string>();
-  const emitted: FinanceRawRecord[] = [];
-  const emittedIds = new Set<string>();
-  let totalRawDocs = 0;
 
-  const colRef = adapter.collection(adapter.db, collectionName);
+  const descriptor = buildFinanceHistoryDescriptor({
+    complexId: cleanComplexId,
+    target,
+    beforeMs,
+    pageSize,
+    timeZone,
+  });
 
-  const refillStream = async (streamKind: 'ts' | 'iso'): Promise<void> => {
-    const isTs = streamKind === 'ts';
-    const exhausted = isTs ? tsExhausted : isoExhausted;
-    const currentCursor = isTs ? tsCursor : isoCursor;
-    if (exhausted) return;
-
-    const constraints = [adapter.where('complexId', '==', cleanComplexId)];
-    if (!currentCursor) {
-      const boundVal = isTs
-        ? adapter.timestampFromMillis(beforeMs)
-        : new Date(beforeMs + PADDING_WINDOW_MS).toISOString();
-      constraints.push(adapter.where(dateField, '<', boundVal));
-    }
-    constraints.push(adapter.orderBy(dateField, 'desc'));
-    if (currentCursor) {
-      constraints.push(adapter.startAfter(currentCursor));
-    }
-    constraints.push(adapter.limit(pageSize + 1));
-
-    try {
-      const snap = await adapter.getDocs(adapter.query(colRef, ...constraints));
-      throwIfAborted(params.signal);
-
-      totalRawDocs += snap.docs.length;
-      const streamHasMore = snap.docs.length > pageSize;
-      const pageSnaps = streamHasMore ? snap.docs.slice(0, pageSize) : snap.docs;
-
-      const entries: BufferedHistoryEntry[] = [];
-      for (const docSnap of pageSnaps) {
-        const rawData = typeof docSnap.data === 'function' ? docSnap.data() : undefined;
-        if (!rawData || typeof rawData !== 'object') continue;
-        if (String(rawData.complexId ?? '').trim() !== cleanComplexId) continue;
-        const record: FinanceRawRecord = { id: docSnap.id, ...rawData };
-        const sortMs = resolveHistoryEntrySortMs(record, dateField, timeZone);
-        if (sortMs >= beforeMs) continue;
-        entries.push({
-          doc: record,
-          sortMs,
-          snap: docSnap,
-        });
-      }
-
-      if (isTs) {
-        tsBuffer = tsBuffer.concat(entries);
-        tsCursor = pageSnaps.length > 0 ? pageSnaps[pageSnaps.length - 1] : tsCursor;
-        tsExhausted = !streamHasMore;
-      } else {
-        isoBuffer = isoBuffer.concat(entries);
-        isoCursor = pageSnaps.length > 0 ? pageSnaps[pageSnaps.length - 1] : isoCursor;
-        isoExhausted = !streamHasMore;
-      }
-    } catch (err) {
-      if ((err as any)?.name === 'AbortError') throw err;
-      throw toFinanceQueryError(err, {
-        operation: 'fetch_history_page',
-        collection: collectionName,
-        complexId: cleanComplexId,
+  if (params.useCache === true && !params.forceRefresh && !validCursor) {
+    const existing = sharedQueryPageStore.findQuery<FinanceHistoryCursor>(descriptor);
+    if (
+      existing &&
+      existing.pages.length > 0 &&
+      sharedQueryPageStore.isFresh(existing, {
+        freshnessTtlMs: params.freshnessTtlMs ?? DEFAULT_FINANCE_CACHE_TTL_MS,
+      })
+    ) {
+      const strictPagesRes = sharedQueryPageStore.resolvePagesStrict<
+        FinanceRawRecord,
+        FinanceHistoryCursor
+      >(existing.queryKey, {
+        allowStale: false,
+        minFidelity: 'raw',
       });
-    }
-  };
-
-  while (emitted.length < pageSize) {
-    const needTs = !tsExhausted && tsBuffer.length < pageSize;
-    const needIso = !isoExhausted && isoBuffer.length < pageSize;
-
-    if (needTs || needIso) {
-      await Promise.all([
-        needTs ? refillStream('ts') : Promise.resolve(),
-        needIso ? refillStream('iso') : Promise.resolve(),
-      ]);
-      throwIfAborted(params.signal);
-    }
-
-    if (tsBuffer.length === 0 && isoBuffer.length === 0) {
-      break;
-    }
-
-    // Seleccionar el siguiente elemento cronológicamente más reciente entre ambos buffers
-    const tagged = [
-      ...tsBuffer.map((entry, idx) => ({ stream: 'ts' as const, idx, entry })),
-      ...isoBuffer.map((entry, idx) => ({ stream: 'iso' as const, idx, entry })),
-    ].sort((a, b) => {
-      if (b.entry.sortMs !== a.entry.sortMs) {
-        return b.entry.sortMs - a.entry.sortMs;
+      const firstPage = strictPagesRes.pages[0];
+      if (
+        firstPage &&
+        strictPagesRes.isIntact &&
+        firstPage.items.length === firstPage.docIds.length
+      ) {
+        const excludeIds = params.excludeIds;
+        const resolvedItems = firstPage.items.filter(
+          (item) => !excludeIds || !excludeIds.has(String(item.id))
+        );
+        return {
+          items: resolvedItems,
+          nextCursor: firstPage.hasMore ? firstPage.cursor : null,
+          hasMore: firstPage.hasMore,
+          rawDocCount: firstPage.rawDocCount,
+          fromCache: true,
+        };
       }
-      const idA = String(a.entry.doc.id);
-      const idB = String(b.entry.doc.id);
-      return idB < idA ? -1 : idB > idA ? 1 : 0;
-    });
-
-    const consumedTsIndices = new Set<number>();
-    const consumedIsoIndices = new Set<number>();
-
-    for (const candidate of tagged) {
-      if (emitted.length >= pageSize) break;
-      if (candidate.stream === 'ts') {
-        consumedTsIndices.add(candidate.idx);
-      } else {
-        consumedIsoIndices.add(candidate.idx);
-      }
-
-      const id = String(candidate.entry.doc.id);
-      if (excludeIds.has(id) || emittedIds.has(id)) {
-        continue;
-      }
-      emittedIds.add(id);
-      emitted.push(candidate.entry.doc);
-    }
-
-    tsBuffer = tsBuffer.filter((_, i) => !consumedTsIndices.has(i));
-    isoBuffer = isoBuffer.filter((_, i) => !consumedIsoIndices.has(i));
-
-    if (tsBuffer.length === 0 && isoBuffer.length === 0 && tsExhausted && isoExhausted) {
-      break;
     }
   }
 
-  const hasMore =
-    tsBuffer.length > 0 || isoBuffer.length > 0 || !tsExhausted || !isoExhausted;
+  const adapter = params.adapter ?? defaultFinanceQueryAdapter;
+  const cursorTag = validCursor
+    ? `ts:${String((validCursor.tsCursor as any)?.id ?? '')}:${validCursor.tsExhausted ? 1 : 0}|iso:${String((validCursor.isoCursor as any)?.id ?? '')}:${validCursor.isoExhausted ? 1 : 0}|buf:${validCursor.tsBuffer.length}:${validCursor.isoBuffer.length}`
+    : 'first_page';
+  const dedupeKey = `${sharedQueryPageStore.buildKey(descriptor)}::${cursorTag}`;
 
-  const nextCursor: FinanceHistoryCursor | null = hasMore
-    ? {
-        complexId: cleanComplexId,
-        target,
-        beforeMs,
-        tsCursor,
-        tsExhausted,
-        tsBuffer,
-        isoCursor,
-        isoExhausted,
-        isoBuffer,
-      }
-    : null;
+  try {
+    return await sharedInFlightCoordinator.run<FetchFinanceHistoryPageResult>({
+      scope: adapter,
+      key: dedupeKey,
+      signal: params.signal,
+      forceNew: params.forceRefresh,
+      abortMessage: 'Consulta paginada de historial financiero cancelada.',
+      task: async (ctx) => {
+        const requestStartedAtMs = Date.now();
+        const startWriteEpoch = getFinanceCacheEpoch(cleanComplexId);
+        const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          collectionName
+        );
 
-  return {
-    items: emitted,
-    nextCursor,
-    hasMore,
-    rawDocCount: totalRawDocs,
-  };
+        let tsCursor = validCursor ? validCursor.tsCursor : null;
+        let tsExhausted = validCursor ? validCursor.tsExhausted : false;
+        let tsBuffer: BufferedHistoryEntry[] = validCursor ? [...validCursor.tsBuffer] : [];
+
+        let isoCursor = validCursor ? validCursor.isoCursor : null;
+        let isoExhausted = validCursor ? validCursor.isoExhausted : false;
+        let isoBuffer: BufferedHistoryEntry[] = validCursor ? [...validCursor.isoBuffer] : [];
+
+        const excludeIds = params.excludeIds ?? new Set<string>();
+        const emitted: FinanceRawRecord[] = [];
+        const emittedIds = new Set<string>();
+        let totalRawDocs = 0;
+
+        const colRef = adapter.collection(adapter.db, collectionName);
+
+        const refillStream = async (streamKind: 'ts' | 'iso'): Promise<void> => {
+          const isTs = streamKind === 'ts';
+          const exhausted = isTs ? tsExhausted : isoExhausted;
+          const currentCursor = isTs ? tsCursor : isoCursor;
+          if (exhausted) return;
+
+          const constraints = [adapter.where('complexId', '==', cleanComplexId)];
+          if (!currentCursor) {
+            const boundVal = isTs
+              ? adapter.timestampFromMillis(beforeMs)
+              : new Date(beforeMs + PADDING_WINDOW_MS).toISOString();
+            constraints.push(adapter.where(dateField, '<', boundVal));
+          }
+          constraints.push(adapter.orderBy(dateField, 'desc'));
+          if (currentCursor) {
+            constraints.push(adapter.startAfter(currentCursor));
+          }
+          constraints.push(adapter.limit(pageSize + 1));
+
+          const snap = await adapter.getDocs(adapter.query(colRef, ...constraints));
+          if (ctx.signal.aborted) {
+            throw Object.assign(new Error('Consulta financiera cancelada.'), { name: 'AbortError' });
+          }
+
+          totalRawDocs += snap.docs.length;
+          const streamHasMore = snap.docs.length > pageSize;
+          const pageSnaps = streamHasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+
+          const entries: BufferedHistoryEntry[] = [];
+          for (const docSnap of pageSnaps) {
+            const rawData = typeof docSnap.data === 'function' ? docSnap.data() : undefined;
+            if (!rawData || typeof rawData !== 'object') continue;
+            if (String(rawData.complexId ?? '').trim() !== cleanComplexId) continue;
+            const record: FinanceRawRecord = { id: docSnap.id, ...rawData };
+            const sortMs = resolveHistoryEntrySortMs(record, dateField, timeZone);
+            if (sortMs >= beforeMs) continue;
+            entries.push({
+              doc: record,
+              sortMs,
+              snap: docSnap,
+            });
+          }
+
+          if (isTs) {
+            tsBuffer = tsBuffer.concat(entries);
+            tsCursor = pageSnaps.length > 0 ? pageSnaps[pageSnaps.length - 1] : tsCursor;
+            tsExhausted = !streamHasMore;
+          } else {
+            isoBuffer = isoBuffer.concat(entries);
+            isoCursor = pageSnaps.length > 0 ? pageSnaps[pageSnaps.length - 1] : isoCursor;
+            isoExhausted = !streamHasMore;
+          }
+        };
+
+        while (emitted.length < pageSize) {
+          const needTs = !tsExhausted && tsBuffer.length < pageSize;
+          const needIso = !isoExhausted && isoBuffer.length < pageSize;
+
+          if (needTs || needIso) {
+            await Promise.all([
+              needTs ? refillStream('ts') : Promise.resolve(),
+              needIso ? refillStream('iso') : Promise.resolve(),
+            ]);
+          }
+
+          if (tsBuffer.length === 0 && isoBuffer.length === 0) {
+            break;
+          }
+
+          const tagged = [
+            ...tsBuffer.map((entry, idx) => ({ stream: 'ts' as const, idx, entry })),
+            ...isoBuffer.map((entry, idx) => ({ stream: 'iso' as const, idx, entry })),
+          ].sort((a, b) => {
+            if (b.entry.sortMs !== a.entry.sortMs) {
+              return b.entry.sortMs - a.entry.sortMs;
+            }
+            const idA = String(a.entry.doc.id);
+            const idB = String(b.entry.doc.id);
+            return idB < idA ? -1 : idB > idA ? 1 : 0;
+          });
+
+          const consumedTsIndices = new Set<number>();
+          const consumedIsoIndices = new Set<number>();
+
+          for (const candidate of tagged) {
+            if (emitted.length >= pageSize) break;
+            if (candidate.stream === 'ts') {
+              consumedTsIndices.add(candidate.idx);
+            } else {
+              consumedIsoIndices.add(candidate.idx);
+            }
+
+            const id = String(candidate.entry.doc.id);
+            if (excludeIds.has(id) || emittedIds.has(id)) {
+              continue;
+            }
+            emittedIds.add(id);
+            emitted.push(candidate.entry.doc);
+          }
+
+          tsBuffer = tsBuffer.filter((_, i) => !consumedTsIndices.has(i));
+          isoBuffer = isoBuffer.filter((_, i) => !consumedIsoIndices.has(i));
+
+          if (tsBuffer.length === 0 && isoBuffer.length === 0 && tsExhausted && isoExhausted) {
+            break;
+          }
+        }
+
+        const hasMore =
+          tsBuffer.length > 0 || isoBuffer.length > 0 || !tsExhausted || !isoExhausted;
+
+        const nextCursor: FinanceHistoryCursor | null = hasMore
+          ? {
+              complexId: cleanComplexId,
+              target,
+              beforeMs,
+              tsCursor,
+              tsExhausted,
+              tsBuffer,
+              isoCursor,
+              isoExhausted,
+              isoBuffer,
+            }
+          : null;
+
+        if (getFinanceCacheEpoch(cleanComplexId) === startWriteEpoch) {
+          const existingEntry = sharedQueryPageStore.findQuery<FinanceHistoryCursor>(descriptor);
+          const matchedPrevIdx = validCursor
+            ? existingEntry?.pages.findIndex((p) => {
+                if (!p.cursor) return false;
+                return (
+                  String((p.cursor.tsCursor as any)?.id ?? '') ===
+                    String((validCursor.tsCursor as any)?.id ?? '') &&
+                  String((p.cursor.isoCursor as any)?.id ?? '') ===
+                    String((validCursor.isoCursor as any)?.id ?? '') &&
+                  Boolean(p.cursor.tsExhausted) === Boolean(validCursor.tsExhausted) &&
+                  Boolean(p.cursor.isoExhausted) === Boolean(validCursor.isoExhausted) &&
+                  p.cursor.tsBuffer.length === validCursor.tsBuffer.length &&
+                  p.cursor.isoBuffer.length === validCursor.isoBuffer.length
+                );
+              }) ?? -1
+            : -1;
+          const targetPageIndex = !validCursor
+            ? 0
+            : matchedPrevIdx >= 0
+              ? matchedPrevIdx + 1
+              : 1;
+
+          sharedQueryPageStore.appendPage<FinanceRawRecord, FinanceHistoryCursor>({
+            descriptor,
+            pageIndex: targetPageIndex,
+            docs: emitted,
+            cursor: nextCursor,
+            previousCursor: validCursor ?? null,
+            hasMore,
+            rawDocCount: totalRawDocs,
+            reset: !validCursor,
+            updatedAtMs: requestStartedAtMs,
+            expectedEpoch: startEntityEpoch,
+            provenance: 'paged_query',
+            fidelity: 'raw',
+            representation: 'firestore_raw',
+            coverage: {
+              kind: 'paged_list',
+              endMs: beforeMs,
+              timeZone,
+            },
+          });
+        }
+
+        return {
+          items: emitted,
+          nextCursor,
+          hasMore,
+          rawDocCount: totalRawDocs,
+          fromCache: false,
+        };
+      },
+    });
+  } catch (err) {
+    if ((err as any)?.name === 'AbortError') throw err;
+    throw toFinanceQueryError(err, {
+      operation: 'fetch_history_page',
+      collection: collectionName,
+      complexId: cleanComplexId,
+    });
+  }
 }
 
 /**
- * Lectura puntual por ID en `/operations/{operationId}` con validación estricta de `complexId`.
+ * Lectura puntual por ID en `/operations/{operationId}` con validación estricta de `complexId`,
+ * reutilización de `EntityStore` y deduplicación en vuelo.
  */
 export async function fetchOperationById(
   complexId: string,
@@ -728,33 +955,94 @@ export async function fetchOperationById(
   options?: FinancePointLookupOptions
 ): Promise<FinanceRawRecord | null> {
   const cleanComplexId = assertValidFinanceComplexId(complexId, 'fetch_by_id');
-  const cleanOpId = assertValidFinanceDocId(operationId, cleanComplexId, OPERATIONS_COLLECTION_NAME, 'fetch_by_id');
+  const cleanOpId = assertValidFinanceDocId(
+    operationId,
+    cleanComplexId,
+    OPERATIONS_COLLECTION_NAME,
+    'fetch_by_id'
+  );
   throwIfAborted(options?.signal);
 
+  if (!options?.forceRefresh && options?.useCache !== false) {
+    const cached = sharedEntityStore.getEntity<FinanceRawRecord>(
+      cleanComplexId,
+      OPERATIONS_COLLECTION_NAME,
+      cleanOpId,
+      {
+        freshnessTtlMs: options?.freshnessTtlMs ?? DEFAULT_FINANCE_CACHE_TTL_MS,
+        minFidelity: 'raw',
+        allowStale: false,
+      }
+    );
+    if (cached) return cached;
+  }
+
   const adapter = options?.adapter ?? defaultFinanceQueryAdapter;
+  const dedupeKey = `operation_by_id::${cleanComplexId}::${cleanOpId}`;
 
   try {
-    const docRef = adapter.doc(adapter.db, OPERATIONS_COLLECTION_NAME, cleanOpId);
-    const snap = await adapter.getDoc(docRef);
-    throwIfAborted(options?.signal);
-    if (!snap.exists()) return null;
+    const result = await sharedInFlightCoordinator.run<FinanceRawRecord | null>({
+      scope: adapter,
+      key: dedupeKey,
+      signal: options?.signal,
+      forceNew: options?.forceRefresh,
+      abortMessage: 'Consulta puntual de operación cancelada.',
+      task: async () => {
+        const requestStartedAtMs = Date.now();
+        const startWriteEpoch = getFinanceCacheEpoch(cleanComplexId);
+        const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          OPERATIONS_COLLECTION_NAME
+        );
 
-    const raw = snap.data() as Record<string, any> | undefined;
-    const docComplexId = String(raw?.complexId ?? '').trim();
-    if (!docComplexId || docComplexId !== cleanComplexId) {
-      throw new FinanceQueryError(
-        `La operación "${cleanOpId}" no pertenece al complejo "${cleanComplexId}".`,
-        {
-          code: 'complex-mismatch',
-          operation: 'fetch_by_id',
-          collection: OPERATIONS_COLLECTION_NAME,
-          complexId: cleanComplexId,
-          docId: cleanOpId,
+        const docRef = adapter.doc(adapter.db, OPERATIONS_COLLECTION_NAME, cleanOpId);
+        const snap = await adapter.getDoc(docRef);
+        if (!snap.exists()) {
+          if (getFinanceCacheEpoch(cleanComplexId) === startWriteEpoch) {
+            sharedEntityStore.deleteEntity(
+              cleanComplexId,
+              OPERATIONS_COLLECTION_NAME,
+              cleanOpId,
+              'not_found_on_point_lookup'
+            );
+          }
+          return null;
         }
-      );
-    }
 
-    return { id: snap.id, ...raw };
+        const raw = snap.data() as Record<string, any> | undefined;
+        const docComplexId = String(raw?.complexId ?? '').trim();
+        if (!docComplexId || docComplexId !== cleanComplexId) {
+          throw new FinanceQueryError(
+            `La operación "${cleanOpId}" no pertenece al complejo "${cleanComplexId}".`,
+            {
+              code: 'complex-mismatch',
+              operation: 'fetch_by_id',
+              collection: OPERATIONS_COLLECTION_NAME,
+              complexId: cleanComplexId,
+              docId: cleanOpId,
+            }
+          );
+        }
+
+        const record: FinanceRawRecord = { id: snap.id, ...raw };
+        if (getFinanceCacheEpoch(cleanComplexId) === startWriteEpoch) {
+          sharedEntityStore.upsertEntity({
+            complexId: cleanComplexId,
+            collection: OPERATIONS_COLLECTION_NAME,
+            documentId: cleanOpId,
+            data: record,
+            provenance: 'point_lookup',
+            fidelity: 'raw',
+            representation: 'firestore_raw',
+            updatedAtMs: requestStartedAtMs,
+            expectedEpoch: startEntityEpoch,
+          });
+        }
+        return record;
+      },
+    });
+    throwIfAborted(options?.signal);
+    return result;
   } catch (err) {
     if ((err as any)?.name === 'AbortError') throw err;
     throw toFinanceQueryError(err, {
@@ -767,7 +1055,8 @@ export async function fetchOperationById(
 }
 
 /**
- * Lectura puntual por ID en `/transactions/{txId}` con validación estricta de `complexId`.
+ * Lectura puntual por ID en `/transactions/{txId}` con validación estricta de `complexId`,
+ * reutilización de `EntityStore` y deduplicación en vuelo.
  */
 export async function fetchTransactionById(
   complexId: string,
@@ -775,33 +1064,94 @@ export async function fetchTransactionById(
   options?: FinancePointLookupOptions
 ): Promise<FinanceRawRecord | null> {
   const cleanComplexId = assertValidFinanceComplexId(complexId, 'fetch_by_id');
-  const cleanTxId = assertValidFinanceDocId(transactionId, cleanComplexId, TRANSACTIONS_COLLECTION_NAME, 'fetch_by_id');
+  const cleanTxId = assertValidFinanceDocId(
+    transactionId,
+    cleanComplexId,
+    TRANSACTIONS_COLLECTION_NAME,
+    'fetch_by_id'
+  );
   throwIfAborted(options?.signal);
 
+  if (!options?.forceRefresh && options?.useCache !== false) {
+    const cached = sharedEntityStore.getEntity<FinanceRawRecord>(
+      cleanComplexId,
+      TRANSACTIONS_COLLECTION_NAME,
+      cleanTxId,
+      {
+        freshnessTtlMs: options?.freshnessTtlMs ?? DEFAULT_FINANCE_CACHE_TTL_MS,
+        minFidelity: 'raw',
+        allowStale: false,
+      }
+    );
+    if (cached) return cached;
+  }
+
   const adapter = options?.adapter ?? defaultFinanceQueryAdapter;
+  const dedupeKey = `transaction_by_id::${cleanComplexId}::${cleanTxId}`;
 
   try {
-    const docRef = adapter.doc(adapter.db, TRANSACTIONS_COLLECTION_NAME, cleanTxId);
-    const snap = await adapter.getDoc(docRef);
-    throwIfAborted(options?.signal);
-    if (!snap.exists()) return null;
+    const result = await sharedInFlightCoordinator.run<FinanceRawRecord | null>({
+      scope: adapter,
+      key: dedupeKey,
+      signal: options?.signal,
+      forceNew: options?.forceRefresh,
+      abortMessage: 'Consulta puntual de transacción cancelada.',
+      task: async () => {
+        const requestStartedAtMs = Date.now();
+        const startWriteEpoch = getFinanceCacheEpoch(cleanComplexId);
+        const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          TRANSACTIONS_COLLECTION_NAME
+        );
 
-    const raw = snap.data() as Record<string, any> | undefined;
-    const docComplexId = String(raw?.complexId ?? '').trim();
-    if (!docComplexId || docComplexId !== cleanComplexId) {
-      throw new FinanceQueryError(
-        `La transacción "${cleanTxId}" no pertenece al complejo "${cleanComplexId}".`,
-        {
-          code: 'complex-mismatch',
-          operation: 'fetch_by_id',
-          collection: TRANSACTIONS_COLLECTION_NAME,
-          complexId: cleanComplexId,
-          docId: cleanTxId,
+        const docRef = adapter.doc(adapter.db, TRANSACTIONS_COLLECTION_NAME, cleanTxId);
+        const snap = await adapter.getDoc(docRef);
+        if (!snap.exists()) {
+          if (getFinanceCacheEpoch(cleanComplexId) === startWriteEpoch) {
+            sharedEntityStore.deleteEntity(
+              cleanComplexId,
+              TRANSACTIONS_COLLECTION_NAME,
+              cleanTxId,
+              'not_found_on_point_lookup'
+            );
+          }
+          return null;
         }
-      );
-    }
 
-    return { id: snap.id, ...raw };
+        const raw = snap.data() as Record<string, any> | undefined;
+        const docComplexId = String(raw?.complexId ?? '').trim();
+        if (!docComplexId || docComplexId !== cleanComplexId) {
+          throw new FinanceQueryError(
+            `La transacción "${cleanTxId}" no pertenece al complejo "${cleanComplexId}".`,
+            {
+              code: 'complex-mismatch',
+              operation: 'fetch_by_id',
+              collection: TRANSACTIONS_COLLECTION_NAME,
+              complexId: cleanComplexId,
+              docId: cleanTxId,
+            }
+          );
+        }
+
+        const record: FinanceRawRecord = { id: snap.id, ...raw };
+        if (getFinanceCacheEpoch(cleanComplexId) === startWriteEpoch) {
+          sharedEntityStore.upsertEntity({
+            complexId: cleanComplexId,
+            collection: TRANSACTIONS_COLLECTION_NAME,
+            documentId: cleanTxId,
+            data: record,
+            provenance: 'point_lookup',
+            fidelity: 'raw',
+            representation: 'firestore_raw',
+            updatedAtMs: requestStartedAtMs,
+            expectedEpoch: startEntityEpoch,
+          });
+        }
+        return record;
+      },
+    });
+    throwIfAborted(options?.signal);
+    return result;
   } catch (err) {
     if ((err as any)?.name === 'AbortError') throw err;
     throw toFinanceQueryError(err, {
@@ -815,7 +1165,8 @@ export async function fetchTransactionById(
 
 /**
  * Lectura puntual acotada de movimientos financieros pertenecientes a una operación específica.
- * Usa igualdad estricta `(complexId == X, operationId == opId)` (sin índices compuestos adicionales).
+ * Usa igualdad estricta `(complexId == X, operationId == opId)`, comparte resultados en
+ * `EntityStore` + `QueryPageStore` y deduplica solicitudes concurrentes en vuelo.
  */
 export async function fetchMovementsByOperationId(
   complexId: string,
@@ -831,18 +1182,80 @@ export async function fetchMovementsByOperationId(
   );
   throwIfAborted(options?.signal);
 
+  const descriptor = {
+    complexId: cleanComplexId,
+    collection: FINANCIAL_MOVEMENTS_COLLECTION_NAME,
+    namespace: FINANCE_QUERY_NAMESPACES.MOVEMENTS_BY_OPERATION,
+    filters: { operationId: cleanOpId },
+  };
+
+  if (!options?.forceRefresh && options?.useCache !== false) {
+    const existing = sharedQueryPageStore.findQuery(descriptor);
+    if (
+      existing &&
+      existing.completeness === 'complete' &&
+      sharedQueryPageStore.isFresh(existing, {
+        freshnessTtlMs: options?.freshnessTtlMs ?? DEFAULT_FINANCE_CACHE_TTL_MS,
+      })
+    ) {
+      const strictRes = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(
+        existing.queryKey,
+        {
+          allowStale: false,
+          minFidelity: 'raw',
+        }
+      );
+      if (strictRes.isIntact) {
+        return strictRes.items;
+      }
+    }
+  }
+
   const adapter = options?.adapter ?? defaultFinanceQueryAdapter;
+  const dedupeKey = `movements_by_op::${cleanComplexId}::${cleanOpId}`;
 
   try {
-    const colRef = adapter.collection(adapter.db, FINANCIAL_MOVEMENTS_COLLECTION_NAME);
-    const movQuery = adapter.query(
-      colRef,
-      adapter.where('complexId', '==', cleanComplexId),
-      adapter.where('operationId', '==', cleanOpId)
-    );
-    const snap = await adapter.getDocs(movQuery);
+    const records = await sharedInFlightCoordinator.run<FinanceRawRecord[]>({
+      scope: adapter,
+      key: dedupeKey,
+      signal: options?.signal,
+      forceNew: options?.forceRefresh,
+      abortMessage: 'Consulta de movimientos de operación cancelada.',
+      task: async () => {
+        const requestStartedAtMs = Date.now();
+        const startWriteEpoch = getFinanceCacheEpoch(cleanComplexId);
+        const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          FINANCIAL_MOVEMENTS_COLLECTION_NAME
+        );
+
+        const colRef = adapter.collection(adapter.db, FINANCIAL_MOVEMENTS_COLLECTION_NAME);
+        const movQuery = adapter.query(
+          colRef,
+          adapter.where('complexId', '==', cleanComplexId),
+          adapter.where('operationId', '==', cleanOpId)
+        );
+        const snap = await adapter.getDocs(movQuery);
+        const scoped = extractScopedRawRecords(snap.docs, cleanComplexId);
+
+        if (getFinanceCacheEpoch(cleanComplexId) === startWriteEpoch) {
+          sharedQueryPageStore.setCompleteResult({
+            descriptor,
+            docs: scoped,
+            completeness: 'complete',
+            coverage: { kind: 'point' },
+            provenance: 'paged_query',
+            fidelity: 'raw',
+            representation: 'firestore_raw',
+            updatedAtMs: requestStartedAtMs,
+            expectedEpoch: startEntityEpoch,
+          });
+        }
+        return scoped;
+      },
+    });
     throwIfAborted(options?.signal);
-    return extractScopedRawRecords(snap.docs, cleanComplexId);
+    return records;
   } catch (err) {
     if ((err as any)?.name === 'AbortError') throw err;
     throw toFinanceQueryError(err, {

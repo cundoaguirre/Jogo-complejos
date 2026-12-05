@@ -32,8 +32,10 @@ export {
 
 export {
   DEFAULT_FINANCE_CACHE_TTL_MS,
+  FINANCE_QUERY_NAMESPACES,
   MAX_RETAINED_FINANCE_WINDOWS_PER_COMPLEX,
   getCachedFinanceWindowCoveringRange,
+  getCachedFinanceWindowSlicesCoveringRange,
   getCachedPendingDebts,
   getFinanceCacheEpoch,
   getFinanceCacheStats,
@@ -42,6 +44,7 @@ export {
   storeRetainedFinanceWindow,
   storeRetainedPendingDebts,
   subscribeToFinanceCacheInvalidation,
+  type FinanceWindowSlicesCacheLookupResult,
 } from './financeQueryCache';
 
 export {
@@ -56,4 +59,6 @@ export {
   fetchMovementsByOperationId,
   fetchOperationById,
   fetchTransactionById,
+  getCachedFinanceHistoryQuery,
+  type CachedFinanceHistorySnapshot,
 } from './financeQueries';

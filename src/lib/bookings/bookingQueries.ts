@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  documentId,
   getDoc,
   getDocs,
   limit,
@@ -10,17 +11,26 @@ import {
   startAfter,
   where,
 } from 'firebase/firestore';
+import {
+  sharedEntityStore,
+  sharedInFlightCoordinator,
+  sharedQueryPageStore,
+} from '../../shared/data';
 import { db } from '../firebase';
-import type { Match } from '../../types';
+import type { Match, User } from '../../types';
 import { formatBookingToMatch } from './bookingMapper';
 import {
+  BOOKING_QUERY_NAMESPACES,
+  DEFAULT_BOOKING_CACHE_TTL_MS,
   getCachedBookingsCoveringRange,
+  getCachedRawBookingsCoveringRange,
   getComplexCacheEpoch,
   registerRangeSubscription,
   storeRetainedRangeSnapshot,
 } from './bookingQueryCache';
 import {
   BookingQueryError,
+  type BookingPageCursor,
   type BookingQueryAdapter,
   type BookingQueryDateRange,
   type BookingRawRecord,
@@ -56,10 +66,96 @@ export const defaultBookingQueryAdapter: BookingQueryAdapter = {
   orderBy: orderBy as BookingQueryAdapter['orderBy'],
   limit: limit as BookingQueryAdapter['limit'],
   startAfter: startAfter as BookingQueryAdapter['startAfter'],
+  documentId: documentId as BookingQueryAdapter['documentId'],
   getDoc: getDoc as BookingQueryAdapter['getDoc'],
   getDocs: getDocs as BookingQueryAdapter['getDocs'],
   onSnapshot: onSnapshot as BookingQueryAdapter['onSnapshot'],
 };
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const abortErr = new Error('Consulta de reservas cancelada.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+}
+
+function buildBookingPageDescriptor(params: {
+  complexId: string;
+  direction: 'asc' | 'desc';
+  startDate?: string;
+  endDate?: string;
+  pageSize: number;
+}) {
+  return {
+    complexId: params.complexId,
+    collection: BOOKINGS_COLLECTION_NAME,
+    namespace: BOOKING_QUERY_NAMESPACES.PAGE,
+    filters: {
+      ...(params.startDate ? { startDate: params.startDate } : {}),
+      ...(params.endDate ? { endDate: params.endDate } : {}),
+    },
+    sort: [{ field: 'date', direction: params.direction }],
+    pageSize: params.pageSize,
+  };
+}
+
+export interface CachedBookingPagedQuerySnapshot {
+  items: Match[];
+  rawRecords: BookingRawRecord[];
+  nextCursor: BookingPageCursor | null;
+  hasMore: boolean;
+  pagesLoaded: number;
+  completeness: 'none' | 'partial' | 'complete' | 'stale';
+}
+
+/**
+ * Permite restaurar páginas y cursor ya hidratados desde `QueryPageStore` + `EntityStore`
+ * durante la navegación cuando la entrada sigue fresca y no fue invalidada.
+ */
+export function getCachedBookingPagedQuery(params: {
+  complexId: string;
+  direction: 'asc' | 'desc';
+  startDate?: string;
+  endDate?: string;
+  pageSize: number;
+  users?: User[];
+  freshnessTtlMs?: number;
+  nowMs?: number;
+}): CachedBookingPagedQuerySnapshot | null {
+  const cleanComplexId = assertValidComplexId(params.complexId, 'cache_lookup');
+  const descriptor = buildBookingPageDescriptor({
+    complexId: cleanComplexId,
+    direction: params.direction,
+    startDate: params.startDate,
+    endDate: params.endDate,
+    pageSize: params.pageSize,
+  });
+  const entry = sharedQueryPageStore.findQuery<BookingPageCursor>(descriptor);
+  if (!entry || entry.pages.length === 0) return null;
+
+  const isFresh = sharedQueryPageStore.isFresh(entry, {
+    freshnessTtlMs: params.freshnessTtlMs ?? DEFAULT_BOOKING_CACHE_TTL_MS,
+    nowMs: params.nowMs,
+  });
+  if (!isFresh) return null;
+
+  const strictRes = sharedQueryPageStore.resolveEntriesStrict<BookingRawRecord>(entry.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs: params.nowMs,
+  });
+  if (!strictRes.isIntact) return null;
+
+  return {
+    items: strictRes.items.map((raw) => formatBookingToMatch(raw, params.users)),
+    rawRecords: strictRes.items,
+    nextCursor: entry.hasMore ? entry.nextCursor : null,
+    hasMore: entry.hasMore,
+    pagesLoaded: entry.pages.length,
+    completeness: entry.completeness,
+  };
+}
 
 function filterCanonicalBookingDocsForRange(
   docs: Array<{ id: string; data: () => Record<string, any> | undefined }>,
@@ -93,11 +189,6 @@ function filterCanonicalBookingDocsForRange(
 /**
  * Suscripción en tiempo real acotada al complejo y a un rango inclusivo `[startDate, endDate]`
  * sobre el campo canónico `date` (`YYYY-MM-DD`).
- *
- * - Valida parámetros y rangos antes de abrir consultas.
- * - Reutiliza listeners activos equivalentes para `(complexId, startDate, endDate)`.
- * - Libera el listener de Firestore inmediatamente cuando abandona el último suscriptor.
- * - Propaga errores estructurados (`BookingQueryError`) sin degradar a escaneos completos.
  */
 export function subscribeToBookingsInDateRange(
   complexId: string,
@@ -182,11 +273,7 @@ export function subscribeToBookingsInDateRange(
 /**
  * Recuperación paginada por cursor (`DocumentSnapshot` + `startAfter`) acotada a un complejo
  * y opcionalmente a límites `startDate` / `endDate` sobre el campo canónico `date`.
- *
- * - Usa `orderBy('date', direction)` + cursor `DocumentSnapshot` para evitar duplicados o saltos
- *   incluso cuando múltiples reservas comparten exactamente la misma fecha.
- * - Solicita `limit(pageSize + 1)` para determinar `hasMore` sin lecturas adicionales.
- * - No realiza fallbacks silenciosos a descargas completas si falla la consulta o falta un índice.
+ * Integra `QueryPageStore` + `EntityStore` + `InFlightCoordinator` preservando orden y cursores.
  */
 export async function fetchBookingsPage(
   params: FetchBookingsPageParams
@@ -214,68 +301,203 @@ export async function fetchBookingsPage(
   }
 
   const validCursor = assertValidPageCursor(params?.cursor, cleanComplexId, bounds, 'fetch_page');
+  throwIfAborted(params?.signal);
+
+  const descriptor = buildBookingPageDescriptor({
+    complexId: cleanComplexId,
+    direction,
+    startDate: bounds.startDate,
+    endDate: bounds.endDate,
+    pageSize,
+  });
+
+  if (params?.useCache === true && !params?.forceRefresh && !validCursor) {
+    const existing = sharedQueryPageStore.findQuery<BookingPageCursor>(descriptor);
+    if (
+      existing &&
+      existing.pages.length > 0 &&
+      sharedQueryPageStore.isFresh(existing, {
+        freshnessTtlMs: params?.freshnessTtlMs ?? DEFAULT_BOOKING_CACHE_TTL_MS,
+      })
+    ) {
+      const strictPagesRes = sharedQueryPageStore.resolvePagesStrict<
+        BookingRawRecord,
+        BookingPageCursor
+      >(existing.queryKey, {
+        allowStale: false,
+        minFidelity: 'raw',
+      });
+      const firstPage = strictPagesRes.pages[0];
+      if (
+        firstPage &&
+        strictPagesRes.isIntact &&
+        firstPage.items.length === firstPage.docIds.length
+      ) {
+        const rawRecords = firstPage.items;
+        const requestedRange: BookingQueryDateRange = {
+          startDate: bounds.startDate ?? '0000-01-01',
+          endDate: bounds.endDate ?? '9999-12-31',
+        };
+        const isCompleteFirstPage = !firstPage.hasMore && Boolean(bounds.startDate && bounds.endDate);
+        return {
+          items: rawRecords.map((raw) => formatBookingToMatch(raw, params?.users)),
+          rawRecords,
+          nextCursor: firstPage.hasMore ? firstPage.cursor : null,
+          hasMore: firstPage.hasMore,
+          pageSize,
+          direction,
+          rawDocCount: firstPage.rawDocCount,
+          coverage: {
+            status: isCompleteFirstPage ? 'complete' : 'partial',
+            isComplete: isCompleteFirstPage,
+            freshness: 'fresh',
+            source: 'retained_snapshot',
+            hasActiveListener: false,
+            requestedRange,
+            coveredRanges: isCompleteFirstPage ? [requestedRange] : [],
+            missingRanges: isCompleteFirstPage ? [] : [requestedRange],
+            queriedField: 'date',
+            excludesLegacyWithoutDate: true,
+            legacyLimitationReason: LEGACY_DATE_LIMITATION_REASON,
+            retainedAtMs: firstPage.fetchedAtMs,
+          },
+          fromCache: true,
+        };
+      }
+    }
+  }
+
   const adapter = params?.adapter ?? defaultBookingQueryAdapter;
+  const cursorMarker = validCursor ? String((validCursor as any).id ?? 'cursor') : 'first_page';
+  const dedupeKey = `${sharedQueryPageStore.buildKey(descriptor)}::cursor:${cursorMarker}`;
 
   try {
-    const colRef = adapter.collection(adapter.db, BOOKINGS_COLLECTION_NAME);
-    const constraints = [adapter.where('complexId', '==', cleanComplexId)];
+    const payload = await sharedInFlightCoordinator.run({
+      scope: adapter,
+      key: dedupeKey,
+      signal: params?.signal,
+      forceNew: params?.forceRefresh,
+      abortMessage: 'Consulta paginada de reservas cancelada.',
+      task: async (ctx) => {
+        const requestStartedAtMs = Date.now();
+        const startEpoch = getComplexCacheEpoch(cleanComplexId);
+        const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          BOOKINGS_COLLECTION_NAME
+        );
 
-    if (bounds.startDate) {
-      constraints.push(adapter.where('date', '>=', bounds.startDate));
-    }
-    if (bounds.endDate) {
-      constraints.push(adapter.where('date', '<=', bounds.endDate));
-    }
+        const colRef = adapter.collection(adapter.db, BOOKINGS_COLLECTION_NAME);
+        const constraints = [adapter.where('complexId', '==', cleanComplexId)];
 
-    constraints.push(adapter.orderBy('date', direction));
+        if (bounds.startDate) {
+          constraints.push(adapter.where('date', '>=', bounds.startDate));
+        }
+        if (bounds.endDate) {
+          constraints.push(adapter.where('date', '<=', bounds.endDate));
+        }
 
-    if (validCursor) {
-      constraints.push(adapter.startAfter(validCursor));
-    }
+        constraints.push(adapter.orderBy('date', direction));
 
-    constraints.push(adapter.limit(pageSize + 1));
+        if (validCursor) {
+          constraints.push(adapter.startAfter(validCursor));
+        }
 
-    const pageQuery = adapter.query(colRef, ...constraints);
-    const snap = await adapter.getDocs(pageQuery);
+        constraints.push(adapter.limit(pageSize + 1));
 
-    const hasMore = snap.docs.length > pageSize;
-    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
-    const nextCursor = hasMore && pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null;
+        const pageQuery = adapter.query(colRef, ...constraints);
+        const snap = await adapter.getDocs(pageQuery);
+        throwIfAborted(ctx.signal);
 
-    const rawRecords = filterCanonicalBookingDocsForRange(pageDocs, cleanComplexId, bounds);
-    const items = rawRecords.map((raw) => formatBookingToMatch(raw, params?.users));
+        const hasMore = snap.docs.length > pageSize;
+        const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+        const nextCursor = hasMore && pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null;
 
-    const requestedRange: BookingQueryDateRange = {
-      startDate: bounds.startDate ?? '0000-01-01',
-      endDate: bounds.endDate ?? '9999-12-31',
-    };
-    const isCompleteRange = Boolean(
-      bounds.startDate && bounds.endDate && !validCursor && !hasMore
-    );
+        const rawRecords = filterCanonicalBookingDocsForRange(pageDocs, cleanComplexId, bounds);
+        const requestedRange: BookingQueryDateRange = {
+          startDate: bounds.startDate ?? '0000-01-01',
+          endDate: bounds.endDate ?? '9999-12-31',
+        };
+        const isCompleteRange = Boolean(
+          bounds.startDate && bounds.endDate && !validCursor && !hasMore
+        );
+        const nowMs = Date.now();
+
+        if (getComplexCacheEpoch(cleanComplexId) === startEpoch) {
+          const existingEntry = sharedQueryPageStore.findQuery<BookingPageCursor>(descriptor);
+          const matchedPrevIdx = validCursor
+            ? existingEntry?.pages.findIndex(
+                (p) => p.cursor && String((p.cursor as any).id) === String((validCursor as any).id)
+              ) ?? -1
+            : -1;
+          const targetPageIndex = !validCursor
+            ? 0
+            : matchedPrevIdx >= 0
+              ? matchedPrevIdx + 1
+              : 1;
+
+          sharedQueryPageStore.appendPage<BookingRawRecord, BookingPageCursor>({
+            descriptor,
+            pageIndex: targetPageIndex,
+            docs: rawRecords,
+            cursor: nextCursor,
+            previousCursor: validCursor ?? null,
+            hasMore,
+            rawDocCount: snap.docs.length,
+            reset: !validCursor,
+            updatedAtMs: requestStartedAtMs,
+            expectedEpoch: startEntityEpoch,
+            provenance: 'paged_query',
+            fidelity: 'raw',
+            representation: 'firestore_raw',
+            coverage: {
+              kind: 'paged_list',
+              ...(bounds.startDate ? { startDate: bounds.startDate } : {}),
+              ...(bounds.endDate ? { endDate: bounds.endDate } : {}),
+              excludesLegacyWithoutDate: true,
+            },
+          });
+        }
+
+        return {
+          rawRecords,
+          nextCursor,
+          hasMore,
+          rawDocCount: snap.docs.length,
+          requestedRange,
+          isCompleteRange,
+          retainedAtMs: nowMs,
+        };
+      },
+    });
+
+    throwIfAborted(params?.signal);
 
     return {
-      items,
-      nextCursor,
-      hasMore,
+      items: payload.rawRecords.map((raw) => formatBookingToMatch(raw, params?.users)),
+      rawRecords: payload.rawRecords,
+      nextCursor: payload.nextCursor,
+      hasMore: payload.hasMore,
       pageSize,
       direction,
-      rawDocCount: snap.docs.length,
+      rawDocCount: payload.rawDocCount,
       coverage: {
-        status: isCompleteRange ? 'complete' : 'partial',
-        isComplete: isCompleteRange,
+        status: payload.isCompleteRange ? 'complete' : 'partial',
+        isComplete: payload.isCompleteRange,
         freshness: 'fresh',
         source: 'firestore_query',
         hasActiveListener: false,
-        requestedRange,
-        coveredRanges: isCompleteRange ? [requestedRange] : [],
-        missingRanges: isCompleteRange ? [] : [requestedRange],
+        requestedRange: payload.requestedRange,
+        coveredRanges: payload.isCompleteRange ? [payload.requestedRange] : [],
+        missingRanges: payload.isCompleteRange ? [] : [payload.requestedRange],
         queriedField: 'date',
         excludesLegacyWithoutDate: true,
         legacyLimitationReason: LEGACY_DATE_LIMITATION_REASON,
-        retainedAtMs: Date.now(),
+        retainedAtMs: payload.retainedAtMs,
       },
+      fromCache: false,
     };
   } catch (err) {
+    if ((err as any)?.name === 'AbortError') throw err;
     throw toBookingQueryError(err, {
       operation: 'fetch_page',
       complexId: cleanComplexId,
@@ -286,7 +508,8 @@ export async function fetchBookingsPage(
 
 /**
  * Lectura puntual de una reserva por su ID de documento (`bookings/{bookingId}`),
- * validando pertenencia estricta a `complexId` sin ejecutar escaneos de colección.
+ * validando pertenencia estricta a `complexId`, reutilizando `EntityStore` cuando es válida
+ * y deduplicando solicitudes concurrentes en vuelo sobre el mismo adaptador.
  */
 export async function fetchBookingById(
   complexId: string,
@@ -295,31 +518,93 @@ export async function fetchBookingById(
 ): Promise<Match | null> {
   const cleanComplexId = assertValidComplexId(complexId, 'fetch_by_id');
   const cleanBookingId = assertValidBookingId(bookingId, cleanComplexId, 'fetch_by_id');
+  throwIfAborted(options?.signal);
+
+  if (!options?.forceRefresh && options?.useCache !== false) {
+    const cachedRaw = sharedEntityStore.getEntity<BookingRawRecord>(
+      cleanComplexId,
+      BOOKINGS_COLLECTION_NAME,
+      cleanBookingId,
+      {
+        freshnessTtlMs: options?.freshnessTtlMs ?? DEFAULT_BOOKING_CACHE_TTL_MS,
+        minFidelity: 'raw',
+        allowStale: false,
+      }
+    );
+    if (cachedRaw) {
+      return formatBookingToMatch(cachedRaw, options?.users);
+    }
+  }
+
   const adapter = options?.adapter ?? defaultBookingQueryAdapter;
+  const dedupeKey = `booking_by_id::${cleanComplexId}::${cleanBookingId}`;
 
   try {
-    const docRef = adapter.doc(adapter.db, BOOKINGS_COLLECTION_NAME, cleanBookingId);
-    const snap = await adapter.getDoc(docRef);
-    if (!snap.exists()) {
-      return null;
-    }
+    const rawResult = await sharedInFlightCoordinator.run<BookingRawRecord | null>({
+      scope: adapter,
+      key: dedupeKey,
+      signal: options?.signal,
+      forceNew: options?.forceRefresh,
+      abortMessage: 'Consulta puntual de reserva cancelada.',
+      task: async (ctx) => {
+        const requestStartedAtMs = Date.now();
+        const startWriteEpoch = getComplexCacheEpoch(cleanComplexId);
+        const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          BOOKINGS_COLLECTION_NAME
+        );
 
-    const rawData = snap.data() as Record<string, any> | undefined;
-    const docComplexId = String(rawData?.complexId ?? '').trim();
-    if (!docComplexId || docComplexId !== cleanComplexId) {
-      throw new BookingQueryError(
-        `La reserva "${cleanBookingId}" no pertenece al complejo "${cleanComplexId}".`,
-        {
-          code: 'complex-mismatch',
-          operation: 'fetch_by_id',
-          complexId: cleanComplexId,
-          bookingId: cleanBookingId,
+        const docRef = adapter.doc(adapter.db, BOOKINGS_COLLECTION_NAME, cleanBookingId);
+        const snap = await adapter.getDoc(docRef);
+        throwIfAborted(ctx.signal);
+        if (!snap.exists()) {
+          if (getComplexCacheEpoch(cleanComplexId) === startWriteEpoch) {
+            sharedEntityStore.deleteEntity(
+              cleanComplexId,
+              BOOKINGS_COLLECTION_NAME,
+              cleanBookingId,
+              'not_found_on_point_lookup'
+            );
+          }
+          return null;
         }
-      );
-    }
 
-    return formatBookingToMatch({ id: snap.id, ...rawData }, options?.users);
+        const rawData = snap.data() as Record<string, any> | undefined;
+        const docComplexId = String(rawData?.complexId ?? '').trim();
+        if (!docComplexId || docComplexId !== cleanComplexId) {
+          throw new BookingQueryError(
+            `La reserva "${cleanBookingId}" no pertenece al complejo "${cleanComplexId}".`,
+            {
+              code: 'complex-mismatch',
+              operation: 'fetch_by_id',
+              complexId: cleanComplexId,
+              bookingId: cleanBookingId,
+            }
+          );
+        }
+
+        const rawRecord: BookingRawRecord = { id: snap.id, ...rawData };
+        if (getComplexCacheEpoch(cleanComplexId) === startWriteEpoch) {
+          sharedEntityStore.upsertEntity({
+            complexId: cleanComplexId,
+            collection: BOOKINGS_COLLECTION_NAME,
+            documentId: cleanBookingId,
+            data: rawRecord,
+            provenance: 'point_lookup',
+            fidelity: 'raw',
+            representation: 'firestore_raw',
+            updatedAtMs: requestStartedAtMs,
+            expectedEpoch: startEntityEpoch,
+          });
+        }
+        return rawRecord;
+      },
+    });
+
+    throwIfAborted(options?.signal);
+    return rawResult ? formatBookingToMatch(rawResult, options?.users) : null;
   } catch (err) {
+    if ((err as any)?.name === 'AbortError') throw err;
     throw toBookingQueryError(err, {
       operation: 'fetch_by_id',
       complexId: cleanComplexId,
@@ -333,48 +618,32 @@ interface InternalRangeFetchPayload {
   receivedAtMs: number;
 }
 
-const inFlightRangeFetchesByAdapter = new WeakMap<
-  BookingQueryAdapter,
-  Map<string, Promise<InternalRangeFetchPayload>>
->();
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    const abortErr = new Error('Consulta de reservas cancelada.');
-    abortErr.name = 'AbortError';
-    throw abortErr;
-  }
-}
-
-function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    return Promise.reject(Object.assign(new Error('Consulta de reservas cancelada.'), { name: 'AbortError' }));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(Object.assign(new Error('Consulta de reservas cancelada.'), { name: 'AbortError' }));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (val) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(val);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      }
-    );
-  });
+async function queryCanonicalRangeRawDocs(params: {
+  adapter: BookingQueryAdapter;
+  complexId: string;
+  range: BookingQueryDateRange;
+}): Promise<BookingRawRecord[]> {
+  const { adapter, complexId, range } = params;
+  const colRef = adapter.collection(adapter.db, BOOKINGS_COLLECTION_NAME);
+  const rangeQuery = adapter.query(
+    colRef,
+    adapter.where('complexId', '==', complexId),
+    adapter.where('date', '>=', range.startDate),
+    adapter.where('date', '<=', range.endDate)
+  );
+  const snap = await adapter.getDocs(rangeQuery);
+  return filterCanonicalBookingDocsForRange(snap.docs, complexId, range);
 }
 
 /**
  * Consulta puntual acotada a `(complexId, startDate..endDate)` sobre el campo canónico `date`.
  *
  * - Reutiliza caché en memoria cuando `coverage.isComplete === true` (0 lecturas Firestore).
- * - Deduplica solicitudes equivalentes concurrentes en vuelo sobre el mismo adaptador.
- * - Almacena snapshot pasivo en caché sin abrir listeners persistentes.
+ * - En cobertura `partial`, consulta únicamente `coverage.missingRanges` y combina con los segmentos
+ *   frescos (incluidos listeners activos) respetando prioridad y deduplicación por `id`.
+ * - Deduplica solicitudes equivalentes concurrentes en vuelo sobre el mismo adaptador con
+ *   cancelación independiente por consumidor.
+ * - Almacena snapshot pasivo en `EntityStore` + `QueryPageStore` sin abrir listeners persistentes.
  * - Propaga `BookingQueryError` sin degradar a escaneos completos.
  */
 export async function fetchBookingsInDateRange(
@@ -387,6 +656,7 @@ export async function fetchBookingsInDateRange(
   const range = assertValidDateRange(startDate, endDate, 'fetch_page', cleanComplexId);
   throwIfAborted(options?.signal);
 
+  let partialMissingRanges: BookingQueryDateRange[] | null = null;
   if (!options?.forceRefresh) {
     const cached = getCachedBookingsCoveringRange(cleanComplexId, range.startDate, range.endDate, {
       users: options?.users,
@@ -401,77 +671,120 @@ export async function fetchBookingsInDateRange(
         rawDocCount: cached.bookings.length,
       };
     }
+    if (cached.coverage.status === 'partial' && cached.coverage.missingRanges.length > 0) {
+      partialMissingRanges = cached.coverage.missingRanges;
+    }
   }
 
   const adapter = options?.adapter ?? defaultBookingQueryAdapter;
-  const rangeKey = buildBookingRangeKey(cleanComplexId, range.startDate, range.endDate);
+  const rangeKey = `booking_range::${buildBookingRangeKey(cleanComplexId, range.startDate, range.endDate)}`;
 
-  let adapterInFlight = inFlightRangeFetchesByAdapter.get(adapter);
-  if (!adapterInFlight) {
-    adapterInFlight = new Map<string, Promise<InternalRangeFetchPayload>>();
-    inFlightRangeFetchesByAdapter.set(adapter, adapterInFlight);
-  }
-
-  let sharedPromise = options?.forceRefresh ? undefined : adapterInFlight.get(rangeKey);
-  if (!sharedPromise) {
-    const startEpoch = getComplexCacheEpoch(cleanComplexId);
-    sharedPromise = (async (): Promise<InternalRangeFetchPayload> => {
-      try {
-        const colRef = adapter.collection(adapter.db, BOOKINGS_COLLECTION_NAME);
-        const rangeQuery = adapter.query(
-          colRef,
-          adapter.where('complexId', '==', cleanComplexId),
-          adapter.where('date', '>=', range.startDate),
-          adapter.where('date', '<=', range.endDate)
+  try {
+    const payload = await sharedInFlightCoordinator.run<InternalRangeFetchPayload>({
+      scope: adapter,
+      key: rangeKey,
+      signal: options?.signal,
+      forceNew: options?.forceRefresh,
+      abortMessage: 'Consulta de reservas cancelada.',
+      task: async (ctx) => {
+        const requestStartedAtMs = Date.now();
+        const startEpoch = getComplexCacheEpoch(cleanComplexId);
+        const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          BOOKINGS_COLLECTION_NAME
         );
-        const snap = await adapter.getDocs(rangeQuery);
-        const rawDocs = filterCanonicalBookingDocsForRange(snap.docs, cleanComplexId, range);
+
+        if (partialMissingRanges && partialMissingRanges.length > 0) {
+          const gapResults = await Promise.all(
+            partialMissingRanges.map(async (gapRange) => ({
+              gapRange,
+              rawDocs: await queryCanonicalRangeRawDocs({
+                adapter,
+                complexId: cleanComplexId,
+                range: gapRange,
+              }),
+            }))
+          );
+          throwIfAborted(ctx.signal);
+          const epochUnchanged = getComplexCacheEpoch(cleanComplexId) === startEpoch;
+          if (epochUnchanged) {
+            for (const { gapRange, rawDocs: gapDocs } of gapResults) {
+              storeRetainedRangeSnapshot({
+                complexId: cleanComplexId,
+                range: gapRange,
+                rawDocs: gapDocs,
+                retainedAtMs: requestStartedAtMs,
+                expectedEpoch: startEpoch,
+                expectedEntityEpoch: startEntityEpoch,
+              });
+            }
+            const merged = getCachedRawBookingsCoveringRange(
+              cleanComplexId,
+              range.startDate,
+              range.endDate,
+              {
+                freshnessTtlMs: options?.freshnessTtlMs,
+                nowMs: requestStartedAtMs,
+              }
+            );
+            if (merged.coverage.isComplete) {
+              return {
+                rawDocs: merged.rawRecords,
+                receivedAtMs: requestStartedAtMs,
+              };
+            }
+          }
+        }
+
+        const rawDocs = await queryCanonicalRangeRawDocs({
+          adapter,
+          complexId: cleanComplexId,
+          range,
+        });
+        throwIfAborted(ctx.signal);
         const receivedAtMs = Date.now();
         storeRetainedRangeSnapshot({
           complexId: cleanComplexId,
           range,
           rawDocs,
-          retainedAtMs: receivedAtMs,
+          retainedAtMs: requestStartedAtMs,
           expectedEpoch: startEpoch,
+          expectedEntityEpoch: startEntityEpoch,
         });
         return { rawDocs, receivedAtMs };
-      } catch (err) {
-        throw toBookingQueryError(err, {
-          operation: 'fetch_page',
-          complexId: cleanComplexId,
-          range,
-        });
-      } finally {
-        const currentMap = inFlightRangeFetchesByAdapter.get(adapter);
-        if (currentMap?.get(rangeKey) === sharedPromise) {
-          currentMap.delete(rangeKey);
-        }
-      }
-    })();
-    adapterInFlight.set(rangeKey, sharedPromise);
+      },
+    });
+
+    throwIfAborted(options?.signal);
+
+    const bookings = payload.rawDocs.map((raw) => formatBookingToMatch(raw, options?.users));
+
+    return {
+      bookings,
+      coverage: {
+        status: 'complete',
+        isComplete: true,
+        freshness: 'fresh',
+        source: 'firestore_query',
+        hasActiveListener: false,
+        requestedRange: { ...range },
+        coveredRanges: [{ ...range }],
+        missingRanges: [],
+        queriedField: 'date',
+        excludesLegacyWithoutDate: true,
+        legacyLimitationReason: LEGACY_DATE_LIMITATION_REASON,
+        retainedAtMs: payload.receivedAtMs,
+      },
+      fromCache: false,
+      receivedAtMs: payload.receivedAtMs,
+      rawDocCount: bookings.length,
+    };
+  } catch (err) {
+    if ((err as any)?.name === 'AbortError') throw err;
+    throw toBookingQueryError(err, {
+      operation: 'fetch_page',
+      complexId: cleanComplexId,
+      range,
+    });
   }
-
-  const payload = await awaitWithAbortSignal(sharedPromise, options?.signal);
-  throwIfAborted(options?.signal);
-
-  return {
-    bookings: payload.rawDocs.map((raw) => formatBookingToMatch(raw, options?.users)),
-    coverage: {
-      status: 'complete',
-      isComplete: true,
-      freshness: 'fresh',
-      source: 'firestore_query',
-      hasActiveListener: false,
-      requestedRange: { ...range },
-      coveredRanges: [{ ...range }],
-      missingRanges: [],
-      queriedField: 'date',
-      excludesLegacyWithoutDate: true,
-      legacyLimitationReason: LEGACY_DATE_LIMITATION_REASON,
-      retainedAtMs: payload.receivedAtMs,
-    },
-    fromCache: false,
-    receivedAtMs: payload.receivedAtMs,
-    rawDocCount: payload.rawDocs.length,
-  };
 }

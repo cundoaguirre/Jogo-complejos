@@ -91,7 +91,12 @@ import {
   resolveClientPhone,
   setComplexDocCacheReader,
 } from './bookings/bookingMapper';
-import { invalidateBookingsCache } from './bookings';
+import {
+  extractCanonicalBookingDate,
+  getCachedFullComplexBookings,
+  invalidateBookingsCache,
+  isValidIsoDate,
+} from './bookings';
 import { invalidateFinanceCache } from './financeQueries';
 export {
   formatBookingToMatch,
@@ -107,8 +112,11 @@ export {
   fetchBookingsPage,
   getBookingsCacheStats,
   getCachedBookingsCoveringRange,
+  getCachedFullComplexBookings,
+  getCachedRawBookingsCoveringRange,
   invalidateBookingsCache,
   markBookingsCacheStale,
+  storeFullComplexBookingsCache,
   subscribeToBookingsInDateRange,
   type BookingCacheLookupResult,
   type BookingCacheStats,
@@ -126,6 +134,7 @@ export {
   type FetchBookingsInDateRangeResult,
   type FetchBookingsPageParams,
   type FetchBookingsPageResult,
+  type FullComplexBookingsConsumer,
   type GetCachedBookingsCoveringRangeOptions,
   type SubscribeToBookingsInDateRangeCallback,
   type SubscribeToBookingsInDateRangeMeta,
@@ -761,61 +770,8 @@ export async function saveVenueProfileInFirestore(
 // 2.2. Colección Canónica: bookings (Reservas con complexId estricto)
 // =========================================================================
 
-/**
- * Escucha reservas filtrando canónicamente por complexId == targetId y opcionalmente por date == selectedDate.
- * Nunca trunca por fecha cuando selectedDate es omitido (Finanzas, Analytics, CRM e historial completo).
- */
-const sharedSubscribeBookings = createSharedSubscription<Match[]>((compositeKey, emit) => {
-  const sepIdx = compositeKey.indexOf('::');
-  const targetId = String(sepIdx >= 0 ? compositeKey.slice(0, sepIdx) : compositeKey).trim();
-  const rawDate = sepIdx >= 0 ? compositeKey.slice(sepIdx + 2) : '*';
-  const selectedDate = rawDate && rawDate !== '*' ? rawDate : undefined;
-  if (!targetId) {
-    emit([]);
-    return () => {};
-  }
-
-  try {
-    const colRef = collection(db, BOOKINGS_COLLECTION);
-    const constraints: any[] = [where('complexId', '==', targetId)];
-    if (selectedDate) {
-      constraints.push(where('date', '==', selectedDate));
-    }
-    const q = query(colRef, ...constraints);
-
-    return onSnapshot(q, (snap) => {
-      const list: Match[] = [];
-      snap.forEach(d => {
-        list.push(formatBookingToMatch({ id: d.id, ...d.data() }));
-      });
-      emit(list);
-    }, (err) => {
-      console.warn(`[Firestore] Error escuchando bookings (complexId: ${targetId}):`, err);
-    });
-  } catch (err) {
-    console.error('[Firestore] Error subscribiendo a bookings:', err);
-    emit([]);
-    return () => {};
-  }
-});
-
-export function getCachedBookingsForComplex(complexId: string): Match[] | undefined {
-  const targetId = String(complexId || '').trim();
-  return targetId ? sharedSubscribeBookings.getCached(`${targetId}::*`) : undefined;
-}
-
-export function subscribeToBookings(
-  complexId: string, 
-  onUpdate: (bookings: Match[]) => void,
-  selectedDate?: string
-): () => void {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    onUpdate([]);
-    return () => {};
-  }
-  return sharedSubscribeBookings(`${targetId}::${selectedDate || '*'}`, onUpdate);
-}
+// La suscripción global histórica a /bookings (`subscribeToBookings` / `getCachedBookingsForComplex`)
+// fue retirada en Etapa 8. Todo acceso a /bookings usa consultas acotadas/paginadas en `src/lib/bookings/`.
 
 /**
  * Sincroniza las métricas y estado del usuario en Firestore a partir de sus reservas reales
@@ -893,11 +849,11 @@ export async function syncUserMetricsWithBookings(
 
     const effectiveComplexId = complexId || uData.complexId;
     const effectiveCacheKey = effectiveComplexId ? String(effectiveComplexId).trim() : undefined;
-    const cachedBookings = effectiveCacheKey ? sharedSubscribeBookings.getCached(`${effectiveCacheKey}::*`) : undefined;
+    const cachedBookingsLookup = effectiveCacheKey ? getCachedFullComplexBookings(effectiveCacheKey) : undefined;
 
-    if (cachedBookings) {
-      // 0 lecturas a Firestore: usar caché en tiempo real de bookings ya suscripta
-      bookings = cachedBookings.filter(b => {
+    if (cachedBookingsLookup?.hit) {
+      // 0 lecturas a Firestore: usar caché compartida fresca de bookings del complejo
+      bookings = cachedBookingsLookup.rawDocs.filter(b => {
         const matchId = uId && uId !== '0' && String((b as any).userId || (b as any).host_id || '') === uId;
         const matchPhone = userPhone && String((b as any).userPhone || (b as any).host_phone || '').trim() === String(userPhone).trim();
         return matchId || matchPhone;
@@ -1480,7 +1436,16 @@ export async function createBookingInFirestore(data: {
     }
   }
 
-  invalidateBookingsCache(targetComplexId);
+  const createdSourceTag = data.createdSource === 'jogo' ? 'jogo' : 'complejo';
+  const createdRange =
+    finalPersistedDate && isValidIsoDate(finalPersistedDate)
+      ? { startDate: finalPersistedDate, endDate: finalPersistedDate }
+      : undefined;
+  invalidateBookingsCache(targetComplexId, {
+    ...(createdRange ? { range: createdRange } : {}),
+    createdSource: createdSourceTag,
+    reason: 'booking_created',
+  });
   invalidateFinanceCache(targetComplexId);
   console.log('[Firestore] Reserva creada atómicamente sin colisiones en bookings/', newBookingId, finalPersistedDate, finalPersistedStartTime);
 
@@ -1514,6 +1479,8 @@ export async function updateBookingInFirestore(
   let legacySeedBookings: Array<Record<string, any>> = [];
   let didFetchSeed = false;
   let resolvedBookingComplexId = '';
+  let resolvedBookingCreatedSource: 'jogo' | 'complejo' = 'complejo';
+  const invalidationDates: string[] = [];
   let previousUserIdForSync = '';
   let previousUserPhoneForSync = '';
 
@@ -1534,6 +1501,9 @@ export async function updateBookingInFirestore(
           throw new Error('La reserva no tiene un complexId válido.');
         }
         resolvedBookingComplexId = targetComplexId;
+        resolvedBookingCreatedSource = curr.createdSource === 'jogo' ? 'jogo' : 'complejo';
+        const existingDate = extractCanonicalBookingDate(curr);
+        if (existingDate) invalidationDates.push(existingDate);
 
         const opSnap = await transaction.get(opRef);
         const opData = opSnap.exists() ? opSnap.data() : null;
@@ -1843,6 +1813,8 @@ export async function updateBookingInFirestore(
           }
         }
 
+        const persistedPatchDate = extractCanonicalBookingDate(sanitizedPatch);
+        if (persistedPatchDate) invalidationDates.push(persistedPatchDate);
         if (isCancelled) {
           transaction.update(docRef, cleanFirestoreDocument({
             ...sanitizedPatch,
@@ -1999,7 +1971,19 @@ export async function updateBookingInFirestore(
 
   const affectedComplexId = String(resolvedBookingComplexId || patch.complexId || '').trim();
   if (affectedComplexId) {
-    invalidateBookingsCache(affectedComplexId);
+    const validInvalidationDates = invalidationDates.filter((d) => isValidIsoDate(d)).sort();
+    const updatedRange =
+      validInvalidationDates.length > 0
+        ? {
+            startDate: validInvalidationDates[0],
+            endDate: validInvalidationDates[validInvalidationDates.length - 1],
+          }
+        : undefined;
+    invalidateBookingsCache(affectedComplexId, {
+      ...(updatedRange ? { range: updatedRange } : {}),
+      createdSource: resolvedBookingCreatedSource,
+      reason: 'booking_updated',
+    });
     invalidateFinanceCache(affectedComplexId);
   }
 
@@ -2042,6 +2026,13 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
   if (bData?.createdSource === 'jogo') {
     throw new Error('Las reservas generadas por Jogo no pueden cancelarse ni eliminarse desde el complejo.');
   }
+  const deletedCreatedSource: 'jogo' | 'complejo' =
+    bData?.createdSource === 'jogo' ? 'jogo' : 'complejo';
+  const deletedBookingDate = extractCanonicalBookingDate(bData);
+  const deletedInvalidationRange =
+    deletedBookingDate && isValidIsoDate(deletedBookingDate)
+      ? { startDate: deletedBookingDate, endDate: deletedBookingDate }
+      : undefined;
   const userId = bData.userId || bData.host_id || null;
   const targetComplexId = String(bData.complexId || '').trim();
   const complexCandidates = targetComplexId ? [targetComplexId] : [];
@@ -2368,17 +2359,21 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
           await syncUserMetricsWithBookings(strUserId, uData?.phone, targetComplexId, uData);
         }
         if (targetComplexId) {
-          invalidateBookingsCache(targetComplexId);
+          invalidateBookingsCache(targetComplexId, {
+            ...(deletedInvalidationRange ? { range: deletedInvalidationRange } : {}),
+            createdSource: deletedCreatedSource,
+            reason: 'booking_deleted',
+          });
           invalidateFinanceCache(targetComplexId);
         }
         return { success: true, deletedUserId: null };
       }
 
-      // Solo para posibles placeholders temporales: revisar cachés primero (0 lecturas)
-      const cachedBookingsList = sharedSubscribeBookings.getCached(`${targetComplexId}::*`);
+      // Solo para posibles placeholders temporales: revisar caché compartida primero (0 lecturas)
+      const cachedBookingsLookup = targetComplexId ? getCachedFullComplexBookings(targetComplexId) : undefined;
       let hasRemainingBooking = false;
-      if (cachedBookingsList) {
-        hasRemainingBooking = cachedBookingsList.some(
+      if (cachedBookingsLookup?.hit) {
+        hasRemainingBooking = cachedBookingsLookup.rawDocs.some(
           d => String(d.id) !== strId && String((d as any).userId || (d as any).host_id || '') === strUserId
         );
       } else {
@@ -2442,7 +2437,11 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
   }
 
   if (targetComplexId) {
-    invalidateBookingsCache(targetComplexId);
+    invalidateBookingsCache(targetComplexId, {
+      ...(deletedInvalidationRange ? { range: deletedInvalidationRange } : {}),
+      createdSource: deletedCreatedSource,
+      reason: 'booking_deleted',
+    });
     invalidateFinanceCache(targetComplexId);
   }
 
@@ -3004,10 +3003,10 @@ export async function saveClientInFirestore(
       const batch = writeBatch(db);
       let batchCount = 0;
 
-      // A. Actualizar bookings del complejo (caché en memoria primero; query canónica solo en frío)
-      const cachedBookings = sharedSubscribeBookings.getCached(`${targetId}::*`);
-      const bookingEntries: Array<{ id: string; data: any }> = cachedBookings
-        ? cachedBookings.map((b) => ({ id: String(b.id), data: b }))
+      // A. Actualizar bookings del complejo (caché compartida primero; query canónica solo en frío)
+      const cachedBookingsLookup = getCachedFullComplexBookings(targetId);
+      const bookingEntries: Array<{ id: string; data: any }> = cachedBookingsLookup.hit
+        ? cachedBookingsLookup.rawDocs.map((b) => ({ id: String(b.id), data: b }))
         : (await getDocs(query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId)))).docs.map((d) => ({
             id: d.id,
             data: d.data(),

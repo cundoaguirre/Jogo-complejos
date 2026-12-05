@@ -10,6 +10,7 @@ import {
   fetchMovementsByOperationId,
   fetchOperationById,
   fetchTransactionById,
+  getCachedFinanceHistoryQuery,
   subscribeToFinanceCacheInvalidation,
   toFinanceQueryError,
   type FinanceHistoryCursor,
@@ -171,6 +172,7 @@ export function useFinanceQueries({
   const requestIdRef = useRef<number>(0);
   const prevComplexIdRef = useRef<string>(targetId);
   const prevWindowStartRef = useRef<number>(windowStartMs);
+  const lastHandledReloadCountRef = useRef<number>(0);
   const movCursorRef = useRef<FinanceHistoryCursor | null>(null);
   const opCursorRef = useRef<FinanceHistoryCursor | null>(null);
 
@@ -254,7 +256,9 @@ export function useFinanceQueries({
     }
 
     const controller = new AbortController();
-    const forceRefresh = reloadNonce.force;
+    const isExplicitReload = reloadNonce.count !== lastHandledReloadCountRef.current;
+    lastHandledReloadCountRef.current = reloadNonce.count;
+    const forceRefresh = isExplicitReload && reloadNonce.force;
 
     setLoading(true);
     setError(null);
@@ -337,39 +341,81 @@ export function useFinanceQueries({
             ...pendingRes.operations.map((o) => String(o.id)),
           ]);
 
+          const cachedMovHist = !forceRefresh
+            ? getCachedFinanceHistoryQuery({
+                complexId: targetId,
+                target: 'movements',
+                beforeMs: windowStartMs,
+                pageSize,
+                timeZone,
+                freshnessTtlMs,
+              })
+            : null;
+          const cachedOpHist = !forceRefresh
+            ? getCachedFinanceHistoryQuery({
+                complexId: targetId,
+                target: 'operations',
+                beforeMs: windowStartMs,
+                pageSize,
+                timeZone,
+                freshnessTtlMs,
+              })
+            : null;
+
           const [movPage, opPage] = await Promise.all([
-            fetchFinanceHistoryPage({
-              complexId: targetId,
-              target: 'movements',
-              beforeMs: windowStartMs,
-              cursor: null,
-              pageSize,
-              timeZone,
-              excludeIds: windowMovIds,
-              signal: controller.signal,
-              adapter,
-            }),
-            fetchFinanceHistoryPage({
-              complexId: targetId,
-              target: 'operations',
-              beforeMs: windowStartMs,
-              cursor: null,
-              pageSize,
-              timeZone,
-              excludeIds: windowAndPendingOpIds,
-              signal: controller.signal,
-              adapter,
-            }),
+            cachedMovHist
+              ? Promise.resolve(null)
+              : fetchFinanceHistoryPage({
+                  complexId: targetId,
+                  target: 'movements',
+                  beforeMs: windowStartMs,
+                  cursor: null,
+                  pageSize,
+                  timeZone,
+                  excludeIds: windowMovIds,
+                  signal: controller.signal,
+                  adapter,
+                }),
+            cachedOpHist
+              ? Promise.resolve(null)
+              : fetchFinanceHistoryPage({
+                  complexId: targetId,
+                  target: 'operations',
+                  beforeMs: windowStartMs,
+                  cursor: null,
+                  pageSize,
+                  timeZone,
+                  excludeIds: windowAndPendingOpIds,
+                  signal: controller.signal,
+                  adapter,
+                }),
           ]);
 
           if (controller.signal.aborted || requestIdRef.current !== requestId) return;
 
-          firstMovPageItems = movPage.items as FinancialMovementDocument[];
-          firstOpPageItems = opPage.items as OperationDocument[];
-          movCursorRef.current = movPage.nextCursor;
-          opCursorRef.current = opPage.nextCursor;
-          hasMoreMovs = movPage.hasMore;
-          hasMoreOps = opPage.hasMore;
+          if (cachedMovHist) {
+            firstMovPageItems = cachedMovHist.items.filter(
+              (m) => !windowMovIds.has(String(m.id))
+            ) as FinancialMovementDocument[];
+            movCursorRef.current = cachedMovHist.nextCursor;
+            hasMoreMovs = cachedMovHist.hasMore;
+          } else if (movPage) {
+            firstMovPageItems = movPage.items as FinancialMovementDocument[];
+            movCursorRef.current = movPage.nextCursor;
+            hasMoreMovs = movPage.hasMore;
+          }
+
+          if (cachedOpHist) {
+            firstOpPageItems = cachedOpHist.items.filter(
+              (o) => !windowAndPendingOpIds.has(String(o.id))
+            ) as OperationDocument[];
+            opCursorRef.current = cachedOpHist.nextCursor;
+            hasMoreOps = cachedOpHist.hasMore;
+          } else if (opPage) {
+            firstOpPageItems = opPage.items as OperationDocument[];
+            opCursorRef.current = opPage.nextCursor;
+            hasMoreOps = opPage.hasMore;
+          }
         } else {
           movCursorRef.current = null;
           opCursorRef.current = null;

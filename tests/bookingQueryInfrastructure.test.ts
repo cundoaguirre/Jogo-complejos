@@ -17,12 +17,11 @@ import {
 import {
   createSharedSubscription,
   formatBookingToMatch,
-  getCachedBookingsForComplex,
   isGenericClientPlaceholder,
   resolveClientName,
   resolveClientPhone,
-  subscribeToBookings,
 } from '../src/lib/firestoreSync';
+import * as firestoreSyncModule from '../src/lib/firestoreSync';
 
 type StoredDoc = { id: string; data: Record<string, any> };
 
@@ -738,9 +737,9 @@ test('ETAPA 1 — INFRAESTRUCTURA MODULAR DE CONSULTAS Y CACHÉ DE /bookings', a
     assert.equal(pointMock.calls.filter((c) => c.kind === 'getDocs').length, 0);
   });
 
-  await t.test('6. Compatibilidad: exports históricos en firestoreSync.ts, createSharedSubscription y firestore.indexes.json', () => {
-    assert.equal(typeof subscribeToBookings, 'function');
-    assert.equal(typeof getCachedBookingsForComplex, 'function');
+  await t.test('6. Compatibilidad: exports vigentes en firestoreSync.ts, retiro global Etapa 8, createSharedSubscription y firestore.indexes.json', () => {
+    assert.equal((firestoreSyncModule as any).subscribeToBookings, undefined);
+    assert.equal((firestoreSyncModule as any).getCachedBookingsForComplex, undefined);
     assert.equal(typeof formatBookingToMatch, 'function');
     assert.equal(typeof resolveClientName, 'function');
     assert.equal(typeof resolveClientPhone, 'function');

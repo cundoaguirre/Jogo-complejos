@@ -45,6 +45,12 @@ export {
   type UseFinanceChartDataResult,
   type VenueTimeZoneResolver
 } from './hooks/useFinanceChartData';
+export {
+  useReportsModalData,
+  type ReportPeriodRequestSpec,
+  type UseReportsModalDataParams,
+  type UseReportsModalDataResult
+} from './hooks/useReportsModalData';
 
 export {
   cleanFinanceText,

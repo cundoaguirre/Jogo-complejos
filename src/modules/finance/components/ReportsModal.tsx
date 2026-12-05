@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { Download, FileText, Loader2, X } from 'lucide-react';
+import { AlertCircle, Download, FileText, Loader2, RefreshCw, X } from 'lucide-react';
 import { motion } from 'motion/react';
-import { downloadUnifiedWeeklyReportPdf } from '../../../lib/weeklyReportPdfGenerator';
+import type { BookingQueryAdapter } from '../../../lib/bookings';
+import type { FinanceQueryAdapter } from '../../../lib/financeQueries';
+import { useReportsModalData } from '../hooks/useReportsModalData';
 import {
   addDaysToYmd,
   addMonthsToYmd,
@@ -23,6 +25,8 @@ export interface ReportsModalProps {
   operations?: any[];
   financialMovements?: any[];
   transactions?: any[];
+  bookingAdapter?: BookingQueryAdapter;
+  financeAdapter?: FinanceQueryAdapter;
 }
 
 export const ReportsModal: React.FC<ReportsModalProps> = ({
@@ -35,12 +39,38 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
   venueProfile,
   operations,
   financialMovements,
-  transactions
+  transactions,
+  bookingAdapter,
+  financeAdapter
 }) => {
   const [activeTab, setActiveTab] = useState<'weekly' | 'monthly'>('weekly');
-  const [downloadingWeek, setDownloadingWeek] = useState<string | null>(null);
-  const [downloadingMonth, setDownloadingMonth] = useState<string | null>(null);
   const complexTimeZone = resolveTemporalTimeZone(venueProfile);
+
+  const {
+    activeRequestKey,
+    activePeriodType,
+    isLoading: isGeneratingReport,
+    error: reportError,
+    lastFailedRequest,
+    downloadReport,
+    retry: retryFailedReport,
+    clearError
+  } = useReportsModalData({
+    isOpen,
+    complexId,
+    complexName,
+    venueProfile,
+    courts,
+    bookings,
+    operations,
+    financialMovements,
+    transactions,
+    bookingAdapter,
+    financeAdapter
+  });
+
+  const downloadingWeek = activePeriodType === 'weekly' ? activeRequestKey : null;
+  const downloadingMonth = activePeriodType === 'monthly' ? activeRequestKey : null;
 
   // Generate last 8 weeks (Monday to Sunday) in the complex's IANA timezone
   const weeks = useMemo(() => {
@@ -94,58 +124,29 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
   }, [complexTimeZone]);
 
   const handleDownloadWeeklyReport = async (w: { startStr: string; endStr: string; key: string }) => {
-    if (downloadingWeek || !complexId) return;
-    try {
-      setDownloadingWeek(w.key);
-      await downloadUnifiedWeeklyReportPdf({
-        complexId,
-        complexName: complexName || 'Mi Complejo',
-        startDateStr: w.startStr,
-        endDateStr: w.endStr,
-        ...(bookings !== undefined ? { bookings } : {}),
-        ...(courts !== undefined ? { courts } : {}),
-        ...(venueProfile !== undefined ? { venueProfile } : {}),
-        ...(operations !== undefined ? { operations } : {}),
-        ...(financialMovements !== undefined ? { financialMovements } : {}),
-        ...(transactions !== undefined ? { transactions } : {})
-      });
-    } catch (err) {
-      console.error('Error generating unified weekly PDF:', err);
-    } finally {
-      setDownloadingWeek(null);
-    }
+    if (isGeneratingReport || !complexId) return;
+    await downloadReport({
+      key: w.key,
+      periodType: 'weekly',
+      startDateStr: w.startStr,
+      endDateStr: w.endStr
+    });
   };
 
   const handleDownloadMonthly = async (monthId: string, monthLabel: string) => {
-    if (downloadingMonth || !complexId) return;
-    try {
-      setDownloadingMonth(monthId);
-      const targetComplexId = String(complexId).trim();
+    if (isGeneratingReport || !complexId) return;
+    const [year, month] = monthId.split('-').map(Number);
+    const startDateStr = `${monthId}-01`;
+    const lastDay = getDaysInMonth(year, month);
+    const endDateStr = `${monthId}-${String(lastDay).padStart(2, '0')}`;
 
-      const [year, month] = monthId.split('-').map(Number);
-      const startDateStr = `${monthId}-01`;
-      const lastDay = getDaysInMonth(year, month);
-      const endDateStr = `${monthId}-${String(lastDay).padStart(2, '0')}`;
-
-      await downloadUnifiedWeeklyReportPdf({
-        complexId: targetComplexId,
-        complexName: complexName || 'Mi Complejo',
-        periodType: 'monthly',
-        startDateStr,
-        endDateStr,
-        periodLabel: monthLabel,
-        ...(bookings !== undefined ? { bookings } : {}),
-        ...(courts !== undefined ? { courts } : {}),
-        ...(venueProfile !== undefined ? { venueProfile } : {}),
-        ...(operations !== undefined ? { operations } : {}),
-        ...(financialMovements !== undefined ? { financialMovements } : {}),
-        ...(transactions !== undefined ? { transactions } : {})
-      });
-    } catch (e) {
-      console.error('Error generating unified monthly PDF:', e);
-    } finally {
-      setDownloadingMonth(null);
-    }
+    await downloadReport({
+      key: monthId,
+      periodType: 'monthly',
+      startDateStr,
+      endDateStr,
+      periodLabel: monthLabel
+    });
   };
 
   if (!isOpen) return null;
@@ -197,7 +198,10 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
           <div className="grid grid-cols-2 p-1 bg-gray-100 dark:bg-slate-800 rounded-xl">
             <button
               type="button"
-              onClick={() => setActiveTab('weekly')}
+              onClick={() => {
+                clearError();
+                setActiveTab('weekly');
+              }}
               className={`py-2 text-xs font-bold rounded-lg transition-all ${
                 activeTab === 'weekly'
                   ? 'bg-white dark:bg-slate-900 text-[#129D44] shadow-sm'
@@ -208,7 +212,10 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('monthly')}
+              onClick={() => {
+                clearError();
+                setActiveTab('monthly');
+              }}
               className={`py-2 text-xs font-bold rounded-lg transition-all ${
                 activeTab === 'monthly'
                   ? 'bg-white dark:bg-slate-900 text-[#129D44] shadow-sm'
@@ -219,6 +226,28 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
             </button>
           </div>
         </div>
+
+        {reportError && (
+          <div className="mx-5 mt-3 p-3 rounded-2xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2 text-xs text-red-700 dark:text-red-300">
+              <AlertCircle size={16} className="shrink-0 mt-0.5" />
+              <span>
+                {reportError.message || 'No se pudieron cargar los datos del reporte.'}
+              </span>
+            </div>
+            {lastFailedRequest && (
+              <button
+                type="button"
+                onClick={() => void retryFailedReport()}
+                disabled={isGeneratingReport}
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-red-600 text-white text-[11px] font-bold hover:bg-red-700 disabled:opacity-60 cursor-pointer"
+              >
+                <RefreshCw size={12} />
+                <span>Reintentar</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Body content */}
         <div className="p-5 space-y-2 max-h-[60vh] overflow-y-auto">
@@ -234,7 +263,7 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
                     type="button"
                     key={`report-week-${w.key}-${wIdx}`}
                     onClick={() => handleDownloadWeeklyReport(w)}
-                    disabled={Boolean(downloadingWeek)}
+                    disabled={isGeneratingReport}
                     className="w-full flex items-center justify-between p-3.5 bg-gray-50 dark:bg-slate-800/60 hover:bg-[#129D44]/5 hover:border-[#129D44]/30 rounded-2xl border border-gray-100 dark:border-slate-800 transition-all text-left group disabled:opacity-60 cursor-pointer"
                   >
                     <div className="flex items-center gap-3">
@@ -280,7 +309,7 @@ export const ReportsModal: React.FC<ReportsModalProps> = ({
                     type="button"
                     key={`report-month-${m.id || mIdx}-${mIdx}`}
                     onClick={() => handleDownloadMonthly(m.id, m.label)}
-                    disabled={Boolean(downloadingMonth)}
+                    disabled={isGeneratingReport}
                     className="w-full flex items-center justify-between p-3.5 bg-gray-50 dark:bg-slate-800/60 hover:bg-[#129D44]/5 hover:border-[#129D44]/30 rounded-2xl border border-gray-100 dark:border-slate-800 transition-all text-left group disabled:opacity-60 cursor-pointer"
                   >
                     <div className="flex items-center gap-3">

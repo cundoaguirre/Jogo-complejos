@@ -1,0 +1,72 @@
+export {
+  DataStoreError,
+  type DataCollectionName,
+  type EntityFidelity,
+  type EntityProvenance,
+  type EntityRef,
+  type EntityRepresentation,
+  type EntityRetentionPolicy,
+  type EntityRetentionStats,
+  type EntityStoreEvent,
+  type EntityStoreStats,
+  type EntityUpsertMode,
+  type GetEntityOptions,
+  type PatchEntityParams,
+  type QueryCompleteness,
+  type QueryCoverageDateRange,
+  type QueryCoverageMetadata,
+  type QueryEntry,
+  type QueryIdentityDescriptor,
+  type QueryInvalidationScope,
+  type QueryPageRecord,
+  type QueryPageStoreStats,
+  type QuerySortSpec,
+  type QueryStatus,
+  type ResolveQueryItemsResult,
+  type ResolveQueryPagesResult,
+  type StoredEntityEntry,
+  type StoredEntityMetadata,
+  type UpsertEntitiesBatchParams,
+  type UpsertEntityParams,
+  type UpsertEntityResult,
+} from './dataTypes';
+
+export {
+  DEFAULT_ENTITY_RETENTION_POLICY,
+  EntityStore,
+  assertValidScopeSegment,
+  buildCollectionScopeKey,
+  buildEntityKey,
+  cloneEntityData,
+  resolveRelatedBookingId,
+  resolveRelatedOperationId,
+  sharedEntityStore,
+  type ProtectedEntityIdsProvider,
+} from './entityStore';
+
+export {
+  QueryPageStore,
+  buildCanonicalQueryKey,
+  normalizeQueryFilters,
+  sharedQueryPageStore,
+  type AppendQueryPageParams,
+  type SetCompleteResultParams,
+} from './queryPageStore';
+
+export {
+  InFlightCoordinator,
+  sharedInFlightCoordinator,
+  type InFlightRunContext,
+  type RunDedupedOptions,
+} from './inFlightCoordinator';
+
+import { sharedEntityStore } from './entityStore';
+import { sharedQueryPageStore } from './queryPageStore';
+
+/**
+ * Reinicia ambos stores transversales compartidos (exclusivo para pruebas automatizadas).
+ */
+export function resetSharedDataStoresForTests(): void {
+  sharedQueryPageStore.clearScope();
+  sharedEntityStore.clearScope();
+}

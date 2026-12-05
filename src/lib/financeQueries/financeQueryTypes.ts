@@ -169,6 +169,9 @@ export interface FetchFinanceHistoryPageParams {
   pageSize?: number;
   timeZone?: string;
   excludeIds?: ReadonlySet<string>;
+  useCache?: boolean;
+  forceRefresh?: boolean;
+  freshnessTtlMs?: number;
   signal?: AbortSignal;
   adapter?: FinanceQueryAdapter;
 }
@@ -178,11 +181,15 @@ export interface FetchFinanceHistoryPageResult {
   nextCursor: FinanceHistoryCursor | null;
   hasMore: boolean;
   rawDocCount: number;
+  fromCache?: boolean;
 }
 
 export interface FinancePointLookupOptions {
   adapter?: FinanceQueryAdapter;
   signal?: AbortSignal;
+  useCache?: boolean;
+  forceRefresh?: boolean;
+  freshnessTtlMs?: number;
 }
 
 export interface FinanceCacheStats {

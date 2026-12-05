@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookingQueryError,
   fetchBookingsPage,
+  getCachedBookingPagedQuery,
   getCachedBookingsCoveringRange,
   LEGACY_DATE_LIMITATION_REASON,
   subscribeToBookingsCacheInvalidation,
@@ -480,37 +481,89 @@ export function useAgendaBookings({
   ]);
 
   // 3. Carga inicial acotada de límites históricos (<= hoy - 8) y futuro lejano (>= hoy + 31)
-  // únicamente cuando Lista está activa/visible.
-  const fetchInitialListBoundaries = useCallback(async () => {
+  // únicamente cuando Lista está activa/visible. Si QueryPageStore ya conserva páginas frescas
+  // para la misma ventana, las restaura directamente con cursor y 0 lecturas adicionales.
+  const fetchInitialListBoundaries = useCallback(async (forceReset = false) => {
     if (isControlled || !cleanComplexId || !isListVisible) return;
 
     const pastSeq = ++pastSeqRef.current;
     const futureSeq = ++futureSeqRef.current;
 
-    setPastSlice((prev) => ({ ...prev, status: 'loading', error: null }));
-    setFutureSlice((prev) => ({ ...prev, status: 'loading', error: null }));
+    const cachedPast = !forceReset
+      ? getCachedBookingPagedQuery({
+          complexId: cleanComplexId,
+          direction: 'desc',
+          endDate: listWindow.historyUpperEndDate,
+          pageSize: listPageSize,
+          users,
+        })
+      : null;
+
+    const cachedFuture = !forceReset
+      ? getCachedBookingPagedQuery({
+          complexId: cleanComplexId,
+          direction: 'asc',
+          startDate: listWindow.futureLowerStartDate,
+          pageSize: listPageSize,
+          users,
+        })
+      : null;
+
+    if (cachedPast) {
+      setPastSlice({
+        status: cachedPast.hasMore ? 'partial' : 'complete',
+        items: cachedPast.items,
+        cursor: cachedPast.nextCursor,
+        hasMore: cachedPast.hasMore,
+        pagesLoaded: cachedPast.pagesLoaded,
+        error: null,
+      });
+    } else {
+      setPastSlice((prev) => ({ ...prev, status: 'loading', error: null }));
+    }
+
+    if (cachedFuture) {
+      setFutureSlice({
+        status: cachedFuture.hasMore ? 'partial' : 'complete',
+        items: cachedFuture.items,
+        cursor: cachedFuture.nextCursor,
+        hasMore: cachedFuture.hasMore,
+        pagesLoaded: cachedFuture.pagesLoaded,
+        error: null,
+      });
+    } else {
+      setFutureSlice((prev) => ({ ...prev, status: 'loading', error: null }));
+    }
+
+    if (cachedPast && cachedFuture) {
+      return;
+    }
 
     const [pastRes, futureRes] = await Promise.all([
-      executeAgendaPagedStep({
-        complexId: cleanComplexId,
-        direction: 'desc',
-        endDate: listWindow.historyUpperEndDate,
-        reset: true,
-        pageSize: listPageSize,
-        users,
-        adapter,
-        isStale: () => !isMountedRef.current || pastSeqRef.current !== pastSeq,
-      }),
-      executeAgendaPagedStep({
-        complexId: cleanComplexId,
-        direction: 'asc',
-        startDate: listWindow.futureLowerStartDate,
-        reset: true,
-        pageSize: listPageSize,
-        users,
-        adapter,
-        isStale: () => !isMountedRef.current || futureSeqRef.current !== futureSeq,
-      }),
+      cachedPast
+        ? Promise.resolve(null)
+        : executeAgendaPagedStep({
+            complexId: cleanComplexId,
+            direction: 'desc',
+            endDate: listWindow.historyUpperEndDate,
+            reset: true,
+            pageSize: listPageSize,
+            users,
+            adapter,
+            isStale: () => !isMountedRef.current || pastSeqRef.current !== pastSeq,
+          }),
+      cachedFuture
+        ? Promise.resolve(null)
+        : executeAgendaPagedStep({
+            complexId: cleanComplexId,
+            direction: 'asc',
+            startDate: listWindow.futureLowerStartDate,
+            reset: true,
+            pageSize: listPageSize,
+            users,
+            adapter,
+            isStale: () => !isMountedRef.current || futureSeqRef.current !== futureSeq,
+          }),
     ]);
 
     if (pastRes && isMountedRef.current && pastSeqRef.current === pastSeq) {
@@ -529,15 +582,18 @@ export function useAgendaBookings({
     adapter,
   ]);
 
+  const lastHandledReloadSeqRef = useRef<number>(0);
   useEffect(() => {
-    void fetchInitialListBoundaries();
+    const isExplicitRefresh = reloadSeq !== lastHandledReloadSeqRef.current;
+    lastHandledReloadSeqRef.current = reloadSeq;
+    void fetchInitialListBoundaries(isExplicitRefresh);
   }, [fetchInitialListBoundaries, reloadSeq]);
 
   // 4. Sincronización de slices paginados ante mutaciones locales (create/update/cancel/delete/pay)
   useEffect(() => {
     if (isControlled || !cleanComplexId || !isListVisible) return;
-    return subscribeToBookingsCacheInvalidation(cleanComplexId, () => {
-      void fetchInitialListBoundaries();
+    return subscribeToBookingsCacheInvalidation(cleanComplexId, (event) => {
+      void fetchInitialListBoundaries(!event?.range);
     });
   }, [isControlled, cleanComplexId, isListVisible, fetchInitialListBoundaries]);
 

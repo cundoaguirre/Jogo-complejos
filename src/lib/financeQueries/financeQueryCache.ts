@@ -1,4 +1,9 @@
+import {
+  sharedEntityStore,
+  sharedQueryPageStore,
+} from '../../shared/data';
 import { parseTemporalValue } from '../../shared/temporal';
+import { formatBookingToMatch } from '../bookings/bookingMapper';
 import type {
   FinanceCacheStats,
   FinanceRawRecord,
@@ -9,60 +14,53 @@ import { assertValidFinanceComplexId } from './financeQueryValidation';
 export const DEFAULT_FINANCE_CACHE_TTL_MS = 2 * 60 * 1000;
 export const MAX_RETAINED_FINANCE_WINDOWS_PER_COMPLEX = 12;
 
-interface RetainedFinanceWindowEntry {
-  key: string;
-  complexId: string;
-  window: FinanceTimeWindow;
-  operations: FinanceRawRecord[];
-  financialMovements: FinanceRawRecord[];
-  legacyTransactions: FinanceRawRecord[];
-  bookings: FinanceRawRecord[];
-  includesBookings: boolean;
-  includesLegacyTransactions: boolean;
-  retainedAtMs: number;
-}
+export const FINANCE_QUERY_NAMESPACES = {
+  WINDOW: 'finance_window',
+  PENDING: 'finance_pending',
+  HISTORY: 'finance_history',
+  MOVEMENTS_BY_OPERATION: 'movements_by_operation',
+} as const;
 
-interface RetainedPendingEntry {
-  complexId: string;
-  operations: FinanceRawRecord[];
-  legacyTransactions: FinanceRawRecord[];
-  legacyBookings: FinanceRawRecord[];
-  includesLegacyBookings: boolean;
-  includesLegacyTransactions: boolean;
-  retainedAtMs: number;
-}
-
-const windowEntries = new Map<string, RetainedFinanceWindowEntry>();
-const pendingEntries = new Map<string, RetainedPendingEntry>();
-const cacheEpochByComplex = new Map<string, number>();
+const writeGuardEpochByComplex = new Map<string, number>();
 const invalidationListeners = new Map<string, Set<() => void>>();
 
 function buildWindowKey(complexId: string, startMs: number, endMs: number): string {
   return `${complexId}::${startMs}::${endMs}`;
 }
 
-function cloneRecords(records: ReadonlyArray<FinanceRawRecord>): FinanceRawRecord[] {
-  return records.map((r) => ({ ...r }));
-}
-
 export function getFinanceCacheEpoch(complexId: string): number {
-  return cacheEpochByComplex.get(complexId) ?? 0;
+  return writeGuardEpochByComplex.get(complexId) ?? 0;
 }
 
-function bumpFinanceCacheEpoch(complexId?: string): void {
+function bumpFinanceCacheEpoch(complexId?: string, bumpEntityEpochs = true): void {
   if (!complexId) {
-    for (const key of cacheEpochByComplex.keys()) {
-      cacheEpochByComplex.set(key, (cacheEpochByComplex.get(key) ?? 0) + 1);
+    const seen = new Set<string>(writeGuardEpochByComplex.keys());
+    for (const q of sharedQueryPageStore.listQueries({
+      predicate: (entry) =>
+        entry.collection === 'operations' ||
+        entry.collection === 'financial_movements' ||
+        entry.collection === 'transactions' ||
+        entry.namespace === FINANCE_QUERY_NAMESPACES.PENDING,
+    })) {
+      seen.add(q.complexId);
     }
-    for (const entry of windowEntries.values()) {
-      cacheEpochByComplex.set(entry.complexId, (cacheEpochByComplex.get(entry.complexId) ?? 0) + 1);
+    for (const key of seen) {
+      writeGuardEpochByComplex.set(key, (writeGuardEpochByComplex.get(key) ?? 0) + 1);
     }
-    for (const key of pendingEntries.keys()) {
-      cacheEpochByComplex.set(key, (cacheEpochByComplex.get(key) ?? 0) + 1);
+    if (bumpEntityEpochs) {
+      sharedEntityStore.bumpCollectionEpoch(undefined, 'operations');
+      sharedEntityStore.bumpCollectionEpoch(undefined, 'financial_movements');
+      sharedEntityStore.bumpCollectionEpoch(undefined, 'transactions');
     }
     return;
   }
-  cacheEpochByComplex.set(complexId, (cacheEpochByComplex.get(complexId) ?? 0) + 1);
+
+  writeGuardEpochByComplex.set(complexId, (writeGuardEpochByComplex.get(complexId) ?? 0) + 1);
+  if (bumpEntityEpochs) {
+    sharedEntityStore.bumpCollectionEpoch(complexId, 'operations');
+    sharedEntityStore.bumpCollectionEpoch(complexId, 'financial_movements');
+    sharedEntityStore.bumpCollectionEpoch(complexId, 'transactions');
+  }
 }
 
 export function subscribeToFinanceCacheInvalidation(
@@ -106,19 +104,43 @@ function notifyFinanceInvalidation(complexId?: string): void {
   }
 }
 
-function evictOverflowWindowsForComplex(complexId: string): void {
-  const list: RetainedFinanceWindowEntry[] = [];
-  for (const entry of windowEntries.values()) {
-    if (entry.complexId === complexId) {
-      list.push(entry);
+function pruneOverflowWindowSubQueries(complexId: string): void {
+  const activeOpsWindows = new Set<string>();
+  for (const entry of sharedQueryPageStore.listQueries({
+    complexId,
+    collection: 'operations',
+    namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+  })) {
+    const legacyKey = String(entry.extraMeta?.legacyKey ?? '');
+    if (legacyKey) activeOpsWindows.add(legacyKey);
+  }
+
+  for (const col of ['financial_movements', 'transactions', 'bookings'] as const) {
+    for (const entry of sharedQueryPageStore.listQueries({
+      complexId,
+      collection: col,
+      namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+    })) {
+      const legacyKey = String(entry.extraMeta?.legacyKey ?? '');
+      if (legacyKey && !activeOpsWindows.has(legacyKey)) {
+        sharedQueryPageStore.invalidateQueries({
+          complexId,
+          queryKeys: [entry.queryKey],
+          mode: 'evict',
+        });
+      }
     }
   }
-  if (list.length <= MAX_RETAINED_FINANCE_WINDOWS_PER_COMPLEX) return;
-  list.sort((a, b) => a.retainedAtMs - b.retainedAtMs);
-  const toDelete = list.length - MAX_RETAINED_FINANCE_WINDOWS_PER_COMPLEX;
-  for (let i = 0; i < toDelete; i++) {
-    windowEntries.delete(list[i].key);
-  }
+}
+
+function isMappedMatchRecord(rec: FinanceRawRecord | null | undefined): boolean {
+  return Boolean(
+    rec &&
+      typeof rec === 'object' &&
+      'host_name' in rec &&
+      'court_id' in rec &&
+      'start_time' in rec
+  );
 }
 
 export function storeRetainedFinanceWindow(params: {
@@ -132,25 +154,160 @@ export function storeRetainedFinanceWindow(params: {
   includesLegacyTransactions: boolean;
   retainedAtMs: number;
   expectedEpoch?: number;
+  expectedOpsEpoch?: number;
+  expectedMovEpoch?: number;
+  expectedTxEpoch?: number;
+  expectedBookingEpoch?: number;
 }): boolean {
   const { complexId, expectedEpoch } = params;
   if (expectedEpoch !== undefined && getFinanceCacheEpoch(complexId) !== expectedEpoch) {
     return false;
   }
-  const key = buildWindowKey(complexId, params.window.startMs, params.window.endMs);
-  windowEntries.set(key, {
-    key,
-    complexId,
-    window: { ...params.window },
-    operations: cloneRecords(params.operations),
-    financialMovements: cloneRecords(params.financialMovements),
-    legacyTransactions: cloneRecords(params.legacyTransactions),
-    bookings: cloneRecords(params.bookings),
-    includesBookings: params.includesBookings,
-    includesLegacyTransactions: params.includesLegacyTransactions,
-    retainedAtMs: params.retainedAtMs,
+
+  const windowFilters = {
+    startMs: params.window.startMs,
+    endMs: params.window.endMs,
+    timeZone: params.window.timeZone,
+  };
+  const coverage = {
+    kind: 'time_window' as const,
+    startMs: params.window.startMs,
+    endMs: params.window.endMs,
+    startDate: params.window.startDate,
+    endDate: params.window.endDate,
+    timeZone: params.window.timeZone,
+  };
+  const legacyKey = buildWindowKey(complexId, params.window.startMs, params.window.endMs);
+
+  const bookingIds: string[] = [];
+  const seenBookingIds = new Set<string>();
+  for (const b of params.bookings) {
+    if (!b?.id) continue;
+    const id = String(b.id).trim();
+    if (!id || seenBookingIds.has(id)) continue;
+    seenBookingIds.add(id);
+    bookingIds.push(id);
+
+    const mapped = isMappedMatchRecord(b);
+    // Respetar documentos crudos ya presentes en EntityStore para `bookings` y etiquetar
+    // explícitamente `mapped_match` como `transformed` para nunca satisfacer consumidores raw.
+    if (
+      !sharedEntityStore.hasEntity(complexId, 'bookings', id, {
+        allowStale: false,
+        minFidelity: 'raw',
+        touchAccess: false,
+      })
+    ) {
+      sharedEntityStore.upsertEntity({
+        complexId,
+        collection: 'bookings',
+        documentId: id,
+        data: b,
+        provenance: 'window_query',
+        fidelity: mapped ? 'transformed' : 'raw',
+        representation: mapped ? 'mapped_match' : 'firestore_raw',
+        sourceQueryKey: legacyKey,
+        updatedAtMs: params.retainedAtMs,
+        expectedEpoch: params.expectedBookingEpoch,
+      });
+    }
+  }
+
+  sharedQueryPageStore.setCompleteResult({
+    descriptor: {
+      complexId,
+      collection: 'operations',
+      namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+      filters: windowFilters,
+    },
+    docs: params.operations,
+    completeness: 'complete',
+    coverage,
+    provenance: 'window_query',
+    fidelity: 'raw',
+    representation: 'firestore_raw',
+    updatedAtMs: params.retainedAtMs,
+    expectedEpoch: params.expectedOpsEpoch,
+    extraMeta: {
+      legacyKey,
+      window: { ...params.window },
+      includesBookings: params.includesBookings,
+      includesLegacyTransactions: params.includesLegacyTransactions,
+      bookingIds,
+    },
+    maxEntriesInNamespace: MAX_RETAINED_FINANCE_WINDOWS_PER_COMPLEX,
   });
-  evictOverflowWindowsForComplex(complexId);
+
+  sharedQueryPageStore.setCompleteResult({
+    descriptor: {
+      complexId,
+      collection: 'financial_movements',
+      namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+      filters: windowFilters,
+    },
+    docs: params.financialMovements,
+    completeness: 'complete',
+    coverage,
+    provenance: 'window_query',
+    fidelity: 'raw',
+    representation: 'firestore_raw',
+    updatedAtMs: params.retainedAtMs,
+    expectedEpoch: params.expectedMovEpoch,
+    extraMeta: {
+      legacyKey,
+      window: { ...params.window },
+    },
+    maxEntriesInNamespace: MAX_RETAINED_FINANCE_WINDOWS_PER_COMPLEX,
+  });
+
+  if (params.includesLegacyTransactions) {
+    sharedQueryPageStore.setCompleteResult({
+      descriptor: {
+        complexId,
+        collection: 'transactions',
+        namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+        filters: windowFilters,
+      },
+      docs: params.legacyTransactions,
+      completeness: 'complete',
+      coverage,
+      provenance: 'window_query',
+      fidelity: 'raw',
+      representation: 'firestore_raw',
+      updatedAtMs: params.retainedAtMs,
+      expectedEpoch: params.expectedTxEpoch,
+      extraMeta: {
+        legacyKey,
+        window: { ...params.window },
+      },
+      maxEntriesInNamespace: MAX_RETAINED_FINANCE_WINDOWS_PER_COMPLEX,
+    });
+  }
+
+  if (params.includesBookings) {
+    sharedQueryPageStore.setCompleteResult({
+      descriptor: {
+        complexId,
+        collection: 'bookings',
+        namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+        filters: windowFilters,
+      },
+      docIds: bookingIds,
+      skipEntityUpsert: true,
+      completeness: 'complete',
+      coverage,
+      provenance: 'window_query',
+      updatedAtMs: params.retainedAtMs,
+      expectedEpoch: params.expectedBookingEpoch,
+      extraMeta: {
+        legacyKey,
+        window: { ...params.window },
+      },
+      maxEntriesInNamespace: MAX_RETAINED_FINANCE_WINDOWS_PER_COMPLEX,
+    });
+  }
+
+  pruneOverflowWindowSubQueries(complexId);
   return true;
 }
 
@@ -188,6 +345,221 @@ function filterDocsByWindowOverlap(
   });
 }
 
+export interface FinanceWindowSlicesCacheLookupResult {
+  hit: boolean;
+  isCompleteForRequest: boolean;
+  operations: FinanceRawRecord[] | null;
+  financialMovements: FinanceRawRecord[] | null;
+  legacyTransactions: FinanceRawRecord[] | null;
+  bookings: FinanceRawRecord[] | null;
+  includesBookings: boolean;
+  includesLegacyTransactions: boolean;
+  receivedAtMs: number | null;
+}
+
+export function getCachedFinanceWindowSlicesCoveringRange(params: {
+  complexId: string;
+  startMs: number;
+  endMs: number;
+  timeZone: string;
+  requireBookings: boolean;
+  requireLegacyTransactions: boolean;
+  freshnessTtlMs?: number;
+  nowMs?: number;
+}): FinanceWindowSlicesCacheLookupResult {
+  const {
+    complexId,
+    startMs,
+    endMs,
+    timeZone,
+    requireBookings,
+    requireLegacyTransactions,
+    freshnessTtlMs = DEFAULT_FINANCE_CACHE_TTL_MS,
+    nowMs = Date.now(),
+  } = params;
+
+  const candidateOpsQueries = sharedQueryPageStore.listQueries({
+    complexId,
+    collection: 'operations',
+    namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+  });
+
+  let bestComplete: typeof candidateOpsQueries[number] | null = null;
+  let bestCore: typeof candidateOpsQueries[number] | null = null;
+
+  for (const entry of candidateOpsQueries) {
+    const win = entry.extraMeta?.window as FinanceTimeWindow | undefined;
+    if (!win) continue;
+    if (win.timeZone !== timeZone) continue;
+    if (win.startMs > startMs || win.endMs < endMs) continue;
+    if (!sharedQueryPageStore.isFresh(entry, { freshnessTtlMs, nowMs })) continue;
+
+    const entryUpdatedAt = entry.updatedAtMs ?? 0;
+    if (!bestCore || entryUpdatedAt > (bestCore.updatedAtMs ?? 0)) {
+      bestCore = entry;
+    }
+    const includesBookings = Boolean(entry.extraMeta?.includesBookings);
+    const includesTx = Boolean(entry.extraMeta?.includesLegacyTransactions);
+    const satisfiesBookings = !requireBookings || includesBookings;
+    const satisfiesTx = !requireLegacyTransactions || includesTx;
+    if (satisfiesBookings && satisfiesTx) {
+      if (!bestComplete || entryUpdatedAt > (bestComplete.updatedAtMs ?? 0)) {
+        bestComplete = entry;
+      }
+    }
+  }
+
+  const emptyMiss: FinanceWindowSlicesCacheLookupResult = {
+    hit: false,
+    isCompleteForRequest: false,
+    operations: null,
+    financialMovements: null,
+    legacyTransactions: null,
+    bookings: null,
+    includesBookings: false,
+    includesLegacyTransactions: false,
+    receivedAtMs: null,
+  };
+
+  const chosen = bestComplete ?? bestCore;
+  if (!chosen) {
+    return emptyMiss;
+  }
+
+  const chosenWindow = chosen.extraMeta?.window as FinanceTimeWindow;
+  const includesBookings = Boolean(chosen.extraMeta?.includesBookings);
+  const includesLegacyTransactions = Boolean(chosen.extraMeta?.includesLegacyTransactions);
+  const windowFilters = {
+    startMs: chosenWindow.startMs,
+    endMs: chosenWindow.endMs,
+    timeZone: chosenWindow.timeZone,
+  };
+
+  const movQuery = sharedQueryPageStore.findQuery({
+    complexId,
+    collection: 'financial_movements',
+    namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+    filters: windowFilters,
+  });
+  if (!movQuery || !sharedQueryPageStore.isFresh(movQuery, { freshnessTtlMs, nowMs })) {
+    return emptyMiss;
+  }
+
+  const opsStrict = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(chosen.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs,
+  });
+  const movStrict = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(movQuery.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs,
+  });
+  if (!opsStrict.isIntact || !movStrict.isIntact) {
+    return emptyMiss;
+  }
+
+  const rawOps = opsStrict.items;
+  const rawMovs = movStrict.items;
+
+  let rawTxs: FinanceRawRecord[] | null = null;
+  let effectiveIncludesLegacyTransactions = false;
+  if (includesLegacyTransactions) {
+    const txQuery = sharedQueryPageStore.findQuery({
+      complexId,
+      collection: 'transactions',
+      namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+      filters: windowFilters,
+    });
+    if (txQuery && sharedQueryPageStore.isFresh(txQuery, { freshnessTtlMs, nowMs })) {
+      const txStrict = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(txQuery.queryKey, {
+        allowStale: false,
+        minFidelity: 'raw',
+        nowMs,
+      });
+      if (txStrict.isIntact) {
+        rawTxs = txStrict.items;
+        effectiveIncludesLegacyTransactions = true;
+      }
+    }
+  }
+
+  const isExact = chosenWindow.startMs === startMs && chosenWindow.endMs === endMs;
+  const operations = isExact
+    ? rawOps
+    : filterDocsByWindowOverlap(
+        rawOps,
+        ['createdAt', 'effectiveDate', 'paidAt', 'updatedAt'],
+        startMs,
+        endMs,
+        timeZone
+      );
+  const financialMovements = isExact
+    ? rawMovs
+    : filterDocsByWindowOverlap(
+        rawMovs,
+        ['paidAt', 'effectiveDate', 'createdAt', 'updatedAt'],
+        startMs,
+        endMs,
+        timeZone
+      );
+  const legacyTransactions =
+    rawTxs !== null
+      ? isExact
+        ? rawTxs
+        : filterDocsByWindowOverlap(
+            rawTxs,
+            ['paidAt', 'createdAt', 'date'],
+            startMs,
+            endMs,
+            timeZone
+          )
+      : null;
+
+  let bookings: FinanceRawRecord[] | null = null;
+  let effectiveIncludesBookings = false;
+  if (includesBookings) {
+    const bkQuery = sharedQueryPageStore.findQuery({
+      complexId,
+      collection: 'bookings',
+      namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+      filters: windowFilters,
+    });
+    if (bkQuery && sharedQueryPageStore.isFresh(bkQuery, { freshnessTtlMs, nowMs })) {
+      const bkStrict = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(bkQuery.queryKey, {
+        allowStale: false,
+        minFidelity: 'transformed',
+        nowMs,
+      });
+      if (bkStrict.isIntact) {
+        effectiveIncludesBookings = true;
+        bookings = bkStrict.items.map((rec) =>
+          isMappedMatchRecord(rec)
+            ? rec
+            : (formatBookingToMatch(rec) as unknown as FinanceRawRecord)
+        );
+      }
+    }
+  }
+
+  const isCompleteForRequest = Boolean(
+    (!requireBookings || effectiveIncludesBookings) &&
+      (!requireLegacyTransactions || effectiveIncludesLegacyTransactions)
+  );
+
+  return {
+    hit: true,
+    isCompleteForRequest,
+    operations,
+    financialMovements,
+    legacyTransactions,
+    bookings,
+    includesBookings: effectiveIncludesBookings,
+    includesLegacyTransactions: effectiveIncludesLegacyTransactions,
+    receivedAtMs: chosen.updatedAtMs ?? nowMs,
+  };
+}
+
 export function getCachedFinanceWindowCoveringRange(params: {
   complexId: string;
   startMs: number;
@@ -205,77 +577,17 @@ export function getCachedFinanceWindowCoveringRange(params: {
   bookings: FinanceRawRecord[];
   receivedAtMs: number;
 } | { hit: false } {
-  const {
-    complexId,
-    startMs,
-    endMs,
-    timeZone,
-    requireBookings,
-    requireLegacyTransactions,
-    freshnessTtlMs = DEFAULT_FINANCE_CACHE_TTL_MS,
-    nowMs = Date.now(),
-  } = params;
-
-  let best: RetainedFinanceWindowEntry | null = null;
-  for (const entry of windowEntries.values()) {
-    if (entry.complexId !== complexId) continue;
-    if (entry.window.timeZone !== timeZone) continue;
-    if (requireBookings && !entry.includesBookings) continue;
-    if (requireLegacyTransactions && !entry.includesLegacyTransactions) continue;
-    if (entry.window.startMs > startMs || entry.window.endMs < endMs) continue;
-    if (freshnessTtlMs >= 0 && nowMs - entry.retainedAtMs > freshnessTtlMs) continue;
-    if (!best || entry.retainedAtMs > best.retainedAtMs) {
-      best = entry;
-    }
-  }
-
-  if (!best) {
+  const res = getCachedFinanceWindowSlicesCoveringRange(params);
+  if (!res.hit || !res.isCompleteForRequest) {
     return { hit: false };
   }
-
-  const isExact = best.window.startMs === startMs && best.window.endMs === endMs;
-  if (isExact) {
-    return {
-      hit: true,
-      operations: cloneRecords(best.operations),
-      financialMovements: cloneRecords(best.financialMovements),
-      legacyTransactions: cloneRecords(best.legacyTransactions),
-      bookings: cloneRecords(best.bookings),
-      receivedAtMs: best.retainedAtMs,
-    };
-  }
-
   return {
     hit: true,
-    operations: cloneRecords(
-      filterDocsByWindowOverlap(
-        best.operations,
-        ['createdAt', 'effectiveDate', 'paidAt', 'updatedAt'],
-        startMs,
-        endMs,
-        timeZone
-      )
-    ),
-    financialMovements: cloneRecords(
-      filterDocsByWindowOverlap(
-        best.financialMovements,
-        ['paidAt', 'effectiveDate', 'createdAt', 'updatedAt'],
-        startMs,
-        endMs,
-        timeZone
-      )
-    ),
-    legacyTransactions: cloneRecords(
-      filterDocsByWindowOverlap(
-        best.legacyTransactions,
-        ['paidAt', 'createdAt', 'date'],
-        startMs,
-        endMs,
-        timeZone
-      )
-    ),
-    bookings: cloneRecords(best.bookings),
-    receivedAtMs: best.retainedAtMs,
+    operations: res.operations ?? [],
+    financialMovements: res.financialMovements ?? [],
+    legacyTransactions: res.legacyTransactions ?? [],
+    bookings: res.bookings ?? [],
+    receivedAtMs: res.receivedAtMs ?? Date.now(),
   };
 }
 
@@ -288,20 +600,71 @@ export function storeRetainedPendingDebts(params: {
   includesLegacyTransactions: boolean;
   retainedAtMs: number;
   expectedEpoch?: number;
+  expectedOpsEpoch?: number;
+  expectedTxEpoch?: number;
+  expectedBookingEpoch?: number;
 }): boolean {
   const { complexId, expectedEpoch } = params;
   if (expectedEpoch !== undefined && getFinanceCacheEpoch(complexId) !== expectedEpoch) {
     return false;
   }
-  pendingEntries.set(complexId, {
-    complexId,
-    operations: cloneRecords(params.operations),
-    legacyTransactions: cloneRecords(params.legacyTransactions),
-    legacyBookings: cloneRecords(params.legacyBookings),
-    includesLegacyBookings: params.includesLegacyBookings,
-    includesLegacyTransactions: params.includesLegacyTransactions,
-    retainedAtMs: params.retainedAtMs,
+
+  sharedQueryPageStore.setCompleteResult({
+    descriptor: {
+      complexId,
+      collection: 'operations',
+      namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+    },
+    docs: params.operations,
+    completeness: 'complete',
+    coverage: { kind: 'unbounded_filter' },
+    provenance: 'window_query',
+    fidelity: 'raw',
+    representation: 'firestore_raw',
+    updatedAtMs: params.retainedAtMs,
+    expectedEpoch: params.expectedOpsEpoch,
+    extraMeta: {
+      includesLegacyBookings: params.includesLegacyBookings,
+      includesLegacyTransactions: params.includesLegacyTransactions,
+    },
   });
+
+  if (params.includesLegacyTransactions) {
+    sharedQueryPageStore.setCompleteResult({
+      descriptor: {
+        complexId,
+        collection: 'transactions',
+        namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+      },
+      docs: params.legacyTransactions,
+      completeness: 'complete',
+      coverage: { kind: 'unbounded_filter' },
+      provenance: 'window_query',
+      fidelity: 'raw',
+      representation: 'firestore_raw',
+      updatedAtMs: params.retainedAtMs,
+      expectedEpoch: params.expectedTxEpoch,
+    });
+  }
+
+  if (params.includesLegacyBookings) {
+    sharedQueryPageStore.setCompleteResult({
+      descriptor: {
+        complexId,
+        collection: 'bookings',
+        namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+      },
+      docs: params.legacyBookings,
+      completeness: 'complete',
+      coverage: { kind: 'unbounded_filter' },
+      provenance: 'window_query',
+      fidelity: 'raw',
+      representation: 'firestore_raw',
+      updatedAtMs: params.retainedAtMs,
+      expectedEpoch: params.expectedBookingEpoch,
+    });
+  }
+
   return true;
 }
 
@@ -326,18 +689,77 @@ export function getCachedPendingDebts(params: {
     nowMs = Date.now(),
   } = params;
 
-  const entry = pendingEntries.get(complexId);
-  if (!entry) return { hit: false };
-  if (requireLegacyBookings && !entry.includesLegacyBookings) return { hit: false };
-  if (requireLegacyTransactions && !entry.includesLegacyTransactions) return { hit: false };
-  if (freshnessTtlMs >= 0 && nowMs - entry.retainedAtMs > freshnessTtlMs) return { hit: false };
+  const opsEntry = sharedQueryPageStore.findQuery({
+    complexId,
+    collection: 'operations',
+    namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+  });
+  if (!opsEntry || !sharedQueryPageStore.isFresh(opsEntry, { freshnessTtlMs, nowMs })) {
+    return { hit: false };
+  }
+
+  const includesLegacyBookings = Boolean(opsEntry.extraMeta?.includesLegacyBookings);
+  const includesLegacyTransactions = Boolean(opsEntry.extraMeta?.includesLegacyTransactions);
+  if (requireLegacyBookings && !includesLegacyBookings) return { hit: false };
+  if (requireLegacyTransactions && !includesLegacyTransactions) return { hit: false };
+
+  const opsStrict = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(opsEntry.queryKey, {
+    allowStale: false,
+    minFidelity: 'raw',
+    nowMs,
+  });
+  if (!opsStrict.isIntact) {
+    return { hit: false };
+  }
+
+  let legacyTransactions: FinanceRawRecord[] = [];
+  if (includesLegacyTransactions) {
+    const txEntry = sharedQueryPageStore.findQuery({
+      complexId,
+      collection: 'transactions',
+      namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+    });
+    if (!txEntry || !sharedQueryPageStore.isFresh(txEntry, { freshnessTtlMs, nowMs })) {
+      return { hit: false };
+    }
+    const txStrict = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(txEntry.queryKey, {
+      allowStale: false,
+      minFidelity: 'raw',
+      nowMs,
+    });
+    if (!txStrict.isIntact) {
+      return { hit: false };
+    }
+    legacyTransactions = txStrict.items;
+  }
+
+  let legacyBookings: FinanceRawRecord[] = [];
+  if (includesLegacyBookings) {
+    const bkEntry = sharedQueryPageStore.findQuery({
+      complexId,
+      collection: 'bookings',
+      namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+    });
+    if (!bkEntry || !sharedQueryPageStore.isFresh(bkEntry, { freshnessTtlMs, nowMs })) {
+      return { hit: false };
+    }
+    const bkStrict = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(bkEntry.queryKey, {
+      allowStale: false,
+      minFidelity: 'raw',
+      nowMs,
+    });
+    if (!bkStrict.isIntact) {
+      return { hit: false };
+    }
+    legacyBookings = bkStrict.items;
+  }
 
   return {
     hit: true,
-    operations: cloneRecords(entry.operations),
-    legacyTransactions: cloneRecords(entry.legacyTransactions),
-    legacyBookings: cloneRecords(entry.legacyBookings),
-    receivedAtMs: entry.retainedAtMs,
+    operations: opsStrict.items,
+    legacyTransactions,
+    legacyBookings,
+    receivedAtMs: opsEntry.updatedAtMs ?? nowMs,
   };
 }
 
@@ -345,26 +767,45 @@ export function invalidateFinanceCache(complexId?: string): number {
   let removed = 0;
 
   if (!complexId) {
-    bumpFinanceCacheEpoch();
-    removed = windowEntries.size + pendingEntries.size;
-    windowEntries.clear();
-    pendingEntries.clear();
+    bumpFinanceCacheEpoch(undefined, true);
+    removed += sharedQueryPageStore.invalidateQueries({
+      collection: ['operations', 'financial_movements', 'transactions'],
+      mode: 'evict',
+    });
+    removed += sharedQueryPageStore.invalidateQueries({
+      collection: 'bookings',
+      namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+      mode: 'evict',
+    });
+    removed += sharedQueryPageStore.invalidateQueries({
+      collection: 'bookings',
+      namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+      mode: 'evict',
+    });
     notifyFinanceInvalidation();
     return removed;
   }
 
   const cleanComplexId = assertValidFinanceComplexId(complexId, 'cache_lookup');
-  bumpFinanceCacheEpoch(cleanComplexId);
+  bumpFinanceCacheEpoch(cleanComplexId, true);
 
-  for (const [key, entry] of windowEntries.entries()) {
-    if (entry.complexId === cleanComplexId) {
-      windowEntries.delete(key);
-      removed += 1;
-    }
-  }
-  if (pendingEntries.delete(cleanComplexId)) {
-    removed += 1;
-  }
+  removed += sharedQueryPageStore.invalidateQueries({
+    complexId: cleanComplexId,
+    collection: ['operations', 'financial_movements', 'transactions'],
+    mode: 'evict',
+  });
+  removed += sharedQueryPageStore.invalidateQueries({
+    complexId: cleanComplexId,
+    collection: 'bookings',
+    namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+    mode: 'evict',
+  });
+  removed += sharedQueryPageStore.invalidateQueries({
+    complexId: cleanComplexId,
+    collection: 'bookings',
+    namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+    mode: 'evict',
+  });
 
   notifyFinanceInvalidation(cleanComplexId);
   return removed;
@@ -372,16 +813,22 @@ export function invalidateFinanceCache(complexId?: string): number {
 
 export function getFinanceCacheStats(complexId?: string): FinanceCacheStats {
   const cleanComplexId = complexId ? String(complexId).trim() : undefined;
-  const windowKeys: string[] = [];
-  for (const entry of windowEntries.values()) {
-    if (cleanComplexId && entry.complexId !== cleanComplexId) continue;
-    windowKeys.push(entry.key);
-  }
-  const pendingKeys: string[] = [];
-  for (const key of pendingEntries.keys()) {
-    if (cleanComplexId && key !== cleanComplexId) continue;
-    pendingKeys.push(key);
-  }
+  const windowOps = sharedQueryPageStore.listQueries({
+    ...(cleanComplexId ? { complexId: cleanComplexId } : {}),
+    collection: 'operations',
+    namespace: FINANCE_QUERY_NAMESPACES.WINDOW,
+  });
+  const pendingOps = sharedQueryPageStore.listQueries({
+    ...(cleanComplexId ? { complexId: cleanComplexId } : {}),
+    collection: 'operations',
+    namespace: FINANCE_QUERY_NAMESPACES.PENDING,
+  });
+
+  const windowKeys = windowOps.map((entry) =>
+    String(entry.extraMeta?.legacyKey ?? entry.queryKey)
+  );
+  const pendingKeys = pendingOps.map((entry) => entry.complexId);
+
   return {
     windowEntryCount: windowKeys.length,
     pendingEntryCount: pendingKeys.length,
@@ -391,8 +838,13 @@ export function getFinanceCacheStats(complexId?: string): FinanceCacheStats {
 }
 
 export function resetFinanceQueryStateForTests(): void {
-  windowEntries.clear();
-  pendingEntries.clear();
-  cacheEpochByComplex.clear();
+  writeGuardEpochByComplex.clear();
   invalidationListeners.clear();
+
+  for (const col of ['operations', 'financial_movements', 'transactions'] as const) {
+    sharedQueryPageStore.clearScope(undefined, col);
+    sharedEntityStore.clearScope(undefined, col);
+  }
+  sharedQueryPageStore.clearScope(undefined, 'bookings', FINANCE_QUERY_NAMESPACES.PENDING);
+  sharedQueryPageStore.clearScope(undefined, 'bookings', FINANCE_QUERY_NAMESPACES.WINDOW);
 }

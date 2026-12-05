@@ -319,14 +319,14 @@ test('JOGO ETAPA 4 — Optimización integral de lecturas Firestore en Finanzas'
     assert.equal(subsSrc.includes('subscribeToCourts'), true);
     assert.equal(subsSrc.includes('subscribeToVenueProfile'), true);
 
-    // App.tsx conserva subscribeToBookings y bookings={activeBookings} para CRM/Reportes, pero NO lo pasa a FinanceView
+    // Tras Etapa 8, App.tsx retiró subscribeToBookings y NO pasa activeBookings a FinanceView
     const financeBranchStart = appSrc.indexOf("{activeTab === 'finance'");
     const financeBranchEnd = appSrc.indexOf("{activeTab === 'profile'");
     assert.ok(financeBranchStart >= 0 && financeBranchEnd > financeBranchStart);
     const financeBranchSrc = appSrc.slice(financeBranchStart, financeBranchEnd);
-    assert.match(appSrc, /subscribeToBookings\(/);
+    assert.doesNotMatch(appSrc, /subscribeToBookings\(/);
     assert.equal(financeBranchSrc.includes('bookings={activeBookings}'), false);
-    assert.match(appSrc, /<UserDetailModal[\s\S]*?bookings=\{activeBookings\}/);
+    assert.match(appSrc, /<UserDetailModal[\s\S]*?\/>/);
 
     // weeklyReportPdfGenerator usa fetchFinanceWindowData y no escanea colecciones completas con getDocs(where('complexId', ...))
     assert.equal(pdfSrc.includes('fetchFinanceWindowData'), true);
@@ -1486,8 +1486,8 @@ test('JOGO ETAPA 4 — Optimización integral de lecturas Firestore en Finanzas'
       'Falta cancelación de secuencia modal en cierres/eliminaciones/edición'
     );
 
-    // weeklyReportPdfGenerator: no traga errores de fetchFinanceWindowData produciendo PDFs en $0
-    const pdfCatchIdx = pdfSrc.indexOf("'[ReportPDF] Error fetching bounded finance window:'");
+    // weeklyReportPdfGenerator: no traga errores de fetchFinanceWindowData / fetchReportBookingsForPeriod produciendo PDFs en $0
+    const pdfCatchIdx = pdfSrc.indexOf("'[ReportPDF] Error fetching bounded report window:'");
     assert.ok(pdfCatchIdx >= 0);
     const catchBlock = pdfSrc.slice(pdfCatchIdx, pdfCatchIdx + 120);
     assert.match(catchBlock, /\bthrow e;/);
@@ -1534,9 +1534,10 @@ test('JOGO ETAPA 4 — Optimización integral de lecturas Firestore en Finanzas'
     assert.equal(afterTtl.fromCache, false);
 
     // Error transitorio en lectura puntual permite reintento exitoso posterior
+    // (forceRefresh: true ejercita el camino de red aunque la ventana previa ya haya hidratado EntityStore)
     mock.setInjectedErrorOnce({ code: 'unavailable', message: 'Network drop' });
     await assert.rejects(
-      () => fetchOperationById('c_ttl', 'op_ttl', { adapter: mock.financeAdapter }),
+      () => fetchOperationById('c_ttl', 'op_ttl', { adapter: mock.financeAdapter, forceRefresh: true }),
       (err: any) => err instanceof FinanceQueryError && err.code === 'unavailable'
     );
     const recovered = await fetchOperationById('c_ttl', 'op_ttl', { adapter: mock.financeAdapter });

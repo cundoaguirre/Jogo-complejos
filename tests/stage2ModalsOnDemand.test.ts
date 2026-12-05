@@ -790,6 +790,7 @@ test('ETAPA 2 — FinanceChartModal: ventanas acotadas, caché compartida, abort
     () => inFlight,
     (err: unknown) => Boolean(err && (err as any).name === 'AbortError')
   );
+  await new Promise((r) => setTimeout(r, 35));
 
   // 5. Error propagado sin ocultarse como $0
   slowMock.setGetDocsErrorOnce({ code: 'permission-denied', message: 'Sin permisos' });
@@ -877,8 +878,8 @@ test('ETAPA 2 — Verificación SSR de UI explícita e invariantes de arquitectu
   assert.equal(financeChartSource.includes('subscribeToBookings'), false);
   assert.equal(financeChartSource.includes('subscribeToVenueProfile'), false);
 
-  // 2. App.tsx ya no pasa bookings={activeBookings} a DemandHeatmapModal, pero mantiene la suscripción global para módulos no migrados
-  assert.match(appSource, /subscribeToBookings\(/);
+  // 2. App.tsx ya no pasa bookings={activeBookings} a DemandHeatmapModal y en Etapa 8 retiró definitivamente subscribeToBookings global
+  assert.doesNotMatch(appSource, /subscribeToBookings\(/);
   assert.doesNotMatch(appSource, /<DemandHeatmapModal[^>]*bookings=\{activeBookings\}/);
 
   // 3. DemandHeatmapModal en modo 'all' inicial sin propBookings muestra carga explícita (no automática)

@@ -1303,6 +1303,14 @@ export function evaluateBillingNoticeState(
 
 const syncedBookingIds = new Set<string>();
 
+export function getSyncedBookingIdsSet(): Set<string> {
+  return syncedBookingIds;
+}
+
+export function resetSyncedBookingIdsForTests(): void {
+  syncedBookingIds.clear();
+}
+
 /**
  * Selecciona los IDs de reservas del complejo activo cuyo estado es 'confirmado'/'confirmed'/'activa'
  * y cuyo instante real de finalización ya ocurrió según la zona horaria y ventana operativa del complejo

@@ -3,10 +3,12 @@ import type {
   DocumentData,
   DocumentReference,
   DocumentSnapshot,
+  FieldValue,
   Firestore,
   Query,
   QueryConstraint,
   QuerySnapshot,
+  WriteBatch,
 } from 'firebase/firestore';
 import type { Match, User } from '../../types';
 
@@ -24,7 +26,27 @@ export type BookingQueryOperation =
   | 'subscribe_range'
   | 'fetch_page'
   | 'fetch_by_id'
+  | 'fetch_weekly_billing'
+  | 'sync_played_bookings'
+  | 'fetch_crm_bookings'
+  | 'fetch_user_detail_bookings'
+  | 'fetch_analytics_bookings'
+  | 'fetch_report_bookings'
   | 'cache_lookup';
+
+export interface BookingCacheInvalidationEvent {
+  complexId?: string;
+  range?: BookingQueryDateRange;
+  reason?: string;
+  createdSource?: string;
+}
+
+export interface BookingBatchWriteAdapter {
+  db: Firestore;
+  doc: (firestore: Firestore, path: string, ...pathSegments: string[]) => DocumentReference<DocumentData>;
+  writeBatch: (firestore: Firestore) => WriteBatch;
+  serverTimestamp: () => FieldValue;
+}
 
 export interface BookingQueryDateRange {
   startDate: string;
@@ -108,6 +130,7 @@ export interface BookingQueryAdapter {
   orderBy: (fieldPath: string, directionStr?: 'asc' | 'desc') => QueryConstraint;
   limit: (limitCount: number) => QueryConstraint;
   startAfter: (snapshot: DocumentSnapshot<DocumentData>) => QueryConstraint;
+  documentId?: () => unknown;
   getDoc: (reference: DocumentReference<DocumentData>) => Promise<DocumentSnapshot<DocumentData>>;
   getDocs: (queryRef: Query<DocumentData>) => Promise<QuerySnapshot<DocumentData>>;
   onSnapshot: (
@@ -147,21 +170,31 @@ export interface FetchBookingsPageParams {
   cursor?: BookingPageCursor | null;
   direction?: 'asc' | 'desc';
   users?: User[];
+  useCache?: boolean;
+  forceRefresh?: boolean;
+  freshnessTtlMs?: number;
+  signal?: AbortSignal;
   adapter?: BookingQueryAdapter;
 }
 
 export interface FetchBookingsPageResult {
   items: Match[];
+  rawRecords?: BookingRawRecord[];
   nextCursor: BookingPageCursor | null;
   hasMore: boolean;
   pageSize: number;
   direction: 'asc' | 'desc';
   rawDocCount: number;
   coverage: BookingRangeCoverage;
+  fromCache?: boolean;
 }
 
 export interface FetchBookingByIdOptions {
   users?: User[];
+  useCache?: boolean;
+  forceRefresh?: boolean;
+  freshnessTtlMs?: number;
+  signal?: AbortSignal;
   adapter?: BookingQueryAdapter;
 }
 

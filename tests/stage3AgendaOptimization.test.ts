@@ -940,9 +940,10 @@ test('ETAPA 3 — OPTIMIZACIÓN INTEGRAL DE LECTURAS DE FIRESTORE EN AGENDA', as
         'Los modales de detalle/cobro de Agenda en App.tsx deben recibir solo [selectedMatch]'
       );
 
-      // La suscripción raíz de App.tsx permanece para Finanzas / CRM / Cobranza semanal
+      // Tras Etapa 8, la suscripción global subscribeToBookings y activeBookings fueron retiradas de App.tsx
       assert.ok(appSrc.includes('<FinanceView'));
-      assert.ok(appSrc.includes('bookings={activeBookings}'));
+      assert.equal(appSrc.includes('subscribeToBookings('), false);
+      assert.equal(appSrc.includes('const [activeBookings, setActiveBookings]'), false);
     }
   );
 });

@@ -8,14 +8,13 @@
 import jsPDF from 'jspdf';
 import { doc as firestoreDoc, getDoc } from 'firebase/firestore';
 import { db } from './firebase';
+import { subscribeToComplejoDoc } from './firestoreSync';
+import type { BookingQueryAdapter } from './bookings';
+import { fetchFinanceWindowData, type FinanceQueryAdapter } from './financeQueries';
 import {
-  subscribeToComplejoDoc,
-  getCachedBookingsForComplex,
-  getCachedOperationsForComplex,
-  getCachedFinancialMovementsForComplex,
-  getCachedTransactionsForComplex
-} from './firestoreSync';
-import { fetchFinanceWindowData } from './financeQueries';
+  fetchReportBookingsForPeriod,
+  hydrateMissingReportLinkedBookings
+} from './reportQueries';
 import { parseYmdRangeToPeriod } from '../modules/finance/domain/period';
 import { unifyOperations } from '../modules/finance/domain/operations';
 import { unifyMovements } from '../modules/finance/domain/movements';
@@ -43,6 +42,10 @@ export interface UnifiedReportOptions {
   transactions?: any[];
   venueProfile?: any;
   courts?: any[];
+  signal?: AbortSignal;
+  forceRefresh?: boolean;
+  bookingAdapter?: BookingQueryAdapter;
+  financeAdapter?: FinanceQueryAdapter;
 }
 
 export type WeeklyReportParams = UnifiedReportOptions;
@@ -284,7 +287,11 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
     financialMovements: propMovements,
     transactions: propTransactions,
     venueProfile: propVenue,
-    courts: propCourts
+    courts: propCourts,
+    signal,
+    forceRefresh,
+    bookingAdapter,
+    financeAdapter
   } = params;
 
   const isMonthly = periodType === 'monthly';
@@ -292,8 +299,12 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
   const targetIds = targetId ? [targetId] : [];
   const complexName = (rawComplexName || 'Complejo Deportivo').trim();
 
+  if (signal?.aborted) {
+    throw Object.assign(new Error('Generación de reporte cancelada.'), { name: 'AbortError' });
+  }
+
   // ---------------------------------------------------------------------------
-  // 1. Obtención y Resiliencia Controlada de Datos (solo fallback si prop === undefined)
+  // 1. Obtención y Resiliencia Controlada de Datos (acotado al período, sin caché global)
   // ---------------------------------------------------------------------------
   const hasPropVenue = propVenue !== undefined;
   const hasPropCourts = propCourts !== undefined;
@@ -337,104 +348,94 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
     console.warn('[ReportPDF] Error resolving courts:', e);
   }
 
+  if (signal?.aborted) {
+    throw Object.assign(new Error('Generación de reporte cancelada.'), { name: 'AbortError' });
+  }
+
   const reportTimeZone = resolveTemporalTimeZone(venueProfile);
   const reportRange = parseYmdRangeToPeriod(startDateStr, endDateStr, periodType, reportTimeZone);
   const reportWindowStartMs = reportRange.previous.start.getTime();
   const reportWindowEndMs = reportRange.current.end.getTime();
 
-  const windowFallbackNeededFor = {
-    bookings: false,
-    operations: false,
-    movements: false,
-    transactions: false
-  };
+  const needFinanceWindow = !hasPropOperations || !hasPropMovements || !hasPropTransactions;
+  const needBookings = !hasPropBookings;
 
-  if (!hasPropBookings && targetIds.length > 0) {
-    const bMap = new Map<string, any>();
-    for (const tId of targetIds) {
-      const cachedB = getCachedBookingsForComplex(tId);
-      if (Array.isArray(cachedB)) {
-        cachedB.forEach(b => bMap.set(String(b.id), b));
-      } else {
-        windowFallbackNeededFor.bookings = true;
-      }
-    }
-    if (!windowFallbackNeededFor.bookings) bookings = Array.from(bMap.values());
-  }
-
-  if (!hasPropOperations && targetIds.length > 0) {
-    const oMap = new Map<string, any>();
-    for (const tId of targetIds) {
-      const cachedO = getCachedOperationsForComplex(tId);
-      if (Array.isArray(cachedO)) {
-        cachedO.forEach(o => oMap.set(String(o.id), o));
-      } else {
-        windowFallbackNeededFor.operations = true;
-      }
-    }
-    if (!windowFallbackNeededFor.operations) operations = Array.from(oMap.values());
-  }
-
-  if (!hasPropMovements && targetIds.length > 0) {
-    const mMap = new Map<string, any>();
-    for (const tId of targetIds) {
-      const cachedM = getCachedFinancialMovementsForComplex(tId);
-      if (Array.isArray(cachedM)) {
-        cachedM.forEach(m => mMap.set(String(m.id), m));
-      } else {
-        windowFallbackNeededFor.movements = true;
-      }
-    }
-    if (!windowFallbackNeededFor.movements) movements = Array.from(mMap.values());
-  }
-
-  if (!hasPropTransactions && targetIds.length > 0) {
-    const tMap = new Map<string, any>();
-    for (const tId of targetIds) {
-      const cachedT = getCachedTransactionsForComplex(tId);
-      if (Array.isArray(cachedT)) {
-        cachedT.forEach(t => tMap.set(String(t.id), t));
-      } else {
-        windowFallbackNeededFor.transactions = true;
-      }
-    }
-    if (!windowFallbackNeededFor.transactions) legacyTransactions = Array.from(tMap.values());
-  }
-
-  if (
-    targetIds.length > 0 &&
-    (windowFallbackNeededFor.bookings ||
-      windowFallbackNeededFor.operations ||
-      windowFallbackNeededFor.movements ||
-      windowFallbackNeededFor.transactions)
-  ) {
+  if (targetIds.length > 0 && (needFinanceWindow || needBookings)) {
     try {
-      const windowResults = await Promise.all(
-        targetIds.map(tId =>
-          fetchFinanceWindowData({
-            complexId: tId,
-            startMs: reportWindowStartMs,
-            endMs: reportWindowEndMs,
-            timeZone: reportTimeZone,
-            includeBookings: windowFallbackNeededFor.bookings,
-            includeLegacyTransactions: windowFallbackNeededFor.transactions
-          })
-        )
-      );
-      if (windowFallbackNeededFor.bookings) {
-        bookings = windowResults.flatMap(r => r.bookings);
+      const [financeResults, bookingResults] = await Promise.all([
+        needFinanceWindow
+          ? Promise.all(
+              targetIds.map(tId =>
+                fetchFinanceWindowData({
+                  complexId: tId,
+                  startMs: reportWindowStartMs,
+                  endMs: reportWindowEndMs,
+                  timeZone: reportTimeZone,
+                  includeBookings: false,
+                  includeLegacyTransactions: !hasPropTransactions,
+                  forceRefresh,
+                  signal,
+                  adapter: financeAdapter
+                })
+              )
+            )
+          : Promise.resolve(null),
+        needBookings
+          ? Promise.all(
+              targetIds.map(tId =>
+                fetchReportBookingsForPeriod({
+                  complexId: tId,
+                  startDateStr,
+                  endDateStr,
+                  periodType,
+                  timeZone: reportTimeZone,
+                  forceRefresh,
+                  signal,
+                  adapter: bookingAdapter
+                })
+              )
+            )
+          : Promise.resolve(null)
+      ]);
+
+      if (financeResults) {
+        if (!hasPropOperations) {
+          operations = financeResults.flatMap(r => r.operations);
+        }
+        if (!hasPropMovements) {
+          movements = financeResults.flatMap(r => r.financialMovements);
+        }
+        if (!hasPropTransactions) {
+          legacyTransactions = financeResults.flatMap(r => r.legacyTransactions);
+        }
       }
-      if (windowFallbackNeededFor.operations) {
-        operations = windowResults.flatMap(r => r.operations);
-      }
-      if (windowFallbackNeededFor.movements) {
-        movements = windowResults.flatMap(r => r.financialMovements);
-      }
-      if (windowFallbackNeededFor.transactions) {
-        legacyTransactions = windowResults.flatMap(r => r.legacyTransactions);
+
+      if (bookingResults) {
+        const rangeBookings = bookingResults.flatMap(r => r.bookings);
+        const hydratedByComplex = await Promise.all(
+          targetIds.map(tId =>
+            hydrateMissingReportLinkedBookings({
+              complexId: tId,
+              bookings: targetIds.length === 1
+                ? rangeBookings
+                : rangeBookings.filter(b => String(b?.complexId ?? '') === tId),
+              operations: targetIds.length === 1
+                ? operations
+                : operations.filter(o => String(o?.complexId ?? '') === tId),
+              financialMovements: targetIds.length === 1
+                ? movements
+                : movements.filter(m => String(m?.complexId ?? '') === tId),
+              signal,
+              adapter: bookingAdapter
+            })
+          )
+        );
+        bookings = hydratedByComplex.flatMap(h => h.bookings);
       }
     } catch (e) {
-      console.error('[ReportPDF] Error fetching bounded finance window:', e);
+      if ((e as any)?.name !== 'AbortError') {
+        console.error('[ReportPDF] Error fetching bounded report window:', e);
+      }
       throw e;
     }
   }

@@ -24,13 +24,18 @@ import { PayBalanceModal } from './components/PayBalanceModal';
 import { MembersModal } from './components/MembersModal';
 import { DemandHeatmapModal } from './components/DemandHeatmapModal';
 import { 
-  calculateWeeklyObligations, 
   evaluateBillingNoticeState, 
-  syncPlayedBookings,
   subscribeComplexPaymentObligations,
   type WeeklyPaymentObligation,
   type BillingNoticeState 
 } from './lib/weeklyBilling';
+import {
+  usePlayedBookingsSync,
+  useWeeklyBilling,
+} from './modules/billing';
+import { useCrmBookings, useUserDetailBookings } from './modules/crm';
+import { useCohortBookings } from './modules/analytics';
+import { computeRetentionCohorts } from './lib/analyticsCohortQueries';
 import { createSaasInvitation } from './lib/invitations';
 import { calculateUserLifecycleMetrics, formatDDMMYY, parseYMD, differenceInCalendarDays, isBookingPlayed, type UserLifecycleMetrics } from './lib/userMetrics';
 import { buildCrmActivityIndex, normalizePhoneNumber, isGenericPlaceholderName, findMatchingLocalUser, isUserHiddenForComplex } from './lib/crmActivityIndex';
@@ -54,7 +59,6 @@ import { db, auth } from './lib/firebase';
 import { 
   getActiveComplexId,
   formatBookingToMatch,
-  subscribeToBookings,
   createBookingInFirestore,
   updateBookingInFirestore,
   deleteBookingInFirestore,
@@ -558,7 +562,7 @@ const UserDetailModal = ({
   onUserUpdated,
   complexId = '',
   existingUsers = [],
-  bookings = [],
+  bookings,
   onSelectBooking
 }: { 
   user: User | null; 
@@ -586,6 +590,23 @@ const UserDetailModal = ({
   const [cardModalOperation, setCardModalOperation] = useState<OperationDocument | null>(null);
   const [ticketModalMovements, setTicketModalMovements] = useState<FinancialMovementDocument[]>([]);
   const [settleModalTarget, setSettleModalTarget] = useState<any | null>(null);
+
+  const hasProvidedBookings = bookings !== undefined;
+  const {
+    bookings: fetchedUserDetailBookings,
+    hasLoaded: hasLoadedUserDetailBookings,
+    isLoading: isLoadingUserDetailBookings,
+    error: userDetailBookingsError,
+    retry: retryUserDetailBookings,
+  } = useUserDetailBookings({
+    complexId,
+    complexDoc: venueProfile,
+    enabled: Boolean(currentUser && complexId && !hasProvidedBookings),
+  });
+
+  const resolvedBookings = hasProvidedBookings ? (bookings ?? []) : fetchedUserDetailBookings;
+  const isInitialBookingsLoading =
+    !hasProvidedBookings && isLoadingUserDetailBookings && !hasLoadedUserDetailBookings && !userDetailBookingsError;
 
   useEffect(() => {
     setCurrentUser(user);
@@ -723,7 +744,7 @@ const UserDetailModal = ({
     const userHistoricalIds = Array.isArray(currentUser.historicalIds) ? currentUser.historicalIds.map(String) : [];
     if (currentUser.historicalId) userHistoricalIds.push(String(currentUser.historicalId));
 
-    return (bookings || []).filter((b: any) => {
+    return (resolvedBookings || []).filter((b: any) => {
       // 1. Direct ID match
       if (b.userId && String(b.userId) === userIdStr) return true;
       if (b.host_id && String(b.host_id) === userIdStr) return true;
@@ -746,7 +767,7 @@ const UserDetailModal = ({
 
       return false;
     });
-  }, [bookings, currentUser, normUserPhone]);
+  }, [resolvedBookings, currentUser, normUserPhone]);
 
   // Filter bookings where user participated as host or guest in match.players (for Games/Lifecycle)
   const userParticipatedBookings = useMemo(() => {
@@ -756,7 +777,7 @@ const UserDetailModal = ({
     const userHistoricalIds = Array.isArray(currentUser.historicalIds) ? currentUser.historicalIds.map(String) : [];
     if (currentUser.historicalId) userHistoricalIds.push(String(currentUser.historicalId));
 
-    return (bookings || []).filter((b: any) => {
+    return (resolvedBookings || []).filter((b: any) => {
       // 1. Host match
       if (b.userId && String(b.userId) === userIdStr) return true;
       if (b.host_id && String(b.host_id) === userIdStr) return true;
@@ -782,7 +803,7 @@ const UserDetailModal = ({
 
       return false;
     });
-  }, [bookings, currentUser, normUserPhone]);
+  }, [resolvedBookings, currentUser, normUserPhone]);
 
   const effectiveVenueContext = useMemo(
     () => venueProfile || (complexId ? getCachedVenueProfile(complexId) : null),
@@ -796,11 +817,11 @@ const UserDetailModal = ({
       complexId,
       operations,
       legacyTransactions,
-      bookings,
+      bookings: resolvedBookings,
       normUserPhone,
       formatDate: (d, tf) => formatTimelineDate(d, tf, effectiveVenueContext)
     });
-  }, [currentUser, operations, legacyTransactions, bookings, complexId, normUserPhone, effectiveVenueContext]);
+  }, [currentUser, operations, legacyTransactions, resolvedBookings, complexId, normUserPhone, effectiveVenueContext]);
 
   // Exclusive pending operations with real pending balance > 0
   const pendingOperations = useMemo(() => {
@@ -992,8 +1013,33 @@ const UserDetailModal = ({
             className="flex-1 overflow-y-auto px-6 py-4 pb-24"
             onClick={() => setActiveTooltip(null)}
           >
+            {userDetailBookingsError && (activeSection === 'Datos' || activeSection === 'Historial') && (
+              <div className="mb-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs text-red-700 font-medium">
+                  <AlertCircle size={16} className="shrink-0" />
+                  <span>{userDetailBookingsError.message || 'No se pudieron cargar las reservas del cliente.'}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    retryUserDetailBookings();
+                  }}
+                  className="shrink-0 px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 cursor-pointer"
+                >
+                  Reintentar
+                </button>
+              </div>
+            )}
+
             {/* SECCIÓN 1: DATOS */}
-            {activeSection === 'Datos' && (
+            {activeSection === 'Datos' && isInitialBookingsLoading && (
+              <div className="py-12 flex flex-col items-center justify-center gap-2 text-gray-500">
+                <Loader2 size={24} className="animate-spin text-[#129D44]" />
+                <span className="text-sm font-medium">Cargando métricas de reservas...</span>
+              </div>
+            )}
+            {activeSection === 'Datos' && !isInitialBookingsLoading && (!userDetailBookingsError || hasLoadedUserDetailBookings || hasProvidedBookings) && (
               <div className="grid grid-cols-2 gap-x-6 gap-y-5">
                 {/* Columna 1 */}
                 <div className="space-y-5">
@@ -1292,7 +1338,13 @@ const UserDetailModal = ({
             )}
 
             {/* SECCIÓN 2: HISTORIAL */}
-            {activeSection === 'Historial' && (
+            {activeSection === 'Historial' && isInitialBookingsLoading && (
+              <div className="py-12 flex flex-col items-center justify-center gap-2 text-gray-500">
+                <Loader2 size={24} className="animate-spin text-[#129D44]" />
+                <span className="text-sm font-medium">Cargando historial comercial...</span>
+              </div>
+            )}
+            {activeSection === 'Historial' && !isInitialBookingsLoading && (!userDetailBookingsError || hasLoadedUserDetailBookings || hasProvidedBookings) && (
               <div className="space-y-6">
                 {/* Saldos pendientes */}
                 <div>
@@ -1577,7 +1629,7 @@ const UserDetailModal = ({
         operation={cardModalOperation}
         movements={ticketModalMovements}
         users={existingUsers}
-        bookings={bookings}
+        bookings={resolvedBookings}
         complexId={complexId}
         onOpenFullTicket={(op) => {
           setTicketModalOperation(op);
@@ -1618,7 +1670,7 @@ const UserDetailModal = ({
         operatorName={auth.currentUser?.displayName || undefined}
         originSection="operations"
         users={existingUsers}
-        bookings={bookings}
+        bookings={resolvedBookings}
         complexId={complexId}
         onRegisterPayment={(op) => {
           setTicketModalOperation(null);
@@ -1661,7 +1713,7 @@ const UserDetailModal = ({
         complexId={complexId}
         operatorId={auth.currentUser?.uid || 'pos_operator'}
         users={existingUsers}
-        bookings={bookings}
+        bookings={resolvedBookings}
         onSuccess={() => {
           setSettleModalTarget(null);
         }}
@@ -3238,104 +3290,45 @@ const ExposureStatsModal = ({
   );
 };
 
-const computeCohorts = (
-  userList: User[],
-  bookingList: Match[],
-  temporalContext?: TemporalContext
-) => {
-  const tz = resolveTemporalTimeZone(temporalContext);
-  const monthNames = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
-  const cohortsMap: Record<string, any> = {};
-
-  (userList || []).forEach(u => {
-    const rawDate = (u as any).created_at || (u as any).acquisitionDate || (u as any).createdAt;
-    if (!rawDate) return;
-    const ymd = extractCalendarYmdInTimeZone(rawDate, tz);
-    const parts = ymd ? parseYmdParts(ymd) : null;
-    if (!parts) return;
-    const joinMonth = `${parts.year}-${String(parts.month).padStart(2, '0')}`;
-    if (!cohortsMap[joinMonth]) {
-      cohortsMap[joinMonth] = {
-        monthKey: joinMonth,
-        month: `${monthNames[parts.month - 1]} ${parts.year}`,
-        newUsers: 0,
-        activeMonths: {} as Record<string, string[]>
-      };
-    }
-    cohortsMap[joinMonth].newUsers++;
-    if (!cohortsMap[joinMonth].activeMonths[String(u.id)]) {
-      cohortsMap[joinMonth].activeMonths[String(u.id)] = [];
-    }
-  });
-
-  (bookingList || []).forEach((b: any) => {
-    const uId = String(b.userId || b.host_id || '');
-    if (!uId || uId === '0') return;
-    const bDate = b.date || b.operationalDate || b.startAt || b.start_time || b.startTime;
-    if (!bDate) return;
-    const ymd = extractCalendarYmdInTimeZone(bDate, tz);
-    const parts = ymd ? parseYmdParts(ymd) : null;
-    if (!parts) return;
-    const matchMonth = `${parts.year}-${String(parts.month).padStart(2, '0')}`;
-
-    Object.values(cohortsMap).forEach((c: any) => {
-      if (c.activeMonths[uId] && !c.activeMonths[uId].includes(matchMonth)) {
-        c.activeMonths[uId].push(matchMonth);
-      }
-    });
-  });
-
-  const result = Object.values(cohortsMap).map((c: any) => {
-    let m1Count = 0;
-    let m2Count = 0;
-    let m3Count = 0;
-
-    const getNextMonth = (offset: number) => {
-      return addMonthsToYmd(`${c.monthKey}-01`, offset).slice(0, 7);
-    };
-
-    const m1Key = getNextMonth(1);
-    const m2Key = getNextMonth(2);
-    const m3Key = getNextMonth(3);
-
-    Object.values(c.activeMonths).forEach((months: any) => {
-      if (months.includes(m1Key)) m1Count++;
-      if (months.includes(m2Key)) m2Count++;
-      if (months.includes(m3Key)) m3Count++;
-    });
-
-    return {
-      monthKey: c.monthKey,
-      month: c.month,
-      newUsers: c.newUsers,
-      m1: c.newUsers > 0 ? Math.round((m1Count / c.newUsers) * 100) : 0,
-      m2: c.newUsers > 0 ? Math.round((m2Count / c.newUsers) * 100) : 0,
-      m3: c.newUsers > 0 ? Math.round((m3Count / c.newUsers) * 100) : 0
-    };
-  });
-
-  return result.sort((a, b) => b.monthKey.localeCompare(a.monthKey));
-};
-
-const RetentionStats = ({ onClose, complexId = '' }: { onClose: () => void, complexId?: string }) => {
-  const [cohorts, setCohorts] = useState<any[]>([]);
+const RetentionStats = ({
+  onClose,
+  complexId = '',
+  complexDoc,
+}: {
+  onClose: () => void;
+  complexId?: string;
+  complexDoc?: any;
+}) => {
   const [users, setUsers] = useState<User[]>([]);
-  const [bookings, setBookings] = useState<Match[]>([]);
 
   useEffect(() => {
-    if (!complexId) return;
+    if (!complexId) {
+      setUsers([]);
+      return;
+    }
     const unsubU = subscribeToClients(complexId, (u) => setUsers(Array.isArray(u) ? u : []));
-    const unsubB = subscribeToBookings(complexId, (b) => setBookings(Array.isArray(b) ? b : []));
     return () => {
       unsubU();
-      unsubB();
     };
   }, [complexId]);
 
-  useEffect(() => {
-    const venueCtx = complexId ? getCachedVenueProfile(complexId) : undefined;
-    setCohorts(computeCohorts(users, bookings, venueCtx));
-  }, [users, bookings, complexId]);
+  const venueCtx = complexDoc ?? (complexId ? getCachedVenueProfile(complexId) : undefined);
+
+  const {
+    bookings,
+    isLoading: isBookingsLoading,
+    isPartial: isBookingsPartial,
+    error: bookingsError,
+    retry: retryBookings,
+  } = useCohortBookings({
+    complexId,
+    complexDoc: venueCtx,
+    enabled: Boolean(complexId),
+  });
+
+  const cohorts = useMemo(() => {
+    return computeRetentionCohorts(users, bookings, venueCtx);
+  }, [users, bookings, venueCtx]);
 
   return (
     <div 
@@ -3371,6 +3364,31 @@ const RetentionStats = ({ onClose, complexId = '' }: { onClose: () => void, comp
         </div>
         
         <div className="p-4 md:p-6 overflow-auto flex-1 no-scrollbar">
+          {bookingsError && (
+            <div className="mb-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-red-700 font-medium">
+                <AlertCircle size={16} className="shrink-0" />
+                <span>{bookingsError.message || 'No se pudieron cargar las reservas para cohortes.'}</span>
+              </div>
+              <button
+                type="button"
+                onClick={retryBookings}
+                className="shrink-0 px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 cursor-pointer"
+              >
+                Reintentar
+              </button>
+            </div>
+          )}
+          {(isBookingsLoading || isBookingsPartial) && (
+            <div className="mb-3 flex items-center gap-2 text-xs text-gray-500">
+              <Loader2 size={14} className="animate-spin text-[#129D44]" />
+              <span>
+                {isBookingsPartial
+                  ? 'Cargando lotes adicionales del historial...'
+                  : 'Cargando historial de reservas...'}
+              </span>
+            </div>
+          )}
           <div className="min-w-[600px]">
             <table className="w-full text-xs md:text-sm text-left">
               <thead className="bg-gray-50 text-gray-500 font-medium sticky top-0 z-10 shadow-sm">
@@ -3384,7 +3402,7 @@ const RetentionStats = ({ onClose, complexId = '' }: { onClose: () => void, comp
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {cohorts.map((cohort, i) => (
+                {cohorts.map((cohort: any, i) => (
                   <tr key={`cohort-row-${cohort.month || i}-${i}`} className="hover:bg-gray-50 transition-colors">
                     <td className="px-3 py-3 md:py-4 font-bold text-gray-900 whitespace-nowrap">{cohort.month}</td>
                     <td className="px-3 py-3 md:py-4 text-gray-500">{cohort.newUsers} <span className="hidden md:inline">usuarios</span></td>
@@ -3420,15 +3438,20 @@ const UsersView = ({
   onUserClick, 
   complexId = '',
   unifiedUsers,
-  userMetrics
+  userMetrics,
+  isLoadingCrm,
+  crmError,
+  onRetryCrm
 }: { 
   onUserClick: (id: number | string, user?: User) => void, 
   complexId?: string,
   unifiedUsers?: User[],
-  userMetrics?: Map<string, UserLifecycleMetrics>
+  userMetrics?: Map<string, UserLifecycleMetrics>,
+  isLoadingCrm?: boolean,
+  crmError?: { message?: string } | null,
+  onRetryCrm?: () => void
 }) => {
   const [users, setUsers] = useState<User[]>([]);
-  const [bookings, setBookings] = useState<Match[]>([]);
   const [search, setSearch] = useState('');
   const [showNewUserModal, setShowNewUserModal] = useState(false);
 
@@ -3436,6 +3459,23 @@ const UsersView = ({
   const [reservasFilter, setReservasFilter] = useState<'total' | '-5' | '-10' | '-20' | '-50'>('total');
   const [juegosFilter, setJuegosFilter] = useState<'total' | '-5' | '-10' | '-20' | '-50'>('total');
   const [diasFilter, setDiasFilter] = useState<'total' | '0-15' | '16-30' | '31-60' | '60+'>('total');
+
+  const isStandalone = unifiedUsers === undefined;
+  const standaloneVenueCtx = useMemo(
+    () => (isStandalone && complexId ? getCachedVenueProfile(complexId) : undefined),
+    [isStandalone, complexId]
+  );
+
+  const {
+    bookings: standaloneBookings,
+    isLoading: standaloneLoading,
+    error: standaloneError,
+    retry: standaloneRetry,
+  } = useCrmBookings({
+    complexId: isStandalone ? complexId : '',
+    complexDoc: standaloneVenueCtx,
+    enabled: Boolean(isStandalone && complexId),
+  });
 
   useEffect(() => {
     let isMounted = true;
@@ -3448,17 +3488,9 @@ const UsersView = ({
       }
     });
 
-    // Real-time Firestore sync for bookings to cross-reference B_u in memory
-    const unsubBookings = subscribeToBookings(complexId, (bookingsList) => {
-      if (Array.isArray(bookingsList) && isMounted) {
-        setBookings(bookingsList);
-      }
-    });
-
     return () => {
       isMounted = false;
       unsubUsers();
-      unsubBookings();
     };
   }, [complexId, unifiedUsers]);
 
@@ -3468,10 +3500,13 @@ const UsersView = ({
       return { crmUsers: unifiedUsers, userMetricsMap: userMetrics };
     }
     const venueCtx = complexId ? getCachedVenueProfile(complexId) : undefined;
-    return buildCrmActivityIndex(users, bookings, complexId, new Date(), [], getHiddenClientsForComplex(complexId), venueCtx);
-  }, [users, bookings, complexId, unifiedUsers, userMetrics]);
+    return buildCrmActivityIndex(users, standaloneBookings, complexId, new Date(), [], getHiddenClientsForComplex(complexId), venueCtx);
+  }, [users, standaloneBookings, complexId, unifiedUsers, userMetrics]);
 
   const { crmUsers, userMetricsMap } = computedIndex;
+  const effectiveLoading = isStandalone ? standaloneLoading : Boolean(isLoadingCrm);
+  const effectiveError = isStandalone ? standaloneError : crmError;
+  const effectiveRetry = isStandalone ? standaloneRetry : onRetryCrm;
 
   const handleCreateUser = async (userData: any) => {
     try {
@@ -3783,9 +3818,26 @@ const UsersView = ({
               </tbody>
             </table>
 
+            {effectiveError && (
+              <div className="mx-2 my-3 p-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 flex items-center justify-between gap-3 text-xs text-red-700 dark:text-red-300">
+                <span>No se pudo cargar el historial de actividad de reservas.</span>
+                {effectiveRetry && (
+                  <button
+                    type="button"
+                    onClick={effectiveRetry}
+                    className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer shrink-0"
+                  >
+                    Reintentar
+                  </button>
+                )}
+              </div>
+            )}
+
             {filteredUsers.length === 0 && (
               <div className="p-12 text-center text-gray-400 dark:text-slate-500 text-xs sm:text-sm">
-                No se encontraron usuarios con los filtros seleccionados.
+                {effectiveLoading
+                  ? 'Cargando actividad de clientes...'
+                  : 'No se encontraron usuarios con los filtros seleccionados.'}
               </div>
             )}
           </div>
@@ -3808,41 +3860,80 @@ const UsersView = ({
 
 export const ClientsView = UsersView;
 
-const AnalyticsView = ({ complexId = '' }: { complexId?: string }) => {
+const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; complexDoc?: any }) => {
   const [users, setUsers] = useState<User[]>([]);
-  const [bookings, setBookings] = useState<Match[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isUsersLoading, setIsUsersLoading] = useState(true);
 
   useEffect(() => {
     if (!complexId) {
-      setIsLoading(false);
+      setUsers([]);
+      setIsUsersLoading(false);
       return;
     }
+    setIsUsersLoading(true);
     const unsubU = subscribeToClients(complexId, (u) => {
       setUsers(Array.isArray(u) ? u : []);
-      setIsLoading(false);
-    });
-    const unsubB = subscribeToBookings(complexId, (b) => {
-      setBookings(Array.isArray(b) ? b : []);
+      setIsUsersLoading(false);
     });
 
     return () => {
       unsubU();
-      unsubB();
     };
   }, [complexId]);
 
-  const cohortsList = useMemo(() => {
-    const venueCtx = complexId ? getCachedVenueProfile(complexId) : undefined;
-    return computeCohorts(users, bookings, venueCtx);
-  }, [users, bookings, complexId]);
+  const venueCtx = complexDoc ?? (complexId ? getCachedVenueProfile(complexId) : undefined);
 
-  if (isLoading && users.length === 0 && bookings.length === 0) return <div className="p-6 text-center text-gray-500">Cargando métricas...</div>;
+  const {
+    bookings,
+    isLoading: isBookingsLoading,
+    isPartial: isBookingsPartial,
+    error: bookingsError,
+    retry: retryBookings,
+  } = useCohortBookings({
+    complexId,
+    complexDoc: venueCtx,
+    enabled: Boolean(complexId),
+  });
+
+  const cohortsList = useMemo(() => {
+    return computeRetentionCohorts(users, bookings, venueCtx);
+  }, [users, bookings, venueCtx]);
+
+  if (isUsersLoading && isBookingsLoading && users.length === 0 && bookings.length === 0) {
+    return <div className="p-6 text-center text-gray-500">Cargando métricas...</div>;
+  }
 
   return (
     <div className="space-y-6">
       <div className="bg-white p-6 rounded-2xl border border-gray-100 shadow-sm">
-        <h2 className="font-bold text-lg mb-6">Cohortes de Retención</h2>
+        <div className="flex items-center justify-between gap-3 mb-6">
+          <h2 className="font-bold text-lg">Cohortes de Retención</h2>
+          {(isBookingsLoading || isBookingsPartial) && (
+            <div className="flex items-center gap-2 text-xs text-gray-500">
+              <Loader2 size={14} className="animate-spin text-[#129D44]" />
+              <span>
+                {isBookingsPartial
+                  ? 'Cargando lotes adicionales del historial...'
+                  : 'Cargando reservas...'}
+              </span>
+            </div>
+          )}
+        </div>
+        {bookingsError && (
+          <div className="mb-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs text-red-700 font-medium">
+              <AlertCircle size={16} className="shrink-0" />
+              <span>{bookingsError.message || 'No se pudieron cargar las reservas para analíticas.'}</span>
+            </div>
+            <button
+              type="button"
+              onClick={retryBookings}
+              className="shrink-0 px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 cursor-pointer"
+            >
+              Reintentar
+            </button>
+          </div>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full text-sm text-center">
             <thead>
@@ -3855,7 +3946,7 @@ const AnalyticsView = ({ complexId = '' }: { complexId?: string }) => {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {cohortsList.map((row: any, i: number) => (
+              {cohortsList.map((row, i: number) => (
                 <tr key={`cohort-table-row-${row.month || i}-${i}`}>
                   <td className="text-left p-3 font-medium">{row.month}</td>
                   <td className="p-3 text-gray-500">{row.newUsers}</td>
@@ -5112,7 +5203,6 @@ export default function App() {
 
   const [courts, setCourts] = useState<Court[]>([]);
   const [users, setUsers] = useState<User[]>([]);
-  const [activeBookings, setActiveBookings] = useState<Match[]>([]);
   const [dayBookingsCount, setDayBookingsCount] = useState<number>(0);
   const [financePeriod, setFinancePeriod] = useState<FinancePeriod>('today');
   const [isFinanceAmountsHidden, setIsFinanceAmountsHidden] = useState(false);
@@ -5210,7 +5300,6 @@ export default function App() {
     if (!activeComplexId || !user) {
       setUsers([]);
       setCourts([]);
-      setActiveBookings([]);
       setSubcollectionObligations([]);
       return;
     }
@@ -5223,10 +5312,6 @@ export default function App() {
       setCourts(firestoreCourts);
     });
 
-    const unsubBookings = subscribeToBookings(activeComplexId, (firestoreBookings) => {
-      setActiveBookings(Array.isArray(firestoreBookings) ? firestoreBookings : []);
-    });
-
     const unsubObligations = subscribeComplexPaymentObligations(activeComplexId, (items) => {
       setSubcollectionObligations(items);
     });
@@ -5234,7 +5319,6 @@ export default function App() {
     return () => {
       unsubUsers();
       unsubCourts();
-      unsubBookings();
       unsubObligations();
     };
   }, [activeComplexId, user]);
@@ -5286,25 +5370,38 @@ export default function App() {
     };
   }, [activeComplexId, user]);
 
+  // Reservas acotadas y paginadas para CRM (desacoplado de activeBookings global)
+  const {
+    bookings: crmBookings,
+    isLoading: isCrmBookingsLoading,
+    error: crmBookingsError,
+    retry: retryCrmBookings,
+  } = useCrmBookings({
+    complexId: user ? activeComplexId : '',
+    complexDoc: activeComplex,
+    enabled: Boolean(user && activeComplexId && activeTab === 'users'),
+  });
+
   // Índice de actividad unificado de jugadores del complejo activo (registrados + organizadores y participantes de reservas)
   const { crmUsers: unifiedCrmUsers, userMetricsMap: unifiedUserMetricsMap } = useMemo(() => {
-    return buildCrmActivityIndex(users, activeBookings, activeComplexId, new Date(), [], getHiddenClientsForComplex(activeComplexId), activeComplex);
-  }, [users, activeBookings, activeComplexId, activeComplex]);
+    return buildCrmActivityIndex(users, crmBookings, activeComplexId, new Date(), [], getHiddenClientsForComplex(activeComplexId), activeComplex);
+  }, [users, crmBookings, activeComplexId, activeComplex]);
   unifiedCrmUsersRef.current = unifiedCrmUsers;
 
-  // Cálculo y sincronización de obligaciones semanales (Carril B: Turnos de Jogo)
-  const weeklyObligations = useMemo(() => {
-    if (!activeComplexId || !activeComplex) return [];
-    return calculateWeeklyObligations(activeComplexId, activeComplex, activeBookings, new Date(), subcollectionObligations);
-  }, [activeComplexId, activeComplex, activeBookings, subcollectionObligations]);
+  // Cálculo desacoplado de obligaciones semanales (Carril B: Turnos de Jogo) sin depender de activeBookings global
+  const { obligations: weeklyObligations } = useWeeklyBilling({
+    complexId: user ? activeComplexId : '',
+    complexDoc: activeComplex,
+    subcollectionObligations,
+    users,
+  });
 
-  // Sincronización automática de estado 'jugado' en /bookings para reservas cuyo horario de fin ya pasó
-  useEffect(() => {
-    if (!activeComplexId || !activeComplex || activeBookings.length === 0) return;
-    syncPlayedBookings(activeComplexId, activeBookings, activeComplex).catch((err) => {
-      console.warn('[WeeklyBilling] Error sincronizando reservas transcurridas a jugado:', err);
-    });
-  }, [activeComplexId, activeComplex, activeBookings]);
+  // Sincronización automática desacoplada de estado 'jugado' en /bookings mediante consultas acotadas
+  usePlayedBookingsSync({
+    complexId: user ? activeComplexId : '',
+    complexDoc: activeComplex,
+    enabled: Boolean(user && activeComplexId && activeComplex),
+  });
 
   // Evaluar estado de aviso (Prueba, Carril A: Plan Jogo, Carril B: Turnos de Jogo) y pausa de cuenta
   const billingNoticeState = useMemo<BillingNoticeState>(() => {
@@ -5974,10 +6071,13 @@ export default function App() {
                   complexId={activeComplexId}
                   unifiedUsers={unifiedCrmUsers}
                   userMetrics={unifiedUserMetricsMap}
+                  isLoadingCrm={isCrmBookingsLoading}
+                  crmError={crmBookingsError}
+                  onRetryCrm={retryCrmBookings}
                   onUserClick={handleUserClick} 
                 />
               )}
-              {activeTab === 'analytics' && <AnalyticsView key="view-analytics" complexId={activeComplexId} />}
+              {activeTab === 'analytics' && <AnalyticsView key="view-analytics" complexId={activeComplexId} complexDoc={activeComplex} />}
               {activeTab === 'finance' && (
                 <FinanceView 
                   key="view-finance" 
@@ -6018,7 +6118,6 @@ export default function App() {
             onUserUpdated={handleUserUpdated}
             complexId={activeComplexId}
             existingUsers={unifiedCrmUsers}
-            bookings={activeBookings}
             onSelectBooking={(b) => setSelectedMatch(b)}
           />
         )}
@@ -6206,9 +6305,9 @@ export default function App() {
           />
         )}
         {showDemandStats && <DemandHeatmapModal key="modal-demand-stats" onClose={() => setShowDemandStats(false)} complexId={activeComplexId} complexName={activeComplexName || activeComplex?.name || 'Complejo'} courts={courts} venueProfile={activeComplex ?? undefined} />}
-        {showRetentionStats && <RetentionStats key="modal-retention-stats" onClose={() => setShowRetentionStats(false)} complexId={activeComplexId} />}
+        {showRetentionStats && <RetentionStats key="modal-retention-stats" onClose={() => setShowRetentionStats(false)} complexId={activeComplexId} complexDoc={activeComplex} />}
         {showFinanceChart && <FinanceChartModal key="modal-finance-chart" isOpen={showFinanceChart} onClose={() => setShowFinanceChart(false)} complexId={activeComplexId} />}
-        {showReportsModal && <ReportsModal key="modal-reports" isOpen={showReportsModal} onClose={() => setShowReportsModal(false)} complexId={activeComplexId} complexName={activeComplexName} bookings={activeBookings} courts={courts} venueProfile={activeComplex ?? undefined} />}
+        {showReportsModal && <ReportsModal key="modal-reports" isOpen={showReportsModal} onClose={() => setShowReportsModal(false)} complexId={activeComplexId} complexName={activeComplexName} courts={courts} venueProfile={activeComplex ?? undefined} />}
         {showGlobalSupportModal && (
           <ContactSupportModal
             key="modal-global-support"
