@@ -1,5 +1,7 @@
 export {
   BookingQueryError,
+  type AgendaSectionCursor,
+  type AgendaSectionKey,
   type BookingBatchWriteAdapter,
   type BookingCacheInvalidationEvent,
   type BookingCacheLookupResult,
@@ -15,12 +17,15 @@ export {
   type BookingQueryOperation,
   type BookingRangeCoverage,
   type BookingRawRecord,
+  type FetchAgendaSectionPageParams,
+  type FetchAgendaSectionPageResult,
   type FetchBookingByIdOptions,
   type FetchBookingsInDateRangeOptions,
   type FetchBookingsInDateRangeResult,
   type FetchBookingsPageParams,
   type FetchBookingsPageResult,
   type GetCachedBookingsCoveringRangeOptions,
+  type PrefetchAgendaRecentWindowParams,
   type SubscribeToBookingsInDateRangeCallback,
   type SubscribeToBookingsInDateRangeMeta,
   type SubscribeToBookingsInDateRangeOptions,
@@ -86,12 +91,17 @@ export {
 } from './bookingQueryCache';
 
 export {
+  AGENDA_RECENT_WINDOW_CAP,
   BOOKINGS_COLLECTION_NAME,
   defaultBookingQueryAdapter,
+  fetchAgendaSectionPage,
   fetchBookingById,
   fetchBookingsInDateRange,
   fetchBookingsPage,
+  getCachedAgendaSectionQuery,
   getCachedBookingPagedQuery,
+  prefetchAgendaRecentWindow,
   subscribeToBookingsInDateRange,
+  type CachedAgendaSectionQuerySnapshot,
   type CachedBookingPagedQuerySnapshot,
 } from './bookingQueries';

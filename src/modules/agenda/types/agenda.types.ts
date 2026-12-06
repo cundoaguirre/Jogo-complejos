@@ -141,7 +141,18 @@ export interface AgendaListSectionConfig {
   isMutedTitle?: boolean;
   hasMore?: boolean;
   isLoadingMore?: boolean;
+  error?: BookingQueryError | null;
   onLoadMore?: () => void;
+  onRetry?: () => void;
+  loadMoreLabel?: string;
+}
+
+export interface AgendaListSectionPaginationControl {
+  hasMore?: boolean;
+  isLoadingMore?: boolean;
+  error?: BookingQueryError | null;
+  onLoadMore?: () => void;
+  onRetry?: () => void;
   loadMoreLabel?: string;
 }
 
@@ -173,6 +184,7 @@ export interface AgendaListSectionProps {
   isLoadingMoreFuture?: boolean;
   onLoadMorePast?: () => void;
   onLoadMoreFuture?: () => void;
+  sectionsPagination?: Partial<Record<AgendaMatchCategory, AgendaListSectionPaginationControl>>;
 }
 
 export interface CreateMatchModalProps {

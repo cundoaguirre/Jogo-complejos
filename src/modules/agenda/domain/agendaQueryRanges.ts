@@ -21,7 +21,7 @@ import type { Match } from '../../../types';
 
 export const AGENDA_LIST_PAST_DAYS = 7;
 export const AGENDA_LIST_FUTURE_DAYS = 30;
-export const AGENDA_LIST_PAGE_SIZE = 25;
+export const AGENDA_LIST_PAGE_SIZE = 10;
 
 export interface AgendaListWindowBounds {
   todayYmd: string;

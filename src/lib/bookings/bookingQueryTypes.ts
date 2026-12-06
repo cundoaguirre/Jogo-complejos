@@ -10,6 +10,7 @@ import type {
   QuerySnapshot,
   WriteBatch,
 } from 'firebase/firestore';
+import type { NormalizedComplexSchedule } from '../../shared/temporal';
 import type { Match, User } from '../../types';
 
 export type BookingQueryErrorCode =
@@ -24,6 +25,7 @@ export type BookingQueryErrorCode =
 
 export type BookingQueryOperation =
   | 'subscribe_range'
+  | 'fetch_range'
   | 'fetch_page'
   | 'fetch_by_id'
   | 'fetch_weekly_billing'
@@ -175,6 +177,59 @@ export interface FetchBookingsPageParams {
   freshnessTtlMs?: number;
   signal?: AbortSignal;
   adapter?: BookingQueryAdapter;
+}
+
+export type AgendaSectionKey = 'en_juego' | 'proximos' | 'jugados' | 'cancelados';
+
+export interface AgendaSectionCursor {
+  complexId: string;
+  section: AgendaSectionKey;
+  todayYmd: string;
+  docCursor: BookingPageCursor | null;
+  exhausted: boolean;
+  bufferedDocs: BookingRawRecord[];
+  minDateBound?: string;
+  maxDateBound?: string;
+  futurePlayedExhausted?: boolean;
+  phase?: 'future_played' | 'past_window';
+}
+
+export interface PrefetchAgendaRecentWindowParams {
+  complexId: string;
+  todayYmd: string;
+  schedule?: NormalizedComplexSchedule;
+  forceRefresh?: boolean;
+  freshnessTtlMs?: number;
+  signal?: AbortSignal;
+  adapter?: BookingQueryAdapter;
+}
+
+export interface FetchAgendaSectionPageParams {
+  complexId: string;
+  section: AgendaSectionKey;
+  todayYmd: string;
+  schedule: NormalizedComplexSchedule;
+  nowMs?: number;
+  pageSize?: number;
+  cursor?: AgendaSectionCursor | null;
+  excludeIds?: ReadonlySet<string>;
+  users?: User[];
+  useCache?: boolean;
+  forceRefresh?: boolean;
+  freshnessTtlMs?: number;
+  signal?: AbortSignal;
+  adapter?: BookingQueryAdapter;
+}
+
+export interface FetchAgendaSectionPageResult {
+  section: AgendaSectionKey;
+  items: Match[];
+  rawRecords: BookingRawRecord[];
+  nextCursor: AgendaSectionCursor | null;
+  hasMore: boolean;
+  pageSize: number;
+  rawDocCount: number;
+  fromCache?: boolean;
 }
 
 export interface FetchBookingsPageResult {

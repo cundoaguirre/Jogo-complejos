@@ -6,7 +6,7 @@ import {
 } from './bookingQueryTypes';
 
 export const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
-export const DEFAULT_BOOKING_PAGE_SIZE = 50;
+export const DEFAULT_BOOKING_PAGE_SIZE = 10;
 export const MAX_BOOKING_PAGE_SIZE = 500;
 export const LEGACY_DATE_LIMITATION_REASON =
   'Queries filter/order by canonical field "date" (YYYY-MM-DD). Legacy bookings lacking "date" are excluded from date-indexed queries.';

@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookingQueryError,
+  fetchAgendaSectionPage,
   fetchBookingsPage,
-  getCachedBookingPagedQuery,
+  getCachedAgendaSectionQuery,
   getCachedBookingsCoveringRange,
   LEGACY_DATE_LIMITATION_REASON,
+  prefetchAgendaRecentWindow,
   subscribeToBookingsCacheInvalidation,
   subscribeToBookingsInDateRange,
+  type AgendaSectionCursor,
+  type AgendaSectionKey,
   type BookingPageCursor,
   type BookingQueryAdapter,
   type BookingQueryDateRange,
@@ -17,12 +21,16 @@ import type { Match, User } from '../../../types';
 import {
   AGENDA_LIST_PAGE_SIZE,
   appendDeduplicatedBookings,
-  filterMatchesToDateRange,
-  isAgendaRangeCoveredBy,
-  mergeAgendaBookingSources,
   resolveAgendaCalendarWeekRange,
   resolveAgendaListLiveWindow,
 } from '../domain/agendaQueryRanges';
+
+export const AGENDA_SECTION_KEYS: readonly AgendaSectionKey[] = [
+  'en_juego',
+  'proximos',
+  'jugados',
+  'cancelados',
+] as const;
 
 export interface AgendaPagedSliceState {
   status: 'idle' | 'loading' | 'partial' | 'complete' | 'error';
@@ -33,6 +41,19 @@ export interface AgendaPagedSliceState {
   error: BookingQueryError | null;
 }
 
+export interface AgendaSectionSliceState {
+  section: AgendaSectionKey;
+  status: 'idle' | 'loading' | 'partial' | 'complete' | 'error';
+  items: Match[];
+  cursor: AgendaSectionCursor | null;
+  hasMore: boolean;
+  isLoadingMore: boolean;
+  pagesLoaded: number;
+  error: BookingQueryError | null;
+}
+
+export type AgendaSectionSlicesMap = Record<AgendaSectionKey, AgendaSectionSliceState>;
+
 export function createEmptyAgendaPagedSlice(): AgendaPagedSliceState {
   return {
     status: 'idle',
@@ -41,6 +62,28 @@ export function createEmptyAgendaPagedSlice(): AgendaPagedSliceState {
     hasMore: false,
     pagesLoaded: 0,
     error: null,
+  };
+}
+
+export function createEmptyAgendaSectionSlice(section: AgendaSectionKey): AgendaSectionSliceState {
+  return {
+    section,
+    status: 'idle',
+    items: [],
+    cursor: null,
+    hasMore: false,
+    isLoadingMore: false,
+    pagesLoaded: 0,
+    error: null,
+  };
+}
+
+export function createEmptyAgendaSectionsMap(): AgendaSectionSlicesMap {
+  return {
+    en_juego: createEmptyAgendaSectionSlice('en_juego'),
+    proximos: createEmptyAgendaSectionSlice('proximos'),
+    jugados: createEmptyAgendaSectionSlice('jugados'),
+    cancelados: createEmptyAgendaSectionSlice('cancelados'),
   };
 }
 
@@ -58,9 +101,8 @@ export interface ExecuteAgendaPagedStepParams {
 }
 
 /**
- * Ejecuta una página acotada por cursor (`fetchBookingsPage`) para historial pasado (`desc`)
- * o futuro lejano (`asc`) de la Vista Lista, deduplicando IDs entre páginas con la misma fecha
- * y propagando errores estructurados sin degradar a escaneos completos.
+ * Ejecuta una página acotada por cursor (`fetchBookingsPage`). Se mantiene exportado
+ * por compatibilidad con utilidades y pruebas unitarias existentes.
  */
 export async function executeAgendaPagedStep({
   complexId,
@@ -147,6 +189,114 @@ export async function executeAgendaPagedStep({
   }
 }
 
+export interface ExecuteAgendaSectionStepParams {
+  complexId: string;
+  section: AgendaSectionKey;
+  schedule: NormalizedComplexSchedule;
+  todayYmd: string;
+  nowMs: number;
+  prevState?: AgendaSectionSliceState;
+  reset?: boolean;
+  forceRefresh?: boolean;
+  pageSize?: number;
+  users?: User[];
+  adapter?: BookingQueryAdapter;
+  isStale?: () => boolean;
+}
+
+/**
+ * Ejecuta una página independiente de 10 registros por sección (`en_juego`, `proximos`, `jugados`, `cancelados`)
+ * usando cursor real de Firestore (`DocumentSnapshot` + `startAfter`).
+ */
+export async function executeAgendaSectionStep({
+  complexId,
+  section,
+  schedule,
+  todayYmd,
+  nowMs,
+  prevState: prevStateInput,
+  reset = false,
+  forceRefresh = false,
+  pageSize = AGENDA_LIST_PAGE_SIZE,
+  users,
+  adapter,
+  isStale,
+}: ExecuteAgendaSectionStepParams): Promise<AgendaSectionSliceState | null> {
+  const cleanComplexId = String(complexId || '').trim();
+  if (!cleanComplexId) {
+    return createEmptyAgendaSectionSlice(section);
+  }
+
+  const prevState = reset
+    ? createEmptyAgendaSectionSlice(section)
+    : prevStateInput ?? createEmptyAgendaSectionSlice(section);
+
+  if (!reset && prevState.status === 'complete') {
+    return prevState;
+  }
+
+  if (isStale?.()) {
+    return null;
+  }
+
+  try {
+    const page = await fetchAgendaSectionPage({
+      complexId: cleanComplexId,
+      section,
+      schedule,
+      todayYmd,
+      nowMs,
+      pageSize,
+      cursor: reset ? null : prevState.cursor,
+      useCache: reset && !forceRefresh,
+      forceRefresh,
+      users,
+      adapter,
+    });
+
+    if (isStale?.()) {
+      return null;
+    }
+
+    const mergedItems = appendDeduplicatedBookings(prevState.items, page.items);
+    const hasMore = Boolean(page.hasMore && page.nextCursor);
+
+    return {
+      section,
+      status: hasMore ? 'partial' : 'complete',
+      items: mergedItems,
+      cursor: hasMore ? page.nextCursor : null,
+      hasMore,
+      isLoadingMore: false,
+      pagesLoaded: prevState.pagesLoaded + 1,
+      error: null,
+    };
+  } catch (err) {
+    if (isStale?.()) {
+      return null;
+    }
+    const queryError =
+      err instanceof BookingQueryError
+        ? err
+        : new BookingQueryError(
+            err instanceof Error ? err.message : String(err ?? `Error paginando sección ${section}`),
+            {
+              code: 'unknown',
+              operation: 'fetch_page',
+              complexId: cleanComplexId,
+              cause: err,
+            }
+          );
+
+    return {
+      ...prevState,
+      status: 'error',
+      isLoadingMore: false,
+      error: queryError,
+    };
+  }
+}
+
 export interface UseAgendaBookingsParams {
   complexId: string;
   selectedDateStr: string;
@@ -163,6 +313,7 @@ export interface UseAgendaBookingsParams {
 export interface UseAgendaBookingsResult {
   calendarBookings: Match[];
   listBookings: Match[];
+  sectionSlices: AgendaSectionSlicesMap;
   calendarRange: BookingQueryDateRange;
   listLiveRange: BookingQueryDateRange;
   isLoadingCalendar: boolean;
@@ -173,12 +324,58 @@ export interface UseAgendaBookingsResult {
   hasMoreFuture: boolean;
   isLoadingMorePast: boolean;
   isLoadingMoreFuture: boolean;
+  loadMoreSection: (section: AgendaSectionKey) => Promise<void>;
+  retrySection: (section: AgendaSectionKey) => Promise<void>;
   loadMorePastBookings: () => Promise<void>;
   loadMoreFutureBookings: () => Promise<void>;
   refresh: () => void;
   calendarCoverage: BookingRangeCoverage | null;
   excludesLegacyWithoutDate: true;
   legacyLimitationReason: string;
+}
+
+function buildInitialSectionSlicesFromCache(params: {
+  complexId: string;
+  todayYmd: string;
+  schedule: NormalizedComplexSchedule;
+  pageSize: number;
+  users?: User[];
+  isListVisible: boolean;
+  isControlled: boolean;
+}): AgendaSectionSlicesMap {
+  const empty = createEmptyAgendaSectionsMap();
+  if (params.isControlled || !params.complexId || !params.isListVisible) {
+    return empty;
+  }
+
+  for (const section of AGENDA_SECTION_KEYS) {
+    const cached = getCachedAgendaSectionQuery({
+      complexId: params.complexId,
+      section,
+      todayYmd: params.todayYmd,
+      schedule: params.schedule,
+      pageSize: params.pageSize,
+      users: params.users,
+    });
+    if (cached) {
+      empty[section] = {
+        section,
+        status: cached.hasMore ? 'partial' : 'complete',
+        items: cached.items,
+        cursor: cached.nextCursor,
+        hasMore: cached.hasMore,
+        isLoadingMore: false,
+        pagesLoaded: cached.pagesLoaded,
+        error: null,
+      };
+    } else {
+      empty[section] = {
+        ...empty[section],
+        status: 'loading',
+      };
+    }
+  }
+  return empty;
 }
 
 export function useAgendaBookings({
@@ -197,7 +394,7 @@ export function useAgendaBookings({
   const isControlled = Array.isArray(controlledBookings);
 
   // Importante: solo recalculamos todayYmd cuando cambia el día en la TZ del complejo,
-  // de modo que los ticks de `nowMs` (cada 30/60s) NO disparen consultas ni listeners.
+  // de modo que los ticks de `nowMs` (cada 60s) NO disparen consultas ni listeners.
   const todayYmd = useMemo(
     () => getTodayYmdInTimeZone(schedule.timeZone, nowMs),
     [schedule.timeZone, Math.floor(nowMs / 60_000)]
@@ -213,12 +410,11 @@ export function useAgendaBookings({
     [todayYmd, schedule.timeZone]
   );
 
-  const calendarCoveredByList = Boolean(
-    isListVisible && isAgendaRangeCoveredBy(listWindow.liveRange, calendarRange)
-  );
-
   const [reloadSeq, setReloadSeq] = useState<number>(0);
 
+  // Calendario y Lista están estrictamente desacoplados:
+  // - Calendario consulta únicamente `[lunes - 1, domingo + 1]` cuando `isCalendarVisible` es true.
+  // - Lista consulta únicamente 4 secciones independientes paginadas de a 10 cuando `isListVisible` es true.
   const [calendarLiveBookings, setCalendarLiveBookings] = useState<Match[]>(() => {
     if (isControlled) return controlledBookings || [];
     if (!cleanComplexId || !isCalendarVisible) return [];
@@ -236,34 +432,44 @@ export function useAgendaBookings({
   const [calendarError, setCalendarError] = useState<BookingQueryError | null>(null);
   const [calendarCoverage, setCalendarCoverage] = useState<BookingRangeCoverage | null>(null);
 
-  const [listLiveBookings, setListLiveBookings] = useState<Match[]>(() => {
-    if (isControlled) return controlledBookings || [];
-    if (!cleanComplexId || !isListVisible) return [];
-    const cached = getCachedBookingsCoveringRange(
-      cleanComplexId,
-      listWindow.liveRange.startDate,
-      listWindow.liveRange.endDate,
-      { users, includeStaleData: false }
-    );
-    return cached.coverage.isComplete ? cached.bookings : [];
-  });
-  const [listLiveCoverage, setListLiveCoverage] = useState<BookingRangeCoverage | null>(null);
-  const [isLoadingListLive, setIsLoadingListLive] = useState<boolean>(
-    () => !isControlled && Boolean(cleanComplexId) && isListVisible
+  const [sectionSlices, setSectionSlices] = useState<AgendaSectionSlicesMap>(() =>
+    buildInitialSectionSlicesFromCache({
+      complexId: cleanComplexId,
+      todayYmd,
+      schedule,
+      pageSize: listPageSize,
+      users,
+      isListVisible,
+      isControlled,
+    })
   );
-  const [listLiveError, setListLiveError] = useState<BookingQueryError | null>(null);
 
-  const [pastSlice, setPastSlice] = useState<AgendaPagedSliceState>(createEmptyAgendaPagedSlice);
-  const [futureSlice, setFutureSlice] = useState<AgendaPagedSliceState>(createEmptyAgendaPagedSlice);
-  const [isLoadingMorePast, setIsLoadingMorePast] = useState<boolean>(false);
-  const [isLoadingMoreFuture, setIsLoadingMoreFuture] = useState<boolean>(false);
+  const sectionSeqRef = useRef<Record<AgendaSectionKey, number>>({
+    en_juego: 0,
+    proximos: 0,
+    jugados: 0,
+    cancelados: 0,
+  });
+  const sectionSlicesRef = useRef<AgendaSectionSlicesMap>(sectionSlices);
+  sectionSlicesRef.current = sectionSlices;
+  const latestNowMsRef = useRef<number>(nowMs);
+  latestNowMsRef.current = nowMs;
+  const latestScheduleRef = useRef<NormalizedComplexSchedule>(schedule);
+  latestScheduleRef.current = schedule;
+  const latestUsersRef = useRef<User[] | undefined>(users);
+  latestUsersRef.current = users;
 
-  const pastSeqRef = useRef<number>(0);
-  const futureSeqRef = useRef<number>(0);
-  const pastSliceRef = useRef<AgendaPagedSliceState>(pastSlice);
-  const futureSliceRef = useRef<AgendaPagedSliceState>(futureSlice);
-  pastSliceRef.current = pastSlice;
-  futureSliceRef.current = futureSlice;
+  const scheduleSignature = useMemo(
+    () =>
+      JSON.stringify({
+        tz: schedule.timeZone,
+        open: schedule.openTime,
+        close: schedule.closeTime,
+        crossesMidnight: schedule.crossesMidnight,
+        days: schedule.days,
+      }),
+    [schedule.timeZone, schedule.openTime, schedule.closeTime, schedule.crossesMidnight, schedule.days]
+  );
 
   const isMountedRef = useRef<boolean>(true);
   useEffect(() => {
@@ -273,137 +479,52 @@ export function useAgendaBookings({
     };
   }, []);
 
-  // Limpiar estado al cambiar de complejo para evitar fugas entre sedes
+  // Restaurar desde caché compartida o limpiar estado al cambiar de complejo
   useEffect(() => {
-    pastSeqRef.current += 1;
-    futureSeqRef.current += 1;
-    setIsLoadingMorePast(false);
-    setIsLoadingMoreFuture(false);
+    for (const s of AGENDA_SECTION_KEYS) {
+      sectionSeqRef.current[s] += 1;
+    }
+
     if (isControlled) return;
     if (!cleanComplexId) {
       setCalendarLiveBookings([]);
-      setListLiveBookings([]);
-      setListLiveCoverage(null);
-      setPastSlice(createEmptyAgendaPagedSlice());
-      setFutureSlice(createEmptyAgendaPagedSlice());
       setCalendarError(null);
-      setListLiveError(null);
       setCalendarCoverage(null);
       setIsLoadingCalendar(false);
-      setIsLoadingListLive(false);
+      setSectionSlices(createEmptyAgendaSectionsMap());
       return;
     }
 
-    const cachedCal = getCachedBookingsCoveringRange(
-      cleanComplexId,
-      calendarRange.startDate,
-      calendarRange.endDate,
-      { users, includeStaleData: false }
-    );
-    setCalendarLiveBookings(cachedCal.coverage.isComplete ? cachedCal.bookings : []);
-    setCalendarCoverage(cachedCal.coverage.isComplete ? cachedCal.coverage : null);
-
-    if (isListVisible) {
-      const cachedList = getCachedBookingsCoveringRange(
+    if (isCalendarVisible) {
+      const cachedCal = getCachedBookingsCoveringRange(
         cleanComplexId,
-        listWindow.liveRange.startDate,
-        listWindow.liveRange.endDate,
-        { users, includeStaleData: false }
+        calendarRange.startDate,
+        calendarRange.endDate,
+        { users: latestUsersRef.current, includeStaleData: false }
       );
-      setListLiveBookings(cachedList.coverage.isComplete ? cachedList.bookings : []);
-      setListLiveCoverage(cachedList.coverage.isComplete ? cachedList.coverage : null);
+      setCalendarLiveBookings(cachedCal.coverage.isComplete ? cachedCal.bookings : []);
+      setCalendarCoverage(cachedCal.coverage.isComplete ? cachedCal.coverage : null);
     } else {
-      setListLiveBookings([]);
-      setListLiveCoverage(null);
+      setCalendarLiveBookings([]);
+      setCalendarCoverage(null);
     }
-
     setCalendarError(null);
-    setListLiveError(null);
-    setPastSlice(createEmptyAgendaPagedSlice());
-    setFutureSlice(createEmptyAgendaPagedSlice());
+
+    setSectionSlices(
+      buildInitialSectionSlicesFromCache({
+        complexId: cleanComplexId,
+        todayYmd,
+        schedule: latestScheduleRef.current,
+        pageSize: listPageSize,
+        users: latestUsersRef.current,
+        isListVisible,
+        isControlled,
+      })
+    );
   }, [cleanComplexId, isControlled]);
 
-  // 1. Suscripción acotada para Vista Lista (cuando Lista está activa o montada en desktop)
-  useEffect(() => {
-    if (isControlled || !cleanComplexId || !isListVisible) {
-      if (!isControlled && !isListVisible) {
-        setIsLoadingListLive(false);
-      }
-      return;
-    }
-
-    let cancelled = false;
-    const { startDate, endDate } = listWindow.liveRange;
-
-    const cached = getCachedBookingsCoveringRange(cleanComplexId, startDate, endDate, {
-      users,
-      includeStaleData: false,
-    });
-    if (cached.coverage.isComplete) {
-      setListLiveBookings(cached.bookings);
-      setIsLoadingListLive(false);
-    } else {
-      setIsLoadingListLive(true);
-    }
-    setListLiveError(null);
-
-    try {
-      const unsub = subscribeToBookingsInDateRange(
-        cleanComplexId,
-        startDate,
-        endDate,
-        (bookings, meta) => {
-          if (cancelled || !isMountedRef.current) return;
-          setListLiveBookings(bookings);
-          setListLiveCoverage(meta.coverage);
-          setListLiveError(null);
-          setIsLoadingListLive(false);
-        },
-        {
-          users,
-          adapter,
-          onError: (queryErr) => {
-            if (cancelled || !isMountedRef.current) return;
-            setListLiveError(queryErr);
-            setIsLoadingListLive(false);
-          },
-        }
-      );
-
-      return () => {
-        cancelled = true;
-        unsub();
-      };
-    } catch (err) {
-      const queryErr =
-        err instanceof BookingQueryError
-          ? err
-          : new BookingQueryError(String(err), {
-              code: 'unknown',
-              operation: 'subscribe_range',
-              complexId: cleanComplexId,
-              range: listWindow.liveRange,
-              cause: err,
-            });
-      setListLiveError(queryErr);
-      setIsLoadingListLive(false);
-      return () => {
-        cancelled = true;
-      };
-    }
-  }, [
-    isControlled,
-    cleanComplexId,
-    isListVisible,
-    listWindow.liveRange.startDate,
-    listWindow.liveRange.endDate,
-    reloadSeq,
-    adapter,
-  ]);
-
-  // 2. Suscripción acotada de Calendario ([lunes - 1, domingo + 1]).
-  // Solo se activa cuando Calendario está visible; si la ventana viva de Lista ya cubre la semana,
-  // reutiliza esa única suscripción.
+  // 1. Suscripción acotada de Calendario ([lunes - 1, domingo + 1]).
+  // Nunca se abre cuando Vista Lista está activa.
   useEffect(() => {
     if (isControlled || !cleanComplexId || !isCalendarVisible) {
       if (!isControlled && !isCalendarVisible) {
@@ -411,17 +532,12 @@ export function useAgendaBookings({
       }
       return;
     }
-    if (calendarCoveredByList) {
-      setCalendarError(listLiveError);
-      setIsLoadingCalendar(isLoadingListLive);
-      return;
-    }
 
     let cancelled = false;
     const { startDate, endDate } = calendarRange;
 
     const cached = getCachedBookingsCoveringRange(cleanComplexId, startDate, endDate, {
-      users,
+      users: latestUsersRef.current,
       includeStaleData: false,
     });
     if (cached.coverage.isComplete) {
@@ -446,7 +562,7 @@ export function useAgendaBookings({
           setIsLoadingCalendar(false);
         },
         {
-          users,
+          users: latestUsersRef.current,
           adapter,
           reuseCoveringListener: true,
           onError: (queryErr) => {
@@ -482,197 +598,231 @@ export function useAgendaBookings({
     isControlled,
     cleanComplexId,
     isCalendarVisible,
-    calendarCoveredByList,
     calendarRange.startDate,
     calendarRange.endDate,
     reloadSeq,
     adapter,
   ]);
 
-  // 3. Carga inicial acotada de límites históricos (<= hoy - 8) y futuro lejano (>= hoy + 31)
-  // únicamente cuando Lista está activa/visible. Si QueryPageStore ya conserva páginas frescas
-  // para la misma ventana, las restaura directamente con cursor y 0 lecturas adicionales.
-  const fetchInitialListBoundaries = useCallback(async (forceReset = false) => {
-    if (isControlled || !cleanComplexId || !isListVisible) return;
-
-    const pastSeq = ++pastSeqRef.current;
-    const futureSeq = ++futureSeqRef.current;
-
-    const cachedPast = !forceReset
-      ? getCachedBookingPagedQuery({
-          complexId: cleanComplexId,
-          direction: 'desc',
-          endDate: listWindow.historyUpperEndDate,
-          pageSize: listPageSize,
-          users,
-        })
-      : null;
-
-    const cachedFuture = !forceReset
-      ? getCachedBookingPagedQuery({
-          complexId: cleanComplexId,
-          direction: 'asc',
-          startDate: listWindow.futureLowerStartDate,
-          pageSize: listPageSize,
-          users,
-        })
-      : null;
-
-    if (cachedPast) {
-      setPastSlice({
-        status: cachedPast.hasMore ? 'partial' : 'complete',
-        items: cachedPast.items,
-        cursor: cachedPast.nextCursor,
-        hasMore: cachedPast.hasMore,
-        pagesLoaded: cachedPast.pagesLoaded,
-        error: null,
+  const loadSingleSectionFromFirestore = useCallback(
+    async (section: AgendaSectionKey, seq: number, forceRefresh: boolean) => {
+      const currentSchedule = latestScheduleRef.current;
+      const nextSlice = await executeAgendaSectionStep({
+        complexId: cleanComplexId,
+        section,
+        schedule: currentSchedule,
+        todayYmd,
+        nowMs: latestNowMsRef.current,
+        reset: true,
+        forceRefresh,
+        pageSize: listPageSize,
+        users: latestUsersRef.current,
+        adapter,
+        isStale: () => !isMountedRef.current || sectionSeqRef.current[section] !== seq,
       });
-    } else {
-      setPastSlice((prev) => ({ ...prev, status: 'loading', error: null }));
-    }
 
-    if (cachedFuture) {
-      setFutureSlice({
-        status: cachedFuture.hasMore ? 'partial' : 'complete',
-        items: cachedFuture.items,
-        cursor: cachedFuture.nextCursor,
-        hasMore: cachedFuture.hasMore,
-        pagesLoaded: cachedFuture.pagesLoaded,
-        error: null,
-      });
-    } else {
-      setFutureSlice((prev) => ({ ...prev, status: 'loading', error: null }));
-    }
+      if (nextSlice && isMountedRef.current && sectionSeqRef.current[section] === seq) {
+        setSectionSlices((prev) => ({
+          ...prev,
+          [section]: nextSlice,
+        }));
+      }
+    },
+    [cleanComplexId, todayYmd, listPageSize, scheduleSignature, adapter]
+  );
 
-    if (cachedPast && cachedFuture) {
-      return;
-    }
+  // Carga/restauración coordinada para evitar lecturas redundantes de [hoy - 1, hoy + 1]
+  // entre en_juego, proximos y jugados cuando comparten el mismo ciclo de inicialización.
+  const initializeSections = useCallback(
+    async (sections: readonly AgendaSectionKey[], forceRefresh = false) => {
+      if (isControlled || !cleanComplexId || !isListVisible || sections.length === 0) return;
 
-    const [pastRes, futureRes] = await Promise.all([
-      cachedPast
-        ? Promise.resolve(null)
-        : executeAgendaPagedStep({
+      const currentSchedule = latestScheduleRef.current;
+      const currentUsers = latestUsersRef.current;
+      const seqBySection = new Map<AgendaSectionKey, number>();
+      const restoredUpdates: Partial<AgendaSectionSlicesMap> = {};
+      const toFetch: AgendaSectionKey[] = [];
+
+      for (const section of sections) {
+        const seq = ++sectionSeqRef.current[section];
+        seqBySection.set(section, seq);
+
+        if (!forceRefresh) {
+          const cached = getCachedAgendaSectionQuery({
             complexId: cleanComplexId,
-            direction: 'desc',
-            endDate: listWindow.historyUpperEndDate,
-            reset: true,
+            section,
+            todayYmd,
+            schedule: currentSchedule,
             pageSize: listPageSize,
-            users,
-            adapter,
-            isStale: () => !isMountedRef.current || pastSeqRef.current !== pastSeq,
-          }),
-      cachedFuture
-        ? Promise.resolve(null)
-        : executeAgendaPagedStep({
-            complexId: cleanComplexId,
-            direction: 'asc',
-            startDate: listWindow.futureLowerStartDate,
-            reset: true,
-            pageSize: listPageSize,
-            users,
-            adapter,
-            isStale: () => !isMountedRef.current || futureSeqRef.current !== futureSeq,
-          }),
-    ]);
+            users: currentUsers,
+          });
+          if (cached) {
+            restoredUpdates[section] = {
+              section,
+              status: cached.hasMore ? 'partial' : 'complete',
+              items: cached.items,
+              cursor: cached.nextCursor,
+              hasMore: cached.hasMore,
+              isLoadingMore: false,
+              pagesLoaded: cached.pagesLoaded,
+              error: null,
+            };
+            continue;
+          }
+        }
+        toFetch.push(section);
+      }
 
-    if (pastRes && isMountedRef.current && pastSeqRef.current === pastSeq) {
-      setPastSlice(pastRes);
-    }
-    if (futureRes && isMountedRef.current && futureSeqRef.current === futureSeq) {
-      setFutureSlice(futureRes);
-    }
-  }, [
-    isControlled,
-    cleanComplexId,
-    isListVisible,
-    listWindow.historyUpperEndDate,
-    listWindow.futureLowerStartDate,
-    listPageSize,
-    adapter,
-  ]);
+      if (isMountedRef.current && (Object.keys(restoredUpdates).length > 0 || toFetch.length > 0)) {
+        setSectionSlices((prev) => {
+          const next = { ...prev, ...restoredUpdates };
+          for (const s of toFetch) {
+            next[s] = {
+              ...(forceRefresh ? createEmptyAgendaSectionSlice(s) : prev[s]),
+              section: s,
+              status: 'loading',
+              isLoadingMore: false,
+              error: null,
+            };
+          }
+          return next;
+        });
+      }
 
+      if (toFetch.length === 0) return;
+
+      const tasks: Promise<void>[] = [];
+
+      if (toFetch.includes('cancelados')) {
+        tasks.push(
+          loadSingleSectionFromFirestore('cancelados', seqBySection.get('cancelados')!, forceRefresh)
+        );
+      }
+
+      const activeDateSections = toFetch.filter(
+        (s): s is 'en_juego' | 'proximos' | 'jugados' => s !== 'cancelados'
+      );
+      if (activeDateSections.length > 0) {
+        tasks.push(
+          (async () => {
+            if (activeDateSections.length > 1 || activeDateSections.includes('en_juego')) {
+              try {
+                await prefetchAgendaRecentWindow({
+                  complexId: cleanComplexId,
+                  todayYmd,
+                  schedule: currentSchedule,
+                  forceRefresh,
+                  adapter,
+                });
+              } catch {
+                // Los errores individuales de consulta se capturan limpiamente en cada sección
+              }
+            }
+            await Promise.all(
+              activeDateSections.map((s) =>
+                loadSingleSectionFromFirestore(s, seqBySection.get(s)!, forceRefresh)
+              )
+            );
+          })()
+        );
+      }
+
+      await Promise.all(tasks);
+    },
+    [
+      isControlled,
+      cleanComplexId,
+      isListVisible,
+      todayYmd,
+      listPageSize,
+      scheduleSignature,
+      adapter,
+      loadSingleSectionFromFirestore,
+    ]
+  );
+
+  // 2. Carga inicial independiente de las 4 secciones de Vista Lista (10 registros máx c/u).
+  // Si QueryPageStore conserva páginas frescas para esa sección, las restaura con 0 lecturas.
   const lastHandledReloadSeqRef = useRef<number>(0);
   useEffect(() => {
+    if (isControlled || !cleanComplexId || !isListVisible) return;
     const isExplicitRefresh = reloadSeq !== lastHandledReloadSeqRef.current;
     lastHandledReloadSeqRef.current = reloadSeq;
-    void fetchInitialListBoundaries(isExplicitRefresh);
-  }, [fetchInitialListBoundaries, reloadSeq]);
 
-  // 4. Sincronización de slices paginados ante mutaciones locales (create/update/cancel/delete/pay)
+    void initializeSections(AGENDA_SECTION_KEYS, isExplicitRefresh);
+  }, [isControlled, cleanComplexId, isListVisible, reloadSeq, initializeSections]);
+
+  // 3. Sincronización granular ante invalidaciones locales (create/update/cancel/delete/pay)
   useEffect(() => {
     if (isControlled || !cleanComplexId || !isListVisible) return;
-    return subscribeToBookingsCacheInvalidation(cleanComplexId, (event) => {
-      void fetchInitialListBoundaries(!event?.range);
+    return subscribeToBookingsCacheInvalidation(cleanComplexId, () => {
+      void initializeSections(AGENDA_SECTION_KEYS, false);
     });
-  }, [isControlled, cleanComplexId, isListVisible, fetchInitialListBoundaries]);
+  }, [isControlled, cleanComplexId, isListVisible, initializeSections]);
 
+  const loadMoreSection = useCallback(
+    async (section: AgendaSectionKey) => {
+      if (isControlled || !cleanComplexId || !isListVisible) return;
+      const current = sectionSlicesRef.current[section];
+      if (!current || !current.hasMore || current.isLoadingMore) return;
+
+      const seq = ++sectionSeqRef.current[section];
+      setSectionSlices((prev) => ({
+        ...prev,
+        [section]: {
+          ...prev[section],
+          isLoadingMore: true,
+          error: null,
+        },
+      }));
+
+      const nextState = await executeAgendaSectionStep({
+        complexId: cleanComplexId,
+        section,
+        schedule: latestScheduleRef.current,
+        todayYmd,
+        nowMs: latestNowMsRef.current,
+        prevState: current,
+        reset: false,
+        pageSize: listPageSize,
+        users: latestUsersRef.current,
+        adapter,
+        isStale: () => !isMountedRef.current || sectionSeqRef.current[section] !== seq,
+      });
+
+      if (isMountedRef.current && sectionSeqRef.current[section] === seq) {
+        setSectionSlices((prev) => ({
+          ...prev,
+          [section]: nextState
+            ? { ...nextState, isLoadingMore: false }
+            : { ...prev[section], isLoadingMore: false },
+        }));
+      }
+    },
+    [isControlled, cleanComplexId, isListVisible, todayYmd, listPageSize, scheduleSignature, adapter]
+  );
+
+  const retrySection = useCallback(
+    async (section: AgendaSectionKey) => {
+      if (isControlled || !cleanComplexId || !isListVisible) return;
+      const current = sectionSlicesRef.current[section];
+      if (current && current.pagesLoaded > 0 && current.cursor) {
+        await loadMoreSection(section);
+      } else {
+        await initializeSections([section], true);
+      }
+    },
+    [isControlled, cleanComplexId, isListVisible, loadMoreSection, initializeSections]
+  );
+
+  // Aliases de compatibilidad para firmas legacy de paginación
   const loadMorePastBookings = useCallback(async () => {
-    if (isControlled || !cleanComplexId || !isListVisible) return;
-    const current = pastSliceRef.current;
-    if (!current.hasMore || isLoadingMorePast) return;
-
-    const seq = ++pastSeqRef.current;
-    setIsLoadingMorePast(true);
-    const nextState = await executeAgendaPagedStep({
-      complexId: cleanComplexId,
-      direction: 'desc',
-      endDate: listWindow.historyUpperEndDate,
-      prevState: current,
-      reset: false,
-      pageSize: listPageSize,
-      users,
-      adapter,
-      isStale: () => !isMountedRef.current || pastSeqRef.current !== seq,
-    });
-
-    if (isMountedRef.current && pastSeqRef.current === seq) {
-      if (nextState) setPastSlice(nextState);
-      setIsLoadingMorePast(false);
-    }
-  }, [
-    isControlled,
-    cleanComplexId,
-    isListVisible,
-    isLoadingMorePast,
-    listWindow.historyUpperEndDate,
-    listPageSize,
-    users,
-    adapter,
-  ]);
+    await loadMoreSection('jugados');
+  }, [loadMoreSection]);
 
   const loadMoreFutureBookings = useCallback(async () => {
-    if (isControlled || !cleanComplexId || !isListVisible) return;
-    const current = futureSliceRef.current;
-    if (!current.hasMore || isLoadingMoreFuture) return;
-
-    const seq = ++futureSeqRef.current;
-    setIsLoadingMoreFuture(true);
-    const nextState = await executeAgendaPagedStep({
-      complexId: cleanComplexId,
-      direction: 'asc',
-      startDate: listWindow.futureLowerStartDate,
-      prevState: current,
-      reset: false,
-      pageSize: listPageSize,
-      users,
-      adapter,
-      isStale: () => !isMountedRef.current || futureSeqRef.current !== seq,
-    });
-
-    if (isMountedRef.current && futureSeqRef.current === seq) {
-      if (nextState) setFutureSlice(nextState);
-      setIsLoadingMoreFuture(false);
-    }
-  }, [
-    isControlled,
-    cleanComplexId,
-    isListVisible,
-    isLoadingMoreFuture,
-    listWindow.futureLowerStartDate,
-    listPageSize,
-    users,
-    adapter,
-  ]);
+    await loadMoreSection('proximos');
+  }, [loadMoreSection]);
 
   const refresh = useCallback(() => {
     setReloadSeq((n) => n + 1);
@@ -680,77 +830,64 @@ export function useAgendaBookings({
 
   const calendarBookings = useMemo(() => {
     if (isControlled) return controlledBookings || [];
-    if (calendarCoveredByList) {
-      return filterMatchesToDateRange(listLiveBookings, calendarRange);
-    }
+    if (!isCalendarVisible) return [];
     return calendarLiveBookings;
-  }, [
-    isControlled,
-    controlledBookings,
-    calendarCoveredByList,
-    listLiveBookings,
-    calendarRange,
-    calendarLiveBookings,
-  ]);
+  }, [isControlled, controlledBookings, isCalendarVisible, calendarLiveBookings]);
 
   const listBookings = useMemo(() => {
     if (isControlled) return controlledBookings || [];
     if (!isListVisible) return [];
-    return mergeAgendaBookingSources({
-      liveBookings: listLiveBookings,
-      liveRange: listWindow.liveRange,
-      pastItems: pastSlice.items,
-      futureItems: futureSlice.items,
-    });
-  }, [
-    isControlled,
-    controlledBookings,
-    isListVisible,
-    listLiveBookings,
-    listWindow.liveRange,
-    pastSlice.items,
-    futureSlice.items,
-  ]);
 
-  const listError = listLiveError || pastSlice.error || futureSlice.error;
-  const effectiveCalendarError = calendarCoveredByList ? listLiveError : calendarError;
-  const effectiveIsLoadingCalendar = calendarCoveredByList
-    ? isLoadingListLive
-    : isLoadingCalendar;
-  const isLoadingList =
-    isLoadingListLive ||
-    (listBookings.length === 0 &&
-      (pastSlice.status === 'loading' || futureSlice.status === 'loading'));
-
-  const effectiveCalendarCoverage = useMemo<BookingRangeCoverage | null>(() => {
-    if (calendarCoveredByList && listLiveCoverage) {
-      return {
-        ...listLiveCoverage,
-        requestedRange: { ...calendarRange },
-        coveredRanges: [{ ...calendarRange }],
-        missingRanges: [],
-      };
+    const byId = new Map<string, Match>();
+    for (const key of AGENDA_SECTION_KEYS) {
+      for (const item of sectionSlices[key].items) {
+        if (!item || item.id === undefined || item.id === null) continue;
+        const id = String(item.id);
+        if (!byId.has(id)) {
+          byId.set(id, item);
+        }
+      }
     }
-    return calendarCoverage;
-  }, [calendarCoveredByList, listLiveCoverage, calendarRange, calendarCoverage]);
+    return Array.from(byId.values());
+  }, [isControlled, controlledBookings, isListVisible, sectionSlices]);
+
+  const anySectionHasData = AGENDA_SECTION_KEYS.some(
+    (k) => sectionSlices[k].items.length > 0
+  );
+  const allSectionsErrored = AGENDA_SECTION_KEYS.every(
+    (k) => sectionSlices[k].status === 'error' && sectionSlices[k].error !== null
+  );
+  const listError = allSectionsErrored
+    ? sectionSlices.proximos.error ||
+      sectionSlices.en_juego.error ||
+      sectionSlices.jugados.error ||
+      sectionSlices.cancelados.error
+    : null;
+
+  const isLoadingList =
+    !anySectionHasData &&
+    AGENDA_SECTION_KEYS.some((k) => sectionSlices[k].status === 'loading');
 
   return {
     calendarBookings,
     listBookings,
+    sectionSlices: isControlled ? createEmptyAgendaSectionsMap() : sectionSlices,
     calendarRange,
     listLiveRange: listWindow.liveRange,
-    isLoadingCalendar: isControlled ? false : effectiveIsLoadingCalendar,
+    isLoadingCalendar: isControlled ? false : isLoadingCalendar,
     isLoadingList: isControlled ? false : isLoadingList,
-    calendarError: isControlled ? null : effectiveCalendarError,
+    calendarError: isControlled ? null : calendarError,
     listError: isControlled ? null : listError,
-    hasMorePast: isControlled ? false : pastSlice.hasMore,
-    hasMoreFuture: isControlled ? false : futureSlice.hasMore,
-    isLoadingMorePast,
-    isLoadingMoreFuture,
+    hasMorePast: isControlled ? false : sectionSlices.jugados.hasMore,
+    hasMoreFuture: isControlled ? false : sectionSlices.proximos.hasMore,
+    isLoadingMorePast: sectionSlices.jugados.isLoadingMore,
+    isLoadingMoreFuture: sectionSlices.proximos.isLoadingMore,
+    loadMoreSection,
+    retrySection,
     loadMorePastBookings,
     loadMoreFutureBookings,
     refresh,
-    calendarCoverage: effectiveCalendarCoverage,
+    calendarCoverage,
     excludesLegacyWithoutDate: true,
     legacyLimitationReason: LEGACY_DATE_LIMITATION_REASON,
   };

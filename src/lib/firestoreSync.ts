@@ -16,6 +16,9 @@ import {
   writeBatch,
   runTransaction,
   limit,
+  orderBy,
+  startAfter,
+  documentId,
   arrayUnion,
   arrayRemove,
   Timestamp
@@ -112,6 +115,59 @@ function resolveBookingCanonicalDateForCache(
 ): string | null {
   const iso = extractCanonicalBookingDate(docData);
   return iso && isValidIsoDate(iso) ? iso : null;
+}
+
+const MAX_SAFE_DOC_ID_PAGES = 250;
+const SAFE_WRITE_BATCH_CHUNK_SIZE = 400;
+
+async function paginateComplexCollectionByDocId(params: {
+  collectionName: string;
+  complexId: string;
+  pageSize?: number;
+  earlyStopMatch?: (docId: string, data: Record<string, any>) => boolean;
+}): Promise<{ entries: Array<{ id: string; data: Record<string, any> }>; matchedEarly: boolean }> {
+  const { collectionName, complexId, pageSize = 200, earlyStopMatch } = params;
+  const entries: Array<{ id: string; data: Record<string, any> }> = [];
+  const seenIds = new Set<string>();
+  const colRef = collection(db, collectionName);
+  const docIdField = documentId();
+  let cursor: any = null;
+  let pageCount = 0;
+
+  while (pageCount < MAX_SAFE_DOC_ID_PAGES) {
+    const constraints: any[] = [
+      where('complexId', '==', complexId),
+      orderBy(docIdField, 'asc'),
+      ...(cursor ? [startAfter(cursor)] : []),
+      limit(pageSize + 1),
+    ];
+    const snap = await getDocs(query(colRef, ...constraints));
+    const hasMore = snap.docs.length > pageSize;
+    const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+
+    for (const d of pageDocs) {
+      if (seenIds.has(d.id)) continue;
+      seenIds.add(d.id);
+      const data = d.data() || {};
+      entries.push({ id: d.id, data });
+      if (earlyStopMatch && earlyStopMatch(d.id, data)) {
+        return { entries, matchedEarly: true };
+      }
+    }
+
+    if (!hasMore || pageDocs.length === 0) {
+      break;
+    }
+
+    const nextCursor = pageDocs[pageDocs.length - 1];
+    if (cursor && String(nextCursor.id) === String(cursor.id)) {
+      throw new Error(`El cursor de paginación en ${collectionName} no avanzó (complexId=${complexId}).`);
+    }
+    cursor = nextCursor;
+    pageCount++;
+  }
+
+  return { entries, matchedEarly: false };
 }
 export {
   formatBookingToMatch,
@@ -2038,9 +2094,17 @@ export async function updateBookingInFirestore(
     const isDateOrTimeMutation = Boolean(
       patch.date !== undefined ||
         patch.startTime !== undefined ||
+        patch.endTime !== undefined ||
         patch.start_time !== undefined ||
-        patch.duration !== undefined
+        patch.end_time !== undefined ||
+        patch.startAt !== undefined ||
+        patch.endAt !== undefined ||
+        patch.startAtMs !== undefined ||
+        patch.endAtMs !== undefined ||
+        patch.duration !== undefined ||
+        patch.durationMinutes !== undefined
     );
+    const isStatusMutation = patch.status !== undefined;
     const cachePatchPayload: Record<string, any> = { ...patch, updatedAt: new Date().toISOString() };
     delete cachePatchPayload.payments;
     delete cachePatchPayload.deltaPaid;
@@ -2050,9 +2114,9 @@ export async function updateBookingInFirestore(
       ...(updatedRange ? { range: updatedRange } : {}),
       bookingIds: [strBookingId],
       createdSource: resolvedBookingCreatedSource,
-      reason: 'booking_updated',
+      reason: isStatusMutation ? 'booking_status_updated' : 'booking_updated',
       preserveEntityStore: true,
-      preservePageListOnUpdate: !isDateOrTimeMutation,
+      preservePageListOnUpdate: !isDateOrTimeMutation && !isStatusMutation,
     });
     const nowMs = Date.now();
     const hasDeltaPayment = Boolean(patch.deltaPaid !== undefined || patch.deltaPayments !== undefined);
@@ -2122,46 +2186,44 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
 
   // 2. Liberar todos los bloqueos multi-día y de canchas solapadas en booking_locks
   if (targetComplexId) {
-    try {
-      const compData = await loadComplexDataForBookingOps(targetComplexId);
-      const schedule = normalizeComplexSchedule(compData);
-      const affectedCourts = getOverlappingCourtIdsFromList(compData, courtId);
-      const calendarDates = resolveLockCalendarDatesForBooking(bData, schedule);
-      const descriptors = buildLockDescriptors(targetComplexId, affectedCourts, calendarDates);
-      const lockRefs = descriptors.map((d) =>
-        doc(db, BOOKING_LOCKS_COLLECTION, d.lockKey)
-      );
+    const compData = await loadComplexDataForBookingOps(targetComplexId);
+    const schedule = normalizeComplexSchedule(compData);
+    const affectedCourts = getOverlappingCourtIdsFromList(compData, courtId);
+    const calendarDates = resolveLockCalendarDatesForBooking(bData, schedule);
+    const descriptors = buildLockDescriptors(targetComplexId, affectedCourts, calendarDates);
+    const lockRefs = descriptors.map((d) =>
+      doc(db, BOOKING_LOCKS_COLLECTION, d.lockKey)
+    );
 
-      await Promise.all(
-        lockRefs.map(async (lockRef) => {
-          try {
-            await updateDoc(lockRef, {
-              [`bookings.${strId}`]: deleteField(),
-              updatedAt: serverTimestamp()
-            });
-          } catch (lockErr: any) {
-            if (lockErr?.code === 'not-found') return;
-            const lSnap = await getDoc(lockRef).catch(() => null);
-            if (lSnap && lSnap.exists()) {
-              const bMap = { ...(lSnap.data().bookings || {}) };
-              if (bMap[strId]) {
-                delete bMap[strId];
-                await setDoc(lockRef, {
-                  bookings: bMap,
-                  updatedAt: serverTimestamp()
-                }, { merge: true });
-              }
+    await Promise.all(
+      lockRefs.map(async (lockRef) => {
+        try {
+          await updateDoc(lockRef, {
+            [`bookings.${strId}`]: deleteField(),
+            updatedAt: serverTimestamp()
+          });
+        } catch (lockErr: any) {
+          if (lockErr?.code === 'not-found') return;
+          if (lockErr?.code === 'permission-denied' || lockErr?.code === 'unavailable') {
+            throw lockErr;
+          }
+          const lSnap = await getDoc(lockRef);
+          if (lSnap && lSnap.exists()) {
+            const bMap = { ...(lSnap.data().bookings || {}) };
+            if (bMap[strId]) {
+              delete bMap[strId];
+              await setDoc(lockRef, {
+                bookings: bMap,
+                updatedAt: serverTimestamp()
+              }, { merge: true });
             }
           }
-        })
-      );
-    } catch (err) {
-      console.warn('[Firestore] Error releasing booking lock during permanent delete:', err);
-    }
+        }
+      })
+    );
   }
 
   // 3. Recolectar documentos existentes priorizando caché en memoria (0 lecturas) y queries acotadas
-  const batch = writeBatch(db);
   const directOpId = `${strId}-booking`;
   const directOpRef = doc(db, OPERATIONS_COLLECTION, directOpId);
   let debtToRevert = 0;
@@ -2175,6 +2237,15 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
   const deletedOpIds = new Set<string>([directOpId]);
   const deletedMovIds = new Set<string>();
   const deletedTxIds = new Set<string>();
+  const dependencyDeleteRefs: Array<{ ref: any; kind: 'op' | 'mov' | 'tx' | 'idem'; id: string }> = [];
+  const queuedDeletePaths = new Set<string>();
+  const queueDeleteRef = (ref: any, kind: 'op' | 'mov' | 'tx' | 'idem', id: string) => {
+    const key = ref?.path || `${kind}/${id}`;
+    if (queuedDeletePaths.has(key)) return;
+    queuedDeletePaths.add(key);
+    dependencyDeleteRefs.push({ ref, kind, id });
+  };
+
   const cachedOps = sharedSubscribeOperations.getCached(targetComplexId);
 
   if (cachedOps) {
@@ -2188,7 +2259,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
       if (Array.isArray((opD as any).idempotencyKeys)) {
         (opD as any).idempotencyKeys.forEach((k: any) => k && trackedIdemKeys.add(String(k)));
       }
-      batch.delete(doc(db, OPERATIONS_COLLECTION, opD.id));
+      queueDeleteRef(doc(db, OPERATIONS_COLLECTION, opD.id), 'op', opD.id);
     });
   } else {
     const directOpSnap = await getDoc(directOpRef);
@@ -2199,7 +2270,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
       if (Array.isArray(opD.idempotencyKeys)) {
         opD.idempotencyKeys.forEach((k: any) => k && trackedIdemKeys.add(String(k)));
       }
-      batch.delete(directOpRef);
+      queueDeleteRef(directOpRef, 'op', directOpId);
     }
 
     const runOpsQuery = async (cid: string) => {
@@ -2224,7 +2295,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
             if (Array.isArray(opD.idempotencyKeys)) {
               opD.idempotencyKeys.forEach((k: any) => k && trackedIdemKeys.add(String(k)));
             }
-            batch.delete(opDoc.ref);
+            queueDeleteRef(opDoc.ref, 'op', opDoc.id);
           }
         });
       });
@@ -2232,7 +2303,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
       if (err?.code === 'failed-precondition') {
         throw new Error('La consulta acotada de operaciones por reserva requiere índice en Firestore; se abortó para evitar escaneo completo.');
       }
-      console.warn('[Firestore] Error querying operations to delete:', err);
+      throw err;
     }
   }
 
@@ -2243,7 +2314,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
       if (mD.bookingId === strId || (mD.operationId && deletedOpIds.has(String(mD.operationId)))) {
         deletedMovIds.add(String(mD.id));
         if (mD.idempotencyKey) trackedIdemKeys.add(String(mD.idempotencyKey));
-        batch.delete(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, mD.id));
+        queueDeleteRef(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, mD.id), 'mov', String(mD.id));
       }
     });
   } else {
@@ -2280,7 +2351,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
           ) {
             deletedMovIds.add(mDoc.id);
             if (mD.idempotencyKey) trackedIdemKeys.add(String(mD.idempotencyKey));
-            batch.delete(mDoc.ref);
+            queueDeleteRef(mDoc.ref, 'mov', mDoc.id);
           }
         });
       });
@@ -2288,7 +2359,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
       if (err?.code === 'failed-precondition') {
         throw new Error('La consulta acotada de movimientos financieros por reserva requiere índice en Firestore; se abortó para evitar escaneo completo.');
       }
-      console.warn('[Firestore] Error querying financial movements to delete:', err);
+      throw err;
     }
   }
 
@@ -2298,7 +2369,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
     cachedTxs.forEach(tD => {
       if (tD.bookingId === strId || (tD.operationId && deletedOpIds.has(String(tD.operationId)))) {
         deletedTxIds.add(String(tD.id));
-        batch.delete(doc(db, TRANSACTIONS_COLLECTION, tD.id));
+        queueDeleteRef(doc(db, TRANSACTIONS_COLLECTION, tD.id), 'tx', String(tD.id));
       }
     });
   } else {
@@ -2331,7 +2402,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
           const tD = tDoc.data();
           if (!deletedTxIds.has(tDoc.id) && (tD.bookingId === strId || (tD.operationId && deletedOpIds.has(String(tD.operationId))))) {
             deletedTxIds.add(tDoc.id);
-            batch.delete(tDoc.ref);
+            queueDeleteRef(tDoc.ref, 'tx', tDoc.id);
           }
         });
       });
@@ -2339,70 +2410,97 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
       if (err?.code === 'failed-precondition') {
         throw new Error('La consulta acotada de transacciones legacy por reserva requiere índice en Firestore; se abortó para evitar escaneo completo.');
       }
-      console.warn('[Firestore] Error querying legacy transactions to delete:', err);
+      throw err;
     }
   }
 
   // 5.1 Limpiar claves de idempotencia rastreadas por doc() directo (compatible con firestore.rules)
-  try {
-    const idemRefs = Array.from(trackedIdemKeys).filter(Boolean).map(k => doc(db, IDEMPOTENCY_COLLECTION, k));
-    const idemSnaps = await Promise.all(
-      idemRefs.map(ref => getDoc(ref).catch(() => null))
-    );
-    idemSnaps.forEach(snap => {
-      if (snap && snap.exists()) {
-        batch.delete(snap.ref);
+  const idemRefs = Array.from(trackedIdemKeys).filter(Boolean).map(k => doc(db, IDEMPOTENCY_COLLECTION, k));
+  const idemSnaps = await Promise.all(
+    idemRefs.map(async (ref) => {
+      try {
+        return await getDoc(ref);
+      } catch (idemErr: any) {
+        if (idemErr?.code === 'permission-denied' || idemErr?.code === 'not-found') {
+          return null;
+        }
+        throw idemErr;
       }
-    });
-  } catch (err) {
-    console.warn('[Firestore] Error cleaning tracked idempotency keys:', err);
-  }
+    })
+  );
+  idemSnaps.forEach(snap => {
+    if (snap && snap.exists()) {
+      queueDeleteRef(snap.ref, 'idem', snap.id);
+    }
+  });
 
-  // 6. Eliminar el documento principal de la reserva
-  batch.delete(docRef);
-
-  // Ejecutar el lote atómico de eliminación
-  await batch.commit();
-
-  // 6.1 & 7. Leer documento del usuario una sola vez (priorizando caché compartida) para deuda + limpieza
+  // 6. Leer documento del usuario ANTES del commit para incluir reversión de deuda en el lote atómico
   let cachedUserData: any = null;
   let userExists = false;
+  let userDebtUpdateRef: any = null;
+  let userDebtNextValue: number | null = null;
+
   if (userId && String(userId) !== '0') {
     const strUserId = String(userId);
     const userDocRef = doc(db, USERS_COLLECTION, strUserId);
-    const rawUserInMemory = rawClientsByComplexMap.get(targetComplexId)?.get(strUserId);
+    const rawUserInMemory = debtToRevert > 0 ? undefined : rawClientsByComplexMap.get(targetComplexId)?.get(strUserId);
 
     if (rawUserInMemory) {
       cachedUserData = rawUserInMemory;
       userExists = true;
     } else {
-      try {
-        const userSnap = await getDoc(userDocRef);
-        if (userSnap.exists()) {
-          cachedUserData = userSnap.data();
-          userExists = true;
-        }
-      } catch (readErr) {
-        console.warn('[Firestore] Error reading user during booking delete:', readErr);
+      const userSnap = await getDoc(userDocRef);
+      if (userSnap.exists()) {
+        cachedUserData = userSnap.data();
+        userExists = true;
       }
     }
 
     if (debtToRevert > 0 && userExists && cachedUserData) {
-      try {
-        const uOrigin = cachedUserData?.complexId;
-        if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
-          const currentDebt = Math.max(0, Number(cachedUserData?.debt || 0));
-          const nextDebt = Math.max(0, currentDebt - debtToRevert);
-          cachedUserData = { ...cachedUserData, debt: nextDebt };
-          await updateDoc(userDocRef, {
-            debt: nextDebt,
-            updatedAt: serverTimestamp()
-          });
-        }
-      } catch (debtErr) {
-        console.warn('[Firestore] Error reverting booking debt on delete:', debtErr);
+      const uOrigin = cachedUserData?.complexId;
+      if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
+        const currentDebt = Math.max(0, Number(cachedUserData?.debt || 0));
+        const nextDebt = Math.max(0, currentDebt - debtToRevert);
+        cachedUserData = { ...cachedUserData, debt: nextDebt };
+        userDebtUpdateRef = userDocRef;
+        userDebtNextValue = nextDebt;
       }
     }
+  }
+
+  // 6.1 Ejecutar eliminación atómica en bloques seguros (<= 450 ops por batch); docRef + deuda siempre van en el ÚLTIMO bloque
+  const finalSlotReservedCount = userDebtUpdateRef ? 2 : 1;
+  const maxDepsInFinalBatch = 450 - finalSlotReservedCount;
+
+  if (dependencyDeleteRefs.length <= maxDepsInFinalBatch) {
+    const batch = writeBatch(db);
+    dependencyDeleteRefs.forEach((item) => batch.delete(item.ref));
+    if (userDebtUpdateRef && userDebtNextValue !== null) {
+      batch.update(userDebtUpdateRef, {
+        debt: userDebtNextValue,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.delete(docRef);
+    await batch.commit();
+  } else {
+    const headCount = dependencyDeleteRefs.length - maxDepsInFinalBatch;
+    for (let i = 0; i < headCount; i += 450) {
+      const chunkBatch = writeBatch(db);
+      const slice = dependencyDeleteRefs.slice(i, Math.min(i + 450, headCount));
+      slice.forEach((item) => chunkBatch.delete(item.ref));
+      await chunkBatch.commit();
+    }
+    const tailBatch = writeBatch(db);
+    dependencyDeleteRefs.slice(headCount).forEach((item) => tailBatch.delete(item.ref));
+    if (userDebtUpdateRef && userDebtNextValue !== null) {
+      tailBatch.update(userDebtUpdateRef, {
+        debt: userDebtNextValue,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    tailBatch.delete(docRef);
+    await tailBatch.commit();
   }
 
   // 7. Evaluar el usuario / cliente asociado: ocultar SOLO si fue placeholder creado exclusivamente para esta reserva
@@ -3114,15 +3212,13 @@ export async function saveClientInFirestore(
   });
 
   if (runCascade) {
+    const bookingPatchesForCache: Array<{ id: string; patch: Record<string, any> }> = [];
+    const bookingDatesForInvalidation: string[] = [];
+    const opPatchesForCache: Array<{ id: string; patch: Record<string, any> }> = [];
+    let anyWriteCommitted = false;
+
     try {
-      const batch = writeBatch(db);
-      let batchCount = 0;
-
-      const bookingPatchesForCache: Array<{ id: string; patch: Record<string, any> }> = [];
-      const bookingDatesForInvalidation: string[] = [];
-      const opIdsForInvalidation: string[] = [];
-
-      // A. Actualizar bookings del cliente (caché compartida primero; queries acotadas por cliente si cache miss)
+      // A. Actualizar bookings del cliente (caché compartida primero; queries acotadas por cliente con continuación paginada si satura limit(200))
       const cachedBookingsLookup = getCachedFullComplexBookings(targetId);
       let bookingEntries: Array<{ id: string; data: any }> = [];
       if (cachedBookingsLookup.hit) {
@@ -3153,18 +3249,41 @@ export async function saveClientInFirestore(
         ];
         const byBookingId = new Map<string, any>();
         const snaps = await Promise.all(
-          targetedBookingQueries.map((qRef) => getDocs(qRef).catch(() => null))
+          targetedBookingQueries.map((qRef) => getDocs(qRef))
         );
+        let isBookingsQuerySaturated = false;
         for (const s of snaps) {
-          if (!s) continue;
+          if (s.docs.length >= 200) {
+            isBookingsQuerySaturated = true;
+          }
           s.docs.forEach((d) => {
             if (!byBookingId.has(d.id)) {
               byBookingId.set(d.id, d.data());
             }
           });
         }
+        if (isBookingsQuerySaturated) {
+          const paginated = await paginateComplexCollectionByDocId({
+            collectionName: BOOKINGS_COLLECTION,
+            complexId: targetId,
+            pageSize: 200,
+          });
+          paginated.entries.forEach((entry) => {
+            if (!byBookingId.has(entry.id)) {
+              byBookingId.set(entry.id, entry.data);
+            }
+          });
+        }
         bookingEntries = Array.from(byBookingId.entries()).map(([id, data]) => ({ id, data }));
       }
+
+      const pendingUpdates: Array<{
+        kind: 'booking' | 'operation';
+        id: string;
+        ref: any;
+        patch: Record<string, any>;
+        bookingDate?: string | null;
+      }> = [];
 
       for (const { id: bId, data: bData } of bookingEntries) {
         let shouldUpdate = false;
@@ -3224,16 +3343,19 @@ export async function saveClientInFirestore(
           }
         }
 
-        if (shouldUpdate && batchCount < 400) {
-          batch.update(doc(db, BOOKINGS_COLLECTION, bId), bPatch);
-          bookingPatchesForCache.push({ id: bId, patch: bPatch });
+        if (shouldUpdate) {
           const d = extractCanonicalBookingDate(bData);
-          if (d && isValidIsoDate(d)) bookingDatesForInvalidation.push(d);
-          batchCount++;
+          pendingUpdates.push({
+            kind: 'booking',
+            id: bId,
+            ref: doc(db, BOOKINGS_COLLECTION, bId),
+            patch: bPatch,
+            bookingDate: d && isValidIsoDate(d) ? d : null,
+          });
         }
       }
 
-      // B. Actualizar operations del cliente (caché/EntityStore primero; queries acotadas por cliente si cache miss)
+      // B. Actualizar operations del cliente (caché/EntityStore primero; queries acotadas con continuación paginada si satura limit(200))
       const cachedOps = sharedSubscribeOperations.getCached(targetId);
       let opEntries: Array<{ id: string; data: any }> = [];
       if (cachedOps) {
@@ -3264,13 +3386,28 @@ export async function saveClientInFirestore(
         ];
         const byOpId = new Map<string, any>();
         const opSnaps = await Promise.all(
-          targetedOpQueries.map((qRef) => getDocs(qRef).catch(() => null))
+          targetedOpQueries.map((qRef) => getDocs(qRef))
         );
+        let isOpsQuerySaturated = false;
         for (const s of opSnaps) {
-          if (!s) continue;
+          if (s.docs.length >= 200) {
+            isOpsQuerySaturated = true;
+          }
           s.docs.forEach((d) => {
             if (!byOpId.has(d.id)) {
               byOpId.set(d.id, d.data());
+            }
+          });
+        }
+        if (isOpsQuerySaturated) {
+          const paginatedOps = await paginateComplexCollectionByDocId({
+            collectionName: OPERATIONS_COLLECTION,
+            complexId: targetId,
+            pageSize: 200,
+          });
+          paginatedOps.entries.forEach((entry) => {
+            if (!byOpId.has(entry.id)) {
+              byOpId.set(entry.id, entry.data);
             }
           });
         }
@@ -3290,24 +3427,52 @@ export async function saveClientInFirestore(
           String(opData.userPhone || '') === newPhone &&
           String(opData.clientPhone || '') === newPhone;
 
-        if (isOpMatch && !opAlreadySynced && batchCount < 400) {
+        if (isOpMatch && !opAlreadySynced) {
           const opPatch = {
             userName: newName,
             clientName: newName,
             userPhone: newPhone,
             clientPhone: newPhone
           };
-          batch.update(doc(db, OPERATIONS_COLLECTION, opId), opPatch);
-          patchFinanceEntityInCache(targetId, 'operations', opId, opPatch);
-          opIdsForInvalidation.push(opId);
-          batchCount++;
+          pendingUpdates.push({
+            kind: 'operation',
+            id: opId,
+            ref: doc(db, OPERATIONS_COLLECTION, opId),
+            patch: opPatch,
+          });
         }
       }
 
-      if (batchCount > 0) {
-        await batch.commit();
+      // C. Ejecutar actualizaciones en bloques de hasta 400 escrituras y actualizar cachés tras cada commit exitoso
+      for (let offset = 0; offset < pendingUpdates.length; offset += SAFE_WRITE_BATCH_CHUNK_SIZE) {
+        const chunk = pendingUpdates.slice(offset, offset + SAFE_WRITE_BATCH_CHUNK_SIZE);
+        const chunkBatch = writeBatch(db);
+        chunk.forEach((item) => {
+          chunkBatch.update(item.ref, item.patch);
+        });
+        await chunkBatch.commit();
+        anyWriteCommitted = true;
+
+        const chunkBookingPatches: Array<{ id: string; patch: Record<string, any> }> = [];
+        chunk.forEach((item) => {
+          if (item.kind === 'booking') {
+            chunkBookingPatches.push({ id: item.id, patch: item.patch });
+            bookingPatchesForCache.push({ id: item.id, patch: item.patch });
+            if (item.bookingDate) {
+              bookingDatesForInvalidation.push(item.bookingDate);
+            }
+          } else {
+            patchFinanceEntityInCache(targetId, 'operations', item.id, item.patch);
+            opPatchesForCache.push({ id: item.id, patch: item.patch });
+          }
+        });
+        if (chunkBookingPatches.length > 0) {
+          patchBookingsInCache(targetId, chunkBookingPatches);
+        }
+      }
+    } finally {
+      if (anyWriteCommitted) {
         if (bookingPatchesForCache.length > 0) {
-          patchBookingsInCache(targetId, bookingPatchesForCache);
           const sortedDates = bookingDatesForInvalidation.sort();
           invalidateBookingsCache(targetId, {
             ...(sortedDates.length > 0
@@ -3319,18 +3484,16 @@ export async function saveClientInFirestore(
             reason: 'client_cascade_updated',
           });
         }
-        if (opIdsForInvalidation.length > 0) {
+        if (opPatchesForCache.length > 0) {
           invalidateFinanceCache(targetId, {
             collections: ['operations'],
-            operationIds: opIdsForInvalidation,
+            operationIds: opPatchesForCache.map((p) => p.id),
             affectsPending: false,
             userIds: [finalClientId],
             reason: 'client_cascade_updated',
           });
         }
       }
-    } catch (propagateErr) {
-      console.warn('[Firestore] Error propagando actualización de cliente:', propagateErr);
     }
   }
 
@@ -5120,67 +5283,97 @@ export async function deleteProductInFirestore(
   if (!targetId) {
     throw new Error('complexId requerido para eliminar producto.');
   }
-  try {
-    // Verificar si el producto tiene ventas históricas sin escanear colecciones completas:
-    // 1) Caché / EntityStore primero (0 lecturas)
-    let hasSales = false;
-    const cachedTxs =
-      sharedSubscribeTransactions.getCached(targetId) ??
-      sharedEntityStore.listEntities<any>(targetId, 'transactions', undefined, { allowStale: true });
-    if (Array.isArray(cachedTxs) && cachedTxs.length > 0) {
-      hasSales = cachedTxs.some((tx: any) =>
-        Array.isArray(tx.items) && tx.items.some((it: any) => it.productId === productId || it.id === productId)
+  // Verificar si el producto tiene ventas históricas sin escanear colecciones completas:
+  // 1) Caché / EntityStore primero (0 lecturas)
+  let hasSales = false;
+  const cachedTxs =
+    sharedSubscribeTransactions.getCached(targetId) ??
+    sharedEntityStore.listEntities<any>(targetId, 'transactions', undefined, { allowStale: true });
+  if (Array.isArray(cachedTxs) && cachedTxs.length > 0) {
+    hasSales = cachedTxs.some((tx: any) =>
+      Array.isArray(tx.items) && tx.items.some((it: any) => it.productId === productId || it.id === productId)
+    );
+  }
+
+  if (!hasSales) {
+    const cachedOps =
+      sharedSubscribeOperations.getCached(targetId) ??
+      sharedEntityStore.listEntities<any>(targetId, 'operations', undefined, { allowStale: true });
+    if (Array.isArray(cachedOps) && cachedOps.length > 0) {
+      hasSales = cachedOps.some((op: any) =>
+        Array.isArray(op.items) && op.items.some((it: any) => it.productId === productId || it.id === productId)
       );
     }
+  }
 
-    if (!hasSales) {
-      const cachedOps =
-        sharedSubscribeOperations.getCached(targetId) ??
-        sharedEntityStore.listEntities<any>(targetId, 'operations', undefined, { allowStale: true });
-      if (Array.isArray(cachedOps) && cachedOps.length > 0) {
-        hasSales = cachedOps.some((op: any) =>
-          Array.isArray(op.items) && op.items.some((it: any) => it.productId === productId || it.id === productId)
-        );
+  // 2) Si no se detectó en caché, consultar movimientos de inventario del producto acotados (limit(50))
+  //    y, si el producto tiene >= 50 movimientos sin venta detectada en esa primera ventana, verificar ventas
+  //    puntuales (type == 'sale' / 'pos_sale') y continuar con cursor por documentId sin nuevos índices.
+  if (!hasSales) {
+    const qInvMov = query(
+      collection(db, INVENTORY_MOVEMENTS_COLLECTION),
+      where('complexId', '==', targetId),
+      where('productId', '==', productId),
+      limit(50)
+    );
+    const invSnap = await getDocs(qInvMov);
+    for (const d of invSnap.docs) {
+      const mType = String(d.data()?.type || '').toLowerCase();
+      if (mType === 'sale' || mType === 'pos_sale') {
+        hasSales = true;
+        break;
       }
     }
 
-    // 2) Si no se detectó en caché, consultar únicamente movimientos de inventario del producto acotados (sin scan de complejo)
-    if (!hasSales) {
-      const qInvMov = query(
-        collection(db, INVENTORY_MOVEMENTS_COLLECTION),
-        where('complexId', '==', targetId),
-        where('productId', '==', productId),
-        limit(50)
-      );
-      const invSnap = await getDocs(qInvMov);
-      for (const d of invSnap.docs) {
-        const mType = String(d.data()?.type || '').toLowerCase();
-        if (mType === 'sale' || mType === 'pos_sale') {
-          hasSales = true;
-          break;
-        }
+    if (!hasSales && invSnap.docs.length >= 50) {
+      const [saleSnap, posSaleSnap] = await Promise.all([
+        getDocs(
+          query(
+            collection(db, INVENTORY_MOVEMENTS_COLLECTION),
+            where('complexId', '==', targetId),
+            where('productId', '==', productId),
+            where('type', '==', 'sale'),
+            limit(1)
+          )
+        ),
+        getDocs(
+          query(
+            collection(db, INVENTORY_MOVEMENTS_COLLECTION),
+            where('complexId', '==', targetId),
+            where('productId', '==', productId),
+            where('type', '==', 'pos_sale'),
+            limit(1)
+          )
+        ),
+      ]);
+      if (!saleSnap.empty || !posSaleSnap.empty) {
+        hasSales = true;
+      } else {
+        const paginated = await paginateComplexCollectionByDocId({
+          collectionName: INVENTORY_MOVEMENTS_COLLECTION,
+          complexId: targetId,
+          pageSize: 200,
+          earlyStopMatch: (_docId, data) => {
+            if (String(data?.productId || '') !== String(productId)) return false;
+            const mType = String(data?.type || '').toLowerCase();
+            return mType === 'sale' || mType === 'pos_sale';
+          },
+        });
+        hasSales = paginated.matchedEarly;
       }
     }
+  }
 
-    const prodRef = doc(db, PRODUCTS_COLLECTION, productId);
-    if (hasSales) {
-      // Regla de Eliminación: cambiar status a 'inactivo'
-      await updateDoc(prodRef, { 
-        status: 'inactivo',
-        updatedAt: serverTimestamp()
-      });
-    } else {
-      // Sin ventas: borrado definitivo
-      await deleteDoc(prodRef);
-    }
-  } catch (err) {
-    console.warn('[Firestore] Error al eliminar producto, aplicando soft-delete:', err);
-    try {
-      await updateDoc(doc(db, PRODUCTS_COLLECTION, productId), { 
-        status: 'inactivo',
-        updatedAt: serverTimestamp()
-      });
-    } catch (e2) {}
+  const prodRef = doc(db, PRODUCTS_COLLECTION, productId);
+  if (hasSales) {
+    // Regla de Eliminación: cambiar status a 'inactivo'
+    await updateDoc(prodRef, {
+      status: 'inactivo',
+      updatedAt: serverTimestamp()
+    });
+  } else {
+    // Sin ventas: borrado definitivo
+    await deleteDoc(prodRef);
   }
 }
 
@@ -7104,21 +7297,17 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
   let movDocData: any = null;
   let movExists = false;
   if (movId) {
-    try {
-      const mSnap = await getDoc(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, movId));
-      if (mSnap.exists()) {
-        movExists = true;
-        movDocData = mSnap.data();
-        if (movDocData.idempotencyKey) trackedIdemKeys.add(String(movDocData.idempotencyKey));
-        if (!opId && movDocData.operationId) {
-          opId = String(movDocData.operationId).trim();
-        }
-        if (!bId && movDocData.bookingId) {
-          bId = String(movDocData.bookingId).trim();
-        }
+    const mSnap = await getDoc(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, movId));
+    if (mSnap.exists()) {
+      movExists = true;
+      movDocData = mSnap.data();
+      if (movDocData.idempotencyKey) trackedIdemKeys.add(String(movDocData.idempotencyKey));
+      if (!opId && movDocData.operationId) {
+        opId = String(movDocData.operationId).trim();
       }
-    } catch (e) {
-      console.warn('[Firestore] Error leyendo movimiento:', e);
+      if (!bId && movDocData.bookingId) {
+        bId = String(movDocData.bookingId).trim();
+      }
     }
   }
 
@@ -7127,29 +7316,25 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
   let opDocExists = false;
   let txDocExists = false;
   if (opId) {
-    try {
-      const [opSnap, txSnap] = await Promise.all([
-        getDoc(doc(db, OPERATIONS_COLLECTION, opId)),
-        getDoc(doc(db, TRANSACTIONS_COLLECTION, opId))
-      ]);
-      opDocExists = opSnap.exists();
-      txDocExists = txSnap.exists();
-      if (opSnap.exists()) {
-        opDocData = opSnap.data();
-      } else if (txSnap.exists()) {
-        opDocData = txSnap.data();
+    const [opSnap, txSnap] = await Promise.all([
+      getDoc(doc(db, OPERATIONS_COLLECTION, opId)),
+      getDoc(doc(db, TRANSACTIONS_COLLECTION, opId))
+    ]);
+    opDocExists = opSnap.exists();
+    txDocExists = txSnap.exists();
+    if (opSnap.exists()) {
+      opDocData = opSnap.data();
+    } else if (txSnap.exists()) {
+      opDocData = txSnap.data();
+    }
+    if (opDocData) {
+      if (opDocData.idempotencyKey) trackedIdemKeys.add(String(opDocData.idempotencyKey));
+      if (Array.isArray(opDocData.idempotencyKeys)) {
+        opDocData.idempotencyKeys.forEach((k: any) => k && trackedIdemKeys.add(String(k)));
       }
-      if (opDocData) {
-        if (opDocData.idempotencyKey) trackedIdemKeys.add(String(opDocData.idempotencyKey));
-        if (Array.isArray(opDocData.idempotencyKeys)) {
-          opDocData.idempotencyKeys.forEach((k: any) => k && trackedIdemKeys.add(String(k)));
-        }
-        if (!bId && opDocData.bookingId) {
-          bId = String(opDocData.bookingId).trim();
-        }
+      if (!bId && opDocData.bookingId) {
+        bId = String(opDocData.bookingId).trim();
       }
-    } catch (e) {
-      console.warn('[Firestore] Error leyendo operación:', e);
     }
   }
 
@@ -7191,16 +7376,53 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
         (String(movDocData.bookingId || '').trim() === String(finalBookingId) ||
           String(movDocData.operationId || '').trim() === `${finalBookingId}-booking`)
       );
-      if (movId && movExists && !wasAlreadyCoveredByBookingCascade) {
-        try {
-          const remainingMovSnap = await getDoc(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, movId));
+
+      // Si la reserva ya había sido eliminada previamente (huérfanos remanentes), limpiar el movimiento/operación remanente
+      if (movId && movExists) {
+        const remainingMovSnap = await getDoc(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, movId));
+        if (remainingMovSnap.exists() || !wasAlreadyCoveredByBookingCascade) {
           if (remainingMovSnap.exists()) {
             await deleteDoc(remainingMovSnap.ref);
           }
-        } catch {}
+        }
       }
-      if (movId && targetDelComplex) {
-        deleteFinanceEntityFromCache(targetDelComplex, 'financial_movements', movId, 'booking_record_deleted');
+      const effectiveOrphanOpId = opId || (movDocData?.operationId ? String(movDocData.operationId).trim() : null);
+      if (effectiveOrphanOpId && (opDocExists || txDocExists)) {
+        const [remOpSnap, remTxSnap] = await Promise.all([
+          opDocExists ? getDoc(doc(db, OPERATIONS_COLLECTION, effectiveOrphanOpId)) : Promise.resolve(null),
+          txDocExists ? getDoc(doc(db, TRANSACTIONS_COLLECTION, effectiveOrphanOpId)) : Promise.resolve(null),
+        ]);
+        if (remOpSnap && remOpSnap.exists()) {
+          await deleteDoc(remOpSnap.ref);
+        }
+        if (remTxSnap && remTxSnap.exists()) {
+          await deleteDoc(remTxSnap.ref);
+        }
+      }
+
+      if (targetDelComplex) {
+        deleteBookingFromCache(targetDelComplex, String(finalBookingId), {
+          reason: 'booking_record_deleted',
+        });
+        if (effectiveOrphanOpId) {
+          deleteFinanceEntityFromCache(targetDelComplex, 'operations', effectiveOrphanOpId, 'booking_record_deleted');
+          deleteFinanceEntityFromCache(targetDelComplex, 'transactions', effectiveOrphanOpId, 'booking_record_deleted');
+        }
+        if (movId) {
+          deleteFinanceEntityFromCache(targetDelComplex, 'financial_movements', movId, 'booking_record_deleted');
+        }
+        invalidateBookingsCache(targetDelComplex, {
+          bookingIds: [String(finalBookingId)],
+          reason: 'booking_record_deleted',
+          preserveEntityStore: true,
+        });
+        invalidateFinanceCache(targetDelComplex, {
+          collections: ['operations', 'financial_movements', 'transactions'],
+          ...(effectiveOrphanOpId ? { operationIds: [effectiveOrphanOpId] } : {}),
+          bookingIds: [String(finalBookingId)],
+          affectsPending: true,
+          reason: 'booking_record_deleted',
+        });
       }
       return { success: true };
     }
@@ -7210,101 +7432,32 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
   const effectiveOpId = opId || movDocData?.operationId || null;
   const targetComplexId = String(opDocData?.complexId || movDocData?.complexId || params.complexId || '').trim();
 
-  if (opDocData) {
-    const isSale = opDocData.operationType === 'pos_sale' || opDocData.type === 'pos' || opDocData.type === 'sale';
-    const isPurchase = opDocData.operationType === 'purchase' || opDocData.type === 'purchase' || opDocData.type === 'compra';
-
-    // B.1. Restauración atómica de Stock y tandas PEPS
-    if (isSale && Array.isArray(opDocData.items)) {
-      const qtyByProduct = new Map<string, number>();
-      for (const it of opDocData.items) {
-        const pId = String(it.productId || it.id || '').trim();
-        const qty = Number(it.quantity) || 0;
-        if (pId && qty > 0) {
-          qtyByProduct.set(pId, (qtyByProduct.get(pId) || 0) + qty);
-        }
-      }
-      for (const [pId, qty] of qtyByProduct.entries()) {
-        try {
-          const pRef = doc(db, PRODUCTS_COLLECTION, pId);
-          await runTransaction(db, async (t) => {
-            const pSnap = await t.get(pRef);
-            if (!pSnap.exists()) return;
-            const restored = restoreProductBatches(pSnap.data(), pId, qty, () => generateUUID());
-            t.update(pRef, {
-              stock: restored.newStock,
-              batches: restored.updatedBatches,
-              updatedAt: serverTimestamp()
-            });
-          });
-        } catch (err) {
-          console.warn('[Firestore] Error restaurando stock tras eliminar venta:', err);
-        }
-      }
-    } else if (isPurchase) {
-      const pId = opDocData.productId || opDocData.metadata?.productId || (Array.isArray(opDocData.items) && opDocData.items[0]?.productId) || (Array.isArray(opDocData.items) && opDocData.items[0]?.id);
-      const qty = Number(opDocData.quantity ?? opDocData.metadata?.quantity ?? (Array.isArray(opDocData.items) && opDocData.items[0]?.quantity) ?? 0);
-      if (pId && qty > 0) {
-        try {
-          const pRef = doc(db, PRODUCTS_COLLECTION, String(pId));
-          await runTransaction(db, async (t) => {
-            const pSnap = await t.get(pRef);
-            if (!pSnap.exists()) return;
-            const pData = pSnap.data();
-            const currentStock = Number(pData.stock || 0);
-            const existingBatches: ProductBatch[] = Array.isArray(pData.batches) ? pData.batches : [];
-            const filteredBatches = effectiveOpId
-              ? existingBatches.filter(b => b.operationId !== String(effectiveOpId))
-              : existingBatches;
-            t.update(pRef, {
-              stock: Math.max(0, currentStock - qty),
-              batches: filteredBatches,
-              updatedAt: serverTimestamp()
-            });
-          });
-        } catch (err) {
-          console.warn('[Firestore] Error descontando stock tras eliminar compra:', err);
-        }
-      }
-    }
-
-    // B.2. Revertir saldo de deuda en cuenta corriente si aplica (con clamp >= 0)
-    const debtAmt = Number(opDocData.currentAccountDebtAmount || 0);
-    const userId = opDocData.userId || opDocData.clientId;
-    if (debtAmt > 0 && userId) {
-      try {
-        const userDocRef = doc(db, USERS_COLLECTION, String(userId));
-        await runTransaction(db, async (t) => {
-          const userDocSnap = await t.get(userDocRef);
-          if (!userDocSnap.exists()) return;
-          const uData = userDocSnap.data();
-          const uOrigin = uData?.complexId;
-          const opComplex = opDocData.complexId;
-          if (!uOrigin || isSameComplex(uOrigin, opComplex)) {
-            const currentDebt = Math.max(0, Number(uData?.debt || 0));
-            t.update(userDocRef, {
-              debt: Math.max(0, currentDebt - debtAmt),
-              updatedAt: serverTimestamp()
-            });
-          }
-        });
-      } catch (err) {
-        console.warn('[Firestore] Error revirtiendo saldo deudor del cliente:', err);
-      }
-    }
-  }
-
-  // B.3. Eliminación de documentos en Firestore respetando firestore.rules (verificar existencia previa y queries acotadas al complejo)
-  const deleteBatch = writeBatch(db);
+  // B.1. Recolectar primero todos los documentos dependientes a eliminar (propagando fallos de índice/permiso/red antes de revertir stock o deuda)
+  const deleteRefsByPath = new Map<string, any>();
   const deletedFmIds = new Set<string>();
   const deletedTxIds = new Set<string>();
+  const anchorRefs: any[] = [];
+  const subDocRefs: any[] = [];
+
+  const queueSubRef = (ref: any) => {
+    const key = ref?.path;
+    if (!key || deleteRefsByPath.has(key)) return;
+    deleteRefsByPath.set(key, ref);
+    subDocRefs.push(ref);
+  };
+  const queueAnchorRef = (ref: any) => {
+    const key = ref?.path;
+    if (!key || deleteRefsByPath.has(key)) return;
+    deleteRefsByPath.set(key, ref);
+    anchorRefs.push(ref);
+  };
 
   if (effectiveOpId) {
     if (opDocExists) {
-      deleteBatch.delete(doc(db, OPERATIONS_COLLECTION, String(effectiveOpId)));
+      queueAnchorRef(doc(db, OPERATIONS_COLLECTION, String(effectiveOpId)));
     }
     if (txDocExists) {
-      deleteBatch.delete(doc(db, TRANSACTIONS_COLLECTION, String(effectiveOpId)));
+      queueAnchorRef(doc(db, TRANSACTIONS_COLLECTION, String(effectiveOpId)));
       deletedTxIds.add(String(effectiveOpId));
     }
 
@@ -7315,7 +7468,7 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
         if (String(mData.operationId || '') === String(effectiveOpId)) {
           if (mData.idempotencyKey) trackedIdemKeys.add(String(mData.idempotencyKey));
           deletedFmIds.add(String(mData.id));
-          deleteBatch.delete(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, mData.id));
+          queueSubRef(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, mData.id));
         }
       });
     } else if (targetComplexId) {
@@ -7332,14 +7485,14 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
           if (String(mData.operationId || '') === String(effectiveOpId)) {
             if (mData.idempotencyKey) trackedIdemKeys.add(String(mData.idempotencyKey));
             deletedFmIds.add(String(d.id));
-            deleteBatch.delete(d.ref);
+            queueSubRef(d.ref);
           }
         });
       } catch (qErr: any) {
         if (qErr?.code === 'failed-precondition') {
           console.error('[Firestore] Índice faltante en financial_movements (complexId, operationId): abortando sin scan completo.');
-          throw qErr;
         }
+        throw qErr;
       }
     }
 
@@ -7355,14 +7508,14 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
         );
         imSnap.forEach(d => {
           if (String(d.data().operationId || '') === String(effectiveOpId)) {
-            deleteBatch.delete(d.ref);
+            queueSubRef(d.ref);
           }
         });
       } catch (qErr: any) {
         if (qErr?.code === 'failed-precondition') {
           console.error('[Firestore] Índice faltante en inventory_movements (complexId, operationId): abortando sin scan completo.');
-          throw qErr;
         }
+        throw qErr;
       }
     }
 
@@ -7372,7 +7525,7 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
       cachedTxList.forEach(tData => {
         if (String(tData.id) !== String(effectiveOpId) && String(tData.operationId || '') === String(effectiveOpId)) {
           deletedTxIds.add(String(tData.id));
-          deleteBatch.delete(doc(db, TRANSACTIONS_COLLECTION, tData.id));
+          queueSubRef(doc(db, TRANSACTIONS_COLLECTION, tData.id));
         }
       });
     } else if (targetComplexId) {
@@ -7387,31 +7540,38 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
         txSnap.forEach(d => {
           if (String(d.id) !== String(effectiveOpId) && String(d.data().operationId || '') === String(effectiveOpId)) {
             deletedTxIds.add(String(d.id));
-            deleteBatch.delete(d.ref);
+            queueSubRef(d.ref);
           }
         });
       } catch (qErr: any) {
         if (qErr?.code === 'failed-precondition') {
           console.error('[Firestore] Índice faltante en transactions (complexId, operationId): abortando sin scan completo.');
-          throw qErr;
         }
+        throw qErr;
       }
     }
   }
 
-  // Eliminar claves de idempotencia rastreadas por get() directo (compatible con rules)
+  // Eliminar claves de idempotencia rastreadas por get() directo (compatible con firestore.rules)
   if (trackedIdemKeys.size > 0) {
-    try {
-      const idemSnaps = await Promise.all(
-        Array.from(trackedIdemKeys).map(k => getDoc(doc(db, IDEMPOTENCY_COLLECTION, k)))
-      );
-      idemSnaps.forEach(s => {
-        if (s.exists()) deleteBatch.delete(s.ref);
-      });
-    } catch {}
+    const idemSnaps = await Promise.all(
+      Array.from(trackedIdemKeys).map(async (k) => {
+        try {
+          return await getDoc(doc(db, IDEMPOTENCY_COLLECTION, k));
+        } catch (idemErr: any) {
+          if (idemErr?.code === 'permission-denied' || idemErr?.code === 'not-found') {
+            return null;
+          }
+          throw idemErr;
+        }
+      })
+    );
+    idemSnaps.forEach(s => {
+      if (s && s.exists()) queueSubRef(s.ref);
+    });
   }
 
-  // Fallback opcional solo si no se rastreó ninguna clave y el usuario posee permisos list
+  // Fallback opcional solo si no se rastreó ninguna clave y el usuario posee permisos list (superAdmin en rules)
   if (effectiveOpId && trackedIdemKeys.size === 0) {
     try {
       const idempSnap = await getDocs(
@@ -7419,22 +7579,152 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
       );
       idempSnap.forEach(d => {
         if (!trackedIdemKeys.has(d.id)) {
-          deleteBatch.delete(d.ref);
+          queueSubRef(d.ref);
         }
       });
-    } catch {}
+    } catch (listErr: any) {
+      if (listErr?.code !== 'permission-denied') {
+        throw listErr;
+      }
+    }
   }
 
   if (movId && movExists && !deletedFmIds.has(movId)) {
     deletedFmIds.add(movId);
-    deleteBatch.delete(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, movId));
+    queueAnchorRef(doc(db, FINANCIAL_MOVEMENTS_COLLECTION, movId));
   }
 
-  await deleteBatch.commit();
+  // B.2. Planificar reversiones de stock y deuda (si existe opDocData)
+  let saleRestoreMap: Map<string, number> | null = null;
+  let purchaseRevert: { productId: string; qty: number } | null = null;
+  let debtRevert: { userId: string; debtAmt: number; opComplex: any } | null = null;
+
+  if (opDocData) {
+    const isSale = opDocData.operationType === 'pos_sale' || opDocData.type === 'pos' || opDocData.type === 'sale';
+    const isPurchase = opDocData.operationType === 'purchase' || opDocData.type === 'purchase' || opDocData.type === 'compra';
+
+    if (isSale && Array.isArray(opDocData.items)) {
+      const qtyByProduct = new Map<string, number>();
+      for (const it of opDocData.items) {
+        const pId = String(it.productId || it.id || '').trim();
+        const qty = Number(it.quantity) || 0;
+        if (pId && qty > 0) {
+          qtyByProduct.set(pId, (qtyByProduct.get(pId) || 0) + qty);
+        }
+      }
+      if (qtyByProduct.size > 0) {
+        saleRestoreMap = qtyByProduct;
+      }
+    } else if (isPurchase) {
+      const pId = opDocData.productId || opDocData.metadata?.productId || (Array.isArray(opDocData.items) && opDocData.items[0]?.productId) || (Array.isArray(opDocData.items) && opDocData.items[0]?.id);
+      const qty = Number(opDocData.quantity ?? opDocData.metadata?.quantity ?? (Array.isArray(opDocData.items) && opDocData.items[0]?.quantity) ?? 0);
+      if (pId && qty > 0) {
+        purchaseRevert = { productId: String(pId), qty };
+      }
+    }
+
+    const debtAmt = Number(opDocData.currentAccountDebtAmount || 0);
+    const userId = opDocData.userId || opDocData.clientId;
+    if (debtAmt > 0 && userId && String(userId) !== '0') {
+      debtRevert = {
+        userId: String(userId),
+        debtAmt,
+        opComplex: opDocData.complexId,
+      };
+    }
+  }
+
+  const totalReversalWrites = (saleRestoreMap ? saleRestoreMap.size : 0) + (purchaseRevert ? 1 : 0) + (debtRevert ? 1 : 0);
+  const totalDeleteRefs = subDocRefs.length + anchorRefs.length;
+
+  // B.3. Ejecutar reversiones y eliminaciones de forma atómica / idempotente ante reintentos
+  if (totalReversalWrites > 0 || totalDeleteRefs > 0) {
+    const runAtomicAnchorAndReversalTx = async (refsInsideTx: any[]) => {
+      await runTransaction(db, async (t) => {
+        const productReads: Array<{ ref: ReturnType<typeof doc>; mode: 'sale'; qty: number } | { ref: ReturnType<typeof doc>; mode: 'purchase'; qty: number }> = [];
+        if (saleRestoreMap) {
+          for (const [pId, qty] of saleRestoreMap.entries()) {
+            productReads.push({ ref: doc(db, PRODUCTS_COLLECTION, pId), mode: 'sale', qty });
+          }
+        } else if (purchaseRevert) {
+          productReads.push({ ref: doc(db, PRODUCTS_COLLECTION, purchaseRevert.productId), mode: 'purchase', qty: purchaseRevert.qty });
+        }
+
+        const productSnaps = await Promise.all(productReads.map((item) => t.get(item.ref)));
+        const userDocRef = debtRevert ? doc(db, USERS_COLLECTION, debtRevert.userId) : null;
+        const userDocSnap = userDocRef ? await t.get(userDocRef) : null;
+
+        productSnaps.forEach((pSnap, idx) => {
+          if (!pSnap.exists()) return;
+          const spec = productReads[idx];
+          const pData = pSnap.data() as Record<string, any>;
+          if (spec.mode === 'sale') {
+            const restored = restoreProductBatches(pData, pSnap.id || spec.ref.id, spec.qty, () => generateUUID());
+            t.update(spec.ref, {
+              stock: restored.newStock,
+              batches: restored.updatedBatches,
+              updatedAt: serverTimestamp()
+            } as any);
+          } else {
+            const currentStock = Number(pData.stock || 0);
+            const existingBatches: ProductBatch[] = Array.isArray(pData.batches) ? pData.batches : [];
+            const filteredBatches = effectiveOpId
+              ? existingBatches.filter(b => b.operationId !== String(effectiveOpId))
+              : existingBatches;
+            t.update(spec.ref, {
+              stock: Math.max(0, currentStock - spec.qty),
+              batches: filteredBatches,
+              updatedAt: serverTimestamp()
+            } as any);
+          }
+        });
+
+        if (debtRevert && userDocRef && userDocSnap && userDocSnap.exists()) {
+          const uData = userDocSnap.data();
+          const uOrigin = uData?.complexId;
+          if (!uOrigin || isSameComplex(uOrigin, debtRevert.opComplex)) {
+            const currentDebt = Math.max(0, Number(uData?.debt || 0));
+            t.update(userDocRef, {
+              debt: Math.max(0, currentDebt - debtRevert.debtAmt),
+              updatedAt: serverTimestamp()
+            });
+          }
+        }
+
+        refsInsideTx.forEach((ref) => t.delete(ref));
+      });
+    };
+
+    if (totalReversalWrites > 0) {
+      const maxRefsInTx = Math.max(anchorRefs.length, 450 - totalReversalWrites);
+      if (subDocRefs.length + anchorRefs.length <= maxRefsInTx) {
+        await runAtomicAnchorAndReversalTx([...subDocRefs, ...anchorRefs]);
+      } else {
+        // Primero limpiar subdocumentos excedentes en bloques de 450 dejando las anclas (operation/tx/mov) intactas para retry seguro
+        for (let i = 0; i < subDocRefs.length; i += 450) {
+          const chunkBatch = writeBatch(db);
+          subDocRefs.slice(i, i + 450).forEach((ref) => chunkBatch.delete(ref));
+          await chunkBatch.commit();
+        }
+        await runAtomicAnchorAndReversalTx([...anchorRefs]);
+      }
+    } else {
+      const allRefs = [...subDocRefs, ...anchorRefs];
+      for (let i = 0; i < allRefs.length; i += 450) {
+        const chunkBatch = writeBatch(db);
+        allRefs.slice(i, i + 450).forEach((ref) => chunkBatch.delete(ref));
+        await chunkBatch.commit();
+      }
+    }
+  }
+
   const targetInvalidateComplex = String(params.complexId || movDocData?.complexId || opDocData?.complexId || '').trim();
   if (targetInvalidateComplex) {
-    if (effectiveOpId && opDocExists) {
+    if (effectiveOpId) {
       deleteFinanceEntityFromCache(targetInvalidateComplex, 'operations', String(effectiveOpId), 'financial_record_deleted');
+    }
+    if (movId && !deletedFmIds.has(movId)) {
+      deleteFinanceEntityFromCache(targetInvalidateComplex, 'financial_movements', movId, 'financial_record_deleted');
     }
     for (const delFmId of deletedFmIds) {
       deleteFinanceEntityFromCache(targetInvalidateComplex, 'financial_movements', delFmId, 'financial_record_deleted');

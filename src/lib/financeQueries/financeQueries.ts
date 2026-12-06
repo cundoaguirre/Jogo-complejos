@@ -182,6 +182,8 @@ function buildFinanceHistoryDescriptor(params: {
   complexId: string;
   target: 'movements' | 'operations';
   beforeMs: number;
+  afterMs?: number;
+  filterKey?: string;
   pageSize: number;
   timeZone: string;
 }) {
@@ -190,6 +192,7 @@ function buildFinanceHistoryDescriptor(params: {
       ? FINANCIAL_MOVEMENTS_COLLECTION_NAME
       : OPERATIONS_COLLECTION_NAME;
   const dateField = params.target === 'movements' ? 'effectiveDate' : 'createdAt';
+  const hasAfterMs = typeof params.afterMs === 'number' && Number.isFinite(params.afterMs);
   return {
     complexId: params.complexId,
     collection: collectionName,
@@ -197,6 +200,8 @@ function buildFinanceHistoryDescriptor(params: {
     filters: {
       target: params.target,
       beforeMs: params.beforeMs,
+      afterMs: hasAfterMs ? params.afterMs : null,
+      filterKey: params.filterKey ? String(params.filterKey) : '',
       timeZone: params.timeZone,
     },
     sort: [{ field: dateField, direction: 'desc' as const }],
@@ -220,6 +225,8 @@ export function getCachedFinanceHistoryQuery(params: {
   complexId: string;
   target: 'movements' | 'operations';
   beforeMs: number;
+  afterMs?: number;
+  filterKey?: string;
   pageSize: number;
   timeZone?: string;
   freshnessTtlMs?: number;
@@ -231,6 +238,8 @@ export function getCachedFinanceHistoryQuery(params: {
     complexId: cleanComplexId,
     target: params.target,
     beforeMs: params.beforeMs,
+    afterMs: params.afterMs,
+    filterKey: params.filterKey,
     pageSize: params.pageSize,
     timeZone,
   });
@@ -665,6 +674,17 @@ export async function fetchFinanceHistoryPage(
       complexId: cleanComplexId,
     });
   }
+  if (
+    params.afterMs !== undefined &&
+    params.afterMs !== null &&
+    (typeof params.afterMs !== 'number' || !Number.isFinite(params.afterMs))
+  ) {
+    throw new FinanceQueryError('afterMs inválido para paginación de historial financiero.', {
+      code: 'invalid-argument',
+      operation: 'fetch_history_page',
+      complexId: cleanComplexId,
+    });
+  }
 
   const validCursor = assertValidFinanceHistoryCursor(params.cursor, cleanComplexId, target);
   throwIfAborted(params.signal);
@@ -674,11 +694,19 @@ export async function fetchFinanceHistoryPage(
   const dateField = target === 'movements' ? 'effectiveDate' : 'createdAt';
   const timeZone = params.timeZone || 'America/Argentina/Buenos_Aires';
   const beforeMs = validCursor ? validCursor.beforeMs : params.beforeMs;
+  const afterMs = validCursor
+    ? validCursor.afterMs
+    : typeof params.afterMs === 'number'
+      ? params.afterMs
+      : undefined;
+  const filterKey = validCursor ? validCursor.filterKey ?? '' : params.filterKey ? String(params.filterKey) : '';
 
   const descriptor = buildFinanceHistoryDescriptor({
     complexId: cleanComplexId,
     target,
     beforeMs,
+    afterMs,
+    filterKey,
     pageSize,
     timeZone,
   });
@@ -768,6 +796,12 @@ export async function fetchFinanceHistoryPage(
               ? adapter.timestampFromMillis(beforeMs)
               : new Date(beforeMs + PADDING_WINDOW_MS).toISOString();
             constraints.push(adapter.where(dateField, '<', boundVal));
+            if (afterMs !== undefined) {
+              const lowerBoundVal = isTs
+                ? adapter.timestampFromMillis(afterMs - PADDING_WINDOW_MS)
+                : new Date(afterMs - PADDING_WINDOW_MS).toISOString();
+              constraints.push(adapter.where(dateField, '>=', lowerBoundVal));
+            }
           }
           constraints.push(adapter.orderBy(dateField, 'desc'));
           if (currentCursor) {
@@ -785,6 +819,7 @@ export async function fetchFinanceHistoryPage(
           const pageSnaps = streamHasMore ? snap.docs.slice(0, pageSize) : snap.docs;
 
           const entries: BufferedHistoryEntry[] = [];
+          let passedLowerBound = false;
           for (const docSnap of pageSnaps) {
             const rawData = typeof docSnap.data === 'function' ? docSnap.data() : undefined;
             if (!rawData || typeof rawData !== 'object') continue;
@@ -792,6 +827,14 @@ export async function fetchFinanceHistoryPage(
             const record: FinanceRawRecord = { id: docSnap.id, ...rawData };
             const sortMs = resolveHistoryEntrySortMs(record, dateField, timeZone);
             if (sortMs >= beforeMs) continue;
+            if (afterMs !== undefined && sortMs < afterMs) {
+              const fieldRaw = rawData[dateField];
+              const fieldParsed = fieldRaw ? parseTemporalValue(fieldRaw, timeZone) : null;
+              if (fieldParsed?.valid && fieldParsed.utcMs !== null && fieldParsed.utcMs < afterMs - PADDING_WINDOW_MS) {
+                passedLowerBound = true;
+              }
+              continue;
+            }
             entries.push({
               doc: record,
               sortMs,
@@ -802,19 +845,23 @@ export async function fetchFinanceHistoryPage(
           if (isTs) {
             tsBuffer = tsBuffer.concat(entries);
             tsCursor = pageSnaps.length > 0 ? pageSnaps[pageSnaps.length - 1] : tsCursor;
-            tsExhausted = !streamHasMore;
+            tsExhausted = !streamHasMore || passedLowerBound;
           } else {
             isoBuffer = isoBuffer.concat(entries);
             isoCursor = pageSnaps.length > 0 ? pageSnaps[pageSnaps.length - 1] : isoCursor;
-            isoExhausted = !streamHasMore;
+            isoExhausted = !streamHasMore || passedLowerBound;
           }
         };
 
-        while (emitted.length < pageSize) {
+        const MAX_FILTER_STEP_BATCHES = 15;
+        let batchRounds = 0;
+
+        while (emitted.length < pageSize && batchRounds < MAX_FILTER_STEP_BATCHES) {
           const needTs = !tsExhausted && tsBuffer.length < pageSize;
           const needIso = !isoExhausted && isoBuffer.length < pageSize;
 
           if (needTs || needIso) {
+            batchRounds += 1;
             await Promise.all([
               needTs ? refillStream('ts') : Promise.resolve(),
               needIso ? refillStream('iso') : Promise.resolve(),
@@ -822,7 +869,8 @@ export async function fetchFinanceHistoryPage(
           }
 
           if (tsBuffer.length === 0 && isoBuffer.length === 0) {
-            break;
+            if (tsExhausted && isoExhausted) break;
+            continue;
           }
 
           const tagged = [
@@ -852,6 +900,9 @@ export async function fetchFinanceHistoryPage(
             if (excludeIds.has(id) || emittedIds.has(id)) {
               continue;
             }
+            if (params.itemPredicate && !params.itemPredicate(candidate.entry.doc)) {
+              continue;
+            }
             emittedIds.add(id);
             emitted.push(candidate.entry.doc);
           }
@@ -864,6 +915,11 @@ export async function fetchFinanceHistoryPage(
           }
         }
 
+        if (params.itemPredicate) {
+          tsBuffer = tsBuffer.filter((e) => !excludeIds.has(String(e.doc.id)) && params.itemPredicate!(e.doc));
+          isoBuffer = isoBuffer.filter((e) => !excludeIds.has(String(e.doc.id)) && params.itemPredicate!(e.doc));
+        }
+
         const hasMore =
           tsBuffer.length > 0 || isoBuffer.length > 0 || !tsExhausted || !isoExhausted;
 
@@ -872,6 +928,8 @@ export async function fetchFinanceHistoryPage(
               complexId: cleanComplexId,
               target,
               beforeMs,
+              ...(afterMs !== undefined ? { afterMs } : {}),
+              ...(filterKey ? { filterKey } : {}),
               tsCursor,
               tsExhausted,
               tsBuffer,
@@ -920,6 +978,7 @@ export async function fetchFinanceHistoryPage(
             representation: 'firestore_raw',
             coverage: {
               kind: 'paged_list',
+              ...(afterMs !== undefined ? { startMs: afterMs } : {}),
               endMs: beforeMs,
               timeZone,
             },

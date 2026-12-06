@@ -17,6 +17,7 @@ export interface DeleteFinanceRecordTarget {
 export interface DeleteFinanceRecordModalProps {
   target: DeleteFinanceRecordTarget | null;
   isDeleting: boolean;
+  errorMessage?: string | null;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -24,6 +25,7 @@ export interface DeleteFinanceRecordModalProps {
 export const DeleteFinanceRecordModal: React.FC<DeleteFinanceRecordModalProps> = ({
   target,
   isDeleting,
+  errorMessage,
   onCancel,
   onConfirm
 }) => {
@@ -71,6 +73,12 @@ export const DeleteFinanceRecordModal: React.FC<DeleteFinanceRecordModalProps> =
           <p className="text-[11px] text-gray-500 dark:text-slate-400 leading-relaxed text-left">
             Se eliminará absolutamente de todos lados (Finanzas, Agenda de reservas, Stock de productos, Cuenta corriente del usuario y base de datos en la nube) como si nunca hubiera existido. Esta acción no se puede deshacer.
           </p>
+
+          {errorMessage && (
+            <div className="p-2.5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900/60 text-left text-[11px] font-medium text-red-700 dark:text-red-300">
+              {errorMessage}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 pt-2">

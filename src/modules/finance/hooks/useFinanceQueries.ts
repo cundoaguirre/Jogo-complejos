@@ -16,11 +16,14 @@ import {
   type FinanceHistoryCursor,
   type FinanceQueryAdapter,
   type FinanceQueryError,
+  type FinanceRawRecord,
 } from '../../../lib/financeQueries';
 import { subscribeToBookingsCacheInvalidation } from '../../../lib/bookings';
 import type { FinancialMovementDocument, OperationDocument } from '../../../types';
 import type { FinanceCoverageContext } from '../types/finance.types';
 import type { PurgeLocalFinanceRecordParams } from './useFinanceSubscriptions';
+
+export const DEFAULT_FINANCE_TIMELINE_PAGE_SIZE = 10;
 
 export function findAssociatedMovementsForOperation(
   op: OperationDocument,
@@ -44,6 +47,13 @@ export interface UseFinanceQueriesParams {
   freshnessTtlMs?: number;
   adapter?: FinanceQueryAdapter;
   bookingAdapter?: BookingQueryAdapter;
+  enableTimelinePagination?: boolean;
+  timelineBeforeMs?: number;
+  timelineAfterMs?: number;
+  movementFilterKey?: string;
+  operationFilterKey?: string;
+  movementPredicate?: (record: FinanceRawRecord) => boolean;
+  operationPredicate?: (record: FinanceRawRecord) => boolean;
 }
 
 export interface UseFinanceQueriesResult {
@@ -51,15 +61,27 @@ export interface UseFinanceQueriesResult {
   financialMovements: FinancialMovementDocument[];
   legacyTransactions: any[];
   bookings: any[];
+  timelineMovements: FinancialMovementDocument[];
+  timelineOperations: OperationDocument[];
   loading: boolean;
   loadingMore: boolean;
   error: FinanceQueryError | null;
   hasMoreMovements: boolean;
   hasMoreOperations: boolean;
+  hasMoreTimelineMovements: boolean;
+  hasMoreTimelineOperations: boolean;
+  loadingTimelineMovements: boolean;
+  loadingTimelineOperations: boolean;
+  loadingMoreTimelineMovements: boolean;
+  loadingMoreTimelineOperations: boolean;
+  timelineMovementsError: FinanceQueryError | null;
+  timelineOperationsError: FinanceQueryError | null;
   coverageContext: FinanceCoverageContext;
   lastUpdatedAtMs: number | null;
   loadMore: (target: 'movements' | 'operations') => Promise<void>;
+  loadMoreTimeline: (target: 'movements' | 'operations') => Promise<void>;
   retry: () => void;
+  retryTimeline: (target?: 'movements' | 'operations') => void;
   refresh: (force?: boolean) => void;
   purgeLocalRecord: (params: PurgeLocalFinanceRecordParams) => void;
   resolveOperationById: (operationId: string) => Promise<OperationDocument | null>;
@@ -89,6 +111,26 @@ interface FinanceQueriesLoadedState {
   truncatedLinkedBookingIds: string[];
   verifiedHydratedMovOpIds: string[];
   lastUpdatedAtMs: number | null;
+}
+
+interface TimelineSliceState<T> {
+  scopedComplexId: string;
+  items: T[];
+  hasMore: boolean;
+  loading: boolean;
+  loadingMore: boolean;
+  error: FinanceQueryError | null;
+}
+
+function createEmptyTimelineSlice<T>(scopedComplexId = '', loading = false): TimelineSliceState<T> {
+  return {
+    scopedComplexId,
+    items: [],
+    hasMore: false,
+    loading,
+    loadingMore: false,
+    error: null,
+  };
 }
 
 function createEmptyLoadedState(scopedComplexId = ''): FinanceQueriesLoadedState {
@@ -173,7 +215,7 @@ function resolveBookingCoverageTimeMs(
   return null;
 }
 
-const DEFAULT_PAGE_SIZE = 25;
+const DEFAULT_PAGE_SIZE = DEFAULT_FINANCE_TIMELINE_PAGE_SIZE;
 const MAX_BATCH_HYDRATIONS = 15;
 
 export function useFinanceQueries({
@@ -186,8 +228,16 @@ export function useFinanceQueries({
   freshnessTtlMs = DEFAULT_FINANCE_CACHE_TTL_MS,
   adapter,
   bookingAdapter,
+  enableTimelinePagination = false,
+  timelineBeforeMs,
+  timelineAfterMs,
+  movementFilterKey = '',
+  operationFilterKey = '',
+  movementPredicate,
+  operationPredicate,
 }: UseFinanceQueriesParams): UseFinanceQueriesResult {
   const targetId = String(complexId || '').trim();
+  const effectiveTimelineBeforeMs = timelineBeforeMs ?? windowEndMs + 1;
 
   const [state, setState] = useState<FinanceQueriesLoadedState>(() =>
     createEmptyLoadedState(targetId)
@@ -200,13 +250,40 @@ export function useFinanceQueries({
     force: false,
   });
 
+  // Estado independiente de Timeline (Movimientos vs Operaciones) en bloques reales de 10
+  const [timelineMovState, setTimelineMovState] = useState<TimelineSliceState<FinancialMovementDocument>>(
+    () => createEmptyTimelineSlice(targetId, Boolean(targetId && enableTimelinePagination))
+  );
+  const [timelineOpState, setTimelineOpState] = useState<TimelineSliceState<OperationDocument>>(
+    () => createEmptyTimelineSlice(targetId, Boolean(targetId && enableTimelinePagination))
+  );
+  const [movReloadNonce, setMovReloadNonce] = useState<{ count: number; force: boolean }>({
+    count: 0,
+    force: false,
+  });
+  const [opReloadNonce, setOpReloadNonce] = useState<{ count: number; force: boolean }>({
+    count: 0,
+    force: false,
+  });
+
   const isMountedRef = useRef<boolean>(true);
   const requestIdRef = useRef<number>(0);
+  const movTimelineReqIdRef = useRef<number>(0);
+  const opTimelineReqIdRef = useRef<number>(0);
   const prevComplexIdRef = useRef<string>(targetId);
   const prevWindowStartRef = useRef<number>(windowStartMs);
   const lastHandledReloadCountRef = useRef<number>(0);
+  const lastHandledMovReloadRef = useRef<number>(0);
+  const lastHandledOpReloadRef = useRef<number>(0);
   const movCursorRef = useRef<FinanceHistoryCursor | null>(null);
   const opCursorRef = useRef<FinanceHistoryCursor | null>(null);
+  const timelineMovCursorRef = useRef<FinanceHistoryCursor | null>(null);
+  const timelineOpCursorRef = useRef<FinanceHistoryCursor | null>(null);
+
+  const movPredicateRef = useRef(movementPredicate);
+  movPredicateRef.current = movementPredicate;
+  const opPredicateRef = useRef(operationPredicate);
+  opPredicateRef.current = operationPredicate;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -223,11 +300,24 @@ export function useFinanceQueries({
 
   const refresh = useCallback((force = false) => {
     setReloadNonce((prev) => ({ count: prev.count + 1, force }));
+    setMovReloadNonce((prev) => ({ count: prev.count + 1, force }));
+    setOpReloadNonce((prev) => ({ count: prev.count + 1, force }));
   }, []);
 
   const retry = useCallback(() => {
     setError(null);
     setReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
+    setMovReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
+    setOpReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
+  }, []);
+
+  const retryTimeline = useCallback((target?: 'movements' | 'operations') => {
+    if (!target || target === 'movements') {
+      setMovReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
+    }
+    if (!target || target === 'operations') {
+      setOpReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
+    }
   }, []);
 
   // Escuchar invalidaciones de caché tras mutaciones financieras o de reservas
@@ -250,7 +340,7 @@ export function useFinanceQueries({
     };
   }, [targetId, refresh]);
 
-  // Carga principal acotada (ventana temporal + deudas pendientes + 1ra página historial si isOwner)
+  // Carga principal acotada (ventana temporal + deudas pendientes para KPIs 100% íntegros)
   useEffect(() => {
     const requestId = ++requestIdRef.current;
 
@@ -259,6 +349,8 @@ export function useFinanceQueries({
       prevWindowStartRef.current = windowStartMs;
       movCursorRef.current = null;
       opCursorRef.current = null;
+      timelineMovCursorRef.current = null;
+      timelineOpCursorRef.current = null;
       hydratedMovOpIdsRef.current.clear();
       hydratedOpIdsRef.current.clear();
       hydratedBookingIdsRef.current.clear();
@@ -337,6 +429,8 @@ export function useFinanceQueries({
           const opId = String(op.id);
           if (loadedMovOpIds.has(opId)) return false;
           if (op.ticketCode && loadedMovOpIds.has(String(op.ticketCode))) return false;
+          const opTimeMs = resolveDocTimeMs(op, timeZone);
+          if (opTimeMs !== null && opTimeMs >= windowStartMs) return false;
           return true;
         });
         const pendingPartialOpsToHydrate = allPendingPartialOps.slice(0, MAX_BATCH_HYDRATIONS);
@@ -363,13 +457,13 @@ export function useFinanceQueries({
 
         if (controller.signal.aborted || requestIdRef.current !== requestId) return;
 
-        // Hidratar primera página de historial cronológico para propietarios (si isOwner)
+        // Compatibilidad con consumidores legacy sin timeline paginada independiente
         let firstMovPageItems: FinancialMovementDocument[] = [];
         let firstOpPageItems: OperationDocument[] = [];
         let hasMoreMovs = false;
         let hasMoreOps = false;
 
-        if (isOwner) {
+        if (isOwner && !enableTimelinePagination) {
           const windowMovIds = new Set(windowRes.financialMovements.map((m) => String(m.id)));
           const windowAndPendingOpIds = new Set([
             ...windowRes.operations.map((o) => String(o.id)),
@@ -451,7 +545,7 @@ export function useFinanceQueries({
             opCursorRef.current = opPage.nextCursor;
             hasMoreOps = opPage.hasMore;
           }
-        } else {
+        } else if (!enableTimelinePagination) {
           movCursorRef.current = null;
           opCursorRef.current = null;
         }
@@ -567,8 +661,245 @@ export function useFinanceQueries({
     pageSize,
     freshnessTtlMs,
     reloadNonce,
+    enableTimelinePagination,
     adapter,
     bookingAdapter,
+  ]);
+
+  // Timeline independiente 1: Movimientos paginados de a 10 registros con cursor real
+  useEffect(() => {
+    if (!enableTimelinePagination) return;
+    const reqId = ++movTimelineReqIdRef.current;
+
+    if (!targetId) {
+      timelineMovCursorRef.current = null;
+      setTimelineMovState(createEmptyTimelineSlice('', false));
+      return;
+    }
+
+    const isExplicitReload = movReloadNonce.count !== lastHandledMovReloadRef.current;
+    lastHandledMovReloadRef.current = movReloadNonce.count;
+    const forceRefresh = isExplicitReload && movReloadNonce.force;
+
+    if (!forceRefresh) {
+      const cached = getCachedFinanceHistoryQuery({
+        complexId: targetId,
+        target: 'movements',
+        beforeMs: effectiveTimelineBeforeMs,
+        afterMs: timelineAfterMs,
+        filterKey: movementFilterKey,
+        pageSize,
+        timeZone,
+        freshnessTtlMs,
+      });
+      if (cached) {
+        timelineMovCursorRef.current = cached.nextCursor;
+        setTimelineMovState({
+          scopedComplexId: targetId,
+          items: cached.items as FinancialMovementDocument[],
+          hasMore: cached.hasMore,
+          loading: false,
+          loadingMore: false,
+          error: null,
+        });
+        return;
+      }
+    }
+
+    const controller = new AbortController();
+    timelineMovCursorRef.current = null;
+    setTimelineMovState({
+      scopedComplexId: targetId,
+      items: [],
+      hasMore: false,
+      loading: true,
+      loadingMore: false,
+      error: null,
+    });
+
+    const run = async () => {
+      try {
+        const page = await fetchFinanceHistoryPage({
+          complexId: targetId,
+          target: 'movements',
+          beforeMs: effectiveTimelineBeforeMs,
+          afterMs: timelineAfterMs,
+          filterKey: movementFilterKey,
+          itemPredicate: movPredicateRef.current,
+          cursor: null,
+          pageSize,
+          timeZone,
+          useCache: !forceRefresh,
+          forceRefresh,
+          freshnessTtlMs,
+          signal: controller.signal,
+          adapter,
+        });
+
+        if (controller.signal.aborted || !isMountedRef.current || movTimelineReqIdRef.current !== reqId) {
+          return;
+        }
+        timelineMovCursorRef.current = page.nextCursor;
+        setTimelineMovState({
+          scopedComplexId: targetId,
+          items: page.items as FinancialMovementDocument[],
+          hasMore: page.hasMore,
+          loading: false,
+          loadingMore: false,
+          error: null,
+        });
+      } catch (err: any) {
+        if (controller.signal.aborted || err?.name === 'AbortError' || !isMountedRef.current || movTimelineReqIdRef.current !== reqId) {
+          return;
+        }
+        setTimelineMovState((prev) => ({
+          ...prev,
+          scopedComplexId: targetId,
+          loading: false,
+          loadingMore: false,
+          error: toFinanceQueryError(err, {
+            operation: 'fetch_history_page',
+            collection: 'financial_movements',
+            complexId: targetId,
+          }),
+        }));
+      }
+    };
+
+    void run();
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    enableTimelinePagination,
+    targetId,
+    effectiveTimelineBeforeMs,
+    timelineAfterMs,
+    movementFilterKey,
+    pageSize,
+    timeZone,
+    freshnessTtlMs,
+    movReloadNonce,
+    adapter,
+  ]);
+
+  // Timeline independiente 2: Operaciones paginadas de a 10 registros con cursor real
+  useEffect(() => {
+    if (!enableTimelinePagination) return;
+    const reqId = ++opTimelineReqIdRef.current;
+
+    if (!targetId) {
+      timelineOpCursorRef.current = null;
+      setTimelineOpState(createEmptyTimelineSlice('', false));
+      return;
+    }
+
+    const isExplicitReload = opReloadNonce.count !== lastHandledOpReloadRef.current;
+    lastHandledOpReloadRef.current = opReloadNonce.count;
+    const forceRefresh = isExplicitReload && opReloadNonce.force;
+
+    if (!forceRefresh) {
+      const cached = getCachedFinanceHistoryQuery({
+        complexId: targetId,
+        target: 'operations',
+        beforeMs: effectiveTimelineBeforeMs,
+        afterMs: timelineAfterMs,
+        filterKey: operationFilterKey,
+        pageSize,
+        timeZone,
+        freshnessTtlMs,
+      });
+      if (cached) {
+        timelineOpCursorRef.current = cached.nextCursor;
+        setTimelineOpState({
+          scopedComplexId: targetId,
+          items: cached.items as OperationDocument[],
+          hasMore: cached.hasMore,
+          loading: false,
+          loadingMore: false,
+          error: null,
+        });
+        return;
+      }
+    }
+
+    const controller = new AbortController();
+    timelineOpCursorRef.current = null;
+    setTimelineOpState({
+      scopedComplexId: targetId,
+      items: [],
+      hasMore: false,
+      loading: true,
+      loadingMore: false,
+      error: null,
+    });
+
+    const run = async () => {
+      try {
+        const page = await fetchFinanceHistoryPage({
+          complexId: targetId,
+          target: 'operations',
+          beforeMs: effectiveTimelineBeforeMs,
+          afterMs: timelineAfterMs,
+          filterKey: operationFilterKey,
+          itemPredicate: opPredicateRef.current,
+          cursor: null,
+          pageSize,
+          timeZone,
+          useCache: !forceRefresh,
+          forceRefresh,
+          freshnessTtlMs,
+          signal: controller.signal,
+          adapter,
+        });
+
+        if (controller.signal.aborted || !isMountedRef.current || opTimelineReqIdRef.current !== reqId) {
+          return;
+        }
+        timelineOpCursorRef.current = page.nextCursor;
+        setTimelineOpState({
+          scopedComplexId: targetId,
+          items: page.items as OperationDocument[],
+          hasMore: page.hasMore,
+          loading: false,
+          loadingMore: false,
+          error: null,
+        });
+      } catch (err: any) {
+        if (controller.signal.aborted || err?.name === 'AbortError' || !isMountedRef.current || opTimelineReqIdRef.current !== reqId) {
+          return;
+        }
+        setTimelineOpState((prev) => ({
+          ...prev,
+          scopedComplexId: targetId,
+          loading: false,
+          loadingMore: false,
+          error: toFinanceQueryError(err, {
+            operation: 'fetch_history_page',
+            collection: 'operations',
+            complexId: targetId,
+          }),
+        }));
+      }
+    };
+
+    void run();
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    enableTimelinePagination,
+    targetId,
+    effectiveTimelineBeforeMs,
+    timelineAfterMs,
+    operationFilterKey,
+    pageSize,
+    timeZone,
+    freshnessTtlMs,
+    opReloadNonce,
+    adapter,
   ]);
 
   const operations = useMemo(
@@ -712,6 +1043,132 @@ export function useFinanceQueries({
     ]
   );
 
+  const loadMoreTimeline = useCallback(
+    async (target: 'movements' | 'operations') => {
+      if (!targetId || !enableTimelinePagination) return;
+
+      if (target === 'movements') {
+        const cursor = timelineMovCursorRef.current;
+        if (!timelineMovState.hasMore && !cursor) return;
+        if (timelineMovState.loading || timelineMovState.loadingMore) return;
+
+        const reqId = ++movTimelineReqIdRef.current;
+        setTimelineMovState((prev) => ({ ...prev, loadingMore: true, error: null }));
+
+        try {
+          const excludeIds = new Set(timelineMovState.items.map((m) => String(m.id)));
+          const page = await fetchFinanceHistoryPage({
+            complexId: targetId,
+            target: 'movements',
+            beforeMs: cursor ? cursor.beforeMs : effectiveTimelineBeforeMs,
+            afterMs: cursor ? cursor.afterMs : timelineAfterMs,
+            filterKey: movementFilterKey,
+            itemPredicate: movPredicateRef.current,
+            cursor,
+            pageSize,
+            timeZone,
+            excludeIds,
+            adapter,
+          });
+
+          if (!isMountedRef.current || movTimelineReqIdRef.current !== reqId) return;
+          timelineMovCursorRef.current = page.nextCursor;
+          setTimelineMovState((prev) =>
+            prev.scopedComplexId === targetId
+              ? {
+                  ...prev,
+                  items: mergeUniqueById(prev.items, page.items as FinancialMovementDocument[]),
+                  hasMore: page.hasMore,
+                  loadingMore: false,
+                  error: null,
+                }
+              : prev
+          );
+        } catch (err) {
+          if (!isMountedRef.current || movTimelineReqIdRef.current !== reqId) return;
+          setTimelineMovState((prev) => ({
+            ...prev,
+            loadingMore: false,
+            error: toFinanceQueryError(err, {
+              operation: 'fetch_history_page',
+              collection: 'financial_movements',
+              complexId: targetId,
+            }),
+          }));
+        }
+        return;
+      }
+
+      const cursor = timelineOpCursorRef.current;
+      if (!timelineOpState.hasMore && !cursor) return;
+      if (timelineOpState.loading || timelineOpState.loadingMore) return;
+
+      const reqId = ++opTimelineReqIdRef.current;
+      setTimelineOpState((prev) => ({ ...prev, loadingMore: true, error: null }));
+
+      try {
+        const excludeIds = new Set(timelineOpState.items.map((o) => String(o.id)));
+        const page = await fetchFinanceHistoryPage({
+          complexId: targetId,
+          target: 'operations',
+          beforeMs: cursor ? cursor.beforeMs : effectiveTimelineBeforeMs,
+          afterMs: cursor ? cursor.afterMs : timelineAfterMs,
+          filterKey: operationFilterKey,
+          itemPredicate: opPredicateRef.current,
+          cursor,
+          pageSize,
+          timeZone,
+          excludeIds,
+          adapter,
+        });
+
+        if (!isMountedRef.current || opTimelineReqIdRef.current !== reqId) return;
+        timelineOpCursorRef.current = page.nextCursor;
+        setTimelineOpState((prev) =>
+          prev.scopedComplexId === targetId
+            ? {
+                ...prev,
+                items: mergeUniqueById(prev.items, page.items as OperationDocument[]),
+                hasMore: page.hasMore,
+                loadingMore: false,
+                error: null,
+              }
+            : prev
+        );
+      } catch (err) {
+        if (!isMountedRef.current || opTimelineReqIdRef.current !== reqId) return;
+        setTimelineOpState((prev) => ({
+          ...prev,
+          loadingMore: false,
+          error: toFinanceQueryError(err, {
+            operation: 'fetch_history_page',
+            collection: 'operations',
+            complexId: targetId,
+          }),
+        }));
+      }
+    },
+    [
+      targetId,
+      enableTimelinePagination,
+      timelineMovState.hasMore,
+      timelineMovState.loading,
+      timelineMovState.loadingMore,
+      timelineMovState.items,
+      timelineOpState.hasMore,
+      timelineOpState.loading,
+      timelineOpState.loadingMore,
+      timelineOpState.items,
+      effectiveTimelineBeforeMs,
+      timelineAfterMs,
+      movementFilterKey,
+      operationFilterKey,
+      pageSize,
+      timeZone,
+      adapter,
+    ]
+  );
+
   const purgeLocalRecord = useCallback(
     ({ operationId, movementId, bookingId }: PurgeLocalFinanceRecordParams) => {
       const resolvedBookingId =
@@ -756,6 +1213,16 @@ export function useFinanceQueries({
         pendingTransactions: removeDeletedFromList(prev.pendingTransactions, shouldDropTx),
         resolvedTransactions: removeDeletedFromList(prev.resolvedTransactions, shouldDropTx),
       }));
+
+      setTimelineMovState((prev) => ({
+        ...prev,
+        items: removeDeletedFromList(prev.items, shouldDropMov),
+      }));
+
+      setTimelineOpState((prev) => ({
+        ...prev,
+        items: removeDeletedFromList(prev.items, shouldDropOp),
+      }));
     },
     []
   );
@@ -767,13 +1234,21 @@ export function useFinanceQueries({
       const activeEpoch = requestIdRef.current;
       if (!activeComplex || !cleanId) return null;
 
-      const existing = operations.find(
-        (o) =>
-          o.id === cleanId ||
-          o.ticketCode === cleanId ||
-          o.legacySaleId === cleanId ||
-          (o.bookingId && `${o.bookingId}-booking` === cleanId)
-      );
+      const existing =
+        operations.find(
+          (o) =>
+            o.id === cleanId ||
+            o.ticketCode === cleanId ||
+            o.legacySaleId === cleanId ||
+            (o.bookingId && `${o.bookingId}-booking` === cleanId)
+        ) ||
+        timelineOpState.items.find(
+          (o) =>
+            o.id === cleanId ||
+            o.ticketCode === cleanId ||
+            o.legacySaleId === cleanId ||
+            (o.bookingId && `${o.bookingId}-booking` === cleanId)
+        );
       if (existing) return existing;
 
       if (hydratedOpIdsRef.current.has(cleanId)) return null;
@@ -797,7 +1272,7 @@ export function useFinanceQueries({
       );
       return opDoc;
     },
-    [targetId, operations, adapter]
+    [targetId, operations, timelineOpState.items, adapter]
   );
 
   const resolveMovementsForOperation = useCallback(
@@ -977,15 +1452,57 @@ export function useFinanceQueries({
     financialMovements,
     legacyTransactions,
     bookings,
+    timelineMovements:
+      enableTimelinePagination && timelineMovState.scopedComplexId === targetId
+        ? timelineMovState.items
+        : [],
+    timelineOperations:
+      enableTimelinePagination && timelineOpState.scopedComplexId === targetId
+        ? timelineOpState.items
+        : [],
     loading,
     loadingMore,
     error,
     hasMoreMovements: state.hasMoreMovements,
     hasMoreOperations: state.hasMoreOperations,
+    hasMoreTimelineMovements:
+      enableTimelinePagination && timelineMovState.scopedComplexId === targetId
+        ? timelineMovState.hasMore
+        : false,
+    hasMoreTimelineOperations:
+      enableTimelinePagination && timelineOpState.scopedComplexId === targetId
+        ? timelineOpState.hasMore
+        : false,
+    loadingTimelineMovements:
+      enableTimelinePagination && timelineMovState.scopedComplexId === targetId
+        ? timelineMovState.loading
+        : false,
+    loadingTimelineOperations:
+      enableTimelinePagination && timelineOpState.scopedComplexId === targetId
+        ? timelineOpState.loading
+        : false,
+    loadingMoreTimelineMovements:
+      enableTimelinePagination && timelineMovState.scopedComplexId === targetId
+        ? timelineMovState.loadingMore
+        : false,
+    loadingMoreTimelineOperations:
+      enableTimelinePagination && timelineOpState.scopedComplexId === targetId
+        ? timelineOpState.loadingMore
+        : false,
+    timelineMovementsError:
+      enableTimelinePagination && timelineMovState.scopedComplexId === targetId
+        ? timelineMovState.error
+        : null,
+    timelineOperationsError:
+      enableTimelinePagination && timelineOpState.scopedComplexId === targetId
+        ? timelineOpState.error
+        : null,
     coverageContext,
     lastUpdatedAtMs: state.lastUpdatedAtMs,
     loadMore,
+    loadMoreTimeline,
     retry,
+    retryTimeline,
     refresh,
     purgeLocalRecord,
     resolveOperationById,

@@ -60,8 +60,22 @@ export {
   type RunDedupedOptions,
 } from './inFlightCoordinator';
 
+export {
+  clearNavigationStateForTests,
+  getAgendaNavState,
+  getFinanceNavState,
+  hasSavedAgendaNavState,
+  setAgendaNavState,
+  setFinanceNavState,
+  type AgendaNavState,
+  type AgendaNavViewMode,
+  type FinanceNavSection,
+  type FinanceNavState,
+} from './navigationState';
+
 import { sharedEntityStore } from './entityStore';
 import { sharedQueryPageStore } from './queryPageStore';
+import { clearNavigationStateForTests } from './navigationState';
 
 /**
  * Reinicia ambos stores transversales compartidos (exclusivo para pruebas automatizadas).
@@ -69,4 +83,5 @@ import { sharedQueryPageStore } from './queryPageStore';
 export function resetSharedDataStoresForTests(): void {
   sharedQueryPageStore.clearScope();
   sharedEntityStore.clearScope();
+  clearNavigationStateForTests();
 }

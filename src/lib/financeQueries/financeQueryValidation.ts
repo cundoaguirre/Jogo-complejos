@@ -8,7 +8,7 @@ import {
   type FinanceTimeWindow,
 } from './financeQueryTypes';
 
-export const DEFAULT_FINANCE_PAGE_SIZE = 25;
+export const DEFAULT_FINANCE_PAGE_SIZE = 10;
 export const MAX_FINANCE_PAGE_SIZE = 200;
 
 export function assertValidFinanceComplexId(
@@ -144,13 +144,18 @@ export function assertValidFinanceHistoryCursor(
 ): FinanceHistoryCursor | null {
   if (cursor === undefined || cursor === null) return null;
   const candidate = cursor as Partial<FinanceHistoryCursor>;
+  const hasInvalidAfterMs =
+    candidate?.afterMs !== undefined &&
+    candidate?.afterMs !== null &&
+    (typeof candidate.afterMs !== 'number' || !Number.isFinite(candidate.afterMs));
   if (
     !candidate ||
     typeof candidate !== 'object' ||
     candidate.complexId !== complexId ||
     candidate.target !== target ||
     typeof candidate.beforeMs !== 'number' ||
-    !Number.isFinite(candidate.beforeMs)
+    !Number.isFinite(candidate.beforeMs) ||
+    hasInvalidAfterMs
   ) {
     throw new FinanceQueryError(
       `Cursor de historial financiero inválido para "${target}" en complejo "${complexId}".`,

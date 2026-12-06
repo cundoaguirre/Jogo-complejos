@@ -22,6 +22,7 @@ export interface UseFinanceSubscriptionsOptions {
   includeExpenseCatalog?: boolean;
   skipCourtsSubscription?: boolean;
   skipUsersSubscription?: boolean;
+  skipVenueProfileSubscription?: boolean;
 }
 
 /**
@@ -37,7 +38,8 @@ export function useFinanceSubscriptions(
   const {
     includeExpenseCatalog = true,
     skipCourtsSubscription = false,
-    skipUsersSubscription = false
+    skipUsersSubscription = false,
+    skipVenueProfileSubscription = false
   } = options;
 
   const [courts, setCourts] = useState<Court[]>([]);
@@ -66,16 +68,18 @@ export function useFinanceSubscriptions(
           setUsers(Array.isArray(cList) ? cList : []);
         });
 
-    const unsubVenue = subscribeToVenueProfile(targetId, (prof) => {
-      setVenueProfile(prof);
-    });
+    const unsubVenue = skipVenueProfileSubscription
+      ? undefined
+      : subscribeToVenueProfile(targetId, (prof) => {
+          setVenueProfile(prof);
+        });
 
     return () => {
       unsubCourts?.();
       unsubClients?.();
-      unsubVenue();
+      unsubVenue?.();
     };
-  }, [targetId, skipCourtsSubscription, skipUsersSubscription]);
+  }, [targetId, skipCourtsSubscription, skipUsersSubscription, skipVenueProfileSubscription]);
 
   useEffect(() => {
     if (!targetId || !includeExpenseCatalog) return;

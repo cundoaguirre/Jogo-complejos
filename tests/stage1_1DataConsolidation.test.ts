@@ -938,14 +938,28 @@ test('ETAPA 1.1 — Consolidación, Fidelidad, Retención, Concurrencia y Navega
       assert.ok(h2.current.listBookings.some((b) => b.id === 'a_past_5'));
       assert.equal(h2.current.hasMorePast, false);
 
-      // Invalidación acotada al rango vivo de HOY NO vuelve a descargar slices paginados pasados ni futuros
+      // Invalidación por parche in-place (preservePageListOnUpdate) NO re-descarga secciones paginadas;
+      // y crear reserva futura (2026-07-20) solo invalida 'proximos' sin re-descargar 'jugados', 'en_juego' ni 'cancelados'
       mock.resetCalls();
       await h2.runAct(async () => {
         invalidateBookingsCache('comp_a', {
           range: { startDate: '2026-06-15', endDate: '2026-06-15' },
+          preservePageListOnUpdate: true,
+          preserveEntityStore: true,
+          reason: 'booking_payment',
         });
       });
       assert.equal(mock.getCallsByKind('getDocs', 'bookings').length, 0);
+
+      mock.resetCalls();
+      await h2.runAct(async () => {
+        invalidateBookingsCache('comp_a', {
+          range: { startDate: '2026-07-20', endDate: '2026-07-20' },
+          reason: 'booking_created',
+          preserveEntityStore: true,
+        });
+      });
+      assert.equal(mock.getCallsByKind('getDocs', 'bookings').length, 1);
 
       // Escenario E: Cambiar complejo A -> B -> A aisla totalmente estados y restaura A sin fugas ni re-lecturas de páginas
       await h2.rerender({ ...basePropsA, complexId: 'comp_b' });

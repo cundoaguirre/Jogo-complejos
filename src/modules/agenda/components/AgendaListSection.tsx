@@ -28,6 +28,7 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
   isLoadingMoreFuture = false,
   onLoadMorePast,
   onLoadMoreFuture,
+  sectionsPagination,
 }) => {
   const [internalCollapsedSections, setInternalCollapsedSections] =
     useState<AgendaSectionCollapseState>({
@@ -47,6 +48,12 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
   const totalLoadedItems =
     enJuego.length + proximos.length + jugados.length + cancelados.length;
 
+  const enJuegoCtrl = sectionsPagination?.en_juego;
+  const proximosCtrl = sectionsPagination?.proximos;
+  const jugadosCtrl = sectionsPagination?.jugados;
+  const canceladosCtrl = sectionsPagination?.cancelados;
+  const hasIndependentSections = Boolean(sectionsPagination);
+
   const sections: AgendaListSectionConfig[] = [
     {
       key: 'en_juego',
@@ -54,6 +61,12 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
       title: 'En juego',
       emptyText: 'No hay partidos en juego en este momento.',
       items: enJuego,
+      hasMore: hasIndependentSections ? Boolean(enJuegoCtrl?.hasMore) : false,
+      isLoadingMore: Boolean(enJuegoCtrl?.isLoadingMore),
+      error: enJuegoCtrl?.error ?? null,
+      onLoadMore: enJuegoCtrl?.onLoadMore,
+      onRetry: enJuegoCtrl?.onRetry,
+      loadMoreLabel: enJuegoCtrl?.loadMoreLabel ?? 'Cargar más en juego',
     },
     {
       key: 'proximos',
@@ -61,10 +74,12 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
       title: 'Próximos',
       emptyText: 'No hay próximos partidos programados.',
       items: proximos,
-      hasMore: hasMoreFuture,
-      isLoadingMore: isLoadingMoreFuture,
-      onLoadMore: onLoadMoreFuture,
-      loadMoreLabel: 'Cargar más próximos',
+      hasMore: hasIndependentSections ? Boolean(proximosCtrl?.hasMore) : hasMoreFuture,
+      isLoadingMore: hasIndependentSections ? Boolean(proximosCtrl?.isLoadingMore) : isLoadingMoreFuture,
+      error: proximosCtrl?.error ?? null,
+      onLoadMore: hasIndependentSections ? proximosCtrl?.onLoadMore : onLoadMoreFuture,
+      onRetry: proximosCtrl?.onRetry,
+      loadMoreLabel: proximosCtrl?.loadMoreLabel ?? 'Cargar más próximos',
     },
     {
       key: 'jugados',
@@ -72,10 +87,12 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
       title: 'Jugados',
       emptyText: 'No hay partidos disputados registrados.',
       items: jugados,
-      hasMore: hasMorePast,
-      isLoadingMore: isLoadingMorePast,
-      onLoadMore: onLoadMorePast,
-      loadMoreLabel: 'Cargar más anteriores',
+      hasMore: hasIndependentSections ? Boolean(jugadosCtrl?.hasMore) : hasMorePast,
+      isLoadingMore: hasIndependentSections ? Boolean(jugadosCtrl?.isLoadingMore) : isLoadingMorePast,
+      error: jugadosCtrl?.error ?? null,
+      onLoadMore: hasIndependentSections ? jugadosCtrl?.onLoadMore : onLoadMorePast,
+      onRetry: jugadosCtrl?.onRetry,
+      loadMoreLabel: jugadosCtrl?.loadMoreLabel ?? 'Cargar más anteriores',
     },
     {
       key: 'cancelados',
@@ -84,12 +101,26 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
       emptyText: 'No hay reservas canceladas.',
       items: cancelados,
       isMutedTitle: true,
-      hasMore: hasMorePast || hasMoreFuture,
-      isLoadingMore: hasMorePast ? isLoadingMorePast : isLoadingMoreFuture,
-      onLoadMore: hasMorePast ? onLoadMorePast : onLoadMoreFuture,
-      loadMoreLabel: hasMorePast
-        ? 'Cargar más anteriores'
-        : 'Cargar más próximos',
+      hasMore: hasIndependentSections
+        ? Boolean(canceladosCtrl?.hasMore)
+        : hasMorePast || hasMoreFuture,
+      isLoadingMore: hasIndependentSections
+        ? Boolean(canceladosCtrl?.isLoadingMore)
+        : hasMorePast
+          ? isLoadingMorePast
+          : isLoadingMoreFuture,
+      error: canceladosCtrl?.error ?? null,
+      onLoadMore: hasIndependentSections
+        ? canceladosCtrl?.onLoadMore
+        : hasMorePast
+          ? onLoadMorePast
+          : onLoadMoreFuture,
+      onRetry: canceladosCtrl?.onRetry,
+      loadMoreLabel: hasIndependentSections
+        ? (canceladosCtrl?.loadMoreLabel ?? 'Cargar más cancelados')
+        : hasMorePast
+          ? 'Cargar más anteriores'
+          : 'Cargar más próximos',
     },
   ];
 

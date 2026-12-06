@@ -153,6 +153,8 @@ export interface FinanceHistoryCursor {
   complexId: string;
   target: 'movements' | 'operations';
   beforeMs: number;
+  afterMs?: number;
+  filterKey?: string;
   tsCursor: DocumentSnapshot<DocumentData> | null;
   tsExhausted: boolean;
   tsBuffer: BufferedHistoryEntry[];
@@ -165,6 +167,9 @@ export interface FetchFinanceHistoryPageParams {
   complexId: string;
   target: 'movements' | 'operations';
   beforeMs: number;
+  afterMs?: number;
+  filterKey?: string;
+  itemPredicate?: (record: FinanceRawRecord) => boolean;
   cursor?: FinanceHistoryCursor | null;
   pageSize?: number;
   timeZone?: string;

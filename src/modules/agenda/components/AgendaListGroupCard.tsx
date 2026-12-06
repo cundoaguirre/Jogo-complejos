@@ -1,5 +1,5 @@
 import React from 'react';
-import { ChevronDown } from 'lucide-react';
+import { AlertCircle, ChevronDown } from 'lucide-react';
 import { cn } from '../../../lib/utils';
 import type { AgendaListGroupCardProps } from '../types/agenda.types';
 import { AgendaListEmptyState } from './AgendaListEmptyState';
@@ -13,6 +13,8 @@ export const AgendaListGroupCard: React.FC<AgendaListGroupCardProps> = ({
   getMatchHostDisplayName,
   onMatchClick,
 }) => {
+  const showBody = !isCollapsed || Boolean(section.error);
+
   return (
     <div className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none overflow-hidden">
       <button
@@ -40,24 +42,64 @@ export const AgendaListGroupCard: React.FC<AgendaListGroupCardProps> = ({
         />
       </button>
 
-      {!isCollapsed && (
+      {showBody && (
         <div className="border-t border-black/[0.04] dark:border-slate-800 divide-y divide-black/[0.04] dark:divide-slate-800">
-          {section.items.length === 0 ? (
-            <AgendaListEmptyState message={section.emptyText} />
-          ) : (
-            section.items.map((item, idx) => (
-              <MatchListCard
-                key={`list-${section.key}-${item.match.id || idx}-${idx}`}
-                match={item.match}
-                resolvedTemporal={item.temporal}
-                category={section.category}
-                courtsCount={courtsCount}
-                displayClientName={getMatchHostDisplayName(item.match)}
-                onClick={() => onMatchClick(item.match)}
-              />
-            ))
+          {section.error && (
+            <div
+              role="alert"
+              className="p-3.5 text-xs text-red-700 dark:text-red-300 flex items-start justify-between gap-3 bg-red-50/60 dark:bg-red-950/30"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle size={15} className="shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                <div className="space-y-1 min-w-0">
+                  <p className="font-semibold text-[#535353] dark:text-white">
+                    No se pudieron cargar las reservas de {section.title}
+                  </p>
+                  <p className="text-[11px] text-[#999494] dark:text-slate-400 break-words">
+                    {section.error.message}
+                  </p>
+                  {section.error.isMissingIndex && section.error.indexUrl && (
+                    <a
+                      href={section.error.indexUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-block text-[11px] font-semibold text-[#129D44] underline"
+                    >
+                      Crear índice requerido en Firestore
+                    </a>
+                  )}
+                </div>
+              </div>
+              {section.onRetry && (
+                <button
+                  type="button"
+                  onClick={section.onRetry}
+                  className="shrink-0 px-3 py-1.5 rounded-[6px] bg-[#129D44] hover:bg-[#099309] text-white font-bold text-[11px] transition-colors cursor-pointer"
+                >
+                  Reintentar
+                </button>
+              )}
+            </div>
           )}
-          {section.hasMore && section.onLoadMore && (
+
+          {!isCollapsed &&
+            (section.items.length === 0 ? (
+              section.error ? null : <AgendaListEmptyState message={section.emptyText} />
+            ) : (
+              section.items.map((item, idx) => (
+                <MatchListCard
+                  key={`list-${section.key}-${item.match.id || idx}-${idx}`}
+                  match={item.match}
+                  resolvedTemporal={item.temporal}
+                  category={section.category}
+                  courtsCount={courtsCount}
+                  displayClientName={getMatchHostDisplayName(item.match)}
+                  onClick={() => onMatchClick(item.match)}
+                />
+              ))
+            ))}
+
+          {!isCollapsed && section.hasMore && section.onLoadMore && (
             <button
               type="button"
               onClick={section.onLoadMore}

@@ -7,6 +7,10 @@ import {
   subscribeToCourts,
   subscribeToVenueProfile
 } from '../../../lib/firestoreSync';
+import {
+  getAgendaNavState,
+  setAgendaNavState,
+} from '../../../shared/data';
 import { normalizeComplexSchedule } from '../../../shared/temporal';
 import type { Court, Match } from '../../../types';
 import {
@@ -22,6 +26,7 @@ import {
 } from '../domain/agendaTemporalHelpers';
 import { useAgendaBookings } from '../hooks/useAgendaBookings';
 import type {
+  AgendaSectionCollapseState,
   ScheduleViewMode,
   ScheduleViewProps
 } from '../types/agenda.types';
@@ -43,10 +48,47 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   controlledBookings,
   initialBookings,
   bookingQueryAdapter,
-  initialViewMode = 'calendar',
+  initialViewMode,
 }) => {
-  // 1. Selector Dual de Vista: Calendario vs. Lista (estrictamente separado en desktop y mobile)
-  const [viewMode, setViewMode] = useState<ScheduleViewMode>(initialViewMode);
+  // 1. Selector Dual de Vista: Calendario vs. Lista (persistido por complexId entre navegaciones)
+  const [viewMode, setViewMode] = useState<ScheduleViewMode>(
+    () => initialViewMode ?? getAgendaNavState(complexId).viewMode
+  );
+  const [collapsedSections, setCollapsedSections] = useState<AgendaSectionCollapseState>(
+    () => getAgendaNavState(complexId).collapsedSections
+  );
+  const prevComplexIdRef = useRef<string>(complexId);
+
+  useEffect(() => {
+    if (prevComplexIdRef.current !== complexId) {
+      prevComplexIdRef.current = complexId;
+      const saved = getAgendaNavState(complexId);
+      setViewMode(initialViewMode ?? saved.viewMode);
+      setCollapsedSections(saved.collapsedSections);
+    }
+  }, [complexId, initialViewMode]);
+
+  const handleChangeViewMode = useCallback(
+    (nextMode: ScheduleViewMode) => {
+      setViewMode(nextMode);
+      setAgendaNavState(complexId, { viewMode: nextMode });
+    },
+    [complexId]
+  );
+
+  const handleToggleSection = useCallback(
+    (sectionKey: string) => {
+      setCollapsedSections((prev) => {
+        const next = {
+          ...prev,
+          [sectionKey]: !prev[sectionKey],
+        };
+        setAgendaNavState(complexId, { collapsedSections: next });
+        return next;
+      });
+    },
+    [complexId]
+  );
 
   const getMatchHostDisplayName = useCallback((m: Match) => {
     if (users && users.length > 0) {
@@ -242,8 +284,28 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   };
 
   useEffect(() => {
-    const timer = setInterval(() => setNowMs(Date.now()), 60000);
-    return () => clearInterval(timer);
+    const syncClock = () => setNowMs(Date.now());
+    const timer = setInterval(syncClock, 60000);
+    const handleVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        syncClock();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', syncClock);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', syncClock);
+      }
+    };
   }, []);
 
   const isListVisible = viewMode === 'list';
@@ -253,16 +315,13 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   const {
     calendarBookings,
     listBookings,
+    sectionSlices,
     isLoadingCalendar,
     isLoadingList,
     calendarError,
     listError,
-    hasMorePast,
-    hasMoreFuture,
-    isLoadingMorePast,
-    isLoadingMoreFuture,
-    loadMorePastBookings,
-    loadMoreFutureBookings,
+    loadMoreSection,
+    retrySection,
     refresh: refreshAgendaBookings,
   } = useAgendaBookings({
     complexId,
@@ -329,7 +388,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       {/* Selector de vista Calendario | Lista */}
       <AgendaViewSelector
         viewMode={viewMode}
-        onChangeViewMode={setViewMode}
+        onChangeViewMode={handleChangeViewMode}
         slotHeight={slotHeight}
         onZoomStep={updateZoomStep}
       />
@@ -482,18 +541,52 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               proximos={proximos}
               jugados={jugados}
               cancelados={cancelados}
+              collapsedSections={collapsedSections}
+              onToggleSection={handleToggleSection}
               courtsCount={courts.length}
               getMatchHostDisplayName={getMatchHostDisplayName}
               onMatchClick={onMatchClick}
               isLoading={isLoadingList}
               error={listError}
               onRetry={refreshAgendaBookings}
-              hasMorePast={hasMorePast}
-              hasMoreFuture={hasMoreFuture}
-              isLoadingMorePast={isLoadingMorePast}
-              isLoadingMoreFuture={isLoadingMoreFuture}
-              onLoadMorePast={loadMorePastBookings}
-              onLoadMoreFuture={loadMoreFutureBookings}
+              sectionsPagination={
+                effectiveControlledBookings
+                  ? undefined
+                  : {
+                      en_juego: {
+                        hasMore: sectionSlices.en_juego.hasMore,
+                        isLoadingMore: sectionSlices.en_juego.isLoadingMore,
+                        error: sectionSlices.en_juego.error,
+                        onLoadMore: () => void loadMoreSection('en_juego'),
+                        onRetry: () => void retrySection('en_juego'),
+                        loadMoreLabel: 'Cargar más en juego',
+                      },
+                      proximos: {
+                        hasMore: sectionSlices.proximos.hasMore,
+                        isLoadingMore: sectionSlices.proximos.isLoadingMore,
+                        error: sectionSlices.proximos.error,
+                        onLoadMore: () => void loadMoreSection('proximos'),
+                        onRetry: () => void retrySection('proximos'),
+                        loadMoreLabel: 'Cargar más próximos',
+                      },
+                      jugados: {
+                        hasMore: sectionSlices.jugados.hasMore,
+                        isLoadingMore: sectionSlices.jugados.isLoadingMore,
+                        error: sectionSlices.jugados.error,
+                        onLoadMore: () => void loadMoreSection('jugados'),
+                        onRetry: () => void retrySection('jugados'),
+                        loadMoreLabel: 'Cargar más anteriores',
+                      },
+                      cancelados: {
+                        hasMore: sectionSlices.cancelados.hasMore,
+                        isLoadingMore: sectionSlices.cancelados.isLoadingMore,
+                        error: sectionSlices.cancelados.error,
+                        onLoadMore: () => void loadMoreSection('cancelados'),
+                        onRetry: () => void retrySection('cancelados'),
+                        loadMoreLabel: 'Cargar más cancelados',
+                      },
+                    }
+              }
             />
           </div>
           )}

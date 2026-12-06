@@ -359,10 +359,21 @@ test('Stage 8 A: Retiro definitivo de suscripción global subscribeToBookings/ac
   assert.doesNotMatch(firestoreSyncSrc, /export function getCachedBookingsForComplex\b/);
   assert.match(firestoreSyncSrc, /getCachedFullComplexBookings\(/);
 
-  // 4. firestore.indexes.json intacto (exactamente los 6 índices existentes, 2 de bookings)
+  // 4. firestore.indexes.json contiene únicamente los 6 índices base + 1 índice compuesto requerido para cancelados paginados
   const bookingIndexes = (indexesJson.indexes || []).filter((i: any) => i.collectionGroup === 'bookings');
-  assert.equal(bookingIndexes.length, 2);
-  assert.equal((indexesJson.indexes || []).length, 6);
+  assert.equal(bookingIndexes.length, 3);
+  assert.equal((indexesJson.indexes || []).length, 7);
+  assert.ok(
+    bookingIndexes.some(
+      (i: any) =>
+        Array.isArray(i.fields) &&
+        i.fields.length === 3 &&
+        i.fields[0]?.fieldPath === 'complexId' &&
+        i.fields[1]?.fieldPath === 'status' &&
+        i.fields[2]?.fieldPath === 'date' &&
+        i.fields[2]?.order === 'DESCENDING'
+    )
+  );
 });
 
 test('Stage 8 B: Analytics & RetentionStats paridad 100%, legacy sin date, timezone DST/UTC, canceladas/jogo, aislamiento por complejo y overflow pagination', async () => {

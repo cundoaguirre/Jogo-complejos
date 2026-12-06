@@ -1,6 +1,9 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFirebase } from '../../../components/FirebaseContext';
+import type { BookingQueryAdapter } from '../../../lib/bookings';
+import type { FinanceQueryAdapter, FinanceRawRecord } from '../../../lib/financeQueries';
 import { resolveClientName, resolveClientPhone } from '../../../lib/firestoreSync';
+import { getFinanceNavState, setFinanceNavState } from '../../../shared/data';
 import { formatTimeInTimeZone, resolveTemporalTimeZone } from '../../../shared/temporal';
 import type { Court, OperationDocument } from '../../../types';
 import { unifyMovements } from '../domain/movements';
@@ -20,6 +23,7 @@ import {
 } from '../formatters/financeDisplayFormatters';
 import type { FinancePeriod, UnifiedOperationRecord } from '../types/finance.types';
 import {
+  DEFAULT_FINANCE_TIMELINE_PAGE_SIZE,
   findAssociatedMovementsForOperation,
   useFinanceQueries
 } from './useFinanceQueries';
@@ -61,6 +65,11 @@ export interface UseFinanceDataParams {
   users?: any[];
   financePeriod?: FinancePeriod;
   includeExpenseCatalog?: boolean;
+  adapter?: FinanceQueryAdapter;
+  bookingAdapter?: BookingQueryAdapter;
+  isOwnerOverride?: boolean;
+  skipVenueProfileSubscription?: boolean;
+  nowMsOverride?: number;
 }
 
 export function buildPendingSettleTargetFromOperation(
@@ -201,9 +210,15 @@ export function useFinanceData({
   courts: parentCourts,
   users: parentUsers,
   financePeriod = 'today',
-  includeExpenseCatalog = false
+  includeExpenseCatalog = false,
+  adapter,
+  bookingAdapter,
+  isOwnerOverride,
+  skipVenueProfileSubscription = false,
+  nowMsOverride,
 }: UseFinanceDataParams) {
-  const { isOwner } = useFirebase();
+  const { isOwner: firebaseIsOwner } = useFirebase();
+  const isOwner = typeof isOwnerOverride === 'boolean' ? isOwnerOverride : firebaseIsOwner;
   const targetId = String(complexId || '').trim();
   const targetIds = useMemo(() => (targetId ? [targetId] : []), [targetId]);
 
@@ -216,7 +231,8 @@ export function useFinanceData({
   } = useFinanceSubscriptions(targetId, {
     includeExpenseCatalog,
     skipCourtsSubscription: Array.isArray(parentCourts),
-    skipUsersSubscription: Array.isArray(parentUsers) && parentUsers.length > 0
+    skipUsersSubscription: Array.isArray(parentUsers) && parentUsers.length > 0,
+    skipVenueProfileSubscription,
   });
 
   const users = useMemo(() => {
@@ -229,33 +245,177 @@ export function useFinanceData({
     [venueProfile]
   );
 
+  // Estado persistente de navegación/filtros por complexId (restaurado al volver a Finanzas)
+  const [activeSection, setActiveSectionState] = useState<FinanceSectionTab>(
+    () => getFinanceNavState(targetId).activeSection
+  );
+  const [movementFilter, setMovementFilterState] = useState<MovementFilterValue>(
+    () => getFinanceNavState(targetId).movementFilter
+  );
+  const [operationFilter, setOperationFilterState] = useState<OperationFilterValue>(
+    () => getFinanceNavState(targetId).operationFilter
+  );
+  const [searchQuery, setSearchQueryState] = useState<string>(
+    () => getFinanceNavState(targetId).searchQuery
+  );
+  const prevTargetIdRef = useRef<string>(targetId);
+
+  useEffect(() => {
+    if (prevTargetIdRef.current !== targetId) {
+      prevTargetIdRef.current = targetId;
+      const saved = getFinanceNavState(targetId);
+      setActiveSectionState(saved.activeSection);
+      setMovementFilterState(saved.movementFilter);
+      setOperationFilterState(saved.operationFilter);
+      setSearchQueryState(saved.searchQuery);
+    }
+  }, [targetId]);
+
+  const setActiveSection = useCallback(
+    (next: FinanceSectionTab) => {
+      setActiveSectionState(next);
+      setFinanceNavState(targetId, { activeSection: next });
+    },
+    [targetId]
+  );
+
+  const setMovementFilter = useCallback(
+    (next: MovementFilterValue) => {
+      setMovementFilterState(next);
+      setFinanceNavState(targetId, { movementFilter: next });
+    },
+    [targetId]
+  );
+
+  const setOperationFilter = useCallback(
+    (next: OperationFilterValue) => {
+      setOperationFilterState(next);
+      setFinanceNavState(targetId, { operationFilter: next });
+    },
+    [targetId]
+  );
+
+  const setSearchQuery = useCallback(
+    (next: string) => {
+      setSearchQueryState(next);
+      setFinanceNavState(targetId, { searchQuery: next });
+    },
+    [targetId]
+  );
+
   // -------------------------------------------------------------------------
   // Ventana temporal del período seleccionado + período comparable anterior
   // -------------------------------------------------------------------------
   const effectiveFinancePeriod: FinancePeriod = !isOwner ? 'today' : financePeriod;
 
+  // Fijar instante de referencia solo cuando cambia el período o la sede (evita ticks que cambian `beforeMs`)
+  const periodAnchorMsRef = useRef<number>(nowMsOverride ?? Date.now());
   const periodRange = useMemo(() => {
-    return getPeriodRange(effectiveFinancePeriod, new Date(), complexTimeZone);
-  }, [effectiveFinancePeriod, complexTimeZone]);
+    periodAnchorMsRef.current = nowMsOverride ?? Date.now();
+    return getPeriodRange(effectiveFinancePeriod, new Date(periodAnchorMsRef.current), complexTimeZone);
+  }, [effectiveFinancePeriod, complexTimeZone, targetId, nowMsOverride]);
 
   const { current: currentRange, previous: previousRange } = periodRange;
 
+  const trimmedSearch = searchQuery.trim().toLowerCase();
+  const movementFilterKey = `${isOwner ? 'owner' : 'staff'}::${movementFilter}::${trimmedSearch}`;
+  const operationFilterKey = `${isOwner ? 'owner' : 'staff'}::${operationFilter}::${trimmedSearch}`;
+
+  // Refs estables para evaluar predicados de filtro durante stepping de paginación en Firestore
+  const usersRef = useRef(users);
+  usersRef.current = users;
+  const bookingsLookupRef = useRef<any[]>([]);
+
+  const movementPredicate = useMemo(() => {
+    if (movementFilter === 'all' && !trimmedSearch) {
+      return undefined;
+    }
+    return (rawDoc: FinanceRawRecord): boolean => {
+      const unified = unifyMovements({
+        targetId,
+        targetIds,
+        financialMovements: [rawDoc],
+        operations: [],
+        legacyTransactions: [],
+        bookings: bookingsLookupRef.current,
+        temporalContext: complexTimeZone,
+        clientResolver: {
+          resolveName: (doc, linkedDoc) => resolveClientName(doc, usersRef.current, linkedDoc)
+        }
+      });
+      if (unified.length === 0) return false;
+      const m = unified[0];
+      const formatted = {
+        ...m,
+        category: formatMovementCategoryLabel(m.category),
+        paymentMethodLabel: formatMovementPaymentLabel(m.paymentMethod, m.paymentLines),
+      };
+      return matchesFinanceMovementFilter(formatted, {
+        movementFilter,
+        searchQuery,
+        isOwner,
+        currentRange,
+      });
+    };
+  }, [targetId, targetIds, complexTimeZone, movementFilter, searchQuery, trimmedSearch, isOwner, currentRange]);
+
+  const operationPredicate = useMemo(() => {
+    if (operationFilter === 'all' && !trimmedSearch) {
+      return undefined;
+    }
+    return (rawDoc: FinanceRawRecord): boolean => {
+      const unified = unifyOperations({
+        targetId,
+        targetIds,
+        operations: [rawDoc],
+        bookings: bookingsLookupRef.current,
+        legacyTransactions: [],
+        temporalContext: complexTimeZone,
+        clientResolver: {
+          resolveName: (doc, linkedDoc) => resolveClientName(doc, usersRef.current, linkedDoc),
+          resolvePhone: (doc, linkedDoc) => resolveClientPhone(doc, usersRef.current, linkedDoc),
+        }
+      });
+      if (unified.length === 0) return false;
+      return matchesFinanceOperationFilter(unified[0], {
+        operationFilter,
+        searchQuery,
+        isOwner,
+        currentRange,
+      });
+    };
+  }, [targetId, targetIds, complexTimeZone, operationFilter, searchQuery, trimmedSearch, isOwner, currentRange]);
+
+  const timelineBeforeMs = currentRange.end.getTime() + 1;
+  const timelineAfterMs = !isOwner ? currentRange.start.getTime() : undefined;
+
   // -------------------------------------------------------------------------
-  // Consultas acotadas, pendientes históricos, paginación y lecturas puntuales
+  // Consultas acotadas (KPIs completos) + Timeline paginado de a 10 por cursor
   // -------------------------------------------------------------------------
   const {
     operations,
     financialMovements,
     legacyTransactions,
     bookings: rawBookings,
+    timelineMovements,
+    timelineOperations,
     loading,
-    loadingMore,
     error: financeError,
     hasMoreMovements,
     hasMoreOperations,
+    hasMoreTimelineMovements,
+    hasMoreTimelineOperations,
+    loadingTimelineMovements,
+    loadingTimelineOperations,
+    loadingMoreTimelineMovements,
+    loadingMoreTimelineOperations,
+    timelineMovementsError,
+    timelineOperationsError,
     coverageContext,
     loadMore,
+    loadMoreTimeline,
     retry,
+    retryTimeline,
     refresh,
     purgeLocalRecord,
     resolveOperationById,
@@ -267,13 +427,18 @@ export function useFinanceData({
     windowStartMs: previousRange.start.getTime(),
     windowEndMs: currentRange.end.getTime(),
     timeZone: complexTimeZone,
-    isOwner
+    isOwner,
+    pageSize: DEFAULT_FINANCE_TIMELINE_PAGE_SIZE,
+    adapter,
+    bookingAdapter,
+    enableTimelinePagination: true,
+    timelineBeforeMs,
+    timelineAfterMs,
+    movementFilterKey,
+    operationFilterKey,
+    movementPredicate,
+    operationPredicate,
   });
-
-  const [activeSection, setActiveSection] = useState<FinanceSectionTab>('movements');
-  const [movementFilter, setMovementFilter] = useState<MovementFilterValue>('all');
-  const [operationFilter, setOperationFilter] = useState<OperationFilterValue>('all');
-  const [searchQuery, setSearchQuery] = useState('');
 
   const effectiveCourts = useMemo(() => {
     if (Array.isArray(parentCourts) && parentCourts.length > 0) return parentCourts;
@@ -293,11 +458,13 @@ export function useFinanceData({
     });
     return Array.from(map.values());
   }, [parentBookings, rawBookings]);
+  bookingsLookupRef.current = effectiveBookings;
 
   // Map lookups para resolución rápida e íntegra de entidades cruzadas
   const operationsMap = useMemo(() => {
     const map = new Map<string, OperationDocument>();
-    operations.forEach((op) => {
+    const addOp = (op: OperationDocument) => {
+      if (!op) return;
       if (op.id) map.set(String(op.id), op);
       if (op.ticketCode) map.set(String(op.ticketCode), op);
       if (op.bookingId) {
@@ -305,9 +472,11 @@ export function useFinanceData({
         map.set(`${op.bookingId}-booking`, op);
       }
       if (op.legacySaleId) map.set(String(op.legacySaleId), op);
-    });
+    };
+    operations.forEach(addOp);
+    timelineOperations.forEach(addOp);
     return map;
-  }, [operations]);
+  }, [operations, timelineOperations]);
 
   const bookingsMap = useMemo(() => {
     const map = new Map<string, any>();
@@ -320,7 +489,7 @@ export function useFinanceData({
     return map;
   }, [effectiveBookings]);
 
-  // 1. SECCIÓN MOVIMIENTOS: Libro diario de dinero real (unificación centralizada)
+  // 1. FUENTE ÍNTEGRA PARA KPIs (TARJETA 1): calcula métricas del período completo (nunca limitadas a 10)
   const unifiedMovements = useMemo(() => {
     return unifyMovements({
       targetId,
@@ -350,7 +519,6 @@ export function useFinanceData({
     });
   }, [unifiedMovements]);
 
-  // 2. SECCIÓN OPERACIONES: Vista comercial unificada (unificación centralizada)
   const combinedOperations = useMemo(() => {
     return unifyOperations({
       targetId,
@@ -371,13 +539,15 @@ export function useFinanceData({
       if (!opId) return null;
       const foundInCombined = combinedOperations.find((o) => o.id === opId)?.originalDoc;
       if (foundInCombined) return foundInCombined;
+      const foundInTimeline = timelineOperations.find((o) => o.id === opId);
+      if (foundInTimeline) return foundInTimeline;
       const foundInDirect = operations.find((o) => o.id === opId);
       return foundInDirect || null;
     },
-    [combinedOperations, operations]
+    [combinedOperations, timelineOperations, operations]
   );
 
-  // Snapshot contable acotado estrictamente al rango del período seleccionado
+  // Snapshot contable acotado estrictamente al rango completo del período seleccionado (100% fidelidad)
   const financeSnapshot = useMemo(() => {
     return buildFinanceViewSnapshot({
       targetIds,
@@ -389,21 +559,128 @@ export function useFinanceData({
   }, [targetIds, combinedOperations, unifiedMovements, financialMovements, periodRange]);
 
   // -------------------------------------------------------------------------
-  // Filtros y Búsqueda de Tarjeta 2
+  // 2. FUENTE PAGINADA DE TARJETA 2 (bloques reales de 10 vía cursor Firestore)
   // -------------------------------------------------------------------------
-  const filteredCombinedMovements = useMemo(() => {
-    return combinedMovements.filter((m) =>
-      matchesFinanceMovementFilter(m, {
-        movementFilter,
-        searchQuery,
-        isOwner,
-        currentRange
-      })
-    );
-  }, [combinedMovements, movementFilter, searchQuery, isOwner, currentRange]);
+  const timelineUnifiedMovements = useMemo(() => {
+    if (timelineMovements.length === 0) {
+      // Fallback solo cuando no hay documentos en `/financial_movements` (sedes puramente legacy)
+      if (!loadingTimelineMovements && !hasMoreTimelineMovements && combinedMovements.length > 0) {
+        return combinedMovements
+          .filter((m) =>
+            matchesFinanceMovementFilter(m, {
+              movementFilter,
+              searchQuery,
+              isOwner,
+              currentRange
+            })
+          )
+          .slice(0, DEFAULT_FINANCE_TIMELINE_PAGE_SIZE);
+      }
+      return [];
+    }
 
-  const filteredCombinedOperations = useMemo(() => {
-    return combinedOperations.filter((op) =>
+    const linkedOpsMap = new Map<string, OperationDocument>();
+    const linkedBookingsMap = new Map<string, any>();
+    for (const m of timelineMovements) {
+      const op =
+        (m.operationId ? operationsMap.get(String(m.operationId)) : undefined) ||
+        (m.ticketCode ? operationsMap.get(String(m.ticketCode)) : undefined);
+      if (op?.id) linkedOpsMap.set(String(op.id), op);
+      const bk =
+        (m.bookingId ? bookingsMap.get(String(m.bookingId)) : undefined) ||
+        (op?.bookingId ? bookingsMap.get(String(op.bookingId)) : undefined);
+      if (bk?.id) linkedBookingsMap.set(String(bk.id), bk);
+    }
+
+    const unified = unifyMovements({
+      targetId,
+      targetIds,
+      financialMovements: timelineMovements,
+      operations: Array.from(linkedOpsMap.values()),
+      legacyTransactions: [],
+      bookings: Array.from(linkedBookingsMap.values()),
+      temporalContext: complexTimeZone,
+      clientResolver: {
+        resolveName: (doc, linkedDoc) => resolveClientName(doc, users, linkedDoc)
+      }
+    });
+
+    return unified
+      .map((m) => {
+        const origOpType =
+          m.originalDoc && 'operationType' in m.originalDoc ? m.originalDoc.operationType : undefined;
+        return {
+          ...m,
+          rawCategory: m.category,
+          category: formatMovementCategoryLabel(m.category, origOpType ? String(origOpType) : undefined),
+          paymentMethodLabel: formatMovementPaymentLabel(m.paymentMethod, m.paymentLines)
+        };
+      })
+      .filter((m) =>
+        matchesFinanceMovementFilter(m, {
+          movementFilter,
+          searchQuery,
+          isOwner,
+          currentRange
+        })
+      );
+  }, [
+    timelineMovements,
+    loadingTimelineMovements,
+    hasMoreTimelineMovements,
+    combinedMovements,
+    operationsMap,
+    bookingsMap,
+    targetId,
+    targetIds,
+    complexTimeZone,
+    users,
+    movementFilter,
+    searchQuery,
+    isOwner,
+    currentRange,
+  ]);
+
+  const timelineUnifiedOperations = useMemo(() => {
+    if (timelineOperations.length === 0) {
+      // Fallback solo cuando no hay documentos en `/operations` (sedes puramente legacy)
+      if (!loadingTimelineOperations && !hasMoreTimelineOperations && combinedOperations.length > 0) {
+        return combinedOperations
+          .filter((op) =>
+            matchesFinanceOperationFilter(op, {
+              operationFilter,
+              searchQuery,
+              isOwner,
+              currentRange
+            })
+          )
+          .slice(0, DEFAULT_FINANCE_TIMELINE_PAGE_SIZE);
+      }
+      return [];
+    }
+
+    const linkedBookingsMap = new Map<string, any>();
+    for (const op of timelineOperations) {
+      const bk =
+        (op.bookingId ? bookingsMap.get(String(op.bookingId)) : undefined) ||
+        (op.id?.endsWith('-booking') ? bookingsMap.get(op.id.replace('-booking', '')) : undefined);
+      if (bk?.id) linkedBookingsMap.set(String(bk.id), bk);
+    }
+
+    const unified = unifyOperations({
+      targetId,
+      targetIds,
+      operations: timelineOperations,
+      bookings: Array.from(linkedBookingsMap.values()),
+      legacyTransactions: [],
+      temporalContext: complexTimeZone,
+      clientResolver: {
+        resolveName: (doc, linkedDoc) => resolveClientName(doc, users, linkedDoc),
+        resolvePhone: (doc, linkedDoc) => resolveClientPhone(doc, users, linkedDoc)
+      }
+    });
+
+    return unified.filter((op) =>
       matchesFinanceOperationFilter(op, {
         operationFilter,
         searchQuery,
@@ -411,15 +688,29 @@ export function useFinanceData({
         currentRange
       })
     );
-  }, [combinedOperations, operationFilter, searchQuery, isOwner, currentRange]);
+  }, [
+    timelineOperations,
+    loadingTimelineOperations,
+    hasMoreTimelineOperations,
+    combinedOperations,
+    bookingsMap,
+    targetId,
+    targetIds,
+    complexTimeZone,
+    users,
+    operationFilter,
+    searchQuery,
+    isOwner,
+    currentRange,
+  ]);
 
-  // Agrupación cronológica por fecha para el timeline
+  // Agrupación cronológica por fecha para el timeline (estrictamente sobre los registros paginados)
   const groupedTimelineItems = useMemo<FinanceTimelineGroup[]>(() => {
     const groups: FinanceTimelineGroup[] = [];
     const groupMap = new Map<string, FinanceTimelineGroup>();
 
     if (activeSection === 'movements') {
-      filteredCombinedMovements.forEach((m) => {
+      timelineUnifiedMovements.forEach((m) => {
         const d = m.date;
         const { key, label } = d
           ? formatTimelineGroupDate(d, complexTimeZone)
@@ -458,7 +749,7 @@ export function useFinanceData({
         });
       });
     } else {
-      filteredCombinedOperations.forEach((op) => {
+      timelineUnifiedOperations.forEach((op) => {
         const d = op.date;
         const { key, label } = d
           ? formatTimelineGroupDate(d, complexTimeZone)
@@ -494,22 +785,40 @@ export function useFinanceData({
     }
 
     return groups;
-  }, [activeSection, filteredCombinedMovements, filteredCombinedOperations, bookingsMap, operationsMap, effectiveCourts, users, complexTimeZone]);
+  }, [activeSection, timelineUnifiedMovements, timelineUnifiedOperations, bookingsMap, operationsMap, effectiveCourts, users, complexTimeZone]);
 
-  const hasMore = isOwner
-    ? activeSection === 'movements'
-      ? hasMoreMovements
-      : hasMoreOperations
-    : false;
+  const hasMore =
+    activeSection === 'movements' ? hasMoreTimelineMovements : hasMoreTimelineOperations;
+
+  const activeLoading =
+    activeSection === 'movements' ? loadingTimelineMovements : loadingTimelineOperations;
+
+  const activeLoadingMore =
+    activeSection === 'movements'
+      ? loadingMoreTimelineMovements
+      : loadingMoreTimelineOperations;
+
+  const activeTimelineError =
+    activeSection === 'movements' ? timelineMovementsError : timelineOperationsError;
 
   const loadMoreActiveSection = useCallback(() => {
-    return loadMore(activeSection);
-  }, [loadMore, activeSection]);
+    return loadMoreTimeline(activeSection);
+  }, [loadMoreTimeline, activeSection]);
+
+  const retryActiveSection = useCallback(() => {
+    if (activeTimelineError) {
+      retryTimeline(activeSection);
+    } else {
+      retry();
+    }
+  }, [activeTimelineError, retryTimeline, activeSection, retry]);
 
   return {
     targetId,
     operations,
     financialMovements,
+    timelineMovements,
+    timelineOperations,
     rawBookings,
     effectiveBookings,
     users,
@@ -528,15 +837,20 @@ export function useFinanceData({
     financeSnapshot,
     groupedTimelineItems,
     findOperationByMovementOpId,
-    loading,
-    loadingMore,
-    financeError,
+    loading: loading || activeLoading,
+    loadingMore: activeLoadingMore,
+    financeError: activeTimelineError || financeError,
+    timelineMovementsError,
+    timelineOperationsError,
     hasMore,
-    hasMoreMovements,
-    hasMoreOperations,
+    hasMoreMovements: hasMoreTimelineMovements || hasMoreMovements,
+    hasMoreOperations: hasMoreTimelineOperations || hasMoreOperations,
+    hasMoreTimelineMovements,
+    hasMoreTimelineOperations,
     loadMore,
+    loadMoreTimeline,
     loadMoreActiveSection,
-    retry,
+    retry: retryActiveSection,
     refresh,
     resolveOperationById,
     resolveMovementsForOperation,

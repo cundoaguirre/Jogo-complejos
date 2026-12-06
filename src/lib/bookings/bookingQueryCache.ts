@@ -1,9 +1,11 @@
 import {
+  clearNavigationStateForTests,
   cloneEntityData,
   sharedEntityStore,
   sharedQueryPageStore,
 } from '../../shared/data';
 import type { User } from '../../types';
+import { addDaysToYmd } from '../../shared/temporal';
 import { formatBookingToMatch } from './bookingMapper';
 import {
   assertValidComplexId,
@@ -35,6 +37,7 @@ export const MAX_RETAINED_ENTRIES_PER_COMPLEX = 24;
 export const BOOKING_QUERY_NAMESPACES = {
   RANGE: 'booking_range',
   PAGE: 'booking_page',
+  AGENDA_SECTION: 'booking_agenda_section',
   BILLING_JOGO: 'booking_billing_jogo',
   FULL_COMPLEX: 'booking_full_complex',
 } as const;
@@ -1213,6 +1216,44 @@ export function invalidateBookingsCache(
         return true;
       }
 
+      if (entry.namespace === BOOKING_QUERY_NAMESPACES.AGENDA_SECTION) {
+        const reason = String(options?.reason ?? '').toLowerCase();
+        const isStructuralOrStatusMutation =
+          !options?.preservePageListOnUpdate ||
+          reason.includes('status') ||
+          reason.includes('cancel') ||
+          reason.includes('delete') ||
+          reason.includes('create') ||
+          reason.includes('restore');
+        if (!isStructuralOrStatusMutation) {
+          return false;
+        }
+        const sectionKey = String((entry.filters as any)?.section ?? '');
+        const sectionToday = String((entry.filters as any)?.todayYmd ?? '');
+        if (sectionKey === 'cancelados' && reason === 'booking_created') {
+          return false;
+        }
+        if (filterRange && /^\d{4}-\d{2}-\d{2}$/.test(sectionToday)) {
+          const minRecentYmd = addDaysToYmd(sectionToday, -1);
+          const maxRecentYmd = addDaysToYmd(sectionToday, 1);
+          if (sectionKey === 'en_juego') {
+            return doRangesOverlap({ startDate: minRecentYmd, endDate: maxRecentYmd }, filterRange);
+          }
+          if (sectionKey === 'proximos') {
+            return filterRange.endDate >= minRecentYmd;
+          }
+          if (sectionKey === 'jugados') {
+            return (
+              filterRange.startDate <= maxRecentYmd ||
+              reason.includes('status') ||
+              reason.includes('delete') ||
+              reason.includes('restore')
+            );
+          }
+        }
+        return true;
+      }
+
       if (options?.preservePageListOnUpdate) {
         if (
           entry.namespace === BOOKING_QUERY_NAMESPACES.PAGE ||
@@ -1352,4 +1393,5 @@ export function resetBookingsQueryStateForTests(): void {
 
   sharedQueryPageStore.clearScope(undefined, 'bookings');
   sharedEntityStore.clearScope(undefined, 'bookings');
+  clearNavigationStateForTests();
 }

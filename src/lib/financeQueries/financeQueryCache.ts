@@ -1,4 +1,5 @@
 import {
+  clearNavigationStateForTests,
   cloneEntityData,
   sharedEntityStore,
   sharedQueryPageStore,
@@ -958,7 +959,14 @@ export function invalidateFinanceCache(
 
       if (entry.namespace === FINANCE_QUERY_NAMESPACES.HISTORY) {
         if (winFilter && entry.coverage.endMs !== undefined) {
-          return winFilter.startMs <= entry.coverage.endMs + WINDOW_QUERY_PAD_MS;
+          const afterBound =
+            entry.coverage.startMs !== undefined
+              ? entry.coverage.startMs - WINDOW_QUERY_PAD_MS
+              : -Infinity;
+          return (
+            winFilter.startMs <= entry.coverage.endMs + WINDOW_QUERY_PAD_MS &&
+            winFilter.endMs >= afterBound
+          );
         }
         return true;
       }
@@ -1031,6 +1039,7 @@ export function getFinanceCacheStats(complexId?: string): FinanceCacheStats {
 export function resetFinanceQueryStateForTests(): void {
   writeGuardEpochByComplex.clear();
   invalidationListeners.clear();
+  clearNavigationStateForTests();
 
   for (const col of ['operations', 'financial_movements', 'transactions'] as const) {
     sharedQueryPageStore.clearScope(undefined, col);

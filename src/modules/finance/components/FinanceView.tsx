@@ -15,6 +15,8 @@ import {
 } from '../hooks/useFinanceData';
 import { unifyOperations } from '../domain/operations';
 import type { FinancePeriod } from '../types/finance.types';
+import type { BookingQueryAdapter } from '../../../lib/bookings';
+import type { FinanceQueryAdapter } from '../../../lib/financeQueries';
 import {
   DeleteFinanceRecordModal,
   FinanceDeleteToast,
@@ -36,6 +38,8 @@ export interface FinanceViewProps {
   isAmountsHidden?: boolean;
   users?: any[];
   onEditBooking?: (booking: any) => void;
+  financeAdapter?: FinanceQueryAdapter;
+  bookingAdapter?: BookingQueryAdapter;
 }
 
 export const FinanceView: React.FC<FinanceViewProps> = ({
@@ -47,7 +51,9 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   onPeriodChange,
   isAmountsHidden = false,
   users: parentUsers,
-  onEditBooking
+  onEditBooking,
+  financeAdapter,
+  bookingAdapter
 }) => {
   const { isOwner } = useFirebase();
 
@@ -96,7 +102,9 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
     courts: parentCourts,
     users: parentUsers,
     financePeriod,
-    includeExpenseCatalog: isManualTxModalOpen
+    includeExpenseCatalog: isManualTxModalOpen,
+    adapter: financeAdapter,
+    bookingAdapter
   });
 
   const effectiveUsers = parentUsers && parentUsers.length > 0 ? parentUsers : users;
@@ -104,6 +112,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   // Estado para Modal de Confirmación de Eliminación Definitiva y Toast
   const [deleteTarget, setDeleteTarget] = useState<DeleteFinanceRecordTarget | null>(null);
   const [isDeletingTarget, setIsDeletingTarget] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleteToast, setDeleteToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -117,6 +126,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
   const handleConfirmPermanentDelete = async () => {
     if (!deleteTarget) return;
     setIsDeletingTarget(true);
+    setDeleteError(null);
     const targetOpId =
       deleteTarget.operationId ||
       (deleteTarget.type === 'operation' || deleteTarget.type === 'pending' ? deleteTarget.id : null);
@@ -140,6 +150,7 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       });
 
       setDeleteTarget(null);
+      setDeleteError(null);
       if (
         ticketModalOperation &&
         (ticketModalOperation.id === deleteTarget.operationId || ticketModalOperation.id === deleteTarget.id)
@@ -147,8 +158,9 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
         setTicketModalOperation(null);
       }
       setDeleteToast(`Se ha eliminado ${deletedTitle} completamente del sistema.`);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error eliminando registro definitivamente:', err);
+      setDeleteError(err?.message || 'No se pudo eliminar el registro definitivamente.');
     } finally {
       setIsDeletingTarget(false);
     }
@@ -403,7 +415,11 @@ export const FinanceView: React.FC<FinanceViewProps> = ({
       <DeleteFinanceRecordModal
         target={deleteTarget}
         isDeleting={isDeletingTarget}
-        onCancel={() => setDeleteTarget(null)}
+        errorMessage={deleteError}
+        onCancel={() => {
+          setDeleteError(null);
+          setDeleteTarget(null);
+        }}
         onConfirm={handleConfirmPermanentDelete}
       />
 
