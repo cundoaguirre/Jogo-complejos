@@ -57,3 +57,79 @@ export const AgendaCalendarSolidIcon: React.FC<IconProps> = ({
     />
   </svg>
 );
+
+/**
+ * Icono sólido de reloj para fila de horario en tarjetas de Lista de Agenda.
+ */
+export const AgendaClockSolidIcon: React.FC<IconProps> = ({
+  className = '',
+  size = 9.5,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 20 20"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    aria-hidden="true"
+  >
+    <path
+      fillRule="evenodd"
+      clipRule="evenodd"
+      d="M10 18.5C14.6944 18.5 18.5 14.6944 18.5 10C18.5 5.30558 14.6944 1.5 10 1.5C5.30558 1.5 1.5 5.30558 1.5 10C1.5 14.6944 5.30558 18.5 10 18.5ZM10.8 5.25C10.8 4.80817 10.4418 4.45 10 4.45C9.55817 4.45 9.2 4.80817 9.2 5.25V10C9.2 10.2739 9.34014 10.5287 9.57128 10.6758L12.7713 12.7121C13.1441 12.9494 13.6386 12.8395 13.8758 12.4667C14.1131 12.0939 14.0033 11.5994 13.6305 11.3621L10.8 9.56091V5.25Z"
+      fill="currentColor"
+    />
+  </svg>
+);
+
+/**
+ * Icono sólido de cancha de fútbol para fila de cancha en tarjetas de Lista de Agenda.
+ */
+export const AgendaPitchSolidIcon: React.FC<IconProps> = ({
+  className = '',
+  size = 9.5,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 20 20"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={className}
+    aria-hidden="true"
+  >
+    <path
+      fillRule="evenodd"
+      clipRule="evenodd"
+      d="M2.2 3.8C1.53726 3.8 1 4.33726 1 5V15C1 15.6627 1.53726 16.2 2.2 16.2H17.8C18.4627 16.2 19 15.6627 19 15V5C19 4.33726 18.4627 3.8 17.8 3.8H2.2ZM9.4 5V7.78C8.36 8.05 7.6 8.94 7.6 10C7.6 11.06 8.36 11.95 9.4 12.22V15H10.6V12.22C11.64 11.95 12.4 11.06 12.4 10C12.4 8.94 11.64 8.05 10.6 7.78V5H9.4ZM10 8.85C9.36487 8.85 8.85 9.36487 8.85 10C8.85 10.6351 9.36487 11.15 10 11.15C10.6351 11.15 11.15 10.6351 11.15 10C11.15 9.36487 10.6351 8.85 10 8.85ZM2.2 7.1H4.8C5.24183 7.1 5.6 7.45817 5.6 7.9V12.1C5.6 12.5418 5.24183 12.9 4.8 12.9H2.2V11.8H4.5V8.2H2.2V7.1ZM17.8 7.1H15.2C14.7582 7.1 14.4 7.45817 14.4 7.9V12.1C14.4 12.5418 14.7582 12.9 15.2 12.9H17.8V11.8H15.5V8.2H17.8V7.1Z"
+      fill="currentColor"
+    />
+  </svg>
+);
+
+/**
+ * Flecha sólida de desplegable para secciones colapsables de Lista de Agenda:
+ * apunta a la derecha cuando está colapsada y hacia abajo cuando está expandida.
+ */
+export const AgendaCaretSolidIcon: React.FC<{
+  isCollapsed: boolean;
+  className?: string;
+  size?: number;
+}> = ({ isCollapsed, className = '', size = 10 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 12 12"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    className={`transition-transform duration-150 ${isCollapsed ? 'rotate-0' : 'rotate-90'} ${className}`}
+    aria-hidden="true"
+  >
+    <path
+      d="M4.2 2.4L8.4 6L4.2 9.6C3.85 9.9 3.3 9.65 3.3 9.18V2.82C3.3 2.35 3.85 2.1 4.2 2.4Z"
+      fill="currentColor"
+    />
+  </svg>
+);
+

@@ -3,6 +3,7 @@ import { utcMsToZonedParts } from '../../../shared/temporal';
 import { areCourtsMutuallyBlocked } from '../../../lib/scheduleUtils';
 import { cn } from '../../../lib/utils';
 import { resolveGridEmptyCellPrefill } from '../domain/agendaTemporalHelpers';
+import { resolveAgendaBookingPaymentDisplay } from '../formatters/agendaDisplayFormatters';
 import type { AgendaGridProps } from '../types/agenda.types';
 import { AgendaBookingCard } from './AgendaBookingCard';
 
@@ -251,15 +252,8 @@ export const AgendaGrid: React.FC<AgendaGridProps> = ({
                       const topPx = ((temporal.startAtMs - rangeStartMs) / HOUR_MS) * slotHeight + 2;
                       const heightPx = Math.max(22, (durationMin / 60) * slotHeight - 4);
 
-                      const totalPrice = Number((match as any).price_total ?? match.price ?? 0);
-                      const paidAmount =
-                        match.payment_status === 'paid'
-                          ? totalPrice
-                          : Number((match as any).amount_paid ?? match.deposit ?? 0);
-                      const isFullyPaid =
-                        (totalPrice > 0 && paidAmount >= totalPrice) ||
-                        match.payment_status === 'paid' ||
-                        (match as any).paymentStatus === 'pagado';
+                      const { paidAmount, isFullyPaid } =
+                        resolveAgendaBookingPaymentDisplay(match);
 
                       return (
                         <AgendaBookingCard

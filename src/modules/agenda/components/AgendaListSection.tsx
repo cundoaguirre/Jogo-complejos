@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { AlertCircle } from 'lucide-react';
+import { DEFAULT_AGENDA_COLLAPSED_SECTIONS } from '../../../shared/data/navigationState';
 import type {
   AgendaListSectionConfig,
   AgendaListSectionProps,
@@ -31,9 +32,9 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
   sectionsPagination,
 }) => {
   const [internalCollapsedSections, setInternalCollapsedSections] =
-    useState<AgendaSectionCollapseState>({
-      cancelados: true,
-    });
+    useState<AgendaSectionCollapseState>(() => ({
+      ...DEFAULT_AGENDA_COLLAPSED_SECTIONS,
+    }));
 
   const collapsedSections = controlledCollapsedSections ?? internalCollapsedSections;
   const handleToggleSection =
@@ -84,7 +85,7 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
     {
       key: 'jugados',
       category: 'jugados',
-      title: 'Jugados',
+      title: 'Finalizados',
       emptyText: 'No hay partidos disputados registrados.',
       items: jugados,
       hasMore: hasIndependentSections ? Boolean(jugadosCtrl?.hasMore) : hasMorePast,
@@ -100,7 +101,6 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
       title: 'Cancelados',
       emptyText: 'No hay reservas canceladas.',
       items: cancelados,
-      isMutedTitle: true,
       hasMore: hasIndependentSections
         ? Boolean(canceladosCtrl?.hasMore)
         : hasMorePast || hasMoreFuture,
@@ -125,7 +125,7 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
   ];
 
   return (
-    <div className="space-y-3 pb-24 lg:pb-0">
+    <div className="space-y-1 pb-24 lg:pb-0">
       {error && (
         <div
           role="alert"

@@ -1,7 +1,8 @@
 import React from 'react';
-import { AlertCircle, ChevronDown } from 'lucide-react';
+import { AlertCircle } from 'lucide-react';
 import { cn } from '../../../lib/utils';
 import type { AgendaListGroupCardProps } from '../types/agenda.types';
+import { AgendaCaretSolidIcon } from './AgendaIcons';
 import { AgendaListEmptyState } from './AgendaListEmptyState';
 import { MatchListCard } from './MatchListCard';
 
@@ -14,36 +15,35 @@ export const AgendaListGroupCard: React.FC<AgendaListGroupCardProps> = ({
   onMatchClick,
 }) => {
   const showBody = !isCollapsed || Boolean(section.error);
+  const isCancelledSection = section.category === 'cancelados';
 
   return (
-    <div className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none overflow-hidden">
+    <div
+      className={cn(
+        'rounded-[6px] border-0 outline-none shadow-none overflow-hidden',
+        isCancelledSection
+          ? 'bg-[#FFEBEB] dark:bg-red-950/30'
+          : 'bg-[#FFFFFF] dark:bg-slate-900'
+      )}
+    >
       <button
         type="button"
         onClick={onToggle}
+        aria-expanded={!isCollapsed}
         className="w-full px-4 py-3.5 flex items-center justify-between hover:bg-black/[0.02] dark:hover:bg-slate-800/50 transition-colors text-left cursor-pointer"
       >
-        <h3
-          className={cn(
-            'font-bold text-xs sm:text-sm',
-            section.isMutedTitle
-              ? 'text-[#999494] dark:text-slate-400'
-              : 'text-[#535353] dark:text-white'
-          )}
-        >
-          {section.title} ({section.items.length}
-          {section.hasMore ? '+' : ''})
+        <h3 className="font-bold text-[12px] leading-tight text-[#535353] dark:text-white">
+          {section.title}
         </h3>
-        <ChevronDown
-          size={16}
-          className={cn(
-            'text-[#999494] transition-transform duration-200',
-            isCollapsed ? '-rotate-90' : 'rotate-0'
-          )}
+        <AgendaCaretSolidIcon
+          isCollapsed={isCollapsed}
+          size={10}
+          className="text-[#535353] dark:text-slate-300 shrink-0"
         />
       </button>
 
       {showBody && (
-        <div className="border-t border-black/[0.04] dark:border-slate-800 divide-y divide-black/[0.04] dark:divide-slate-800">
+        <div>
           {section.error && (
             <div
               role="alert"
@@ -86,17 +86,26 @@ export const AgendaListGroupCard: React.FC<AgendaListGroupCardProps> = ({
             (section.items.length === 0 ? (
               section.error ? null : <AgendaListEmptyState message={section.emptyText} />
             ) : (
-              section.items.map((item, idx) => (
-                <MatchListCard
-                  key={`list-${section.key}-${item.match.id || idx}-${idx}`}
-                  match={item.match}
-                  resolvedTemporal={item.temporal}
-                  category={section.category}
-                  courtsCount={courtsCount}
-                  displayClientName={getMatchHostDisplayName(item.match)}
-                  onClick={() => onMatchClick(item.match)}
-                />
-              ))
+              <div className="flex flex-col pb-1">
+                {section.items.map((item, idx) => (
+                  <React.Fragment key={`list-${section.key}-${item.match.id || idx}-${idx}`}>
+                    {idx > 0 && (
+                      <div
+                        aria-hidden="true"
+                        className="h-px mx-7 bg-black/[0.06] dark:bg-white/[0.08] shrink-0"
+                      />
+                    )}
+                    <MatchListCard
+                      match={item.match}
+                      resolvedTemporal={item.temporal}
+                      category={section.category}
+                      courtsCount={courtsCount}
+                      displayClientName={getMatchHostDisplayName(item.match)}
+                      onClick={() => onMatchClick(item.match)}
+                    />
+                  </React.Fragment>
+                ))}
+              </div>
             ))}
 
           {!isCollapsed && section.hasMore && section.onLoadMore && (
@@ -104,7 +113,7 @@ export const AgendaListGroupCard: React.FC<AgendaListGroupCardProps> = ({
               type="button"
               onClick={section.onLoadMore}
               disabled={Boolean(section.isLoadingMore)}
-              className="w-full py-3 px-4 text-center text-xs font-semibold text-[#129D44] hover:bg-black/[0.02] dark:hover:bg-slate-800/50 transition-colors cursor-pointer disabled:opacity-50"
+              className="w-full py-2.5 px-4 text-center text-xs font-semibold text-[#129D44] hover:bg-black/[0.02] dark:hover:bg-slate-800/50 transition-colors cursor-pointer disabled:opacity-50"
             >
               {section.isLoadingMore
                 ? 'Cargando...'

@@ -114,6 +114,7 @@ export interface MatchListCardDisplay {
   showCourt: boolean;
   deposit: number;
   totalPrice: number;
+  isFullyPaid: boolean;
   matchDate: string;
   matchTime: string;
   formattedDateTime: string;

@@ -17,6 +17,7 @@ import {
   type FinanceQueryAdapter,
 } from '../src/lib/financeQueries';
 import {
+  clearSessionNavigationState,
   getAgendaNavState,
   resetSharedDataStoresForTests,
   setAgendaNavState,
@@ -290,6 +291,7 @@ function setupDom() {
     tagName: string;
     nodeName: string;
     attrs: Record<string, string> = {};
+    listeners = new Map<string, Set<Function>>();
     constructor(tag: string) {
       super();
       this.tagName = tag.toUpperCase();
@@ -301,8 +303,49 @@ function setupDom() {
     set textContent(v: string) {
       this.childNodes = v ? [Object.assign(new FakeText(String(v)), { ownerDocument: this.ownerDocument })] : [];
     }
-    addEventListener() {}
-    removeEventListener() {}
+    addEventListener(type: string, fn: Function) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type)!.add(fn);
+    }
+    removeEventListener(type: string, fn: Function) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(event: any) {
+      const evt = {
+        type: event?.type || 'click',
+        target: this,
+        currentTarget: this,
+        bubbles: true,
+        cancelable: true,
+        defaultPrevented: false,
+        preventDefault() {
+          evt.defaultPrevented = true;
+        },
+        stopPropagation() {
+          evt._stopped = true;
+        },
+        _stopped: false,
+        ...event,
+      };
+      let node: any = this;
+      while (node && !evt._stopped) {
+        evt.currentTarget = node;
+        if (node.listeners instanceof Map) {
+          const set = node.listeners.get(evt.type) as Set<Function> | undefined;
+          for (const fn of Array.from(set ?? [])) {
+            fn(evt);
+          }
+        }
+        node = node.parentNode;
+      }
+      if (!evt._stopped) {
+        evt.currentTarget = doc;
+        for (const fn of Array.from(docListeners.get(evt.type) ?? [])) {
+          fn(evt);
+        }
+      }
+      return !evt.defaultPrevented;
+    }
     setAttribute(k: string, v: string) {
       this.attrs[k] = String(v);
     }
@@ -1277,6 +1320,15 @@ test('ETAPA 3.1 — Verificación integral de clasificación, orden, cursores, c
         );
 
         await React.act(async () => {
+          setAgendaNavState('', {
+            viewMode: 'list',
+            collapsedSections: {
+              en_juego: false,
+              proximos: false,
+              jugados: false,
+              cancelados: true,
+            },
+          });
           root.render(
             React.createElement(ScheduleView, {
               complexId: '',
@@ -1299,11 +1351,21 @@ test('ETAPA 3.1 — Verificación integral de clasificación, orden, cursores, c
         });
         await flushReact();
 
+        const getSectionCardText = (sectionTitle: string): string => {
+          const text = container.textContent ?? '';
+          const order = ['En juego', 'Próximos', 'Finalizados', 'Cancelados'];
+          const idx = order.indexOf(sectionTitle);
+          const start = text.indexOf(sectionTitle);
+          if (start === -1) return '';
+          const nextTitle = order[idx + 1];
+          const end = nextTitle ? text.indexOf(nextTitle, start + sectionTitle.length) : -1;
+          return end === -1 ? text.slice(start) : text.slice(start, end);
+        };
+
         assert.equal(capturedIntervals.some((t) => t.ms === 60000), true, 'ScheduleView registra timer de 60s');
-        let renderedText = container.textContent;
-        assert.ok(renderedText.includes('En juego (0)'), '14:55 -> En juego (0)');
-        assert.ok(renderedText.includes('Próximos (1)'), '14:55 -> Próximos (1)');
-        assert.ok(renderedText.includes('Jugados (0)'), '14:55 -> Jugados (0)');
+        assert.ok(getSectionCardText('Próximos').includes('Luciano'), '14:55 -> Luciano en Próximos');
+        assert.ok(!getSectionCardText('En juego').includes('Luciano'), '14:55 -> En juego vacío');
+        assert.ok(!getSectionCardText('Finalizados').includes('Luciano'), '14:55 -> Finalizados vacío');
 
         // Avanza reloj a 15:02 y dispara tick de 60s (sin escrituras en Firestore)
         fakeNowMs = new Date('2026-06-18T15:02:00-03:00').getTime();
@@ -1314,9 +1376,8 @@ test('ETAPA 3.1 — Verificación integral de clasificación, orden, cursores, c
         });
         await flushReact(4);
 
-        renderedText = container.textContent;
-        assert.ok(renderedText.includes('En juego (1)'), '15:02 -> En juego (1)');
-        assert.ok(renderedText.includes('Próximos (0)'), '15:02 -> Próximos (0)');
+        assert.ok(getSectionCardText('En juego').includes('Luciano'), '15:02 -> Luciano en En juego');
+        assert.ok(!getSectionCardText('Próximos').includes('Luciano'), '15:02 -> Próximos vacío');
 
         // Simula segundo plano hasta 16:05 (sin ejecutar setInterval!) y vuelta a primer plano vía visibilitychange
         fakeNowMs = new Date('2026-06-18T16:05:00-03:00').getTime();
@@ -1326,16 +1387,15 @@ test('ETAPA 3.1 — Verificación integral de clasificación, orden, cursores, c
         });
         await flushReact(4);
 
-        renderedText = container.textContent;
-        assert.ok(renderedText.includes('Jugados (1)'), '16:05 tras visibilitychange -> Jugados (1) inmediato');
-        assert.ok(renderedText.includes('En juego (0)'), '16:05 tras visibilitychange -> En juego (0)');
+        assert.ok(getSectionCardText('Finalizados').includes('Luciano'), '16:05 tras visibilitychange -> Luciano en Finalizados inmediato');
+        assert.ok(!getSectionCardText('En juego').includes('Luciano'), '16:05 tras visibilitychange -> En juego vacío');
 
         // Prueba también retorno vía focus
         fakeNowMs = new Date('2026-06-18T14:55:00-03:00').getTime();
         await React.act(async () => {
           dom.emitWindowEvent('focus');
         });
-        assert.ok(container.textContent.includes('Próximos (1)'));
+        assert.ok(getSectionCardText('Próximos').includes('Luciano'));
       } finally {
         await React.act(async () => {
           root.unmount();
@@ -1465,6 +1525,231 @@ test('ETAPA 3.1 — Verificación integral de clasificación, orden, cursores, c
       });
       assert.ok(mock.getCalls('getDocs', 'bookings').length >= 1, 'Al cruzar medianoche cambia todayYmd y re-consulta');
       await h2.unmount();
+    }
+  );
+
+  await t.test(
+    '6. Persistencia temporal de expansión/contracción de secciones en Lista durante la sesión y reinicio en nueva sesión',
+    async () => {
+      resetBookingsQueryStateForTests();
+      resetSharedDataStoresForTests();
+
+      const findButtons = (rootNode: any): any[] => {
+        const result: any[] = [];
+        const walk = (n: any) => {
+          if (!n) return;
+          if (n.tagName === 'BUTTON') result.push(n);
+          for (const c of n.childNodes ?? []) walk(c);
+        };
+        walk(rootNode);
+        return result;
+      };
+
+      const findButtonByText = (rootNode: any, label: string) =>
+        findButtons(rootNode).find((b) => (b.textContent ?? '').trim() === label);
+
+      const getExpandedState = (rootNode: any) => ({
+        en_juego: findButtonByText(rootNode, 'En juego')?.getAttribute('aria-expanded'),
+        proximos: findButtonByText(rootNode, 'Próximos')?.getAttribute('aria-expanded'),
+        jugados: findButtonByText(rootNode, 'Finalizados')?.getAttribute('aria-expanded'),
+        cancelados: findButtonByText(rootNode, 'Cancelados')?.getAttribute('aria-expanded'),
+      });
+
+      const clickButton = async (btn: any) => {
+        assert.ok(btn, 'Debe existir el botón a pulsar');
+        await React.act(async () => {
+          btn.dispatchEvent({ type: 'click' });
+        });
+        await flushReact(2);
+      };
+
+      const sampleBookings = [
+        formatBookingToMatch(
+          {
+            id: 'sess_live',
+            complexId: 'comp_sess',
+            date: '2026-06-18',
+            startTime: '15:00',
+            durationMinutes: 60,
+            status: 'confirmado',
+            courtId: 'c1',
+            courtName: 'Cancha 1',
+            clientName: 'Cliente EnJuego',
+          },
+          undefined,
+          DEFAULT_SCHEDULE
+        ),
+        formatBookingToMatch(
+          {
+            id: 'sess_next',
+            complexId: 'comp_sess',
+            date: '2026-06-18',
+            startTime: '18:00',
+            durationMinutes: 60,
+            status: 'confirmado',
+            courtId: 'c1',
+            courtName: 'Cancha 1',
+            clientName: 'Cliente Proximo',
+          },
+          undefined,
+          DEFAULT_SCHEDULE
+        ),
+        formatBookingToMatch(
+          {
+            id: 'sess_done',
+            complexId: 'comp_sess',
+            date: '2026-06-18',
+            startTime: '11:00',
+            durationMinutes: 60,
+            status: 'jugado',
+            courtId: 'c1',
+            courtName: 'Cancha 1',
+            clientName: 'Cliente Finalizado',
+          },
+          undefined,
+          DEFAULT_SCHEDULE
+        ),
+        formatBookingToMatch(
+          {
+            id: 'sess_cancel',
+            complexId: 'comp_sess',
+            date: '2026-06-18',
+            startTime: '12:00',
+            durationMinutes: 60,
+            status: 'cancelado',
+            courtId: 'c1',
+            courtName: 'Cancha 1',
+            clientName: 'Cliente Cancelado',
+          },
+          undefined,
+          DEFAULT_SCHEDULE
+        ),
+      ];
+
+      const mountAgenda = async (viewMode?: 'calendar' | 'list') => {
+        const container = dom.document.createElement('div');
+        const root: Root = createRoot(container);
+        await React.act(async () => {
+          root.render(
+            React.createElement(ScheduleView, {
+              complexId: 'comp_sess',
+              ...(viewMode ? { initialViewMode: viewMode } : {}),
+              initialCourts: [
+                {
+                  id: 'c1',
+                  complexId: 'comp_sess',
+                  name: 'Cancha 1',
+                  surface: 'Sintético',
+                  type: '5',
+                  pricePerHour: 20000,
+                } as any,
+              ],
+              controlledBookings: sampleBookings,
+              onMatchClick: () => {},
+              onNewBooking: () => {},
+            })
+          );
+        });
+        await flushReact(2);
+        return {
+          container,
+          unmount: async () => {
+            await React.act(async () => {
+              root.unmount();
+            });
+          },
+        };
+      };
+
+      const realDateNow = Date.now;
+      Date.now = () => new Date('2026-06-18T15:30:00-03:00').getTime();
+
+      try {
+        // 1. Primera entrada: las cuatro secciones cerradas
+        const m1 = await mountAgenda('list');
+        assert.deepEqual(getExpandedState(m1.container), {
+          en_juego: 'false',
+          proximos: 'false',
+          jugados: 'false',
+          cancelados: 'false',
+        });
+        assert.ok(!m1.container.textContent.includes('Cliente Finalizado'));
+
+        // 2. Abrir únicamente Finalizados y salir (desmontar simulando navegar a Finanzas)
+        await clickButton(findButtonByText(m1.container, 'Finalizados'));
+        assert.deepEqual(getExpandedState(m1.container), {
+          en_juego: 'false',
+          proximos: 'false',
+          jugados: 'true',
+          cancelados: 'false',
+        });
+        assert.ok(m1.container.textContent.includes('Cliente Finalizado'));
+        await m1.unmount();
+
+        // 3. Volver a Lista: Finalizados continúa abierto y el resto cerrado
+        const m2 = await mountAgenda('list');
+        assert.deepEqual(getExpandedState(m2.container), {
+          en_juego: 'false',
+          proximos: 'false',
+          jugados: 'true',
+          cancelados: 'false',
+        });
+        assert.ok(m2.container.textContent.includes('Cliente Finalizado'));
+
+        // 4. Cerrar Finalizados, abrir En juego y Cancelados; cambiar a Calendario y volver a Lista
+        await clickButton(findButtonByText(m2.container, 'Finalizados'));
+        await clickButton(findButtonByText(m2.container, 'En juego'));
+        await clickButton(findButtonByText(m2.container, 'Cancelados'));
+        assert.deepEqual(getExpandedState(m2.container), {
+          en_juego: 'true',
+          proximos: 'false',
+          jugados: 'false',
+          cancelados: 'true',
+        });
+
+        await clickButton(findButtonByText(m2.container, 'Calendario'));
+        assert.equal(findButtonByText(m2.container, 'En juego'), undefined, 'En Calendario no se muestran secciones de Lista');
+        await clickButton(findButtonByText(m2.container, 'Lista'));
+        assert.deepEqual(getExpandedState(m2.container), {
+          en_juego: 'true',
+          proximos: 'false',
+          jugados: 'false',
+          cancelados: 'true',
+        });
+        assert.ok(m2.container.textContent.includes('Cliente EnJuego'));
+        assert.ok(m2.container.textContent.includes('Cliente Cancelado'));
+
+        // 5. Cerrar todas las secciones, desmontar y volver a montar: todas continúan cerradas
+        await clickButton(findButtonByText(m2.container, 'En juego'));
+        await clickButton(findButtonByText(m2.container, 'Cancelados'));
+        await m2.unmount();
+
+        const m3 = await mountAgenda('list');
+        assert.deepEqual(getExpandedState(m3.container), {
+          en_juego: 'false',
+          proximos: 'false',
+          jugados: 'false',
+          cancelados: 'false',
+        });
+
+        // Dejar una abierta antes de simular nueva sesión de aplicación
+        await clickButton(findButtonByText(m3.container, 'Próximos'));
+        assert.equal(getExpandedState(m3.container).proximos, 'true');
+        await m3.unmount();
+
+        // 6. Simular nueva sesión de aplicación (cierre de sesión / reinicio de memoria de sesión)
+        clearSessionNavigationState();
+        const m4 = await mountAgenda('list');
+        assert.deepEqual(getExpandedState(m4.container), {
+          en_juego: 'false',
+          proximos: 'false',
+          jugados: 'false',
+          cancelados: 'false',
+        });
+        await m4.unmount();
+      } finally {
+        Date.now = realDateNow;
+      }
     }
   );
 });

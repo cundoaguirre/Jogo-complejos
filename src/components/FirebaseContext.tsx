@@ -18,6 +18,7 @@ import {
 import type { ComplexMembership, CollaboratorProfile, ComplexClientStatus, ComplexUserRole } from '../types';
 import type { BillingConfig } from '../lib/weeklyBilling';
 import { DEFAULT_BILLING_CONFIG, subscribeBillingConfig } from '../lib/weeklyBilling';
+import { clearSessionNavigationState } from '../shared/data/navigationState';
 
 export interface AuthorizedComplexItem {
   complexId: string;
@@ -643,6 +644,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (typeof window !== 'undefined') {
         localStorage.removeItem('activeComplexId');
       }
+      clearSessionNavigationState();
       await signOut(auth);
       setUser(null);
       setCollaboratorData(null);

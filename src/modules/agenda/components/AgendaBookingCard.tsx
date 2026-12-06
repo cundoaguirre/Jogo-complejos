@@ -42,7 +42,7 @@ export const AgendaBookingCard: React.FC<AgendaBookingCardProps> = ({
         'absolute left-0 right-0 rounded-[6px] border-0 shadow-none cursor-pointer transition-colors overflow-hidden select-none pointer-events-auto',
         isFullyPaid
           ? 'bg-[#CBEBD6] hover:bg-[#BEDFC9]'
-          : 'bg-[#FFCACA] hover:bg-[#F7BABA]'
+          : 'bg-[#FFEBEB] hover:bg-[#FCE0E0]'
       )}
     >
       <div

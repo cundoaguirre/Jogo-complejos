@@ -61,7 +61,9 @@ export {
 } from './inFlightCoordinator';
 
 export {
+  DEFAULT_AGENDA_COLLAPSED_SECTIONS,
   clearNavigationStateForTests,
+  clearSessionNavigationState,
   getAgendaNavState,
   getFinanceNavState,
   hasSavedAgendaNavState,

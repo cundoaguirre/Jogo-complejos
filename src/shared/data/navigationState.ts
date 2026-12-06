@@ -14,9 +14,16 @@ export interface FinanceNavState {
   searchQuery: string;
 }
 
+export const DEFAULT_AGENDA_COLLAPSED_SECTIONS: Record<string, boolean> = {
+  en_juego: true,
+  proximos: true,
+  jugados: true,
+  cancelados: true,
+};
+
 const DEFAULT_AGENDA_NAV_STATE: AgendaNavState = {
   viewMode: 'calendar',
-  collapsedSections: { cancelados: true },
+  collapsedSections: { ...DEFAULT_AGENDA_COLLAPSED_SECTIONS },
 };
 
 const DEFAULT_FINANCE_NAV_STATE: FinanceNavState = {
@@ -33,18 +40,22 @@ function normalizeComplexScope(complexId: string): string {
   return String(complexId || '').trim();
 }
 
+function resolveAgendaNavMapKey(complexId: string): string {
+  return normalizeComplexScope(complexId) || '__default__';
+}
+
 export function hasSavedAgendaNavState(complexId: string): boolean {
   const scope = normalizeComplexScope(complexId);
   return scope ? agendaNavByComplex.has(scope) : false;
 }
 
 export function getAgendaNavState(complexId: string): AgendaNavState {
-  const scope = normalizeComplexScope(complexId);
-  const existing = scope ? agendaNavByComplex.get(scope) : undefined;
+  const key = resolveAgendaNavMapKey(complexId);
+  const existing = agendaNavByComplex.get(key);
   if (!existing) {
     return {
       viewMode: DEFAULT_AGENDA_NAV_STATE.viewMode,
-      collapsedSections: { ...DEFAULT_AGENDA_NAV_STATE.collapsedSections },
+      collapsedSections: { ...DEFAULT_AGENDA_COLLAPSED_SECTIONS },
     };
   }
   return {
@@ -57,17 +68,15 @@ export function setAgendaNavState(
   complexId: string,
   patch: Partial<AgendaNavState>
 ): AgendaNavState {
-  const scope = normalizeComplexScope(complexId);
-  const current = getAgendaNavState(scope);
+  const key = resolveAgendaNavMapKey(complexId);
+  const current = getAgendaNavState(complexId);
   const next: AgendaNavState = {
     viewMode: patch.viewMode ?? current.viewMode,
     collapsedSections: patch.collapsedSections
       ? { ...patch.collapsedSections }
       : { ...current.collapsedSections },
   };
-  if (scope) {
-    agendaNavByComplex.set(scope, next);
-  }
+  agendaNavByComplex.set(key, next);
   return {
     viewMode: next.viewMode,
     collapsedSections: { ...next.collapsedSections },
@@ -101,7 +110,7 @@ export function setFinanceNavState(
   return { ...next };
 }
 
-export function clearNavigationStateForTests(complexId?: string): void {
+export function clearSessionNavigationState(complexId?: string): void {
   if (!complexId) {
     agendaNavByComplex.clear();
     financeNavByComplex.clear();
@@ -111,4 +120,8 @@ export function clearNavigationStateForTests(complexId?: string): void {
   if (!scope) return;
   agendaNavByComplex.delete(scope);
   financeNavByComplex.delete(scope);
+}
+
+export function clearNavigationStateForTests(complexId?: string): void {
+  clearSessionNavigationState(complexId);
 }

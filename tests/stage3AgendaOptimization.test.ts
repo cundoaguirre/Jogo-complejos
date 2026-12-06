@@ -804,13 +804,19 @@ test('ETAPA 3 — OPTIMIZACIÓN INTEGRAL DE LECTURAS DE FIRESTORE EN AGENDA', as
       assert.ok(htmlLoading.includes('Cargando reservas...'));
       assert.ok(!htmlLoading.includes('No hay partidos disputados registrados.'));
 
-      // Contadores con "+" y botones de paginación cuando hasMore* = true
+      // Secciones sin contadores numéricos y botones de paginación cuando hasMore* = true
       const htmlPartial = renderToStaticMarkup(
         React.createElement(AgendaListSection, {
           enJuego,
           proximos,
           jugados,
           cancelados,
+          collapsedSections: {
+            en_juego: false,
+            proximos: false,
+            jugados: false,
+            cancelados: true,
+          },
           courtsCount: 2,
           getMatchHostDisplayName: (m) => m.clientName || 'Cliente',
           onMatchClick: () => {},
@@ -820,10 +826,12 @@ test('ETAPA 3 — OPTIMIZACIÓN INTEGRAL DE LECTURAS DE FIRESTORE EN AGENDA', as
           onLoadMoreFuture: () => {},
         })
       );
-      assert.ok(htmlPartial.includes('En juego (0)'));
-      assert.ok(htmlPartial.includes('Próximos (1+)'));
-      assert.ok(htmlPartial.includes('Jugados (1+)'));
-      assert.ok(htmlPartial.includes('Cancelados (0+)'));
+      assert.ok(htmlPartial.includes('>En juego<'));
+      assert.ok(htmlPartial.includes('>Próximos<'));
+      assert.ok(htmlPartial.includes('>Finalizados<'));
+      assert.ok(htmlPartial.includes('>Cancelados<'));
+      assert.ok(!htmlPartial.includes('(0)'));
+      assert.ok(!htmlPartial.includes('(1+)'));
       assert.ok(htmlPartial.includes('Cargar más próximos'));
       assert.ok(htmlPartial.includes('Cargar más anteriores'));
 
@@ -856,7 +864,7 @@ test('ETAPA 3 — OPTIMIZACIÓN INTEGRAL DE LECTURAS DE FIRESTORE EN AGENDA', as
       assert.ok(htmlError.includes('No se pudieron cargar las reservas de la lista'));
       assert.ok(htmlError.includes('Crear índice requerido en Firestore'));
       assert.ok(htmlError.includes('Reintentar'));
-      assert.ok(!htmlError.includes('En juego (0)'));
+      assert.ok(!htmlError.includes('>En juego<'));
 
       // BookingStepOneForm con availabilityError bloquea selector de horarios y expone Reintentar
       const htmlFormErr = renderToStaticMarkup(

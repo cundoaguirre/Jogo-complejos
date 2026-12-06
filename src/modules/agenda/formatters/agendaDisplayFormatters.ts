@@ -110,6 +110,40 @@ export function formatListCardDateTime(dateStr?: string, timeStr?: string): stri
   return `${dateStr}, ${cleanTime}hs`;
 }
 
+export interface AgendaBookingPaymentDisplay {
+  totalPrice: number;
+  paidAmount: number;
+  isFullyPaid: boolean;
+}
+
+/**
+ * Fuente única dentro de Agenda para derivar el estado real de pago de una reserva,
+ * compartida por Calendario (AgendaGrid) y Lista (MatchListCard) sin duplicar criterios.
+ */
+export function resolveAgendaBookingPaymentDisplay(match: Match): AgendaBookingPaymentDisplay {
+  const totalPrice = Number((match as any).price_total ?? match.price ?? 0);
+  const rawPaid = Number((match as any).amount_paid ?? match.deposit ?? 0);
+  const rawStatus = String(
+    match.payment_status ?? (match as any).paymentStatus ?? ''
+  )
+    .trim()
+    .toLowerCase();
+  const isMarkedPaid = rawStatus === 'paid' || rawStatus === 'pagado';
+  const paidAmount = isMarkedPaid
+    ? rawPaid > 0
+      ? Math.max(rawPaid, totalPrice)
+      : totalPrice
+    : rawPaid;
+  const isFullyPaid =
+    isMarkedPaid || (totalPrice > 0 && paidAmount >= totalPrice);
+
+  return {
+    totalPrice,
+    paidAmount,
+    isFullyPaid,
+  };
+}
+
 export function resolveMatchListCardDisplay(params: {
   match: Match;
   courtsCount: number;
@@ -117,8 +151,8 @@ export function resolveMatchListCardDisplay(params: {
   resolvedTemporal?: ResolvedBookingTemporal;
 }): MatchListCardDisplay {
   const { match, courtsCount, displayClientName, resolvedTemporal } = params;
-  const deposit = Number(match.deposit ?? match.amount_paid ?? 0);
-  const totalPrice = Number(match.price_total ?? match.price ?? 0);
+  const { totalPrice, paidAmount, isFullyPaid } =
+    resolveAgendaBookingPaymentDisplay(match);
   const clientName =
     displayClientName ||
     match.host_name ||
@@ -150,8 +184,9 @@ export function resolveMatchListCardDisplay(params: {
     clientName,
     courtName,
     showCourt,
-    deposit,
+    deposit: paidAmount,
     totalPrice,
+    isFullyPaid,
     matchDate,
     matchTime,
     formattedDateTime: formatListCardDateTime(matchDate, matchTime),

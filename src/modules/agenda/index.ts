@@ -15,7 +15,13 @@ export { AgendaListGroupCard } from './components/AgendaListGroupCard';
 export { AgendaListEmptyState } from './components/AgendaListEmptyState';
 export { AgendaMatchStatusBadge } from './components/AgendaMatchStatusBadge';
 export { AgendaFloatingCreateButton } from './components/AgendaFloatingCreateButton';
-export { AgendaUserSolidIcon, AgendaCalendarSolidIcon } from './components/AgendaIcons';
+export {
+  AgendaUserSolidIcon,
+  AgendaCalendarSolidIcon,
+  AgendaClockSolidIcon,
+  AgendaPitchSolidIcon,
+  AgendaCaretSolidIcon,
+} from './components/AgendaIcons';
 export { CreateMatchModal } from './components/CreateMatchModal';
 export { BookingStepOneForm } from './components/BookingStepOneForm';
 export { BookingStepTwoPayment } from './components/BookingStepTwoPayment';
@@ -55,6 +61,7 @@ export {
   getWeekDaysArray,
   formatMonthYearHeading,
   formatListCardDateTime,
+  resolveAgendaBookingPaymentDisplay,
   resolveMatchListCardDisplay,
 } from './formatters/agendaDisplayFormatters';
 
