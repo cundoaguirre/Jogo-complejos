@@ -20,6 +20,8 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
   courtsCount,
   getMatchHostDisplayName,
   onMatchClick,
+  timeZone,
+  nowMs,
   isLoading = false,
   error = null,
   onRetry,
@@ -178,6 +180,8 @@ export const AgendaListSection: React.FC<AgendaListSectionProps> = ({
             courtsCount={courtsCount}
             getMatchHostDisplayName={getMatchHostDisplayName}
             onMatchClick={onMatchClick}
+            timeZone={timeZone}
+            nowMs={nowMs}
           />
         ))
       )}

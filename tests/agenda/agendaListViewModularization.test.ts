@@ -57,11 +57,16 @@ describe('Agenda — Vista de Lista modularizada y rediseño visual', () => {
     );
     assert.equal(classified.proximos.length, 1);
 
+    const nowOnSameDayMs = new Date('2026-05-12T20:00:00-03:00').getTime();
+    const nowOutsideWindowMs = new Date('2026-05-20T12:00:00-03:00').getTime();
+
     const multiCourtDisplay = resolveMatchListCardDisplay({
       match: classified.proximos[0].match,
       courtsCount: 3,
       displayClientName: 'Sofía Gómez CRM',
       resolvedTemporal: classified.proximos[0].temporal,
+      timeZone: schedule.timeZone,
+      nowMs: nowOutsideWindowMs,
     });
 
     assert.equal(multiCourtDisplay.clientName, 'Sofía Gómez CRM');
@@ -70,15 +75,18 @@ describe('Agenda — Vista de Lista modularizada y rediseño visual', () => {
     assert.equal(multiCourtDisplay.totalPrice, 32000);
     assert.equal(multiCourtDisplay.deposit, 5000);
     assert.equal(multiCourtDisplay.isFullyPaid, false);
-    assert.equal(multiCourtDisplay.formattedDateTime, '12 de may, 21:30hs');
+    assert.equal(multiCourtDisplay.matchEndTime, '22:30');
+    assert.equal(multiCourtDisplay.formattedDateTime, '12 de may, 21:30 a 22:30');
 
     const singleCourtDisplay = resolveMatchListCardDisplay({
       match: booking,
       courtsCount: 1,
+      timeZone: schedule.timeZone,
+      nowMs: nowOnSameDayMs,
     });
     assert.equal(singleCourtDisplay.clientName, 'Sofia Gomez');
     assert.equal(singleCourtDisplay.showCourt, false);
-    assert.equal(singleCourtDisplay.formattedDateTime, '12 de may, 21:30hs');
+    assert.equal(singleCourtDisplay.formattedDateTime, 'Hoy, 21:30 a 22:30');
   });
 
   it('AgendaListSection respeta el orden exacto, oculta contadores, usa colores y espaciado especificados y mantiene colapsable Cancelados', () => {

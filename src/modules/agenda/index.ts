@@ -60,9 +60,11 @@ export {
   shiftDateYMD,
   getWeekDaysArray,
   formatMonthYearHeading,
+  formatListCardCalendarDateLabel,
   formatListCardDateTime,
   resolveAgendaBookingPaymentDisplay,
   resolveMatchListCardDisplay,
+  type FormatListCardDateTimeOptions,
 } from './formatters/agendaDisplayFormatters';
 
 export {

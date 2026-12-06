@@ -106,6 +106,8 @@ export interface MatchListCardProps {
   onClick: () => void;
   displayClientName?: string;
   resolvedTemporal?: ResolvedBookingTemporal;
+  timeZone?: string;
+  nowMs?: number;
 }
 
 export interface MatchListCardDisplay {
@@ -117,6 +119,7 @@ export interface MatchListCardDisplay {
   isFullyPaid: boolean;
   matchDate: string;
   matchTime: string;
+  matchEndTime: string;
   formattedDateTime: string;
 }
 
@@ -164,6 +167,8 @@ export interface AgendaListGroupCardProps {
   courtsCount: number;
   getMatchHostDisplayName: (match: Match) => string;
   onMatchClick: (match: Match) => void;
+  timeZone?: string;
+  nowMs?: number;
 }
 
 export interface AgendaListSectionProps {
@@ -176,6 +181,8 @@ export interface AgendaListSectionProps {
   courtsCount: number;
   getMatchHostDisplayName: (match: Match) => string;
   onMatchClick: (match: Match) => void;
+  timeZone?: string;
+  nowMs?: number;
   isLoading?: boolean;
   error?: BookingQueryError | null;
   onRetry?: () => void;

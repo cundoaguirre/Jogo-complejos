@@ -16,6 +16,8 @@ export const MatchListCard: React.FC<MatchListCardProps> = ({
   onClick,
   displayClientName,
   resolvedTemporal,
+  timeZone,
+  nowMs,
 }) => {
   const {
     clientName,
@@ -30,6 +32,8 @@ export const MatchListCard: React.FC<MatchListCardProps> = ({
     courtsCount,
     displayClientName,
     resolvedTemporal,
+    timeZone,
+    nowMs,
   });
 
   const isCancelled = category === 'cancelados';

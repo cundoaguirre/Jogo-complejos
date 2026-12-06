@@ -14,6 +14,7 @@ import {
   type ResolvedBookingTemporal,
 } from '../../../shared/temporal';
 import type { Match } from '../../../types';
+import { resolveBookingTemporalForAgenda } from '../domain/bookingAvailability';
 import type { AgendaWeekDayItem, MatchListCardDisplay } from '../types/agenda.types';
 
 const SPANISH_MONTHS_LONG = [
@@ -99,15 +100,61 @@ export function formatMonthYearHeading(dateStr: string): string {
   return `${monthName} ${parts.year}`;
 }
 
-export function formatListCardDateTime(dateStr?: string, timeStr?: string): string {
-  if (!dateStr) return timeStr ? `${timeStr}hs` : '-';
-  const parts = parseYmdParts(dateStr);
-  const cleanTime = timeStr ? timeStr.substring(0, 5) : '00:00';
-  if (parts) {
-    const monthName = SPANISH_MONTHS_SHORT[parts.month - 1] || '';
-    return `${parts.day} de ${monthName}, ${cleanTime}hs`;
+export interface FormatListCardDateTimeOptions {
+  endTimeStr?: string;
+  timeZone?: string;
+  nowMs?: number;
+}
+
+export function formatListCardCalendarDateLabel(
+  dateStr?: string,
+  timeZone: string = DEFAULT_COMPLEX_TIMEZONE,
+  nowMs: number = Date.now()
+): string {
+  if (!dateStr) return '';
+  const trimmed = String(dateStr).trim();
+  const parts = parseYmdParts(trimmed);
+  if (!parts) return trimmed;
+
+  const tz = resolveComplexTimeZone(timeZone);
+  const todayYmd = getTodayYmdInTimeZone(tz, nowMs);
+  const yesterdayYmd = addDaysToYmd(todayYmd, -1);
+  const tomorrowYmd = addDaysToYmd(todayYmd, 1);
+
+  if (trimmed === yesterdayYmd) return 'Ayer';
+  if (trimmed === todayYmd) return 'Hoy';
+  if (trimmed === tomorrowYmd) return 'Mañana';
+
+  const monthName = SPANISH_MONTHS_SHORT[parts.month - 1] || '';
+  return `${parts.day} de ${monthName}`;
+}
+
+export function formatListCardDateTime(
+  dateStr?: string,
+  timeStr?: string,
+  options: FormatListCardDateTimeOptions = {}
+): string {
+  const {
+    endTimeStr,
+    timeZone = DEFAULT_COMPLEX_TIMEZONE,
+    nowMs = Date.now(),
+  } = options;
+  const cleanStart = timeStr ? String(timeStr).trim().substring(0, 5) : '';
+  const cleanEnd = endTimeStr ? String(endTimeStr).trim().substring(0, 5) : '';
+  const timeRange =
+    cleanStart && cleanEnd
+      ? `${cleanStart} a ${cleanEnd}`
+      : cleanStart || cleanEnd || '';
+
+  if (!dateStr) {
+    return timeRange || '-';
   }
-  return `${dateStr}, ${cleanTime}hs`;
+
+  const dateLabel = formatListCardCalendarDateLabel(dateStr, timeZone, nowMs);
+  if (!timeRange) {
+    return dateLabel || '-';
+  }
+  return `${dateLabel}, ${timeRange}`;
 }
 
 export interface AgendaBookingPaymentDisplay {
@@ -149,8 +196,17 @@ export function resolveMatchListCardDisplay(params: {
   courtsCount: number;
   displayClientName?: string;
   resolvedTemporal?: ResolvedBookingTemporal;
+  timeZone?: string;
+  nowMs?: number;
 }): MatchListCardDisplay {
-  const { match, courtsCount, displayClientName, resolvedTemporal } = params;
+  const {
+    match,
+    courtsCount,
+    displayClientName,
+    resolvedTemporal,
+    timeZone,
+    nowMs = Date.now(),
+  } = params;
   const { totalPrice, paidAmount, isFullyPaid } =
     resolveAgendaBookingPaymentDisplay(match);
   const clientName =
@@ -163,6 +219,17 @@ export function resolveMatchListCardDisplay(params: {
   const courtName = match.courtName || match.court_name || 'Cancha';
   const showCourt = courtsCount > 1;
 
+  const contextTimeZone =
+    timeZone ??
+    (resolvedTemporal?.valid ? resolvedTemporal.timeZone : undefined) ??
+    (match as any)?.timeZone;
+  const effectiveTimeZone = resolveComplexTimeZone(contextTimeZone);
+
+  const effectiveTemporal =
+    resolvedTemporal?.valid
+      ? resolvedTemporal
+      : resolveBookingTemporalForAgenda(match, { timeZone: effectiveTimeZone });
+
   const fallbackDate =
     match.date || (match.start_time ? String(match.start_time).split('T')[0] : '');
   const fallbackTime =
@@ -170,15 +237,24 @@ export function resolveMatchListCardDisplay(params: {
     (match.start_time && match.start_time.includes('T')
       ? match.start_time.split('T')[1].substring(0, 5)
       : '');
+  const fallbackEndTime =
+    match.endTime ||
+    (match.end_time && match.end_time.includes('T')
+      ? match.end_time.split('T')[1].substring(0, 5)
+      : '');
 
   const matchDate =
-    resolvedTemporal?.valid && resolvedTemporal.startCalendarDate
-      ? resolvedTemporal.startCalendarDate
+    effectiveTemporal?.valid && effectiveTemporal.startCalendarDate
+      ? effectiveTemporal.startCalendarDate
       : fallbackDate;
   const matchTime =
-    resolvedTemporal?.valid && resolvedTemporal.startTime
-      ? resolvedTemporal.startTime
+    effectiveTemporal?.valid && effectiveTemporal.startTime
+      ? effectiveTemporal.startTime
       : fallbackTime;
+  const matchEndTime =
+    effectiveTemporal?.valid && effectiveTemporal.endTime
+      ? effectiveTemporal.endTime
+      : fallbackEndTime;
 
   return {
     clientName,
@@ -189,6 +265,11 @@ export function resolveMatchListCardDisplay(params: {
     isFullyPaid,
     matchDate,
     matchTime,
-    formattedDateTime: formatListCardDateTime(matchDate, matchTime),
+    matchEndTime,
+    formattedDateTime: formatListCardDateTime(matchDate, matchTime, {
+      endTimeStr: matchEndTime,
+      timeZone: effectiveTimeZone,
+      nowMs,
+    }),
   };
 }

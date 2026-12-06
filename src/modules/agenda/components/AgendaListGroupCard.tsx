@@ -13,6 +13,8 @@ export const AgendaListGroupCard: React.FC<AgendaListGroupCardProps> = ({
   courtsCount,
   getMatchHostDisplayName,
   onMatchClick,
+  timeZone,
+  nowMs,
 }) => {
   const showBody = !isCollapsed || Boolean(section.error);
   const isCancelledSection = section.category === 'cancelados';
@@ -101,6 +103,8 @@ export const AgendaListGroupCard: React.FC<AgendaListGroupCardProps> = ({
                       category={section.category}
                       courtsCount={courtsCount}
                       displayClientName={getMatchHostDisplayName(item.match)}
+                      timeZone={timeZone}
+                      nowMs={nowMs}
                       onClick={() => onMatchClick(item.match)}
                     />
                   </React.Fragment>
