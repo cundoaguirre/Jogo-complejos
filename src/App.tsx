@@ -67,6 +67,7 @@ import {
   deleteCourtInFirestore,
   subscribeToClients,
   getHiddenClientsForComplex,
+  persistClientRegistration,
   saveClientInFirestore,
   deleteClientInFirestore,
   subscribeToVenueProfile,
@@ -2226,7 +2227,7 @@ const MatchDetailModal = ({
   );
 };
 
-const CreateUserModal = ({ isOpen, onClose, onCreate }: { isOpen: boolean, onClose: () => void, onCreate: (user: any) => void }) => {
+const CreateUserModal = ({ isOpen, onClose, onCreate }: { isOpen: boolean, onClose: () => void, onCreate: (user: any) => Promise<any> | void }) => {
   const [formData, setFormData] = useState({
     name: '',
     phone: '',
@@ -2238,23 +2239,35 @@ const CreateUserModal = ({ isOpen, onClose, onCreate }: { isOpen: boolean, onClo
     acquisitionChannel: '',
     notes: ''
   });
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    onCreate({
-      name: formData.name.trim(),
-      phone: formData.phone.trim(),
-      email: formData.email.trim(),
-      gender: formData.gender,
-      city: formData.city.trim(),
-      category: formData.category,
-      status: formData.status,
-      acquisitionChannel: formData.acquisitionChannel || 'WhatsApp',
-      notes: formData.notes.trim()
-    });
-    onClose();
+    if (isSubmitting) return;
+    setError(null);
+    try {
+      setIsSubmitting(true);
+      await onCreate({
+        name: formData.name.trim(),
+        phone: formData.phone.trim(),
+        email: formData.email.trim(),
+        gender: formData.gender,
+        address: formData.city.trim(),
+        city: formData.city.trim(),
+        category: formData.category,
+        status: formData.status,
+        acquisitionChannel: formData.acquisitionChannel || 'WhatsApp',
+        notes: formData.notes.trim()
+      });
+      onClose();
+    } catch (err: any) {
+      setError(err?.message || 'Error al registrar el usuario.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -2413,12 +2426,18 @@ const CreateUserModal = ({ isOpen, onClose, onCreate }: { isOpen: boolean, onClo
             />
           </div>
 
+          {error && (
+            <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-medium">
+              {error}
+            </div>
+          )}
+
           <button 
             type="submit" 
-            disabled={!formData.name || !formData.phone}
+            disabled={isSubmitting || !formData.name || !formData.phone}
             className="w-full bg-emerald-600 text-white py-3 rounded-xl font-bold hover:bg-emerald-700 active:scale-[0.99] transition-all disabled:opacity-50 cursor-pointer shadow-md shadow-emerald-900/10 mt-2"
           >
-            Guardar y Registrar Usuario
+            {isSubmitting ? 'Guardando...' : 'Guardar y Registrar Usuario'}
           </button>
         </form>
       </motion.div>
@@ -3501,13 +3520,10 @@ const UsersView = ({
   const effectiveError = isStandalone ? standaloneError : crmError;
   const effectiveRetry = isStandalone ? standaloneRetry : onRetryCrm;
 
-  const handleCreateUser = async (userData: any) => {
-    try {
-      await saveClientInFirestore(complexId, userData);
-      setShowNewUserModal(false);
-    } catch (error) {
-      console.error('Error creating user in Firestore:', error);
-    }
+  const handleCreateUser = async (userData: any): Promise<string> => {
+    const createdId = await persistClientRegistration(complexId, userData);
+    setShowNewUserModal(false);
+    return createdId;
   };
 
   const filteredUsers = useMemo(() => {
@@ -5316,6 +5332,45 @@ export default function App() {
     };
   }, [activeComplexId, user]);
 
+  // Aislamiento de estado UI/React en App al cerrar sesión o cambiar de cuenta autenticada
+  const lastUiSessionUidRef = useRef<string>(user?.uid || '');
+  useEffect(() => {
+    const nextUid = user?.uid || '';
+    if (lastUiSessionUidRef.current === nextUid) return;
+    lastUiSessionUidRef.current = nextUid;
+
+    setSelectedUser(null);
+    setSelectedMatch(null);
+    setAgendaTicketModalOp(null);
+    setAgendaSettleTarget(null);
+    setCreateMatchOpen(false);
+    setCreateUserOpen(false);
+    setNotificationsOpen(false);
+    setCancelModalBooking(null);
+    setDeleteModalBooking(null);
+    setPayTargetObligation(null);
+    setDismissedNoticeKey(null);
+    setIsNoticeModalOpen(false);
+    setIsPayModalOpen(false);
+    setIsMembersModalOpen(false);
+    setForegroundNotification(null);
+    setWelcomeCelebration(null);
+    setActivationSuccessBanner(null);
+    setShowReportsModal(false);
+    setShowDemandStats(false);
+    setShowGlobalSupportModal(false);
+    setShowPersonalInfoModal(false);
+    setShowExposureStats(false);
+    setShowRetentionStats(false);
+    setShowFinanceChart(false);
+    setDayBookingsCount(0);
+    setUsers([]);
+    setCourts([]);
+    setSubcollectionObligations([]);
+    setActiveTab('finance');
+    setFinancePeriod('today');
+  }, [user?.uid]);
+
   // ---------------------------------------------------------------------------
   // Notificaciones Push Web (FCM): registro de token y listener foreground
   // ---------------------------------------------------------------------------
@@ -5652,40 +5707,17 @@ export default function App() {
     }
   };
 
-  const handleCreateUser = async (data: any): Promise<string | undefined> => {
-    try {
-      const nowParts = getComplexNowParts(activeComplex);
-      const userPayload = {
-        name: (data.name || 'Cliente').trim(),
-        phone: (data.phone || '').trim(),
-        email: (data.email || '').trim(),
-        gender: data.gender || '',
-        city: data.city || data.address || '',
-        category: data.category || 'jugador',
-        status: data.status || 'activo',
-        isActivated: false,
-        acquisitionChannel: data.acquisitionChannel || 'WhatsApp',
-        acquisitionDate: data.acquisitionDate || nowParts.ymd,
-        acquisitionTime: data.acquisitionTime || nowParts.hhmm,
-        activationDate: null,
-        activationTime: null,
-        complexId: activeComplexId,
-        complexName: activeComplexName || '',
-        totalBookings: 0,
-        totalMatchesPlayed: 0,
-        participatedMatches: 0,
-        lastGameDate: '',
-        lastGameTime: '',
-        notes: data.notes || '',
-        ownerId: auth.currentUser?.uid || '',
-        adminId: ''
-      };
-      const createdId = await saveClientInFirestore(activeComplexId, userPayload);
-      return createdId;
-    } catch (e) {
-      console.error('[Firestore] Error creating user:', e);
-      return undefined;
+  const handleCreateUser = async (data: any): Promise<string> => {
+    const complexIdTarget = String(activeComplexId || data?.complexId || '').trim();
+    if (!complexIdTarget) {
+      throw new Error('No hay un complejo activo seleccionado para registrar el usuario.');
     }
+    const createdId = await persistClientRegistration(complexIdTarget, {
+      ...data,
+      complexName: activeComplexName || data?.complexName || '',
+      ownerId: auth.currentUser?.uid || data?.ownerId || '',
+    });
+    return createdId;
   };
 
   const handleUpdateStatus = async (id: number | string, status: string) => {
@@ -6248,7 +6280,7 @@ export default function App() {
                 return { ...restPrev, ...data, status: isCancelled ? 'cancelado' : (data.status || 'confirmado') };
               });
             } : handleCreateMatch}
-            onQuickAddUser={(userData) => handleCreateUser({ email: '', ...userData, skill_level: 'Amateur' })}
+            onQuickAddUser={(userData) => handleCreateUser(userData)}
           />
         )}
         {cancelModalBooking && (

@@ -20,7 +20,7 @@ import { toCanonicalGender } from './UserFormModal';
 export interface NewUserModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSave: (user: any) => Promise<void> | void;
+  onSave: (user: any) => Promise<string | void> | void;
   onDelete?: (userId: string | number) => Promise<void> | void;
   initialData?: User | null;
   isEdit?: boolean;

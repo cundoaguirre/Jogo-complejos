@@ -179,6 +179,7 @@ export class EntityStore {
   private evictedTotal = 0;
   private lastMaintenanceAtMs: number | null = null;
   private sequenceCounter = 1;
+  private globalEpochFloor = 0;
 
   constructor(policy?: Partial<EntityRetentionPolicy>) {
     this.retentionPolicy = {
@@ -290,11 +291,23 @@ export class EntityStore {
     const cleanCollection = assertValidScopeSegment(collection, 'collection', {
       complexId: cleanComplexId,
     });
-    return this.epochsByComplexCollection.get(buildCollectionScopeKey(cleanComplexId, cleanCollection)) ?? 0;
+    const scopeEpoch =
+      this.epochsByComplexCollection.get(
+        buildCollectionScopeKey(cleanComplexId, cleanCollection)
+      ) ?? 0;
+    return Math.max(this.globalEpochFloor, scopeEpoch);
   }
 
   bumpCollectionEpoch(complexId?: string, collection?: DataCollectionName): void {
     if (!complexId) {
+      if (!collection) {
+        let maxEpoch = this.globalEpochFloor;
+        for (const ep of this.epochsByComplexCollection.values()) {
+          if (ep > maxEpoch) maxEpoch = ep;
+        }
+        this.globalEpochFloor = maxEpoch + 1;
+      }
+
       const seenScopes = new Set<string>(this.epochsByComplexCollection.keys());
       for (const scopeKey of this.keysByComplexCollection.keys()) {
         seenScopes.add(scopeKey);
@@ -304,10 +317,11 @@ export class EntityStore {
           const cleanCollection = assertValidScopeSegment(collection, 'collection');
           if (!scopeKey.endsWith(`::${cleanCollection}`)) continue;
         }
-        this.epochsByComplexCollection.set(
-          scopeKey,
-          (this.epochsByComplexCollection.get(scopeKey) ?? 0) + 1
+        const current = Math.max(
+          this.globalEpochFloor,
+          this.epochsByComplexCollection.get(scopeKey) ?? 0
         );
+        this.epochsByComplexCollection.set(scopeKey, current + 1);
       }
       return;
     }
@@ -318,10 +332,11 @@ export class EntityStore {
         complexId: cleanComplexId,
       });
       const scopeKey = buildCollectionScopeKey(cleanComplexId, cleanCollection);
-      this.epochsByComplexCollection.set(
-        scopeKey,
-        (this.epochsByComplexCollection.get(scopeKey) ?? 0) + 1
+      const current = Math.max(
+        this.globalEpochFloor,
+        this.epochsByComplexCollection.get(scopeKey) ?? 0
       );
+      this.epochsByComplexCollection.set(scopeKey, current + 1);
       return;
     }
 
@@ -334,10 +349,11 @@ export class EntityStore {
       if (scopeKey.startsWith(prefix)) seenScopes.add(scopeKey);
     }
     for (const scopeKey of seenScopes) {
-      this.epochsByComplexCollection.set(
-        scopeKey,
-        (this.epochsByComplexCollection.get(scopeKey) ?? 0) + 1
+      const current = Math.max(
+        this.globalEpochFloor,
+        this.epochsByComplexCollection.get(scopeKey) ?? 0
       );
+      this.epochsByComplexCollection.set(scopeKey, current + 1);
     }
   }
 
@@ -375,7 +391,10 @@ export class EntityStore {
     }
 
     const scopeKey = buildCollectionScopeKey(cleanComplexId, cleanCollection);
-    const currentEpoch = this.epochsByComplexCollection.get(scopeKey) ?? 0;
+    const currentEpoch = Math.max(
+      this.globalEpochFloor,
+      this.epochsByComplexCollection.get(scopeKey) ?? 0
+    );
     const entityKey = buildEntityKey(cleanComplexId, cleanCollection, cleanDocId);
 
     if (params.expectedEpoch !== undefined && params.expectedEpoch !== currentEpoch) {
@@ -1105,6 +1124,12 @@ export class EntityStore {
     let removed = 0;
 
     if (!complexId && !collection) {
+      let maxEpoch = this.globalEpochFloor;
+      for (const ep of this.epochsByComplexCollection.values()) {
+        if (ep > maxEpoch) maxEpoch = ep;
+      }
+      this.globalEpochFloor = maxEpoch + 1;
+
       removed = this.entriesByKey.size;
       this.entriesByKey.clear();
       this.keysByComplexCollection.clear();
@@ -1127,7 +1152,11 @@ export class EntityStore {
         }
       }
       this.keysByComplexCollection.delete(scopeKey);
-      this.epochsByComplexCollection.delete(scopeKey);
+      const prevEpoch = Math.max(
+        this.globalEpochFloor,
+        this.epochsByComplexCollection.get(scopeKey) ?? 0
+      );
+      this.epochsByComplexCollection.set(scopeKey, prevEpoch + 1);
     }
 
     return removed;

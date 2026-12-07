@@ -74,6 +74,96 @@ export interface ResolveModalInitialTemporalResult {
   initialNotes: string;
 }
 
+export function isValidPersistedUserId(id: unknown): id is string {
+  if (typeof id !== 'string') return false;
+  const clean = id.trim();
+  return Boolean(
+    clean &&
+      clean !== '0' &&
+      !clean.startsWith('temp_') &&
+      !clean.startsWith('derived_')
+  );
+}
+
+export async function executeQuickAddUserFlow(params: {
+  userData: Record<string, any>;
+  onQuickAddUser?: (userData: any) => Promise<string | undefined | null | void> | any;
+}): Promise<{ assignedId: string; userPayload: Record<string, any> }> {
+  const { userData, onQuickAddUser } = params;
+  if (typeof onQuickAddUser !== 'function') {
+    throw new Error('No hay un flujo de persistencia disponible para registrar el cliente.');
+  }
+
+  const cleanName = String(userData?.name ?? '').trim();
+  const cleanPhone = String(userData?.phone ?? '').trim();
+  if (!cleanName) {
+    throw new Error('El nombre y apellido del cliente es obligatorio.');
+  }
+  if (!cleanPhone) {
+    throw new Error('El teléfono del cliente es obligatorio.');
+  }
+
+  const trimmedAddress = String(userData?.address ?? '').trim();
+  const trimmedCity = String(userData?.city ?? '').trim();
+  const resolvedAddress = userData?.address !== undefined ? trimmedAddress : trimmedCity;
+  const resolvedCity = userData?.city !== undefined ? trimmedCity : trimmedAddress;
+
+  const userPayload = {
+    name: cleanName,
+    phone: cleanPhone,
+    email: String(userData?.email ?? '').trim(),
+    address: resolvedAddress,
+    city: resolvedCity,
+    gender: userData?.gender || '',
+    acquisitionChannel: userData?.acquisitionChannel || 'WhatsApp',
+    category: userData?.category || 'jugador',
+    birthDate: String(userData?.birthDate ?? '').trim(),
+    notes: String(userData?.notes ?? '').trim(),
+    preferredFoot: String(userData?.preferredFoot ?? '').trim(),
+    status: userData?.status || 'activo',
+  };
+
+  const createdId = await onQuickAddUser(userPayload);
+  if (!isValidPersistedUserId(createdId)) {
+    throw new Error('No se pudo obtener un identificador válido del cliente persistido.');
+  }
+
+  return {
+    assignedId: createdId.trim(),
+    userPayload,
+  };
+}
+
+export function resolveValidatedBookingHostId(params: {
+  selectedHost?: Pick<User, 'id'> | null;
+  hostId?: unknown;
+  hasPendingPayment?: boolean;
+  isCancelled?: boolean;
+}): string {
+  const selectedId =
+    params.selectedHost?.id !== undefined && params.selectedHost?.id !== null
+      ? String(params.selectedHost.id).trim()
+      : '';
+  const rawHostId =
+    params.hostId !== undefined && params.hostId !== null ? String(params.hostId).trim() : '';
+
+  if (selectedId.startsWith('temp_') || rawHostId.startsWith('temp_')) {
+    throw new Error(
+      'El cliente seleccionado tiene un identificador temporal inválido. Guardá o seleccioná nuevamente al cliente antes de confirmar la reserva.'
+    );
+  }
+
+  const resolved = selectedId || (rawHostId && rawHostId !== '0' ? rawHostId : '0');
+
+  if (!params.isCancelled && params.hasPendingPayment && (!resolved || resolved === '0')) {
+    throw new Error(
+      'Es obligatorio asociar un cliente válido cuando la reserva tiene saldo pendiente.'
+    );
+  }
+
+  return resolved;
+}
+
 export function resolveModalInitialTemporalState({
   initialData,
   courts,
@@ -1139,16 +1229,21 @@ export function useCreateMatchModal({
     }
 
     const selectedHost = users.find((u) => String(u.id) === String(data.host_id));
-    const hasClient = Boolean(
-      (selectedHost && selectedHost.id) ||
-        (data.clientName && String(data.clientName).trim())
-    );
     const hasPendingPayment = finalPayments.some(
       (p) => p.method === 'Pendiente' && (Number(p.amount) || 0) > 0
     );
-    if (!isCancelled && hasPendingPayment && !hasClient) {
+
+    let resolvedHostId: string;
+    try {
+      resolvedHostId = resolveValidatedBookingHostId({
+        selectedHost,
+        hostId: data.host_id,
+        hasPendingPayment,
+        isCancelled,
+      });
+    } catch (hostErr: any) {
       setErrorMessage(
-        'Es obligatorio seleccionar o ingresar un cliente cuando hay saldo pendiente.'
+        hostErr?.message || 'Es obligatorio asociar un cliente válido para confirmar la reserva.'
       );
       return;
     }
@@ -1257,12 +1352,6 @@ export function useCreateMatchModal({
       ? 'seña'
       : 'pendiente';
 
-    const resolvedHostId = selectedHost?.id
-      ? String(selectedHost.id)
-      : data.host_id && String(data.host_id) !== '0' && !String(data.host_id).startsWith('temp_')
-      ? String(data.host_id)
-      : '0';
-
     setIsSubmitting(true);
     try {
       const resolvedCanonId = selectedHost?.canonicalId || data.canonicalId;
@@ -1337,39 +1426,18 @@ export function useCreateMatchModal({
   };
 
   const handleSaveFromNewUserModal = async (userData: any) => {
-    let realUserId = '';
-    if (onQuickAddUser) {
-      try {
-        const res = await onQuickAddUser({
-          name: userData.name,
-          phone: userData.phone,
-          email: userData.email,
-          address: userData.address,
-          city: userData.address,
-          gender: userData.gender,
-          acquisitionChannel: userData.acquisitionChannel || 'WhatsApp',
-          category: userData.category || 'jugador',
-          birthDate: userData.birthDate || '',
-          notes: '',
-          preferredFoot: '',
-          status: 'activo',
-        });
-        if (res && typeof res === 'string') {
-          realUserId = res;
-        }
-      } catch (err) {
-        console.warn('Error al crear usuario rápido:', err);
-      }
-    }
+    const { assignedId, userPayload } = await executeQuickAddUserFlow({
+      userData,
+      onQuickAddUser,
+    });
 
-    const assignedId = realUserId || `temp_${Date.now()}`;
     setData((prev: any) => ({
       ...prev,
       host_id: assignedId,
       userId: assignedId,
-      clientName: userData.name,
-      clientPhone: userData.phone,
-      clientEmail: userData.email || '',
+      clientName: userPayload.name,
+      clientPhone: userPayload.phone,
+      clientEmail: userPayload.email,
     }));
     setIsAddingNewUser(false);
   };

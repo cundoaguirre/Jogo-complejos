@@ -1,6 +1,9 @@
 import {
   clearNavigationStateForTests,
   cloneEntityData,
+  getSessionGeneration,
+  isSessionGenerationCurrent,
+  registerSessionResetHandler,
   sharedEntityStore,
   sharedQueryPageStore,
 } from '../../shared/data';
@@ -61,6 +64,8 @@ interface ActiveRangeChannel {
   lastReceivedAtMs: number | null;
   lastError: BookingQueryError | null;
   upstreamUnsub: (() => void) | null;
+  sessionGeneration: number;
+  disposed: boolean;
 }
 
 interface CacheSegment {
@@ -85,6 +90,7 @@ export type FullComplexBookingsConsumer = 'crm' | 'user_detail' | 'analytics' | 
 
 const activeListeners = new Map<string, ActiveRangeChannel>();
 const writeGuardEpochByComplex = new Map<string, number>();
+let complexCacheEpochFloor = 0;
 const invalidationListeners = new Map<string, Set<(event?: BookingCacheInvalidationEvent) => void>>();
 let nextSubscriberSeq = 1;
 
@@ -146,24 +152,34 @@ function notifyCacheInvalidation(complexId?: string, event?: BookingCacheInvalid
 }
 
 export function getComplexCacheEpoch(complexId: string): number {
-  return writeGuardEpochByComplex.get(complexId) ?? 0;
+  return Math.max(complexCacheEpochFloor, writeGuardEpochByComplex.get(complexId) ?? 0);
 }
 
 function bumpComplexCacheEpoch(complexId?: string, bumpEntityEpoch = false): void {
   if (!complexId) {
+    let maxEpoch = complexCacheEpochFloor;
+    for (const ep of writeGuardEpochByComplex.values()) {
+      if (ep > maxEpoch) maxEpoch = ep;
+    }
+    complexCacheEpochFloor = maxEpoch + 1;
+
     const seen = new Set<string>(writeGuardEpochByComplex.keys());
     for (const q of sharedQueryPageStore.listQueries({ collection: 'bookings' })) {
       seen.add(q.complexId);
     }
     for (const key of seen) {
-      writeGuardEpochByComplex.set(key, (writeGuardEpochByComplex.get(key) ?? 0) + 1);
+      writeGuardEpochByComplex.set(
+        key,
+        Math.max(complexCacheEpochFloor, writeGuardEpochByComplex.get(key) ?? 0) + 1
+      );
     }
     if (bumpEntityEpoch) {
       sharedEntityStore.bumpCollectionEpoch(undefined, 'bookings');
     }
     return;
   }
-  writeGuardEpochByComplex.set(complexId, (writeGuardEpochByComplex.get(complexId) ?? 0) + 1);
+  const current = Math.max(complexCacheEpochFloor, writeGuardEpochByComplex.get(complexId) ?? 0);
+  writeGuardEpochByComplex.set(complexId, current + 1);
   if (bumpEntityEpoch) {
     sharedEntityStore.bumpCollectionEpoch(complexId, 'bookings');
   }
@@ -362,9 +378,16 @@ export function registerRangeSubscription(params: {
   const { complexId, range, onData, onError, users, reuseCoveringListener, startUpstream } = params;
   const exactKey = buildBookingRangeKey(complexId, range.startDate, range.endDate);
 
+  const channelSessionGen = getSessionGeneration();
   let channel = activeListeners.get(exactKey);
+  if (channel && (channel.disposed || channel.sessionGeneration !== channelSessionGen)) {
+    channel = undefined;
+  }
   if (!channel && reuseCoveringListener) {
-    channel = findActiveCoveringChannel(complexId, range);
+    const covering = findActiveCoveringChannel(complexId, range);
+    if (covering && !covering.disposed && covering.sessionGeneration === channelSessionGen) {
+      channel = covering;
+    }
   }
   const key = channel ? channel.key : exactKey;
   const isNewChannel = !channel;
@@ -381,9 +404,12 @@ export function registerRangeSubscription(params: {
       lastReceivedAtMs: null,
       lastError: null,
       upstreamUnsub: null,
+      sessionGeneration: channelSessionGen,
+      disposed: false,
     };
     activeListeners.set(key, channel);
   }
+  const ownedChannel = channel;
 
   const subscriber: ActiveRangeSubscriber = {
     id: nextSubscriberSeq++,
@@ -392,21 +418,22 @@ export function registerRangeSubscription(params: {
     onError,
     users,
   };
-  channel.subscribers.add(subscriber);
+  ownedChannel.subscribers.add(subscriber);
 
   let cleanedUp = false;
   const unsubscribe = () => {
     if (cleanedUp) return;
     cleanedUp = true;
 
-    const current = activeListeners.get(key);
-    if (!current) return;
-    current.subscribers.delete(subscriber);
+    ownedChannel.subscribers.delete(subscriber);
 
-    if (current.subscribers.size === 0) {
-      const upstream = current.upstreamUnsub;
-      current.upstreamUnsub = null;
-      activeListeners.delete(key);
+    if (ownedChannel.subscribers.size === 0) {
+      ownedChannel.disposed = true;
+      const upstream = ownedChannel.upstreamUnsub;
+      ownedChannel.upstreamUnsub = null;
+      if (activeListeners.get(key) === ownedChannel) {
+        activeListeners.delete(key);
+      }
       if (upstream) {
         try {
           upstream();
@@ -422,7 +449,14 @@ export function registerRangeSubscription(params: {
       const upstreamUnsub = startUpstream({
         onSnapshotData: (payload) => {
           const current = activeListeners.get(key);
-          if (!current) return;
+          if (
+            !current ||
+            current !== ownedChannel ||
+            current.disposed ||
+            !isSessionGenerationCurrent(current.sessionGeneration)
+          ) {
+            return;
+          }
 
           const prevIds = new Set(current.lastRawDocs.map((d) => String(d.id)));
           const nextIds = new Set(payload.rawDocs.map((d) => String(d.id)));
@@ -457,7 +491,13 @@ export function registerRangeSubscription(params: {
 
           const snapshotSubscribers = Array.from(current.subscribers);
           for (const sub of snapshotSubscribers) {
-            if (!current.subscribers.has(sub)) continue;
+            if (
+              current.disposed ||
+              !isSessionGenerationCurrent(current.sessionGeneration) ||
+              !current.subscribers.has(sub)
+            ) {
+              continue;
+            }
             const { bookings, meta } = buildDeliveryPayload(current, sub.range, sub.users);
             try {
               sub.onData(bookings, meta);
@@ -468,13 +508,23 @@ export function registerRangeSubscription(params: {
         },
         onSnapshotError: (bookingError) => {
           const current = activeListeners.get(key);
-          if (!current) return;
+          if (
+            !current ||
+            current !== ownedChannel ||
+            current.disposed ||
+            !isSessionGenerationCurrent(current.sessionGeneration)
+          ) {
+            return;
+          }
 
+          current.disposed = true;
           current.lastError = bookingError;
           const snapshotSubscribers = Array.from(current.subscribers);
           const upstream = current.upstreamUnsub;
           current.upstreamUnsub = null;
-          activeListeners.delete(key);
+          if (activeListeners.get(key) === current) {
+            activeListeners.delete(key);
+          }
 
           if (upstream) {
             try {
@@ -483,6 +533,9 @@ export function registerRangeSubscription(params: {
           }
 
           for (const sub of snapshotSubscribers) {
+            if (!isSessionGenerationCurrent(current.sessionGeneration)) {
+              break;
+            }
             if (sub.onError) {
               try {
                 sub.onError(bookingError);
@@ -500,8 +553,17 @@ export function registerRangeSubscription(params: {
       });
 
       const stillActive = activeListeners.get(key);
-      if (!stillActive || stillActive.subscribers.size === 0) {
-        activeListeners.delete(key);
+      if (
+        !stillActive ||
+        stillActive !== ownedChannel ||
+        stillActive.disposed ||
+        stillActive.subscribers.size === 0 ||
+        !isSessionGenerationCurrent(ownedChannel.sessionGeneration)
+      ) {
+        ownedChannel.disposed = true;
+        if (activeListeners.get(key) === ownedChannel) {
+          activeListeners.delete(key);
+        }
         try {
           upstreamUnsub();
         } catch {}
@@ -509,11 +571,19 @@ export function registerRangeSubscription(params: {
         stillActive.upstreamUnsub = upstreamUnsub;
       }
     } catch (syncErr) {
-      activeListeners.delete(key);
+      ownedChannel.disposed = true;
+      if (activeListeners.get(key) === ownedChannel) {
+        activeListeners.delete(key);
+      }
       throw syncErr;
     }
-  } else if (channel.hasSnapshot && !channel.lastError) {
-    const { bookings, meta } = buildDeliveryPayload(channel, subscriber.range, subscriber.users);
+  } else if (
+    ownedChannel.hasSnapshot &&
+    !ownedChannel.lastError &&
+    !ownedChannel.disposed &&
+    isSessionGenerationCurrent(ownedChannel.sessionGeneration)
+  ) {
+    const { bookings, meta } = buildDeliveryPayload(ownedChannel, subscriber.range, subscriber.users);
     try {
       subscriber.onData(bookings, meta);
     } catch (cbErr) {
@@ -1373,10 +1443,12 @@ export function getBookingsCacheStats(complexId?: string): BookingCacheStats {
 }
 
 /**
- * Reinicia por completo listeners activos y caché pasiva (exclusivo para pruebas automatizadas).
+ * Limpia listeners activos, caché de rangos y estado de bookings en memoria para aislamiento de sesión.
+ * Mantiene los epochs estrictamente monotónicos para bloquear cualquier escritura tardía de sesiones previas.
  */
-export function resetBookingsQueryStateForTests(): void {
+export function clearBookingsSessionState(): void {
   for (const channel of activeListeners.values()) {
+    channel.disposed = true;
     const upstream = channel.upstreamUnsub;
     channel.upstreamUnsub = null;
     channel.subscribers.clear();
@@ -1387,11 +1459,29 @@ export function resetBookingsQueryStateForTests(): void {
     }
   }
   activeListeners.clear();
+
+  let maxEpoch = complexCacheEpochFloor;
+  for (const ep of writeGuardEpochByComplex.values()) {
+    if (ep > maxEpoch) maxEpoch = ep;
+  }
+  complexCacheEpochFloor = maxEpoch + 1;
   writeGuardEpochByComplex.clear();
+
   invalidationListeners.clear();
   nextSubscriberSeq = 1;
 
   sharedQueryPageStore.clearScope(undefined, 'bookings');
   sharedEntityStore.clearScope(undefined, 'bookings');
+}
+
+registerSessionResetHandler(() => {
+  clearBookingsSessionState();
+});
+
+/**
+ * Reinicia por completo listeners activos y caché pasiva (exclusivo para pruebas automatizadas).
+ */
+export function resetBookingsQueryStateForTests(): void {
+  clearBookingsSessionState();
   clearNavigationStateForTests();
 }

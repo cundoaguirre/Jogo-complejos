@@ -18,7 +18,12 @@ import {
 import type { ComplexMembership, CollaboratorProfile, ComplexClientStatus, ComplexUserRole } from '../types';
 import type { BillingConfig } from '../lib/weeklyBilling';
 import { DEFAULT_BILLING_CONFIG, subscribeBillingConfig } from '../lib/weeklyBilling';
-import { clearSessionNavigationState } from '../shared/data/navigationState';
+import {
+  getSessionGeneration,
+  isSessionGenerationCurrent,
+  resetClientSessionState,
+  syncAuthenticatedSessionUid,
+} from '../shared/data';
 
 export interface AuthorizedComplexItem {
   complexId: string;
@@ -122,10 +127,26 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const revokedCleanupAttemptedRef = useRef<Set<string>>(new Set());
   const provisionedOwnerRefs = useRef<Set<string>>(new Set());
   const syncedPublicUrlRefs = useRef<Set<string>>(new Set());
+  const lastAuthUidRef = useRef<string | null>(null);
 
   const isOwner = activeRole === 'owner';
   const isManager = activeRole === 'manager';
   const isStaff = activeRole === 'staff';
+
+  const clearContextRefs = useCallback(() => {
+    if (expirationTimerRef.current) {
+      clearTimeout(expirationTimerRef.current);
+      expirationTimerRef.current = null;
+    }
+    collaboratorActiveComplexIdRef.current = null;
+    membershipsRef.current = [];
+    liveComplexMapRef.current = {};
+    liveMemberMapRef.current = {};
+    activeComplexIdRef.current = null;
+    revokedCleanupAttemptedRef.current.clear();
+    provisionedOwnerRefs.current.clear();
+    syncedPublicUrlRefs.current.clear();
+  }, []);
 
   const clearAuthError = useCallback(() => {
     setAuthError(null);
@@ -133,11 +154,20 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // Subscribe in real-time to ERP billing config (settings/billing_config) only when authenticated
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      setBillingConfig(DEFAULT_BILLING_CONFIG);
+      return;
+    }
+    const capturedSessionGen = getSessionGeneration();
+    let disposed = false;
     const unsubBilling = subscribeBillingConfig((config) => {
+      if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) return;
       setBillingConfig(config);
     });
-    return () => unsubBilling();
+    return () => {
+      disposed = true;
+      unsubBilling();
+    };
   }, [user]);
 
   // Configure explicit browserLocalPersistence
@@ -178,37 +208,39 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [isOwner, activeComplexId, activeComplex]);
 
   // 1. Auth State Observer:
-  // Listens to Firebase Authentication changes
+  // Listens to Firebase Authentication changes and isolates state across logout / account switches
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      if (!currentUser) {
-        if (expirationTimerRef.current) {
-          clearTimeout(expirationTimerRef.current);
-          expirationTimerRef.current = null;
-        }
+      const nextUid = currentUser?.uid || null;
+      const prevUid = lastAuthUidRef.current;
+      lastAuthUidRef.current = nextUid;
+
+      const syncResult = syncAuthenticatedSessionUid(nextUid);
+      const accountSwitched = Boolean(prevUid && nextUid && prevUid !== nextUid);
+
+      if (!currentUser || accountSwitched || syncResult.resetPerformed) {
+        clearContextRefs();
         setCollaboratorData(null);
-        collaboratorActiveComplexIdRef.current = null;
-        membershipsRef.current = [];
-        liveComplexMapRef.current = {};
-        liveMemberMapRef.current = {};
         setMemberships([]);
         setAuthorizedComplexes([]);
         setHasAccess(false);
-        activeComplexIdRef.current = null;
         setActiveComplexIdState(null);
         setActiveComplex(null);
         setActiveRole(null);
-        revokedCleanupAttemptedRef.current.clear();
         try {
           localStorage.removeItem('activeComplexId');
         } catch (e) {}
+      }
+
+      setUser(currentUser);
+      if (!currentUser) {
+        setBillingConfig(DEFAULT_BILLING_CONFIG);
         setLoading(false);
       }
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [clearContextRefs]);
 
   // 2. Real-Time Collaborator Listener:
   // Listens to collaborators/{user.uid} with onSnapshot (never stale getDoc cache)
@@ -218,11 +250,18 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
 
+    const capturedSessionGen = getSessionGeneration();
+    const capturedUid = user.uid;
+    let disposed = false;
+
     setLoading(true);
-    const colabRef = doc(db, 'collaborators', user.uid);
+    const colabRef = doc(db, 'collaborators', capturedUid);
     const unsubColab = onSnapshot(colabRef, (colabSnap) => {
+      if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+        return;
+      }
       if (!colabSnap.exists()) {
-        console.log('[Auth] Collaborator document does not exist for UID:', user.uid);
+        console.log('[Auth] Collaborator document does not exist for UID:', capturedUid);
         setCollaboratorData(null);
         collaboratorActiveComplexIdRef.current = null;
         if (membershipsRef.current.length > 0) {
@@ -254,7 +293,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       if (mList.length === 0) {
-        console.log('[Auth] Collaborator has 0 memberships for UID:', user.uid);
+        console.log('[Auth] Collaborator has 0 memberships for UID:', capturedUid);
         liveComplexMapRef.current = {};
         liveMemberMapRef.current = {};
         setAuthorizedComplexes([]);
@@ -269,6 +308,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setLoading(false);
       }
     }, (err) => {
+      if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+        return;
+      }
       console.warn('[Collaborators] Real-time listener error:', err);
       setCollaboratorData(null);
       collaboratorActiveComplexIdRef.current = null;
@@ -285,7 +327,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setLoading(false);
     });
 
-    return () => unsubColab();
+    return () => {
+      disposed = true;
+      unsubColab();
+    };
   }, [user]);
 
   const cleanupRevokedMemberships = useCallback((uid: string, revokedIds: string[], currentMemberships: ComplexMembership[]) => {
@@ -642,25 +687,24 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const logout = async () => {
     try {
       if (typeof window !== 'undefined') {
-        localStorage.removeItem('activeComplexId');
+        try {
+          localStorage.removeItem('activeComplexId');
+        } catch {}
       }
-      clearSessionNavigationState();
-      await signOut(auth);
+      lastAuthUidRef.current = null;
+      resetClientSessionState('logout');
+      clearContextRefs();
       setUser(null);
       setCollaboratorData(null);
-      collaboratorActiveComplexIdRef.current = null;
-      membershipsRef.current = [];
-      liveComplexMapRef.current = {};
-      liveMemberMapRef.current = {};
       setMemberships([]);
       setAuthorizedComplexes([]);
       setHasAccess(false);
-      activeComplexIdRef.current = null;
       setActiveComplexIdState(null);
       setActiveComplex(null);
       setActiveRole(null);
-      revokedCleanupAttemptedRef.current.clear();
+      setBillingConfig(DEFAULT_BILLING_CONFIG);
       setAuthError(null);
+      await signOut(auth);
     } catch (error) {
       console.error('[Auth] Error signing out:', error);
     }
@@ -681,9 +725,18 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
 
+    const capturedSessionGen = getSessionGeneration();
+    const capturedUid = currentUser.uid;
+
     setLoading(true);
     try {
-      const colabSnap = await getDoc(doc(db, 'collaborators', currentUser.uid));
+      const colabSnap = await getDoc(doc(db, 'collaborators', capturedUid));
+      if (
+        !isSessionGenerationCurrent(capturedSessionGen) ||
+        (auth.currentUser && auth.currentUser.uid !== capturedUid)
+      ) {
+        return;
+      }
       if (!colabSnap.exists()) {
         setCollaboratorData(null);
         collaboratorActiveComplexIdRef.current = null;
@@ -707,6 +760,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setLoading(false);
       }
     } catch (err) {
+      if (!isSessionGenerationCurrent(capturedSessionGen)) {
+        return;
+      }
       console.warn('[Auth] reloadCollaboratorData error:', err);
       setLoading(false);
     }

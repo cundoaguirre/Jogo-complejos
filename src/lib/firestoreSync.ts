@@ -108,7 +108,12 @@ import {
   invalidateFinanceCache,
   patchFinanceEntityInCache,
 } from './financeQueries';
-import { sharedEntityStore } from '../shared/data';
+import {
+  getSessionGeneration,
+  isSessionGenerationCurrent,
+  registerSessionResetHandler,
+  sharedEntityStore,
+} from '../shared/data';
 
 function resolveBookingCanonicalDateForCache(
   docData: Record<string, any> | null | undefined
@@ -261,8 +266,11 @@ export function cleanFirestoreDocument<T extends Record<string, any>>(obj: T): T
   return result;
 }
 
+const registeredSharedSubscriptionClearers = new Set<() => void>();
+
 export type SharedSubscriptionFn<T> = ((key: string, cb: (val: T) => void) => () => void) & {
   getCached: (key: string) => T | undefined;
+  clear: () => void;
 };
 
 export function createSharedSubscription<T>(
@@ -273,19 +281,49 @@ export function createSharedSubscription<T>(
     hasValue: boolean;
     lastValue?: T;
     unsub?: () => void;
+    sessionGeneration: number;
+    disposed: boolean;
   }>();
 
   const subscribe = ((key: string, cb: (val: T) => void) => {
+    const callerGen = getSessionGeneration();
     let ch = channels.get(key);
+    if (ch && (ch.disposed || ch.sessionGeneration !== callerGen)) {
+      ch = undefined;
+    }
+
     if (!ch) {
-      ch = { listeners: new Set(), hasValue: false };
-      channels.set(key, ch);
-      ch.unsub = subscribeFn(key, (val: T) => {
+      const ownedChannel = {
+        listeners: new Set<(val: T) => void>(),
+        hasValue: false,
+        sessionGeneration: callerGen,
+        disposed: false,
+      } as {
+        listeners: Set<(val: T) => void>;
+        hasValue: boolean;
+        lastValue?: T;
+        unsub?: () => void;
+        sessionGeneration: number;
+        disposed: boolean;
+      };
+      ch = ownedChannel;
+      channels.set(key, ownedChannel);
+      const upstreamUnsub = subscribeFn(key, (val: T) => {
         const entry = channels.get(key);
-        if (!entry) return;
+        if (
+          !entry ||
+          entry !== ownedChannel ||
+          entry.disposed ||
+          !isSessionGenerationCurrent(entry.sessionGeneration)
+        ) {
+          return;
+        }
         entry.hasValue = true;
         entry.lastValue = val;
         entry.listeners.forEach(fn => {
+          if (entry.disposed || !isSessionGenerationCurrent(entry.sessionGeneration)) {
+            return;
+          }
           try {
             fn(val);
           } catch (e) {
@@ -293,10 +331,26 @@ export function createSharedSubscription<T>(
           }
         });
       });
+
+      if (
+        ownedChannel.disposed ||
+        channels.get(key) !== ownedChannel ||
+        !isSessionGenerationCurrent(ownedChannel.sessionGeneration)
+      ) {
+        try {
+          upstreamUnsub?.();
+        } catch {}
+      } else {
+        ownedChannel.unsub = upstreamUnsub;
+      }
     }
 
     ch.listeners.add(cb);
-    if (ch.hasValue) {
+    if (
+      ch.hasValue &&
+      !ch.disposed &&
+      isSessionGenerationCurrent(ch.sessionGeneration)
+    ) {
       try {
         cb(ch.lastValue as T);
       } catch (e) {
@@ -304,23 +358,46 @@ export function createSharedSubscription<T>(
       }
     }
 
+    const capturedChannel = ch;
     return () => {
-      const entry = channels.get(key);
-      if (!entry) return;
-      entry.listeners.delete(cb);
-      if (entry.listeners.size === 0) {
+      capturedChannel.listeners.delete(cb);
+      if (capturedChannel.listeners.size === 0) {
+        capturedChannel.disposed = true;
+        const upstream = capturedChannel.unsub;
+        capturedChannel.unsub = undefined;
+        if (channels.get(key) === capturedChannel) {
+          channels.delete(key);
+        }
         try {
-          entry.unsub?.();
+          upstream?.();
         } catch {}
-        channels.delete(key);
       }
     };
   }) as SharedSubscriptionFn<T>;
 
   subscribe.getCached = (key: string): T | undefined => {
     const ch = channels.get(key);
-    return ch && ch.hasValue ? ch.lastValue : undefined;
+    if (!ch || ch.disposed || !ch.hasValue || !isSessionGenerationCurrent(ch.sessionGeneration)) {
+      return undefined;
+    }
+    return ch.lastValue;
   };
+
+  subscribe.clear = (): void => {
+    const snapshot = Array.from(channels.entries());
+    channels.clear();
+    for (const [, entry] of snapshot) {
+      entry.disposed = true;
+      entry.listeners.clear();
+      const upstream = entry.unsub;
+      entry.unsub = undefined;
+      try {
+        upstream?.();
+      } catch {}
+    }
+  };
+
+  registeredSharedSubscriptionClearers.add(subscribe.clear);
 
   return subscribe;
 }
@@ -2880,6 +2957,9 @@ function buildUserReactivationPatch(uData: Record<string, any> | undefined, targ
  * complexId == targetId y associatedComplexIds array-contains targetId.
  */
 const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit) => {
+  const subSessionGen = getSessionGeneration();
+  let subDisposed = false;
+
   try {
     const colRef = collection(db, USERS_COLLECTION);
     const qOwn = query(colRef, where('complexId', '==', targetId));
@@ -2889,6 +2969,8 @@ const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit)
     const mapAssociated = new Map<string, User>();
 
     const emitMerged = () => {
+      if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
+
       const rawAll = new Map<string, User>();
       mapOwn.forEach((user) => {
         if (user?.id) rawAll.set(String(user.id), user);
@@ -2919,6 +3001,7 @@ const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit)
     };
 
     const unsubOwn = onSnapshot(qOwn, (snap) => {
+      if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
       mapOwn.clear();
       snap.forEach(d => mapOwn.set(d.id, { id: d.id, ...d.data() } as unknown as User));
       emitMerged();
@@ -2927,19 +3010,25 @@ const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit)
     });
 
     const unsubAssociated = onSnapshot(qAssociated, (snap) => {
+      if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
       mapAssociated.clear();
       snap.forEach(d => mapAssociated.set(d.id, { id: d.id, ...d.data() } as unknown as User));
       emitMerged();
     }, () => {});
 
     return () => {
+      subDisposed = true;
       unsubOwn();
       unsubAssociated();
     };
   } catch (e) {
     console.error('[Firestore] Error subscribing to clients:', e);
-    emit([]);
-    return () => {};
+    if (!subDisposed && isSessionGenerationCurrent(subSessionGen)) {
+      emit([]);
+    }
+    return () => {
+      subDisposed = true;
+    };
   }
 });
 
@@ -2991,6 +3080,83 @@ export function shouldRunClientCascade(params: ClientCascadeCheckParams): boolea
     String(params.existingPhone || '').trim() !== String(params.newPhone || '').trim();
 
   return hadPreviousReference || nameChanged || phoneChanged;
+}
+
+export function normalizeClientRegistrationInput(
+  rawInput: Partial<User> & Record<string, any>
+): Partial<User> & Record<string, any> {
+  const trimmedName = String(rawInput?.name ?? '').trim();
+  const trimmedPhone = String(rawInput?.phone ?? '').trim();
+  const trimmedEmail = String(rawInput?.email ?? '').trim();
+  const hasAddressField = rawInput?.address !== undefined;
+  const hasCityField = rawInput?.city !== undefined;
+  const trimmedAddress = String(rawInput?.address ?? '').trim();
+  const trimmedCity = String(rawInput?.city ?? '').trim();
+  const resolvedAddress = hasAddressField ? trimmedAddress : trimmedCity;
+  const resolvedCity = hasCityField ? trimmedCity : trimmedAddress;
+
+  const normalized: Partial<User> & Record<string, any> = {
+    ...rawInput,
+    name: trimmedName,
+    phone: trimmedPhone,
+    email: trimmedEmail,
+    ...(hasAddressField || hasCityField
+      ? {
+          address: resolvedAddress,
+          city: resolvedCity,
+        }
+      : {}),
+    ...(rawInput?.birthDate !== undefined
+      ? { birthDate: String(rawInput.birthDate ?? '').trim() }
+      : {}),
+    ...(rawInput?.gender !== undefined
+      ? { gender: String(rawInput.gender ?? '').trim() }
+      : {}),
+    ...(rawInput?.acquisitionChannel !== undefined
+      ? { acquisitionChannel: String(rawInput.acquisitionChannel ?? '').trim() || 'WhatsApp' }
+      : {}),
+    ...(rawInput?.category !== undefined
+      ? { category: String(rawInput.category ?? '').trim() || 'jugador' }
+      : {}),
+    ...(rawInput?.preferredFoot !== undefined
+      ? { preferredFoot: String(rawInput.preferredFoot ?? '').trim() }
+      : {}),
+    ...(rawInput?.notes !== undefined
+      ? { notes: String(rawInput.notes ?? '').trim() }
+      : {}),
+  };
+
+  return normalized;
+}
+
+export async function persistClientRegistration(
+  complexId: string,
+  clientInput: Partial<User> & Record<string, any>
+): Promise<string> {
+  const targetId = String(complexId || '').trim();
+  if (!targetId) {
+    throw new Error('No hay un complejo activo para registrar el usuario.');
+  }
+
+  const normalized = normalizeClientRegistrationInput(clientInput);
+  if (!normalized.name || isGenericPlaceholderName(normalized.name)) {
+    throw new Error('El nombre y apellido del cliente es obligatorio.');
+  }
+  if (!normalized.phone) {
+    throw new Error('El teléfono del cliente es obligatorio.');
+  }
+
+  const createdId = await saveClientInFirestore(targetId, normalized);
+  const cleanCreatedId = String(createdId || '').trim();
+  if (
+    !cleanCreatedId ||
+    cleanCreatedId === '0' ||
+    cleanCreatedId.startsWith('temp_') ||
+    cleanCreatedId.startsWith('derived_')
+  ) {
+    throw new Error('No se pudo obtener un identificador válido para el usuario creado.');
+  }
+  return cleanCreatedId;
 }
 
 /**
@@ -3108,6 +3274,22 @@ export async function saveClientInFirestore(
     return resolvedDocId;
   }
 
+  const candidateName = client.name !== undefined
+    ? String(client.name).trim()
+    : String(isOwnDocument ? (existingData?.name ?? '') : (existingData?.name ?? '')).trim();
+  const candidatePhone = client.phone !== undefined
+    ? String(client.phone).trim()
+    : String(existingData?.phone ?? '').trim();
+
+  if (!isOwnDocument) {
+    if (!candidateName || isGenericPlaceholderName(candidateName)) {
+      throw new Error('El nombre y apellido del cliente es obligatorio.');
+    }
+    if (!candidatePhone) {
+      throw new Error('El teléfono del cliente es obligatorio.');
+    }
+  }
+
   // 4. Preservar metadatos canónicos e históricos
   const resolvedCanonId = client.canonicalId || (client as any).canonicalUserId || existingData?.canonicalId || existingData?.canonicalUserId;
   const resolvedCanonUserId = (client as any).canonicalUserId || client.canonicalId || existingData?.canonicalUserId || existingData?.canonicalId;
@@ -3148,8 +3330,8 @@ export async function saveClientInFirestore(
 
   const payload: any = {
     id: finalClientId,
-    name: (client.name !== undefined ? client.name : (isOwnDocument ? existingData?.name : 'Cliente') || 'Cliente').trim(),
-    phone: (client.phone !== undefined ? client.phone : (existingData?.phone || '')).trim(),
+    name: candidateName || 'Cliente',
+    phone: candidatePhone,
     email: (client.email !== undefined ? client.email : (existingData?.email || '')).trim(),
     address: client.address !== undefined ? client.address : (existingData?.address || existingData?.city || ''),
     city: client.city !== undefined ? client.city : (client.address !== undefined ? client.address : (existingData?.city || existingData?.address || '')),
@@ -3680,6 +3862,20 @@ export const DEFAULT_EXPENSE_RUBROS: string[] = [
 
 const seededComplexesTracker = new Set<string>();
 
+export function clearFirestoreSyncSessionState(): void {
+  for (const clearFn of Array.from(registeredSharedSubscriptionClearers)) {
+    try {
+      clearFn();
+    } catch {}
+  }
+  rawClientsByComplexMap.clear();
+  seededComplexesTracker.clear();
+}
+
+registerSessionResetHandler(() => {
+  clearFirestoreSyncSessionState();
+});
+
 /**
  * Siembra los rubros de egreso iniciales en /categories con catalogType: 'expense'
  * como documentos reales para que tengan un ID válido y persistan en Firestore.
@@ -3734,6 +3930,9 @@ export async function seedDefaultExpenseCategoriesInFirestore(complexId: string)
  * Si el complejo no tiene rubros creados, los siembra automáticamente en Firestore como documentos reales.
  */
 const sharedSubscribeExpenseCategories = createSharedSubscription<ProductCategory[]>((targetId, emit) => {
+  const subSessionGen = getSessionGeneration();
+  let subDisposed = false;
+
   const colRef = collection(db, CATEGORIES_COLLECTION);
   const q = query(
     colRef,
@@ -3743,7 +3942,9 @@ const sharedSubscribeExpenseCategories = createSharedSubscription<ProductCategor
 
   let isSeeding = false;
 
-  return onSnapshot(q, async (snap) => {
+  const unsub = onSnapshot(q, async (snap) => {
+    if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
+
     const list: ProductCategory[] = [];
     snap.forEach((d) => {
       const data = d.data();
@@ -3768,10 +3969,12 @@ const sharedSubscribeExpenseCategories = createSharedSubscription<ProductCategor
       const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
       try {
         const counterSnap = await getDoc(counterRef);
+        if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
         const alreadyInit = counterSnap.exists() && counterSnap.data()?.expenseCategoriesInitialized;
         if (!alreadyInit) {
           isSeeding = true;
           const defaults = await seedDefaultExpenseCategoriesInFirestore(targetId);
+          if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
           if (typeof window !== 'undefined') {
             localStorage.setItem(`jogo_expense_rubros_seeded_${targetId}`, 'true');
           }
@@ -3779,11 +3982,13 @@ const sharedSubscribeExpenseCategories = createSharedSubscription<ProductCategor
           return;
         }
       } catch (seedErr) {
+        if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
         console.warn('[Firestore] Error comprobando/sembrando rubros de gastos:', seedErr);
         if (!isSeededLocally) {
           try {
             isSeeding = true;
             const defaults = await seedDefaultExpenseCategoriesInFirestore(targetId);
+            if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
             if (typeof window !== 'undefined') {
               localStorage.setItem(`jogo_expense_rubros_seeded_${targetId}`, 'true');
             }
@@ -3798,11 +4003,19 @@ const sharedSubscribeExpenseCategories = createSharedSubscription<ProductCategor
       }
     }
 
-    emit(list);
+    if (!subDisposed && isSessionGenerationCurrent(subSessionGen)) {
+      emit(list);
+    }
   }, (err) => {
+    if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
     console.warn('[Firestore] Error escuchando rubros de gastos:', err);
     emit([]);
   });
+
+  return () => {
+    subDisposed = true;
+    unsub();
+  };
 });
 
 export function subscribeToExpenseCategories(

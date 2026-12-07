@@ -1,6 +1,7 @@
 import {
   clearNavigationStateForTests,
   cloneEntityData,
+  registerSessionResetHandler,
   sharedEntityStore,
   sharedQueryPageStore,
 } from '../../shared/data';
@@ -24,6 +25,7 @@ export const FINANCE_QUERY_NAMESPACES = {
 } as const;
 
 const writeGuardEpochByComplex = new Map<string, number>();
+let financeCacheEpochFloor = 0;
 const invalidationListeners = new Map<string, Set<() => void>>();
 
 function buildWindowKey(complexId: string, startMs: number, endMs: number): string {
@@ -31,11 +33,17 @@ function buildWindowKey(complexId: string, startMs: number, endMs: number): stri
 }
 
 export function getFinanceCacheEpoch(complexId: string): number {
-  return writeGuardEpochByComplex.get(complexId) ?? 0;
+  return Math.max(financeCacheEpochFloor, writeGuardEpochByComplex.get(complexId) ?? 0);
 }
 
 function bumpFinanceCacheEpoch(complexId?: string, bumpEntityEpochs = true): void {
   if (!complexId) {
+    let maxEpoch = financeCacheEpochFloor;
+    for (const ep of writeGuardEpochByComplex.values()) {
+      if (ep > maxEpoch) maxEpoch = ep;
+    }
+    financeCacheEpochFloor = maxEpoch + 1;
+
     const seen = new Set<string>(writeGuardEpochByComplex.keys());
     for (const q of sharedQueryPageStore.listQueries({
       predicate: (entry) =>
@@ -47,7 +55,10 @@ function bumpFinanceCacheEpoch(complexId?: string, bumpEntityEpochs = true): voi
       seen.add(q.complexId);
     }
     for (const key of seen) {
-      writeGuardEpochByComplex.set(key, (writeGuardEpochByComplex.get(key) ?? 0) + 1);
+      writeGuardEpochByComplex.set(
+        key,
+        Math.max(financeCacheEpochFloor, writeGuardEpochByComplex.get(key) ?? 0) + 1
+      );
     }
     if (bumpEntityEpochs) {
       sharedEntityStore.bumpCollectionEpoch(undefined, 'operations');
@@ -57,7 +68,8 @@ function bumpFinanceCacheEpoch(complexId?: string, bumpEntityEpochs = true): voi
     return;
   }
 
-  writeGuardEpochByComplex.set(complexId, (writeGuardEpochByComplex.get(complexId) ?? 0) + 1);
+  const current = Math.max(financeCacheEpochFloor, writeGuardEpochByComplex.get(complexId) ?? 0);
+  writeGuardEpochByComplex.set(complexId, current + 1);
   if (bumpEntityEpochs) {
     sharedEntityStore.bumpCollectionEpoch(complexId, 'operations');
     sharedEntityStore.bumpCollectionEpoch(complexId, 'financial_movements');
@@ -1036,10 +1048,14 @@ export function getFinanceCacheStats(complexId?: string): FinanceCacheStats {
   };
 }
 
-export function resetFinanceQueryStateForTests(): void {
+export function clearFinanceSessionState(): void {
+  let maxEpoch = financeCacheEpochFloor;
+  for (const ep of writeGuardEpochByComplex.values()) {
+    if (ep > maxEpoch) maxEpoch = ep;
+  }
+  financeCacheEpochFloor = maxEpoch + 1;
   writeGuardEpochByComplex.clear();
   invalidationListeners.clear();
-  clearNavigationStateForTests();
 
   for (const col of ['operations', 'financial_movements', 'transactions'] as const) {
     sharedQueryPageStore.clearScope(undefined, col);
@@ -1047,4 +1063,13 @@ export function resetFinanceQueryStateForTests(): void {
   }
   sharedQueryPageStore.clearScope(undefined, 'bookings', FINANCE_QUERY_NAMESPACES.PENDING);
   sharedQueryPageStore.clearScope(undefined, 'bookings', FINANCE_QUERY_NAMESPACES.WINDOW);
+}
+
+registerSessionResetHandler(() => {
+  clearFinanceSessionState();
+});
+
+export function resetFinanceQueryStateForTests(): void {
+  clearFinanceSessionState();
+  clearNavigationStateForTests();
 }

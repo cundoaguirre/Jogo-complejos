@@ -75,15 +75,29 @@ export {
   type FinanceNavState,
 } from './navigationState';
 
+export {
+  getActiveSessionUid,
+  getSessionGeneration,
+  isSessionGenerationCurrent,
+  registerSessionResetHandler,
+  resetClientSessionState,
+  syncAuthenticatedSessionUid,
+  type SessionResetReason,
+} from './sessionLifecycle';
+
 import { sharedEntityStore } from './entityStore';
-import { sharedQueryPageStore } from './queryPageStore';
+import { sharedInFlightCoordinator } from './inFlightCoordinator';
 import { clearNavigationStateForTests } from './navigationState';
+import { sharedQueryPageStore } from './queryPageStore';
+import { resetClientSessionState } from './sessionLifecycle';
 
 /**
- * Reinicia ambos stores transversales compartidos (exclusivo para pruebas automatizadas).
+ * Reinicia los stores transversales compartidos (exclusivo para pruebas automatizadas).
  */
 export function resetSharedDataStoresForTests(): void {
+  sharedInFlightCoordinator.clearAll('Reset de pruebas automatizadas.');
   sharedQueryPageStore.clearScope();
   sharedEntityStore.clearScope();
   clearNavigationStateForTests();
+  resetClientSessionState('test_reset');
 }

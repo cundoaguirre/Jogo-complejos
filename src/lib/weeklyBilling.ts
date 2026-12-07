@@ -32,6 +32,7 @@ import {
   type TemporalContext,
 } from '../shared/temporal';
 import { isBookingPlayed as isBookingPlayedTemporal } from './userMetrics';
+import { registerSessionResetHandler } from '../shared/data';
 import type { Match } from '../types';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -1302,6 +1303,10 @@ export function evaluateBillingNoticeState(
 // ---------------------------------------------------------------------------
 
 const syncedBookingIds = new Set<string>();
+
+registerSessionResetHandler(() => {
+  syncedBookingIds.clear();
+});
 
 export function getSyncedBookingIdsSet(): Set<string> {
   return syncedBookingIds;
