@@ -657,6 +657,72 @@ export class QueryPageStore {
     return { stored: true, entry: cloneQueryEntry(entry) };
   }
 
+  /**
+   * Incorpora un `documentId` recién persistido dentro de una entrada `complete` e íntegra
+   * (p. ej. `FULL_COMPLEX`) sin invalidar ni perder las garantías de frescura/completitud.
+   * Si la consulta no existe, está stale o perdió integridad, no hace nada.
+   */
+  appendDocIdToIntactCompleteQuery(
+    descriptor: QueryIdentityDescriptor,
+    documentId: string,
+    options?: { updatedAtMs?: number }
+  ): boolean {
+    const cleanDocId = String(documentId ?? '').trim();
+    if (!cleanDocId) return false;
+
+    const queryKey = buildCanonicalQueryKey(descriptor);
+    const entry = this.queriesByKey.get(queryKey);
+    if (!entry) return false;
+
+    const currentEpoch = this.entityStore.getCollectionEpoch(entry.complexId, entry.collection);
+    if (
+      entry.forcedStale ||
+      entry.integrityBroken ||
+      entry.completeness !== 'complete' ||
+      entry.status !== 'success' ||
+      entry.epoch !== currentEpoch
+    ) {
+      return false;
+    }
+
+    if (
+      !this.entityStore.hasEntity(entry.complexId, entry.collection, cleanDocId, {
+        allowStale: false,
+        minFidelity: 'raw',
+        touchAccess: false,
+      })
+    ) {
+      return false;
+    }
+
+    if (!entry.docIds.includes(cleanDocId)) {
+      entry.docIds = [...entry.docIds, cleanDocId];
+      if (entry.pages.length > 0) {
+        const lastIdx = entry.pages.length - 1;
+        entry.pages = entry.pages.map((p, idx) =>
+          idx === lastIdx ? { ...p, docIds: [...p.docIds, cleanDocId] } : p
+        );
+      } else {
+        entry.pages = [
+          {
+            pageIndex: 0,
+            docIds: [cleanDocId],
+            previousCursor: null,
+            cursor: null,
+            hasMore: false,
+            rawDocCount: 1,
+            fetchedAtMs: options?.updatedAtMs ?? entry.updatedAtMs ?? Date.now(),
+          },
+        ];
+      }
+    }
+
+    if (options?.updatedAtMs !== undefined) {
+      entry.updatedAtMs = options.updatedAtMs;
+    }
+    return true;
+  }
+
   getQuery<TCursor = unknown>(queryKey: string): QueryEntry<TCursor> | null {
     const entry = this.queriesByKey.get(queryKey);
     return entry ? cloneQueryEntry<TCursor>(entry) : null;

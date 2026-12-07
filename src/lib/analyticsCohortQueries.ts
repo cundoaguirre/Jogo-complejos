@@ -1,4 +1,3 @@
-import { sharedInFlightCoordinator } from '../shared/data';
 import {
   addMonthsToYmd,
   extractCalendarYmdInTimeZone,
@@ -8,25 +7,15 @@ import {
 } from '../shared/temporal';
 import type { Match, User } from '../types';
 import {
-  assertValidComplexId,
-  assertValidPageSize,
-  BookingQueryError,
-  defaultBookingQueryAdapter,
-  formatBookingToMatch,
-  getCachedFullComplexBookings,
-  getComplexCacheEpoch,
-  storeFullComplexBookingsCache,
-  toBookingQueryError,
-  type BookingPageCursor,
+  DEFAULT_FULL_COMPLEX_BOOKINGS_FAST_LIMIT,
+  DEFAULT_FULL_COMPLEX_BOOKINGS_PAGE_SIZE,
+  fetchFullComplexBookings,
   type BookingQueryAdapter,
   type BookingRawRecord,
 } from './bookings';
 
-export const DEFAULT_ANALYTICS_BOOKINGS_FAST_LIMIT = 400;
-export const DEFAULT_ANALYTICS_BOOKINGS_PAGE_SIZE = 200;
-
-const MAX_ANALYTICS_PAGINATION_PAGES = 250;
-const MAX_ANALYTICS_BOOKINGS_DOCS = 50_000;
+export const DEFAULT_ANALYTICS_BOOKINGS_FAST_LIMIT = DEFAULT_FULL_COMPLEX_BOOKINGS_FAST_LIMIT;
+export const DEFAULT_ANALYTICS_BOOKINGS_PAGE_SIZE = DEFAULT_FULL_COMPLEX_BOOKINGS_PAGE_SIZE;
 
 export type AnalyticsBookingsFetchStrategy =
   | 'shared_complex_cache'
@@ -173,288 +162,41 @@ export function computeRetentionCohorts(
   return result.sort((a, b) => b.monthKey.localeCompare(a.monthKey));
 }
 
-interface InternalAnalyticsBookingsPayload {
-  rawDocs: BookingRawRecord[];
-  docsRead: number;
-  pagesFetched: number;
-  strategy: Exclude<AnalyticsBookingsFetchStrategy, 'shared_complex_cache'>;
-  usedOverflowPagination: boolean;
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw Object.assign(new Error('Consulta de reservas de analíticas cancelada.'), {
-      name: 'AbortError',
-    });
-  }
-}
-
-function collectScopedDocs(
-  docs: Array<{ id: string; data: () => Record<string, any> | undefined }>,
-  complexId: string,
-  targetMap: Map<string, BookingRawRecord>
-): void {
-  for (const d of docs) {
-    const docId = String(d?.id || '');
-    if (!docId || targetMap.has(docId)) continue;
-    const data = typeof d.data === 'function' ? d.data() : undefined;
-    if (!data || typeof data !== 'object') continue;
-    const docComplexId = String(data.complexId ?? '').trim();
-    if (docComplexId !== complexId) continue;
-    targetMap.set(docId, { id: docId, ...data });
-  }
-}
-
-async function fetchAnalyticsDocIdPage(params: {
-  adapter: BookingQueryAdapter;
-  complexId: string;
-  limitCount: number;
-  cursor: BookingPageCursor | null;
-}): Promise<{
-  pageDocs: Array<{ id: string; data: () => Record<string, any> | undefined }>;
-  nextCursor: BookingPageCursor | null;
-  hasMore: boolean;
-  rawDocCount: number;
-}> {
-  const { adapter, complexId, limitCount, cursor } = params;
-  const colRef = adapter.collection(adapter.db, 'bookings');
-  const docIdField = (
-    typeof adapter.documentId === 'function' ? adapter.documentId() : '__name__'
-  ) as any;
-
-  const constraints = [
-    adapter.where('complexId', '==', complexId),
-    adapter.orderBy(docIdField, 'asc'),
-    ...(cursor ? [adapter.startAfter(cursor)] : []),
-    adapter.limit(limitCount + 1),
-  ];
-
-  const snap = await adapter.getDocs(adapter.query(colRef, ...constraints));
-  const hasMore = snap.docs.length > limitCount;
-  const pageDocs = hasMore ? snap.docs.slice(0, limitCount) : snap.docs;
-  const nextCursor =
-    hasMore && pageDocs.length > 0 ? (pageDocs[pageDocs.length - 1] as BookingPageCursor) : null;
-
-  return {
-    pageDocs,
-    nextCursor,
-    hasMore,
-    rawDocCount: snap.docs.length,
-  };
-}
-
 /**
  * Consulta acotada, bajo demanda y paginada por cursor de reservas del complejo para
- * `RetentionStats` y `AnalyticsView`:
- * - Reutiliza la caché compartida de dominio (`retainedFullComplexByComplex`) si CRM,
- *   `UserDetailModal` u otro consumidor de analíticas ya hidrató la instantánea completa fresca
- *   (`0` lecturas adicionales a Firestore).
- * - Deduplica solicitudes concurrentes en vuelo y soporta cancelación vía `AbortSignal`.
- * - Recupera reservas canónicas (`complejo` y `jogo`, todos los estados) y reservas legacy sin `date`
- *   paginando por `(complexId ASC, documentId() ASC)` sin requerir nuevos índices compuestos.
- * - Distingue explícitamente estados `partial` (mientras pagina lotes) de `complete` (al finalizar),
- *   sin almacenar ni presentar resultados parciales como completos.
+ * `RetentionStats` y `AnalyticsView`.
+ * Delega la paginación `(complexId ASC, documentId() ASC)`, caché compartida `FULL_COMPLEX`
+ * y deduplicación en vuelo al motor transversal `fetchFullComplexBookings`.
  */
 export async function fetchAnalyticsCohortBookings(
   params: FetchAnalyticsCohortBookingsParams
 ): Promise<FetchAnalyticsCohortBookingsResult> {
-  const cleanComplexId = assertValidComplexId(params?.complexId, 'fetch_analytics_bookings');
-  throwIfAborted(params?.signal);
-
-  const pageSize = assertValidPageSize(
-    params?.pageSize ?? DEFAULT_ANALYTICS_BOOKINGS_PAGE_SIZE,
-    'fetch_analytics_bookings',
-    cleanComplexId
-  );
-  const fastLimit = assertValidPageSize(
-    params?.fastLimit ?? DEFAULT_ANALYTICS_BOOKINGS_FAST_LIMIT,
-    'fetch_analytics_bookings',
-    cleanComplexId
-  );
-
-  if (!params?.forceRefresh) {
-    const cached = getCachedFullComplexBookings(cleanComplexId, {
-      operation: 'fetch_analytics_bookings',
-      freshnessTtlMs: params?.freshnessTtlMs,
-    });
-    if (cached.hit) {
-      const bookings = cached.rawDocs.map((raw) =>
-        formatBookingToMatch(raw, undefined, params?.complexDoc)
-      );
-      return {
-        bookings,
-        rawDocs: cached.rawDocs,
-        metrics: {
-          docsRead: 0,
-          pagesFetched: 0,
-          bookingCount: bookings.length,
-          fromCache: true,
-          strategy: 'shared_complex_cache',
-          completeness: 'complete',
-          usedOverflowPagination: false,
-          cacheSourceConsumer: cached.sourceConsumer,
-        },
-      };
-    }
-  }
-
-  const adapter = params?.adapter ?? defaultBookingQueryAdapter;
-  const dedupeKey = `analytics_bookings::${cleanComplexId}::${fastLimit}::${pageSize}`;
-
-  const payload = await sharedInFlightCoordinator.run<InternalAnalyticsBookingsPayload>({
-    scope: adapter,
-    key: dedupeKey,
+  const result = await fetchFullComplexBookings({
+    complexId: params?.complexId,
+    complexDoc: params?.complexDoc,
+    consumer: 'analytics',
+    operation: 'fetch_analytics_bookings',
+    pageSize: params?.pageSize,
+    fastLimit: params?.fastLimit,
+    forceRefresh: params?.forceRefresh,
+    freshnessTtlMs: params?.freshnessTtlMs,
     signal: params?.signal,
-    forceNew: params?.forceRefresh,
-    abortMessage: 'Consulta de reservas de analíticas cancelada.',
-    task: async (ctx) => {
-      const startEpoch = getComplexCacheEpoch(cleanComplexId);
-      try {
-        const firstPage = await fetchAnalyticsDocIdPage({
-          adapter,
-          complexId: cleanComplexId,
-          limitCount: fastLimit,
-          cursor: null,
-        });
-
-        let docsRead = firstPage.rawDocCount;
-        let pagesFetched = 1;
-        const collectedById = new Map<string, BookingRawRecord>();
-        collectScopedDocs(firstPage.pageDocs, cleanComplexId, collectedById);
-
-        const hasOverflow = firstPage.hasMore;
-        const strategy: InternalAnalyticsBookingsPayload['strategy'] = hasOverflow
-          ? 'doc_id_cursor_paginated'
-          : 'doc_id_fast_bounded';
-
-        if (hasOverflow) {
-          if (typeof params?.onPartialProgress === 'function' && !params?.signal?.aborted) {
-            const partialRaw = Array.from(collectedById.values());
-            params.onPartialProgress({
-              bookings: partialRaw.map((raw) => formatBookingToMatch(raw, undefined, params?.complexDoc)),
-              rawDocs: partialRaw,
-              docsRead,
-              pagesFetched,
-              completeness: 'partial',
-            });
-          }
-
-          const maxPages = Math.max(
-            MAX_ANALYTICS_PAGINATION_PAGES,
-            Math.ceil(MAX_ANALYTICS_BOOKINGS_DOCS / pageSize)
-          );
-          let cursor = firstPage.nextCursor;
-          let pageCounter = 1;
-
-          while (cursor && pageCounter < maxPages) {
-            if (!ctx.hasActiveWaiters() || ctx.signal.aborted) {
-              throw Object.assign(new Error('Consulta de reservas de analíticas cancelada.'), {
-                name: 'AbortError',
-              });
-            }
-
-            const nextPage = await fetchAnalyticsDocIdPage({
-              adapter,
-              complexId: cleanComplexId,
-              limitCount: pageSize,
-              cursor,
-            });
-            docsRead += nextPage.rawDocCount;
-            pagesFetched += 1;
-            pageCounter += 1;
-
-            collectScopedDocs(nextPage.pageDocs, cleanComplexId, collectedById);
-
-            if (
-              nextPage.hasMore &&
-              nextPage.nextCursor &&
-              String(nextPage.nextCursor.id) === String(cursor.id)
-            ) {
-              throw new BookingQueryError(
-                'El cursor de paginación por ID no avanzó al consultar reservas para analíticas.',
-                {
-                  code: 'failed-precondition',
-                  operation: 'fetch_analytics_bookings',
-                  complexId: cleanComplexId,
-                }
-              );
-            }
-
-            cursor = nextPage.hasMore ? nextPage.nextCursor : null;
-
-            if (cursor && typeof params?.onPartialProgress === 'function' && !params?.signal?.aborted) {
-              const partialRaw = Array.from(collectedById.values());
-              params.onPartialProgress({
-                bookings: partialRaw.map((raw) =>
-                  formatBookingToMatch(raw, undefined, params?.complexDoc)
-                ),
-                rawDocs: partialRaw,
-                docsRead,
-                pagesFetched,
-                completeness: 'partial',
-              });
-            }
-          }
-
-          if (cursor) {
-            throw new BookingQueryError(
-              `Se superó el límite máximo seguro de paginación (${maxPages} páginas) en analíticas.`,
-              {
-                code: 'failed-precondition',
-                operation: 'fetch_analytics_bookings',
-                complexId: cleanComplexId,
-              }
-            );
-          }
-        }
-
-        const rawDocs = Array.from(collectedById.values());
-        storeFullComplexBookingsCache({
-          complexId: cleanComplexId,
-          rawDocs,
-          completeness: 'complete',
-          sourceConsumer: 'analytics',
-          operation: 'fetch_analytics_bookings',
-          retainedAtMs: Date.now(),
-          expectedEpoch: startEpoch,
-        });
-
-        return {
-          rawDocs,
-          docsRead,
-          pagesFetched,
-          strategy,
-          usedOverflowPagination: hasOverflow,
-        };
-      } catch (err: any) {
-        if (err?.name === 'AbortError') {
-          throw err;
-        }
-        throw toBookingQueryError(err, {
-          operation: 'fetch_analytics_bookings',
-          complexId: cleanComplexId,
-        });
-      }
-    },
+    adapter: params?.adapter,
+    onPartialProgress: params?.onPartialProgress,
   });
 
-  throwIfAborted(params?.signal);
-
-  const bookings = payload.rawDocs.map((raw) =>
-    formatBookingToMatch(raw, undefined, params?.complexDoc)
-  );
-
   return {
-    bookings,
-    rawDocs: payload.rawDocs,
+    bookings: result.bookings,
+    rawDocs: result.rawDocs,
     metrics: {
-      docsRead: payload.docsRead,
-      pagesFetched: payload.pagesFetched,
-      bookingCount: bookings.length,
-      fromCache: false,
-      strategy: payload.strategy,
+      docsRead: result.docsRead,
+      pagesFetched: result.pagesFetched,
+      bookingCount: result.bookings.length,
+      fromCache: result.fromCache,
+      strategy: result.strategy,
       completeness: 'complete',
-      usedOverflowPagination: payload.usedOverflowPagination,
+      usedOverflowPagination: result.usedOverflowPagination,
+      ...(result.cacheSourceConsumer ? { cacheSourceConsumer: result.cacheSourceConsumer } : {}),
     },
   };
 }

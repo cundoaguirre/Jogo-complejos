@@ -25,6 +25,7 @@ import type {
   BookingCacheInvalidationEvent,
   BookingCacheLookupResult,
   BookingCacheStats,
+  BookingMutationImpactKind,
   BookingQueryDateRange,
   BookingQueryError,
   BookingRangeCoverage,
@@ -1072,6 +1073,14 @@ export interface InvalidateBookingsCacheOptions {
   createdSource?: string;
   preserveEntityStore?: boolean;
   preservePageListOnUpdate?: boolean;
+  preserveFullComplex?: boolean;
+  preserveAgendaSections?: boolean;
+  preserveRangeEntries?: boolean;
+  mutationKind?: BookingMutationImpactKind;
+  affectsFinance?: boolean;
+  affectsSchedule?: boolean;
+  affectsStatus?: boolean;
+  affectsMembership?: boolean;
 }
 
 function updateActiveRangeListenersWithRecord(
@@ -1111,6 +1120,7 @@ export function upsertBookingInCache(
   const cleanId = String(bookingRecord?.id ?? '').trim();
   if (!cleanId) return;
 
+  const updatedAtMs = options?.updatedAtMs ?? Date.now();
   const cloned = cloneEntityData({ ...bookingRecord, id: cleanId });
   sharedEntityStore.upsertEntity({
     complexId: cleanComplexId,
@@ -1120,9 +1130,18 @@ export function upsertBookingInCache(
     provenance: 'mutation_patch',
     fidelity: 'raw',
     representation: 'firestore_raw',
-    updatedAtMs: options?.updatedAtMs ?? Date.now(),
+    updatedAtMs,
     forceOverwrite: true,
   });
+  sharedQueryPageStore.appendDocIdToIntactCompleteQuery(
+    {
+      complexId: cleanComplexId,
+      collection: 'bookings',
+      namespace: BOOKING_QUERY_NAMESPACES.FULL_COMPLEX,
+    },
+    cleanId,
+    { updatedAtMs }
+  );
   updateActiveRangeListenersWithRecord(cleanComplexId, cloned, cleanId);
 }
 
@@ -1269,6 +1288,12 @@ export function invalidateBookingsCache(
     });
   }
 
+  const canPreserveFullComplex = Boolean(
+    isScoped && options?.preserveFullComplex && options?.preserveEntityStore
+  );
+  const fullComplexStillHit =
+    canPreserveFullComplex && getCachedFullComplexBookings(cleanComplexId).hit;
+
   removed = sharedQueryPageStore.invalidateQueries({
     complexId: cleanComplexId,
     collection: 'bookings',
@@ -1286,7 +1311,17 @@ export function invalidateBookingsCache(
         return true;
       }
 
+      if (entry.namespace === BOOKING_QUERY_NAMESPACES.FULL_COMPLEX) {
+        if (canPreserveFullComplex || options?.preservePageListOnUpdate) {
+          return false;
+        }
+        return true;
+      }
+
       if (entry.namespace === BOOKING_QUERY_NAMESPACES.AGENDA_SECTION) {
+        if (options?.preserveAgendaSections && options?.preserveEntityStore) {
+          return false;
+        }
         const reason = String(options?.reason ?? '').toLowerCase();
         const isStructuralOrStatusMutation =
           !options?.preservePageListOnUpdate ||
@@ -1325,15 +1360,20 @@ export function invalidateBookingsCache(
       }
 
       if (options?.preservePageListOnUpdate) {
-        if (
-          entry.namespace === BOOKING_QUERY_NAMESPACES.PAGE ||
-          entry.namespace === BOOKING_QUERY_NAMESPACES.FULL_COMPLEX
-        ) {
+        if (entry.namespace === BOOKING_QUERY_NAMESPACES.PAGE) {
           return false;
         }
         if (entry.namespace === BOOKING_QUERY_NAMESPACES.BILLING_JOGO) {
           return false;
         }
+      }
+
+      if (
+        options?.preserveRangeEntries &&
+        options?.preserveEntityStore &&
+        entry.namespace === BOOKING_QUERY_NAMESPACES.RANGE
+      ) {
+        return false;
       }
 
       if (filterRange) {
@@ -1366,8 +1406,15 @@ export function invalidateBookingsCache(
   notifyCacheInvalidation(cleanComplexId, {
     complexId: cleanComplexId,
     ...(filterRange ? { range: filterRange } : {}),
+    ...(filterBookingIdSet ? { bookingIds: Array.from(filterBookingIdSet) } : {}),
     ...(options?.reason ? { reason: options.reason } : {}),
     ...(options?.createdSource ? { createdSource: options.createdSource } : {}),
+    ...(options?.mutationKind ? { mutationKind: options.mutationKind } : {}),
+    ...(options?.affectsFinance !== undefined ? { affectsFinance: options.affectsFinance } : {}),
+    ...(options?.affectsSchedule !== undefined ? { affectsSchedule: options.affectsSchedule } : {}),
+    ...(options?.affectsStatus !== undefined ? { affectsStatus: options.affectsStatus } : {}),
+    ...(options?.affectsMembership !== undefined ? { affectsMembership: options.affectsMembership } : {}),
+    ...(canPreserveFullComplex ? { fullComplexUpdatedInPlace: Boolean(fullComplexStillHit) } : {}),
   });
   return removed;
 }

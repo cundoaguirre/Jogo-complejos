@@ -5,6 +5,7 @@ export {
   type BookingBatchWriteAdapter,
   type BookingCacheInvalidationEvent,
   type BookingCacheLookupResult,
+  type BookingMutationImpactKind,
   type BookingCacheStats,
   type BookingCoverageStatus,
   type BookingDataFreshness,
@@ -105,3 +106,15 @@ export {
   type CachedAgendaSectionQuerySnapshot,
   type CachedBookingPagedQuerySnapshot,
 } from './bookingQueries';
+
+export {
+  DEFAULT_FULL_COMPLEX_BOOKINGS_FAST_LIMIT,
+  DEFAULT_FULL_COMPLEX_BOOKINGS_PAGE_SIZE,
+  fetchFullComplexBookings,
+  type FetchFullComplexBookingsParams,
+  type FetchFullComplexBookingsResult,
+  type FullComplexBookingsOperation,
+  type FullComplexBookingsStrategy,
+  type FullComplexProgressSnapshot,
+} from './complexBookingsQuery';
+

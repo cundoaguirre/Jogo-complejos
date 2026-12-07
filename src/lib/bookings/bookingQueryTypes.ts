@@ -36,11 +36,30 @@ export type BookingQueryOperation =
   | 'fetch_report_bookings'
   | 'cache_lookup';
 
+export type BookingMutationImpactKind =
+  | 'created'
+  | 'updated_irrelevant'
+  | 'updated_schedule'
+  | 'updated_status'
+  | 'updated_participants'
+  | 'updated_owner'
+  | 'updated_payment'
+  | 'cancelled'
+  | 'deleted'
+  | 'complex_reset';
+
 export interface BookingCacheInvalidationEvent {
   complexId?: string;
   range?: BookingQueryDateRange;
+  bookingIds?: string[];
   reason?: string;
   createdSource?: string;
+  mutationKind?: BookingMutationImpactKind;
+  affectsFinance?: boolean;
+  affectsSchedule?: boolean;
+  affectsStatus?: boolean;
+  affectsMembership?: boolean;
+  fullComplexUpdatedInPlace?: boolean;
 }
 
 export interface BookingBatchWriteAdapter {
