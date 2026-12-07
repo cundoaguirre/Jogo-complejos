@@ -114,6 +114,50 @@ import {
   registerSessionResetHandler,
   sharedEntityStore,
 } from '../shared/data';
+import {
+  CLIENT_QUERY_NAMESPACES,
+  ClientQueryError,
+  DEFAULT_CLIENT_CACHE_TTL_MS,
+  DEFAULT_CLIENT_PAGE_SIZE,
+  MAX_CLIENT_PAGE_SIZE,
+  buildUserReactivationPatch as buildClientReactivationPatchCore,
+  deleteClientNonDestructiveWithAdapter,
+  fetchClientById as fetchClientByIdCore,
+  fetchClientsPage as fetchClientsPageCore,
+  fetchFullComplexClients as fetchFullComplexClientsCore,
+  findClientByPhone as findClientByPhoneCore,
+  findHiddenOrExistingClientInCache,
+  getCachedClientById,
+  getClientsCacheStats,
+  getHiddenClientsForComplexFromCache,
+  invalidateClientsCache,
+  isClientAccessibleToComplex,
+  listCachedClientsForComplex,
+  normalizeClientRegistrationInput,
+  patchClientDebtInCache,
+  patchClientInCache,
+  persistClientRegistrationWithAdapter,
+  releaseClientsListenerSnapshot,
+  resetClientsQueryStateForTests,
+  saveClientWithAdapter,
+  shouldRunClientCascade,
+  subscribeToClientsCacheInvalidation,
+  syncClientsListenerSnapshot,
+  upsertClientInCache,
+  type ClientCascadeCheckParams,
+  type ClientMutationAdapter,
+  type ClientPageCursor,
+  type ClientQueryAdapter,
+  type ClientRawRecord,
+  type FetchClientByIdOptions,
+  type FetchClientByIdResult,
+  type FetchClientsPageParams,
+  type FetchClientsPageResult,
+  type FetchFullComplexClientsParams,
+  type FetchFullComplexClientsResult,
+  type FindClientByPhoneOptions,
+  type FindClientByPhoneResult,
+} from './clients';
 
 function resolveBookingCanonicalDateForCache(
   docData: Record<string, any> | null | undefined
@@ -174,6 +218,34 @@ async function paginateComplexCollectionByDocId(params: {
 
   return { entries, matchedEarly: false };
 }
+export {
+  CLIENT_QUERY_NAMESPACES,
+  ClientQueryError,
+  DEFAULT_CLIENT_CACHE_TTL_MS,
+  DEFAULT_CLIENT_PAGE_SIZE,
+  MAX_CLIENT_PAGE_SIZE,
+  findHiddenOrExistingClientInCache,
+  getCachedClientById,
+  getClientsCacheStats,
+  invalidateClientsCache,
+  listCachedClientsForComplex,
+  normalizeClientRegistrationInput,
+  shouldRunClientCascade,
+  subscribeToClientsCacheInvalidation,
+  type ClientCascadeCheckParams,
+  type ClientPageCursor,
+  type ClientQueryAdapter,
+  type ClientRawRecord,
+  type FetchClientByIdOptions,
+  type FetchClientByIdResult,
+  type FetchClientsPageParams,
+  type FetchClientsPageResult,
+  type FetchFullComplexClientsParams,
+  type FetchFullComplexClientsResult,
+  type FindClientByPhoneOptions,
+  type FindClientByPhoneResult,
+};
+
 export {
   formatBookingToMatch,
   isGenericClientPlaceholder,
@@ -938,51 +1010,52 @@ export async function syncUserMetricsWithBookings(
     let bookings: any[] = [];
     const normalizedComplexKey = complexId ? String(complexId).trim() : undefined;
 
-    // Buscar doc de usuario primero en memoria (rawClientsByComplexMap) antes de ir a Firestore
+    // Buscar doc de usuario primero en EntityStore compartida antes de ir a Firestore
     let targetDocRef = uId && uId !== '0' ? doc(db, USERS_COLLECTION, uId) : null;
     let uData: any = preloadedUserData || null;
     let resolvedUserDocId: string = uId;
 
     if (!uData && uId && uId !== '0' && normalizedComplexKey) {
-      const cachedRaw = rawClientsByComplexMap.get(normalizedComplexKey)?.get(uId);
+      const cachedRaw = getCachedClientById(normalizedComplexKey, uId, { allowStale: true });
       if (cachedRaw) uData = cachedRaw;
     }
 
     if (!uData) {
-      let uSnap = targetDocRef ? await getDoc(targetDocRef) : null;
-
-      // Si no se encontró por ID pero hay userPhone, buscar en caché primero y luego en Firestore
-      if ((!uSnap || !uSnap.exists()) && userPhone) {
-        const cleanPhone = String(userPhone).trim();
+      let uSnap: any = null;
+      if (targetDocRef) {
         if (normalizedComplexKey) {
-          const cachedMap = rawClientsByComplexMap.get(normalizedComplexKey);
-          if (cachedMap) {
-            const matchedCached = Array.from(cachedMap.values()).find(
-              u => String(u.phone || '').trim() === cleanPhone
-            );
-            if (matchedCached?.id) {
-              targetDocRef = doc(db, USERS_COLLECTION, String(matchedCached.id));
-              uData = matchedCached;
-              resolvedUserDocId = String(matchedCached.id);
-            }
+          const pointRes = await fetchClientByIdCore({
+            complexId: normalizedComplexKey,
+            clientId: uId,
+            allowHidden: true,
+            adapter: firestoreSyncClientQueryAdapter,
+          });
+          if (pointRes.found && pointRes.client) {
+            uData = pointRes.client;
+            resolvedUserDocId = String(pointRes.client.id);
+          }
+        } else {
+          uSnap = await getDoc(targetDocRef);
+          if (uSnap.exists()) {
+            uData = uSnap.data();
+            resolvedUserDocId = uSnap.id;
           }
         }
-        if (!uData) {
-          const usersCol = collection(db, USERS_COLLECTION);
-          const qUser = query(usersCol, where('phone', '==', cleanPhone));
-          const userSnap = await getDocs(qUser);
-          if (!userSnap.empty) {
-            let bestDoc = userSnap.docs[0];
-            if (complexId) {
-              const matched = userSnap.docs.find(d => {
-                const org = d.data().complexId;
-                return org && isSameComplex(org, complexId);
-              });
-              if (matched) bestDoc = matched;
-            }
-            targetDocRef = doc(db, USERS_COLLECTION, bestDoc.id);
-            uSnap = bestDoc;
-          }
+      }
+
+      // Si no se encontró por ID pero hay userPhone y complexId, buscar acotado por complexId en EntityStore o Firestore
+      if (!uData && userPhone && normalizedComplexKey) {
+        const cleanPhone = String(userPhone).trim();
+        const phoneLookup = await findClientByPhoneCore({
+          complexId: normalizedComplexKey,
+          phone: cleanPhone,
+          includeHidden: true,
+          adapter: firestoreSyncClientQueryAdapter,
+        });
+        if (phoneLookup.found && phoneLookup.client?.id) {
+          targetDocRef = doc(db, USERS_COLLECTION, String(phoneLookup.client.id));
+          uData = phoneLookup.client;
+          resolvedUserDocId = String(phoneLookup.client.id);
         }
       }
 
@@ -997,6 +1070,17 @@ export async function syncUserMetricsWithBookings(
 
     const effectiveComplexId = complexId || uData.complexId;
     const effectiveCacheKey = effectiveComplexId ? String(effectiveComplexId).trim() : undefined;
+    if (effectiveCacheKey && !isClientAccessibleToComplex(uData, effectiveCacheKey)) {
+      return;
+    }
+    if (effectiveCacheKey && resolvedUserDocId && !isSyntheticUserId(resolvedUserDocId)) {
+      upsertClientInCache(
+        effectiveCacheKey,
+        { id: resolvedUserDocId, ...uData },
+        { provenance: 'point_lookup', forceOverwrite: false }
+      );
+    }
+
     const cachedBookingsLookup = effectiveCacheKey ? getCachedFullComplexBookings(effectiveCacheKey) : undefined;
 
     if (cachedBookingsLookup?.hit) {
@@ -1066,6 +1150,7 @@ export async function syncUserMetricsWithBookings(
       return;
     }
 
+    const nextUpdatedIso = new Date().toISOString();
     await updateDoc(targetDocRef, {
       totalBookings,
       totalMatchesPlayed: totalPlayed,
@@ -1073,8 +1158,19 @@ export async function syncUserMetricsWithBookings(
       isActivated: nextIsActivated,
       activationDate,
       lastGameDate,
-      updatedAt: new Date().toISOString()
+      updatedAt: nextUpdatedIso
     });
+    if (effectiveCacheKey && resolvedUserDocId && !isSyntheticUserId(resolvedUserDocId)) {
+      patchClientInCache(effectiveCacheKey, resolvedUserDocId, {
+        totalBookings,
+        totalMatchesPlayed: totalPlayed,
+        matches_played: totalPlayed,
+        isActivated: nextIsActivated,
+        activationDate,
+        lastGameDate,
+        updatedAt: nextUpdatedIso,
+      });
+    }
     console.log(`[Firestore] Métricas de ciclo de vida actualizadas para usuario ${resolvedUserDocId}: ${totalBookings} reservas, ${totalPlayed} jugados`);
   } catch (err) {
     console.warn('[Firestore] Error sincronizando métricas de usuario:', err);
@@ -1286,7 +1382,7 @@ export async function createBookingInFirestore(data: {
     : null;
 
   if (resolvedUserName === 'NN' && effectiveReactivateUserId) {
-    const cachedRawUser = rawClientsByComplexMap.get(targetComplexId)?.get(effectiveReactivateUserId);
+    const cachedRawUser = getCachedClientById(targetComplexId, effectiveReactivateUserId, { allowStale: true });
     if (cachedRawUser?.name && !isGenericClientPlaceholder(cachedRawUser.name)) {
       resolvedUserName = cachedRawUser.name.trim();
     }
@@ -1577,6 +1673,28 @@ export async function createBookingInFirestore(data: {
           }
         }
       });
+      if (effectiveReactivateUserId) {
+        const prevCachedUser = getCachedClientById(targetComplexId, effectiveReactivateUserId, { allowStale: true });
+        if (
+          prevCachedUser &&
+          (!prevCachedUser.complexId || isSameComplex(prevCachedUser.complexId, targetComplexId)) &&
+          (isUserHiddenForComplex(prevCachedUser, targetComplexId) || prevCachedUser.status === 'inactivo')
+        ) {
+          const aliases = getComplexAliasIds(targetComplexId);
+          const prevHidden = Array.isArray((prevCachedUser as any).hiddenForComplexIds)
+            ? (prevCachedUser as any).hiddenForComplexIds.map(String)
+            : [];
+          patchClientInCache(targetComplexId, effectiveReactivateUserId, {
+            hiddenForComplexIds: prevHidden.filter((h) => !aliases.includes(h)),
+            ...(prevCachedUser.status === 'inactivo' ? { status: 'activo' } : {}),
+            updatedAt: new Date().toISOString(),
+          });
+          invalidateClientsCache(targetComplexId, {
+            clientIds: [effectiveReactivateUserId],
+            reason: 'booking_reactivated_client',
+          });
+        }
+      }
       break;
     } catch (err) {
       if (err instanceof LegacyBookingSeedRequiredError && !didFetchSeed) {
@@ -1712,6 +1830,7 @@ export async function updateBookingInFirestore(
     bookingCachePatch: null as Record<string, any> | null,
     nextUserId: '',
     nextUserPhone: '',
+    nextUserDebt: undefined as number | undefined,
   };
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -2261,6 +2380,7 @@ export async function updateBookingInFirestore(
           bookingCachePatch,
           nextUserId: nextOwnerId,
           nextUserPhone: nextOwnerPhone,
+          nextUserDebt: undefined,
         };
 
         if (!opSnap.exists() && !isCancelled && (nextPrice > 0 || nextTotalPaid > 0)) {
@@ -2324,8 +2444,10 @@ export async function updateBookingInFirestore(
 
           if (clearedDebt > 0 && isOwnOrigin) {
             const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
-            userPatch.debt = Math.max(0, currentUserDebt - clearedDebt);
+            const nextDebtVal = Math.max(0, currentUserDebt - clearedDebt);
+            userPatch.debt = nextDebtVal;
             userPatch.updatedAt = serverTimestamp();
+            txMeta.nextUserDebt = nextDebtVal;
           }
 
           if (Object.keys(userPatch).length > 0) {
@@ -2401,6 +2523,9 @@ export async function updateBookingInFirestore(
         `${strBookingId}-booking`,
         txMeta.opPatchForCache
       );
+    }
+    if (txMeta.nextUserDebt !== undefined && txMeta.nextUserId && !isSyntheticUserId(txMeta.nextUserId)) {
+      patchClientDebtInCache(affectedComplexId, String(txMeta.nextUserId), Number(txMeta.nextUserDebt));
     }
 
     invalidateBookingsCache(affectedComplexId, {
@@ -2757,15 +2882,22 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
   if (userId && String(userId) !== '0') {
     const strUserId = String(userId);
     const userDocRef = doc(db, USERS_COLLECTION, strUserId);
-    const rawUserInMemory = debtToRevert > 0 ? undefined : rawClientsByComplexMap.get(targetComplexId)?.get(strUserId);
+    const rawUserInMemory =
+      debtToRevert > 0 ? undefined : getCachedClientById(targetComplexId, strUserId, { allowStale: true });
 
     if (rawUserInMemory) {
       cachedUserData = rawUserInMemory;
       userExists = true;
     } else {
-      const userSnap = await getDoc(userDocRef);
-      if (userSnap.exists()) {
-        cachedUserData = userSnap.data();
+      const pointUser = await fetchClientByIdCore({
+        complexId: targetComplexId,
+        clientId: strUserId,
+        allowHidden: true,
+        forceRefresh: debtToRevert > 0,
+        adapter: firestoreSyncClientQueryAdapter,
+      }).catch(() => null);
+      if (pointUser?.found && pointUser.client) {
+        cachedUserData = pointUser.client;
         userExists = true;
       }
     }
@@ -2817,6 +2949,10 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
     await tailBatch.commit();
   }
 
+  if (userDebtUpdateRef && userDebtNextValue !== null && userId && targetComplexId) {
+    patchClientDebtInCache(targetComplexId, String(userId), userDebtNextValue);
+  }
+
   // 7. Evaluar el usuario / cliente asociado: ocultar SOLO si fue placeholder creado exclusivamente para esta reserva
   let deletedUserId: string | null = null;
   if (userId && String(userId) !== '0') {
@@ -2832,7 +2968,6 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
       );
       const isPermanentOrForeignUser = uData && (
         (uData.complexId && !isSameComplex(uData.complexId, targetComplexId)) ||
-        (Array.isArray(uData.associatedComplexIds) && uData.associatedComplexIds.length > 1) ||
         Boolean(uData.canonicalId || uData.canonicalUserId || uData.personId) ||
         (uData.phone && uData.name && !isGenericPlaceholderName(uData.name))
       );
@@ -2940,11 +3075,10 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
         }
       }
 
-      if (!hasRemainingBooking && !hasRemainingOp) {
+      if (!hasRemainingBooking && !hasRemainingOp && (!uData?.complexId || isSameComplex(uData.complexId, targetComplexId))) {
         const aliases = getComplexAliasIds(targetComplexId);
         await updateDoc(userDocRef, {
           hiddenForComplexIds: arrayUnion(...aliases),
-          associatedComplexIds: arrayRemove(...aliases),
           updatedAt: new Date().toISOString()
         });
         deletedUserId = strUserId;
@@ -3133,95 +3267,218 @@ export async function updateSupportTicketStatusInFirestore(ticketId: string, sta
 // 2.3. Colección Canónica: users (Clientes y jugadores del complejo)
 // =========================================================================
 
-// Caché en memoria de fichas crudas de /users (incluyendo ocultas) por complejo para evitar lecturas extra
-const rawClientsByComplexMap = new Map<string, Map<string, User>>();
+const firestoreSyncClientQueryAdapter: ClientQueryAdapter = {
+  async queryPage({ complexId, afterDocId, limitCount }) {
+    const colRef = collection(db, USERS_COLLECTION);
+    const qRef = query(
+      colRef,
+      where('complexId', '==', complexId),
+      orderBy(documentId(), 'asc'),
+      ...(afterDocId ? [startAfter(doc(colRef, afterDocId))] : []),
+      limit(limitCount)
+    );
+    const snap = await getDocs(qRef);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
+  },
 
-export function getHiddenClientsForComplex(complexId?: string | null): User[] {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) return [];
-  const rawMap = rawClientsByComplexMap.get(targetId);
-  if (!rawMap) return [];
-  const hidden: User[] = [];
-  rawMap.forEach((user) => {
-    if (isUserHiddenForComplex(user, targetId)) {
-      hidden.push(user);
-    }
-  });
-  return hidden;
+  async fetchById(clientId) {
+    const snap = await getDoc(doc(db, USERS_COLLECTION, clientId));
+    if (!snap.exists()) return null;
+    return { id: snap.id, ...snap.data() } as ClientRawRecord;
+  },
+
+  async queryByPhoneField({ complexId, field, value, limitCount }) {
+    const colRef = collection(db, USERS_COLLECTION);
+    const qRef = query(
+      colRef,
+      where('complexId', '==', complexId),
+      where(field, '==', value),
+      limit(limitCount)
+    );
+    const snap = await getDocs(qRef);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
+  },
+
+  async queryByCanonicalIdField({ complexId, field, value, limitCount }) {
+    const colRef = collection(db, USERS_COLLECTION);
+    const qRef = query(
+      colRef,
+      where('complexId', '==', complexId),
+      where(field, '==', value),
+      limit(limitCount)
+    );
+    const snap = await getDocs(qRef);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
+  },
+};
+
+function getFirestoreSyncClientMutationAdapter(): ClientMutationAdapter {
+  return {
+    queryAdapter: firestoreSyncClientQueryAdapter,
+    generateNewClientId: () => doc(collection(db, USERS_COLLECTION)).id,
+    getCurrentAuthUid: () => auth.currentUser?.uid || null,
+    fetchComplexTimeZone: (cId) => fetchComplexTimeZoneForSync(cId),
+    getNowParts: (tz) => getComplexNowParts(tz),
+    updateClientFields: async (clientId, patch) => {
+      await updateDoc(doc(db, USERS_COLLECTION, clientId), patch);
+    },
+    setClientDocument: async (clientId, payload) => {
+      await setDoc(doc(db, USERS_COLLECTION, clientId), payload, { merge: true });
+    },
+    arrayUnion: (...els) => arrayUnion(...els),
+    arrayRemove: (...els) => arrayRemove(...els),
+    getCachedLegacyOperations: (cId) => sharedSubscribeOperations.getCached(cId),
+    getCachedLegacyTransactions: (cId) => sharedSubscribeTransactions.getCached(cId),
+    queryCascadeTargets: async ({
+      complexId,
+      clientIdCandidates,
+      phoneCandidates,
+      includeBookings,
+      includeOperations,
+      includeTransactions,
+      includeFinancialMovements,
+    }) => {
+      const runBoundedCollectionQueries = async (
+        collectionName: string,
+        idFields: string[],
+        phoneFields: string[]
+      ): Promise<Array<{ id: string; data: Record<string, any> }>> => {
+        const queries = [
+          ...clientIdCandidates.flatMap((cidVal) =>
+            idFields.map((f) =>
+              query(
+                collection(db, collectionName),
+                where('complexId', '==', complexId),
+                where(f, '==', cidVal),
+                limit(200)
+              )
+            )
+          ),
+          ...phoneCandidates.flatMap((pVal) =>
+            phoneFields.map((f) =>
+              query(
+                collection(db, collectionName),
+                where('complexId', '==', complexId),
+                where(f, '==', pVal),
+                limit(200)
+              )
+            )
+          ),
+        ];
+        if (queries.length === 0) return [];
+
+        const byId = new Map<string, Record<string, any>>();
+        const snaps = await Promise.all(queries.map((qRef) => getDocs(qRef)));
+        let saturated = false;
+        for (const s of snaps) {
+          if (s.docs.length >= 200) saturated = true;
+          s.docs.forEach((d) => {
+            if (!byId.has(d.id)) {
+              byId.set(d.id, d.data());
+            }
+          });
+        }
+        if (saturated) {
+          const paginated = await paginateComplexCollectionByDocId({
+            collectionName,
+            complexId,
+            pageSize: 200,
+          });
+          paginated.entries.forEach((entry) => {
+            if (!byId.has(entry.id)) {
+              byId.set(entry.id, entry.data);
+            }
+          });
+        }
+        return Array.from(byId.entries()).map(([id, data]) => ({ id, data }));
+      };
+
+      const [bookings, operations, transactions, financialMovements] = await Promise.all([
+        includeBookings
+          ? runBoundedCollectionQueries(BOOKINGS_COLLECTION, ['userId', 'host_id'], ['userPhone', 'clientPhone'])
+          : Promise.resolve([]),
+        includeOperations
+          ? runBoundedCollectionQueries(OPERATIONS_COLLECTION, ['userId', 'clientId'], ['userPhone', 'clientPhone'])
+          : Promise.resolve([]),
+        includeTransactions
+          ? runBoundedCollectionQueries(TRANSACTIONS_COLLECTION, ['userId'], ['userPhone', 'clientPhone'])
+          : Promise.resolve([]),
+        includeFinancialMovements
+          ? runBoundedCollectionQueries(FINANCIAL_MOVEMENTS_COLLECTION, ['userId', 'clientId'], ['userPhone', 'clientPhone'])
+          : Promise.resolve([]),
+      ]);
+
+      return { bookings, operations, transactions, financialMovements };
+    },
+    commitCascadeBatchChunk: async (writes) => {
+      const batch = writeBatch(db);
+      for (const item of writes) {
+        const colName =
+          item.kind === 'booking'
+            ? BOOKINGS_COLLECTION
+            : item.kind === 'operation'
+            ? OPERATIONS_COLLECTION
+            : item.kind === 'transaction'
+            ? TRANSACTIONS_COLLECTION
+            : FINANCIAL_MOVEMENTS_COLLECTION;
+        batch.update(doc(db, colName, item.id), item.patch);
+      }
+      await batch.commit();
+    },
+  };
 }
 
-export function findHiddenOrExistingClientInCache(
-  complexId: string | undefined | null,
-  criteria: {
-    id?: string | number | null;
-    phone?: string | null;
-    canonicalId?: string | null;
-  }
-): User | null {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) return null;
-  const rawMap = rawClientsByComplexMap.get(targetId);
-  if (!rawMap || rawMap.size === 0) return null;
+export async function fetchClientById(
+  options: Omit<FetchClientByIdOptions, 'adapter'> & { adapter?: ClientQueryAdapter }
+): Promise<FetchClientByIdResult> {
+  return fetchClientByIdCore({
+    ...options,
+    adapter: options.adapter ?? firestoreSyncClientQueryAdapter,
+  });
+}
 
-  const rawId = criteria.id !== undefined && criteria.id !== null ? String(criteria.id).trim() : '';
-  const validId = rawId && rawId !== '0' && !rawId.startsWith('derived_') ? rawId : '';
-  const validCanon = criteria.canonicalId ? String(criteria.canonicalId).trim() : '';
-  const normPhone = normalizePhoneNumber(criteria.phone);
+export async function findClientByPhone(
+  options: Omit<FindClientByPhoneOptions, 'adapter'> & { adapter?: ClientQueryAdapter }
+): Promise<FindClientByPhoneResult> {
+  return findClientByPhoneCore({
+    ...options,
+    adapter: options.adapter ?? firestoreSyncClientQueryAdapter,
+  });
+}
 
-  if (validId && rawMap.has(validId)) {
-    return rawMap.get(validId)!;
-  }
+export async function fetchClientsPage(
+  params: Omit<FetchClientsPageParams, 'adapter'> & { adapter?: ClientQueryAdapter }
+): Promise<FetchClientsPageResult> {
+  return fetchClientsPageCore({
+    ...params,
+    adapter: params.adapter ?? firestoreSyncClientQueryAdapter,
+  });
+}
 
-  for (const u of rawMap.values()) {
-    const uCanon = u.canonicalId || u.canonicalUserId || (u as any).personId || (u as any).erpUserId;
-    if (validCanon && (String(uCanon || '').trim() === validCanon || String(u.id).trim() === validCanon)) {
-      return u;
-    }
-    if (normPhone && normalizePhoneNumber(u.phone) === normPhone) {
-      return u;
-    }
-  }
-  return null;
+export async function fetchFullComplexClients(
+  params: Omit<FetchFullComplexClientsParams, 'adapter'> & { adapter?: ClientQueryAdapter }
+): Promise<FetchFullComplexClientsResult> {
+  return fetchFullComplexClientsCore({
+    ...params,
+    adapter: params.adapter ?? firestoreSyncClientQueryAdapter,
+  });
+}
+
+export function getHiddenClientsForComplex(complexId?: string | null): User[] {
+  return getHiddenClientsForComplexFromCache(complexId);
 }
 
 function buildUserReactivationPatch(uData: Record<string, any> | undefined, targetComplexId: string): Record<string, any> | null {
-  if (!uData || !targetComplexId) return null;
-  const aliases = getComplexAliasIds(targetComplexId);
-  const hiddenArr = Array.isArray(uData.hiddenForComplexIds) ? uData.hiddenForComplexIds.map(String) : [];
-  const legacyDeletedArr = Array.isArray(uData.deletedByComplexIds) ? uData.deletedByComplexIds.map(String) : [];
-  const assocArr = Array.isArray(uData.associatedComplexIds) ? uData.associatedComplexIds.map(String) : [];
-
-  const isHiddenHere = aliases.some(a => hiddenArr.includes(a) || legacyDeletedArr.includes(a));
-  const isAssociatedHere = assocArr.includes(targetComplexId);
-  const uOrigin = uData.complexId;
-  const isOwnOrigin = !uOrigin || isSameComplex(uOrigin, targetComplexId);
-  const needsStatusReactivate = isOwnOrigin && uData.status === 'inactivo';
-
-  if (!isHiddenHere && isAssociatedHere && !needsStatusReactivate) {
-    return null;
-  }
-
-  const patch: Record<string, any> = {
-    associatedComplexIds: arrayUnion(targetComplexId),
-    updatedAt: new Date().toISOString()
-  };
-
-  if (hiddenArr.length > 0) {
-    patch.hiddenForComplexIds = arrayRemove(...aliases);
-  }
-  if (legacyDeletedArr.length > 0) {
-    patch.deletedByComplexIds = arrayRemove(...aliases);
-  }
-  if (needsStatusReactivate) {
-    patch.status = 'activo';
-  }
-
-  return patch;
+  return buildClientReactivationPatchCore(uData, targetComplexId, {
+    arrayUnion: (...els) => arrayUnion(...els),
+    arrayRemove: (...els) => arrayRemove(...els),
+  });
 }
 
 /**
- * Escucha clientes en la colección canónica 'users' filtrando con exactamente 2 suscripciones canónicas:
- * complexId == targetId y associatedComplexIds array-contains targetId.
+ * Escucha clientes en la colección canónica 'users' filtrando exclusivamente por el complejo propio
+ * (`complexId == targetId`). Los clientes son independientes por complejo.
+ * Almacena toda entidad recibida en sharedEntityStore('clients').
  */
 const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit) => {
   const subSessionGen = getSessionGeneration();
@@ -3230,63 +3487,25 @@ const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit)
   try {
     const colRef = collection(db, USERS_COLLECTION);
     const qOwn = query(colRef, where('complexId', '==', targetId));
-    const qAssociated = query(colRef, where('associatedComplexIds', 'array-contains', targetId));
-
-    const mapOwn = new Map<string, User>();
-    const mapAssociated = new Map<string, User>();
-
-    const emitMerged = () => {
-      if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
-
-      const rawAll = new Map<string, User>();
-      mapOwn.forEach((user) => {
-        if (user?.id) rawAll.set(String(user.id), user);
-      });
-      mapAssociated.forEach((user) => {
-        if (user?.id) rawAll.set(String(user.id), user);
-      });
-      rawClientsByComplexMap.set(targetId, rawAll);
-
-      const merged = new Map<string, User>();
-      const aliases = getComplexAliasIds(targetId);
-
-      rawAll.forEach((user) => {
-        if (isUserHiddenForComplex(user, targetId)) {
-          return;
-        }
-        const uOrigin = user.complexId;
-        const assocList = Array.isArray(user.associatedComplexIds) ? user.associatedComplexIds.map(String) : [];
-        const isAssociated = aliases.some(a => assocList.includes(a));
-        const isOriginMatch = Boolean(uOrigin && isSameComplex(uOrigin, targetId));
-
-        if (isOriginMatch || isAssociated) {
-          merged.set(String(user.id), user);
-        }
-      });
-
-      emit(Array.from(merged.values()));
-    };
 
     const unsubOwn = onSnapshot(qOwn, (snap) => {
       if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
-      mapOwn.clear();
-      snap.forEach(d => mapOwn.set(d.id, { id: d.id, ...d.data() } as unknown as User));
-      emitMerged();
+      const rawDocs: Array<Record<string, any> & { id: string }> = [];
+      snap.forEach((d) => {
+        rawDocs.push({ id: d.id, ...d.data() });
+      });
+      const visibleUsers = syncClientsListenerSnapshot(targetId, rawDocs, {
+        sessionGeneration: subSessionGen,
+      });
+      emit(visibleUsers);
     }, (err) => {
       console.warn('[Firestore] Escucha users (complexId):', err);
     });
 
-    const unsubAssociated = onSnapshot(qAssociated, (snap) => {
-      if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
-      mapAssociated.clear();
-      snap.forEach(d => mapAssociated.set(d.id, { id: d.id, ...d.data() } as unknown as User));
-      emitMerged();
-    }, () => {});
-
     return () => {
       subDisposed = true;
+      releaseClientsListenerSnapshot(targetId);
       unsubOwn();
-      unsubAssociated();
     };
   } catch (e) {
     console.error('[Firestore] Error subscribing to clients:', e);
@@ -3295,6 +3514,7 @@ const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit)
     }
     return () => {
       subDisposed = true;
+      releaseClientsListenerSnapshot(targetId);
     };
   }
 });
@@ -3311,119 +3531,15 @@ export function subscribeToClients(
   return sharedSubscribeClients(targetId, onUpdate);
 }
 
-export interface ClientCascadeCheckParams {
-  finalClientId: string;
-  oldId?: string | number | null;
-  oldPhone?: string | null;
-  existingName?: string | null;
-  existingPhone?: string | null;
-  newName: string;
-  newPhone: string;
-  isNewOrUnmatched: boolean;
-}
-
-export function shouldRunClientCascade(params: ClientCascadeCheckParams): boolean {
-  const oldPhoneClean = normalizePhoneNumber(params.oldPhone || params.existingPhone || '');
-  const newPhoneClean = normalizePhoneNumber(params.newPhone || '');
-  const oldIdStr = params.oldId !== undefined && params.oldId !== null ? String(params.oldId).trim() : '';
-  const hasValidOldId = Boolean(oldIdStr && oldIdStr !== '0');
-  const hasIdentityToMatch = Boolean(params.finalClientId || hasValidOldId || oldPhoneClean || newPhoneClean);
-  if (!hasIdentityToMatch) return false;
-
-  const hadPreviousReference = Boolean(
-    (hasValidOldId && oldIdStr !== params.finalClientId) ||
-    (params.oldPhone && normalizePhoneNumber(params.oldPhone) !== '' && normalizePhoneNumber(params.oldPhone) !== newPhoneClean)
-  );
-
-  if (params.isNewOrUnmatched && !hadPreviousReference) {
-    return false;
-  }
-
-  const prevName = String(params.existingName || '').trim();
-  const nextName = String(params.newName || '').trim();
-  const nameChanged = prevName !== nextName;
-  const phoneChanged =
-    oldPhoneClean !== newPhoneClean ||
-    String(params.existingPhone || '').trim() !== String(params.newPhone || '').trim();
-
-  return hadPreviousReference || nameChanged || phoneChanged;
-}
-
-export function normalizeClientRegistrationInput(
-  rawInput: Partial<User> & Record<string, any>
-): Partial<User> & Record<string, any> {
-  const trimmedName = String(rawInput?.name ?? '').trim();
-  const trimmedPhone = String(rawInput?.phone ?? '').trim();
-  const trimmedEmail = String(rawInput?.email ?? '').trim();
-  const hasAddressField = rawInput?.address !== undefined;
-  const hasCityField = rawInput?.city !== undefined;
-  const trimmedAddress = String(rawInput?.address ?? '').trim();
-  const trimmedCity = String(rawInput?.city ?? '').trim();
-  const resolvedAddress = hasAddressField ? trimmedAddress : trimmedCity;
-  const resolvedCity = hasCityField ? trimmedCity : trimmedAddress;
-
-  const normalized: Partial<User> & Record<string, any> = {
-    ...rawInput,
-    name: trimmedName,
-    phone: trimmedPhone,
-    email: trimmedEmail,
-    ...(hasAddressField || hasCityField
-      ? {
-          address: resolvedAddress,
-          city: resolvedCity,
-        }
-      : {}),
-    ...(rawInput?.birthDate !== undefined
-      ? { birthDate: String(rawInput.birthDate ?? '').trim() }
-      : {}),
-    ...(rawInput?.gender !== undefined
-      ? { gender: String(rawInput.gender ?? '').trim() }
-      : {}),
-    ...(rawInput?.acquisitionChannel !== undefined
-      ? { acquisitionChannel: String(rawInput.acquisitionChannel ?? '').trim() || 'WhatsApp' }
-      : {}),
-    ...(rawInput?.category !== undefined
-      ? { category: String(rawInput.category ?? '').trim() || 'jugador' }
-      : {}),
-    ...(rawInput?.preferredFoot !== undefined
-      ? { preferredFoot: String(rawInput.preferredFoot ?? '').trim() }
-      : {}),
-    ...(rawInput?.notes !== undefined
-      ? { notes: String(rawInput.notes ?? '').trim() }
-      : {}),
-  };
-
-  return normalized;
-}
-
 export async function persistClientRegistration(
   complexId: string,
   clientInput: Partial<User> & Record<string, any>
 ): Promise<string> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('No hay un complejo activo para registrar el usuario.');
-  }
-
-  const normalized = normalizeClientRegistrationInput(clientInput);
-  if (!normalized.name || isGenericPlaceholderName(normalized.name)) {
-    throw new Error('El nombre y apellido del cliente es obligatorio.');
-  }
-  if (!normalized.phone) {
-    throw new Error('El teléfono del cliente es obligatorio.');
-  }
-
-  const createdId = await saveClientInFirestore(targetId, normalized);
-  const cleanCreatedId = String(createdId || '').trim();
-  if (
-    !cleanCreatedId ||
-    cleanCreatedId === '0' ||
-    cleanCreatedId.startsWith('temp_') ||
-    cleanCreatedId.startsWith('derived_')
-  ) {
-    throw new Error('No se pudo obtener un identificador válido para el usuario creado.');
-  }
-  return cleanCreatedId;
+  return persistClientRegistrationWithAdapter(
+    complexId,
+    clientInput,
+    getFirestoreSyncClientMutationAdapter()
+  );
 }
 
 /**
@@ -3433,528 +3549,11 @@ export async function saveClientInFirestore(
   complexId: string, 
   client: Partial<User>
 ): Promise<string> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para guardar cliente.');
-  }
-  const aliases = getComplexAliasIds(targetId);
-  const complexTz = await fetchComplexTimeZoneForSync(targetId);
-  const nowParts = getComplexNowParts(complexTz);
-  const dateStr = nowParts.ymd;
-  const timeStr = nowParts.hhmm;
-
-  // 1. Verificar si client.id apunta a un documento existente accesible por ESTE complejo (sin lecturas extra si está en caché)
-  let existingData: any = null;
-  let isOwnDocument = false;
-  let isForeignSharedDoc = false;
-  let resolvedDocId: string | null = null;
-
-  const cachedByCriteria = findHiddenOrExistingClientInCache(targetId, {
-    id: client.id,
-    phone: client.phone,
-    canonicalId: client.canonicalId || (client as any).canonicalUserId
-  });
-
-  if (cachedByCriteria && cachedByCriteria.id && !String(cachedByCriteria.id).startsWith('derived_')) {
-    const docOrigin = cachedByCriteria.complexId;
-    const assocArr = Array.isArray(cachedByCriteria.associatedComplexIds) ? cachedByCriteria.associatedComplexIds.map(String) : [];
-    const hiddenArr = Array.isArray((cachedByCriteria as any).hiddenForComplexIds) ? (cachedByCriteria as any).hiddenForComplexIds.map(String) : [];
-    const isOriginHere = !docOrigin || isSameComplex(docOrigin, targetId);
-    const isLinkedHere = aliases.some(a => assocArr.includes(a) || hiddenArr.includes(a));
-
-    if (isOriginHere || isLinkedHere) {
-      isOwnDocument = true;
-      isForeignSharedDoc = !isOriginHere;
-      resolvedDocId = String(cachedByCriteria.id);
-      existingData = cachedByCriteria;
-    } else {
-      existingData = cachedByCriteria;
-    }
-  } else if (client.id && !String(client.id).startsWith('derived_')) {
-    try {
-      const candidateDocRef = doc(db, USERS_COLLECTION, String(client.id));
-      const existingDoc = await getDoc(candidateDocRef);
-      if (existingDoc.exists()) {
-        const docData = existingDoc.data();
-        const docOrigin = docData.complexId;
-        const assocArr = Array.isArray(docData.associatedComplexIds) ? docData.associatedComplexIds.map(String) : [];
-        const hiddenArr = Array.isArray(docData.hiddenForComplexIds) ? docData.hiddenForComplexIds.map(String) : [];
-        const isOriginHere = !docOrigin || isSameComplex(docOrigin, targetId);
-        const isLinkedHere = aliases.some(a => assocArr.includes(a) || hiddenArr.includes(a));
-
-        if (isOriginHere || isLinkedHere) {
-          isOwnDocument = true;
-          isForeignSharedDoc = !isOriginHere;
-          resolvedDocId = String(client.id);
-          existingData = docData;
-        } else {
-          // El documento pertenece a OTRO complejo. Conservamos datos de persona para heredar si aplica, pero NUNCA sobrescribimos su origen.
-          existingData = docData;
-        }
-      }
-    } catch (e) {
-      // Ignorar si no existe o no tiene permiso de lectura previo
-    }
-  }
-
-  // 2. Fallback si caché frío: comprobar si ya existe un documento local en complexId que coincida con canonicalId o teléfono
-  if (!isOwnDocument && !rawClientsByComplexMap.has(targetId)) {
-    const normPhone = normalizePhoneNumber(client.phone || existingData?.phone);
-    const canonId = client.canonicalId || (client as any).canonicalUserId || existingData?.canonicalId || existingData?.canonicalUserId;
-
-    if (normPhone || canonId) {
-      try {
-        const usersCol = collection(db, USERS_COLLECTION);
-        const qOrigin = query(usersCol, where('complexId', '==', targetId));
-        const snapOrigin = await getDocs(qOrigin);
-
-        const localMatchDoc = snapOrigin.docs.find(d => {
-          const dData = d.data();
-          if (canonId && (dData.canonicalId === canonId || dData.canonicalUserId === canonId)) return true;
-          if (normPhone && normalizePhoneNumber(dData.phone) === normPhone) return true;
-          return false;
-        });
-
-        if (localMatchDoc) {
-          resolvedDocId = localMatchDoc.id;
-          existingData = localMatchDoc.data();
-          isOwnDocument = true;
-        }
-      } catch (err) {
-        console.warn('[Firestore] Error buscando ficha local existente:', err);
-      }
-    }
-  }
-
-  // 3. Si aún no hay ID propio, generar un ID nuevo para la ficha local de este complejo
-  const finalClientId = (isOwnDocument && resolvedDocId)
-    ? resolvedDocId
-    : doc(collection(db, USERS_COLLECTION)).id;
-
-  // Si es una ficha compartida cuyo complejo de origen es OTRO complejo, solo reactivamos/asociamos sin alterar campos de origen ni deuda ajena
-  if (isForeignSharedDoc && resolvedDocId) {
-    const reactivatePatch = buildUserReactivationPatch(existingData, targetId) || {
-      associatedComplexIds: arrayUnion(targetId),
-      updatedAt: new Date().toISOString()
-    };
-    await updateDoc(doc(db, USERS_COLLECTION, resolvedDocId), reactivatePatch);
-    return resolvedDocId;
-  }
-
-  const candidateName = client.name !== undefined
-    ? String(client.name).trim()
-    : String(isOwnDocument ? (existingData?.name ?? '') : (existingData?.name ?? '')).trim();
-  const candidatePhone = client.phone !== undefined
-    ? String(client.phone).trim()
-    : String(existingData?.phone ?? '').trim();
-
-  if (!isOwnDocument) {
-    if (!candidateName || isGenericPlaceholderName(candidateName)) {
-      throw new Error('El nombre y apellido del cliente es obligatorio.');
-    }
-    if (!candidatePhone) {
-      throw new Error('El teléfono del cliente es obligatorio.');
-    }
-  }
-
-  // 4. Preservar metadatos canónicos e históricos
-  const resolvedCanonId = client.canonicalId || (client as any).canonicalUserId || existingData?.canonicalId || existingData?.canonicalUserId;
-  const resolvedCanonUserId = (client as any).canonicalUserId || client.canonicalId || existingData?.canonicalUserId || existingData?.canonicalId;
-  const resolvedCanonName = (client as any).canonicalName || existingData?.canonicalName;
-
-  const histSet = new Set<string>();
-  if (Array.isArray(existingData?.historicalIds)) existingData.historicalIds.forEach((h: any) => histSet.add(String(h)));
-  if (Array.isArray(client.historicalIds)) client.historicalIds.forEach((h: any) => histSet.add(String(h)));
-  if (client.historicalId) histSet.add(String(client.historicalId));
-  if (existingData?.historicalId) histSet.add(String(existingData.historicalId));
-  if ((client as any).oldId) histSet.add(String((client as any).oldId));
-  if ((client as any).oldPhone) histSet.add(String((client as any).oldPhone));
-  if (client.id && String(client.id) !== finalClientId) {
-    histSet.add(String(client.id));
-  }
-  const resolvedHistoricalIds = Array.from(histSet);
-
-  // Deuda: aislada por complejo. NUNCA copiar debt de otra sede
-  let assignedDebt: number | undefined = undefined;
-  if (client.debt !== undefined) {
-    assignedDebt = Number(client.debt);
-  } else if (isOwnDocument && existingData?.debt !== undefined) {
-    assignedDebt = Number(existingData.debt);
-  } else {
-    assignedDebt = 0;
-  }
-
-  const preservedComplexId = (isOwnDocument && existingData?.complexId) ? existingData.complexId : targetId;
-
-  const mergedAssociatedIds = Array.from(new Set([
-    ...(isOwnDocument && Array.isArray(existingData?.associatedComplexIds) ? existingData.associatedComplexIds.map(String) : []),
-    targetId
-  ]));
-
-  const resolvedStatus = client.status !== undefined
-    ? client.status
-    : ((isOwnDocument && existingData?.status && existingData.status !== 'inactivo') ? existingData.status : 'activo');
-
-  const payload: any = {
-    id: finalClientId,
-    name: candidateName || 'Cliente',
-    phone: candidatePhone,
-    email: (client.email !== undefined ? client.email : (existingData?.email || '')).trim(),
-    address: client.address !== undefined ? client.address : (existingData?.address || existingData?.city || ''),
-    city: client.city !== undefined ? client.city : (client.address !== undefined ? client.address : (existingData?.city || existingData?.address || '')),
-    preferredFoot: client.preferredFoot !== undefined ? client.preferredFoot : (existingData?.preferredFoot || ''),
-    birthDate: client.birthDate !== undefined ? client.birthDate : (existingData?.birthDate || ''),
-    gender: client.gender !== undefined ? client.gender : (existingData?.gender || ''),
-    category: client.category !== undefined ? client.category : (isOwnDocument ? existingData?.category : 'jugador') || 'jugador',
-    status: resolvedStatus,
-    isActivated: client.isActivated !== undefined ? client.isActivated : (isOwnDocument ? (existingData?.isActivated ?? false) : false),
-    acquisitionChannel: client.acquisitionChannel !== undefined ? client.acquisitionChannel : (isOwnDocument ? existingData?.acquisitionChannel : 'WhatsApp') || 'WhatsApp',
-    acquisitionDate: (isOwnDocument && existingData?.acquisitionDate) || client.acquisitionDate || client.created_at || dateStr,
-    acquisitionTime: (isOwnDocument && existingData?.acquisitionTime) || client.acquisitionTime || timeStr,
-    activationDate: client.activationDate !== undefined ? client.activationDate : (isOwnDocument ? (existingData?.activationDate || null) : null),
-    activationTime: client.activationTime !== undefined ? client.activationTime : (isOwnDocument ? (existingData?.activationTime || null) : null),
-    complexId: preservedComplexId,
-    complexName: (isOwnDocument && existingData?.complexName) || client.complexName || targetId,
-    associatedComplexIds: mergedAssociatedIds,
-    ...(isOwnDocument && Array.isArray(existingData?.hiddenForComplexIds)
-      ? { hiddenForComplexIds: existingData.hiddenForComplexIds.map(String).filter((id: string) => !aliases.includes(id)) }
-      : {}),
-    ...(isOwnDocument && Array.isArray(existingData?.deletedByComplexIds)
-      ? { deletedByComplexIds: existingData.deletedByComplexIds.map(String).filter((id: string) => !aliases.includes(id)) }
-      : {}),
-    totalBookings: isOwnDocument ? (client.totalBookings !== undefined ? Number(client.totalBookings) : Number(existingData?.totalBookings ?? 0)) : (client.totalBookings !== undefined ? Number(client.totalBookings) : 0),
-    totalMatchesPlayed: isOwnDocument ? (client.totalMatchesPlayed !== undefined ? Number(client.totalMatchesPlayed) : Number(existingData?.totalMatchesPlayed ?? existingData?.matches_played ?? 0)) : 0,
-    participatedMatches: isOwnDocument ? (client.participatedMatches !== undefined ? Number(client.participatedMatches) : Number(existingData?.participatedMatches ?? 0)) : 0,
-    lastGameDate: isOwnDocument ? (client.lastGameDate !== undefined ? client.lastGameDate : (existingData?.lastGameDate || '')) : (client.lastGameDate || ''),
-    lastGameTime: isOwnDocument ? (client.lastGameTime !== undefined ? client.lastGameTime : (existingData?.lastGameTime || '')) : (client.lastGameTime || ''),
-    debt: assignedDebt,
-    notes: client.notes !== undefined ? client.notes : (isOwnDocument ? (existingData?.notes || '') : ''),
-    ownerId: (isOwnDocument && existingData?.ownerId) || auth.currentUser?.uid || client.ownerId || '',
-    adminId: (isOwnDocument && existingData?.adminId) || client.adminId || '',
-    createdAt: (isOwnDocument && existingData?.createdAt) || client.createdAt || new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    ...(resolvedCanonId ? { canonicalId: resolvedCanonId } : {}),
-    ...(resolvedCanonUserId ? { canonicalUserId: resolvedCanonUserId } : {}),
-    ...(resolvedCanonName ? { canonicalName: resolvedCanonName } : {}),
-    ...(resolvedHistoricalIds.length > 0 ? { historicalIds: resolvedHistoricalIds } : {})
-  };
-
-  await setDoc(doc(db, USERS_COLLECTION, finalClientId), payload, { merge: true });
-
-  // 5. Propagación en cascada selectiva (cache-first + solo cuando nombre o teléfono cambiaron)
-  const newName = payload.name;
-  const newPhone = payload.phone;
-  const oldPhoneVal = (client as any).oldPhone || existingData?.phone;
-  const oldIdVal = (client as any).oldId || client.id;
-  const normNewPhone = normalizePhoneNumber(newPhone);
-  const normOldPhone = normalizePhoneNumber(oldPhoneVal);
-
-  const runCascade = shouldRunClientCascade({
-    finalClientId,
-    oldId: oldIdVal,
-    oldPhone: (client as any).oldPhone,
-    existingName: existingData?.name,
-    existingPhone: existingData?.phone,
-    newName,
-    newPhone,
-    isNewOrUnmatched: !isOwnDocument,
-  });
-
-  if (runCascade) {
-    const bookingPatchesForCache: Array<{ id: string; patch: Record<string, any> }> = [];
-    const bookingDatesForInvalidation: string[] = [];
-    const opPatchesForCache: Array<{ id: string; patch: Record<string, any> }> = [];
-    let anyWriteCommitted = false;
-
-    try {
-      // A. Actualizar bookings del cliente (caché compartida primero; queries acotadas por cliente con continuación paginada si satura limit(200))
-      const cachedBookingsLookup = getCachedFullComplexBookings(targetId);
-      let bookingEntries: Array<{ id: string; data: any }> = [];
-      if (cachedBookingsLookup.hit) {
-        bookingEntries = cachedBookingsLookup.rawDocs.map((b) => ({ id: String(b.id), data: b }));
-      } else {
-        const clientIdCandidates = Array.from(
-          new Set(
-            [finalClientId, String(oldIdVal ?? '')]
-              .map((s) => s.trim())
-              .filter((s) => s && s !== '0' && !s.startsWith('derived_'))
-          )
-        );
-        const phoneCandidates = Array.from(
-          new Set(
-            [oldPhoneVal ? String(oldPhoneVal).trim() : '', newPhone ? String(newPhone).trim() : '']
-              .filter(Boolean)
-          )
-        );
-        const targetedBookingQueries = [
-          ...clientIdCandidates.flatMap((cidVal) => [
-            query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId), where('userId', '==', cidVal), limit(200)),
-            query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId), where('host_id', '==', cidVal), limit(200)),
-          ]),
-          ...phoneCandidates.flatMap((pVal) => [
-            query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId), where('userPhone', '==', pVal), limit(200)),
-            query(collection(db, BOOKINGS_COLLECTION), where('complexId', '==', targetId), where('clientPhone', '==', pVal), limit(200)),
-          ]),
-        ];
-        const byBookingId = new Map<string, any>();
-        const snaps = await Promise.all(
-          targetedBookingQueries.map((qRef) => getDocs(qRef))
-        );
-        let isBookingsQuerySaturated = false;
-        for (const s of snaps) {
-          if (s.docs.length >= 200) {
-            isBookingsQuerySaturated = true;
-          }
-          s.docs.forEach((d) => {
-            if (!byBookingId.has(d.id)) {
-              byBookingId.set(d.id, d.data());
-            }
-          });
-        }
-        if (isBookingsQuerySaturated) {
-          const paginated = await paginateComplexCollectionByDocId({
-            collectionName: BOOKINGS_COLLECTION,
-            complexId: targetId,
-            pageSize: 200,
-          });
-          paginated.entries.forEach((entry) => {
-            if (!byBookingId.has(entry.id)) {
-              byBookingId.set(entry.id, entry.data);
-            }
-          });
-        }
-        bookingEntries = Array.from(byBookingId.entries()).map(([id, data]) => ({ id, data }));
-      }
-
-      const pendingUpdates: Array<{
-        kind: 'booking' | 'operation';
-        id: string;
-        ref: any;
-        patch: Record<string, any>;
-        bookingDate?: string | null;
-      }> = [];
-
-      for (const { id: bId, data: bData } of bookingEntries) {
-        let shouldUpdate = false;
-        const bPatch: Record<string, any> = {};
-
-        const isHost = (
-          (bData.userId && (String(bData.userId) === finalClientId || String(bData.userId) === String(oldIdVal))) ||
-          (bData.host_id && (String(bData.host_id) === finalClientId || String(bData.host_id) === String(oldIdVal))) ||
-          (normOldPhone && normalizePhoneNumber(bData.userPhone || bData.host_phone || bData.clientPhone) === normOldPhone)
-        );
-
-        if (isHost) {
-          const curNameMatch =
-            String(bData.userName || '') === newName &&
-            String(bData.clientName || '') === newName &&
-            String(bData.host_name || '') === newName;
-          const curPhoneMatch =
-            String(bData.userPhone || '') === newPhone &&
-            String(bData.clientPhone || '') === newPhone &&
-            String(bData.host_phone || '') === newPhone;
-          if (!curNameMatch || !curPhoneMatch) {
-            shouldUpdate = true;
-            bPatch.userName = newName;
-            bPatch.clientName = newName;
-            bPatch.host_name = newName;
-            bPatch.userPhone = newPhone;
-            bPatch.clientPhone = newPhone;
-            bPatch.host_phone = newPhone;
-          }
-        }
-
-        if (Array.isArray(bData.players) && bData.players.length > 0) {
-          let playersChanged = false;
-          const updatedPlayers = bData.players.map((p: any) => {
-            if (!p) return p;
-            const pId = String(p.id || p.userId || '');
-            const pNorm = normalizePhoneNumber(p.phone || '');
-            const isMatch = (
-              (pId && (pId === finalClientId || pId === String(oldIdVal))) ||
-              (normOldPhone && pNorm && pNorm === normOldPhone) ||
-              (normNewPhone && pNorm && pNorm === normNewPhone)
-            );
-            if (isMatch && (String(p.name || '') !== newName || String(p.phone || '') !== newPhone)) {
-              playersChanged = true;
-              return {
-                ...p,
-                name: newName,
-                phone: newPhone
-              };
-            }
-            return p;
-          });
-
-          if (playersChanged) {
-            shouldUpdate = true;
-            bPatch.players = updatedPlayers;
-          }
-        }
-
-        if (shouldUpdate) {
-          const d = extractCanonicalBookingDate(bData);
-          pendingUpdates.push({
-            kind: 'booking',
-            id: bId,
-            ref: doc(db, BOOKINGS_COLLECTION, bId),
-            patch: bPatch,
-            bookingDate: d && isValidIsoDate(d) ? d : null,
-          });
-        }
-      }
-
-      // B. Actualizar operations del cliente (caché/EntityStore primero; queries acotadas con continuación paginada si satura limit(200))
-      const cachedOps = sharedSubscribeOperations.getCached(targetId);
-      let opEntries: Array<{ id: string; data: any }> = [];
-      if (cachedOps) {
-        opEntries = cachedOps.map((op) => ({ id: String(op.id), data: op }));
-      } else {
-        const clientIdCandidates = Array.from(
-          new Set(
-            [finalClientId, String(oldIdVal ?? '')]
-              .map((s) => s.trim())
-              .filter((s) => s && s !== '0' && !s.startsWith('derived_'))
-          )
-        );
-        const phoneCandidates = Array.from(
-          new Set(
-            [oldPhoneVal ? String(oldPhoneVal).trim() : '', newPhone ? String(newPhone).trim() : '']
-              .filter(Boolean)
-          )
-        );
-        const targetedOpQueries = [
-          ...clientIdCandidates.flatMap((cidVal) => [
-            query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId), where('userId', '==', cidVal), limit(200)),
-            query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId), where('clientId', '==', cidVal), limit(200)),
-          ]),
-          ...phoneCandidates.flatMap((pVal) => [
-            query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId), where('userPhone', '==', pVal), limit(200)),
-            query(collection(db, OPERATIONS_COLLECTION), where('complexId', '==', targetId), where('clientPhone', '==', pVal), limit(200)),
-          ]),
-        ];
-        const byOpId = new Map<string, any>();
-        const opSnaps = await Promise.all(
-          targetedOpQueries.map((qRef) => getDocs(qRef))
-        );
-        let isOpsQuerySaturated = false;
-        for (const s of opSnaps) {
-          if (s.docs.length >= 200) {
-            isOpsQuerySaturated = true;
-          }
-          s.docs.forEach((d) => {
-            if (!byOpId.has(d.id)) {
-              byOpId.set(d.id, d.data());
-            }
-          });
-        }
-        if (isOpsQuerySaturated) {
-          const paginatedOps = await paginateComplexCollectionByDocId({
-            collectionName: OPERATIONS_COLLECTION,
-            complexId: targetId,
-            pageSize: 200,
-          });
-          paginatedOps.entries.forEach((entry) => {
-            if (!byOpId.has(entry.id)) {
-              byOpId.set(entry.id, entry.data);
-            }
-          });
-        }
-        opEntries = Array.from(byOpId.entries()).map(([id, data]) => ({ id, data }));
-      }
-
-      for (const { id: opId, data: opData } of opEntries) {
-        const isOpMatch = (
-          (opData.userId && (String(opData.userId) === finalClientId || String(opData.userId) === String(oldIdVal))) ||
-          (opData.clientId && (String(opData.clientId) === finalClientId || String(opData.clientId) === String(oldIdVal))) ||
-          (normOldPhone && normalizePhoneNumber(opData.userPhone || opData.clientPhone) === normOldPhone)
-        );
-
-        const opAlreadySynced =
-          String(opData.userName || '') === newName &&
-          String(opData.clientName || '') === newName &&
-          String(opData.userPhone || '') === newPhone &&
-          String(opData.clientPhone || '') === newPhone;
-
-        if (isOpMatch && !opAlreadySynced) {
-          const opPatch = {
-            userName: newName,
-            clientName: newName,
-            userPhone: newPhone,
-            clientPhone: newPhone
-          };
-          pendingUpdates.push({
-            kind: 'operation',
-            id: opId,
-            ref: doc(db, OPERATIONS_COLLECTION, opId),
-            patch: opPatch,
-          });
-        }
-      }
-
-      // C. Ejecutar actualizaciones en bloques de hasta 400 escrituras y actualizar cachés tras cada commit exitoso
-      for (let offset = 0; offset < pendingUpdates.length; offset += SAFE_WRITE_BATCH_CHUNK_SIZE) {
-        const chunk = pendingUpdates.slice(offset, offset + SAFE_WRITE_BATCH_CHUNK_SIZE);
-        const chunkBatch = writeBatch(db);
-        chunk.forEach((item) => {
-          chunkBatch.update(item.ref, item.patch);
-        });
-        await chunkBatch.commit();
-        anyWriteCommitted = true;
-
-        const chunkBookingPatches: Array<{ id: string; patch: Record<string, any> }> = [];
-        chunk.forEach((item) => {
-          if (item.kind === 'booking') {
-            chunkBookingPatches.push({ id: item.id, patch: item.patch });
-            bookingPatchesForCache.push({ id: item.id, patch: item.patch });
-            if (item.bookingDate) {
-              bookingDatesForInvalidation.push(item.bookingDate);
-            }
-          } else {
-            patchFinanceEntityInCache(targetId, 'operations', item.id, item.patch);
-            opPatchesForCache.push({ id: item.id, patch: item.patch });
-          }
-        });
-        if (chunkBookingPatches.length > 0) {
-          patchBookingsInCache(targetId, chunkBookingPatches);
-        }
-      }
-    } finally {
-      if (anyWriteCommitted) {
-        if (bookingPatchesForCache.length > 0) {
-          const sortedDates = bookingDatesForInvalidation.sort();
-          invalidateBookingsCache(targetId, {
-            ...(sortedDates.length > 0
-              ? { range: { startDate: sortedDates[0], endDate: sortedDates[sortedDates.length - 1] } }
-              : {}),
-            bookingIds: bookingPatchesForCache.map((p) => p.id),
-            preserveEntityStore: true,
-            preserveFullComplex: true,
-            preservePageListOnUpdate: true,
-            preserveAgendaSections: true,
-            preserveRangeEntries: true,
-            mutationKind: 'updated_owner',
-            affectsFinance: opPatchesForCache.length > 0,
-            affectsSchedule: false,
-            affectsStatus: false,
-            affectsMembership: false,
-            reason: 'client_cascade_updated',
-          });
-        }
-        if (opPatchesForCache.length > 0) {
-          invalidateFinanceCache(targetId, {
-            collections: ['operations'],
-            operationIds: opPatchesForCache.map((p) => p.id),
-            affectsPending: false,
-            userIds: [finalClientId],
-            reason: 'client_cascade_updated',
-          });
-        }
-      }
-    }
-  }
-
-  return finalClientId;
+  return saveClientWithAdapter(
+    complexId,
+    client,
+    getFirestoreSyncClientMutationAdapter()
+  );
 }
 
 /**
@@ -4008,28 +3607,13 @@ export function formatPhoneForWhatsApp(rawPhone?: string | null): string {
  * y fichas de clientes en otros complejos o ERP central.
  */
 export async function deleteClientInFirestore(clientId: string | number, complexId?: string): Promise<void> {
-  const strId = String(clientId || '').trim();
-  if (!strId || strId === '0' || strId.startsWith('derived_')) return;
-
-  const targetId = String(complexId || '').trim();
-  if (!targetId) return;
-  const aliases = getComplexAliasIds(targetId);
-
-  try {
-    const uRef = doc(db, USERS_COLLECTION, strId);
-    await updateDoc(uRef, {
-      hiddenForComplexIds: arrayUnion(...aliases),
-      associatedComplexIds: arrayRemove(...aliases),
-      updatedAt: new Date().toISOString()
-    });
-    console.log(`[Firestore] Cliente ${strId} ocultado para sede ${targetId} de forma no destructiva`);
-  } catch (e: any) {
-    if (e?.code === 'not-found') {
-      return;
-    }
-    console.error('[Firestore] Error ocultando cliente de sede:', e);
-    throw e;
-  }
+  return deleteClientNonDestructiveWithAdapter(clientId, complexId, {
+    updateClientFields: async (id, patch) => {
+      await updateDoc(doc(db, USERS_COLLECTION, id), patch);
+    },
+    arrayUnion: (...els) => arrayUnion(...els),
+    arrayRemove: (...els) => arrayRemove(...els),
+  });
 }
 
 // -------------------------------------------------------------
@@ -4143,7 +3727,7 @@ export function clearFirestoreSyncSessionState(): void {
       clearFn();
     } catch {}
   }
-  rawClientsByComplexMap.clear();
+  resetClientsQueryStateForTests();
   seededComplexesTracker.clear();
 }
 
@@ -5986,6 +5570,7 @@ export async function settleFiadoTransaction(params: {
 
   // Restar de la deuda del cliente si pertenece a la sede de la transacción
   const targetUserId = params.userId || txData.userId;
+  let updatedTargetUserDebt: number | null = null;
   if (targetUserId && params.fiadoAmount > 0) {
     try {
       const userRef = doc(db, USERS_COLLECTION, String(targetUserId));
@@ -5997,10 +5582,12 @@ export async function settleFiadoTransaction(params: {
         const txComplex = txData.complexId;
         if (!uOrigin || isSameComplex(uOrigin, txComplex)) {
           const currentDebt = Math.max(0, Number(uData?.debt || 0));
+          const nextDebt = Math.max(0, currentDebt - Number(params.fiadoAmount));
           t.update(userRef, {
-            debt: Math.max(0, currentDebt - Number(params.fiadoAmount)),
+            debt: nextDebt,
             updatedAt: serverTimestamp()
           });
+          updatedTargetUserDebt = nextDebt;
         }
       });
     } catch (err) {
@@ -6009,6 +5596,9 @@ export async function settleFiadoTransaction(params: {
   }
   if (txData?.complexId) {
     const cleanTxComplexId = String(txData.complexId).trim();
+    if (updatedTargetUserDebt !== null && targetUserId) {
+      patchClientDebtInCache(cleanTxComplexId, String(targetUserId), updatedTargetUserDebt);
+    }
     patchFinanceEntityInCache(cleanTxComplexId, 'transactions', params.transactionId, {
       payments: updatedPayments,
       paymentStatus: stillHasFiado ? 'fiado' : 'paid',
@@ -6546,6 +6136,20 @@ export async function createOperationWithInitialPayment(
 
   if (!(result as any)?.alreadyProcessed && params.complexId) {
     const cleanOpComplexId = String(params.complexId).trim();
+    if (
+      resolvedParamUserId &&
+      !isSyntheticUserId(resolvedParamUserId) &&
+      Number((result as any).currentAccountDebtAmount || 0) > 0
+    ) {
+      const cachedClient = getCachedClientById(cleanOpComplexId, resolvedParamUserId, { allowStale: true });
+      if (cachedClient && (!cachedClient.complexId || isSameComplex(cachedClient.complexId, cleanOpComplexId))) {
+        patchClientDebtInCache(
+          cleanOpComplexId,
+          resolvedParamUserId,
+          Math.max(0, Number(cachedClient.debt || 0) + Number((result as any).currentAccountDebtAmount || 0))
+        );
+      }
+    }
     const opTargetBookingId = params.bookingId ? String(params.bookingId).trim() : null;
     if (updatedBooking && opTargetBookingId) {
       patchBookingsInCache(cleanOpComplexId, [
@@ -6647,13 +6251,18 @@ async function precheckUserDocAccessible(
 ): Promise<boolean> {
   if (isSyntheticUserId(userId)) return false;
   const strUid = String(userId).trim();
-  const cachedRaw = rawClientsByComplexMap.get(targetComplexId);
-  if (cachedRaw && cachedRaw.has(strUid)) {
+  const cached = getCachedClientById(targetComplexId, strUid, { allowStale: true });
+  if (cached) {
     return true;
   }
   try {
-    const snap = await getDoc(doc(db, USERS_COLLECTION, strUid));
-    return snap.exists();
+    const pointRes = await fetchClientByIdCore({
+      complexId: targetComplexId,
+      clientId: strUid,
+      allowHidden: true,
+      adapter: firestoreSyncClientQueryAdapter,
+    });
+    return pointRes.found;
   } catch (err) {
     if (isPermissionDeniedError(err)) {
       return false;
@@ -6854,13 +6463,15 @@ export async function registerOperationPayment(
       });
 
       // 3.4 Reducir users/{userId}.debt exactamente por clearedDebt si aplica (con clamp >= 0)
+      let nextUserDebt: number | null = null;
       if (clearedDebt > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
         const uOrigin = uData?.complexId;
         if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
+          nextUserDebt = Math.max(0, currentUserDebt - clearedDebt);
           t.update(userRef, {
-            debt: Math.max(0, currentUserDebt - clearedDebt),
+            debt: nextUserDebt,
             updatedAt: serverTimestamp()
           });
         }
@@ -6891,10 +6502,14 @@ export async function registerOperationPayment(
         clearedCurrentAccountDebt: clearedDebt,
         totalCollected: balances.totalCollected,
         netCollected: balances.netCollected,
+        nextUserDebt,
       };
     });
 
     if (!(result as any)?.alreadyProcessed && targetComplexId) {
+      if ((result as any).nextUserDebt !== null && (result as any).nextUserDebt !== undefined && opUserId) {
+        patchClientDebtInCache(targetComplexId, opUserId, Number((result as any).nextUserDebt));
+      }
       patchFinanceEntityInCache(targetComplexId, 'operations', params.operationId, {
         totalCollected: (result as any).totalCollected,
         netCollected: (result as any).netCollected,
@@ -7098,6 +6713,7 @@ export async function registerHistoricalDebtPayment(
   });
 
   if (!histResult.alreadyProcessed) {
+    patchClientDebtInCache(params.complexId, String(params.userId), Number(histResult.remainingDebt));
     const nowMs = Date.now();
     invalidateFinanceCache(params.complexId, {
       collections: ['financial_movements'],
@@ -7532,10 +7148,14 @@ export async function cancelOperationWithSettlement(
       const uOrigin = uData?.complexId;
       if (!uOrigin || isSameComplex(uOrigin, params.complexId)) {
         const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
+        const nextDebtVal = Math.max(0, currentUserDebt - debtToExtinguish);
         t.update(userRef, {
-          debt: Math.max(0, currentUserDebt - debtToExtinguish),
+          debt: nextDebtVal,
           updatedAt: serverTimestamp()
         });
+        if (opUserId) {
+          patchClientDebtInCache(params.complexId, opUserId, nextDebtVal);
+        }
       }
     }
 
@@ -8179,19 +7799,25 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
           }
         });
 
+        let revertedDebtValue: number | null = null;
         if (debtRevert && userDocRef && userDocSnap && userDocSnap.exists()) {
           const uData = userDocSnap.data();
           const uOrigin = uData?.complexId;
           if (!uOrigin || isSameComplex(uOrigin, debtRevert.opComplex)) {
             const currentDebt = Math.max(0, Number(uData?.debt || 0));
+            const nextDebt = Math.max(0, currentDebt - debtRevert.debtAmt);
             t.update(userDocRef, {
-              debt: Math.max(0, currentDebt - debtRevert.debtAmt),
+              debt: nextDebt,
               updatedAt: serverTimestamp()
             });
+            revertedDebtValue = nextDebt;
           }
         }
 
         refsInsideTx.forEach((ref) => t.delete(ref));
+        if (revertedDebtValue !== null && debtRevert) {
+          patchClientDebtInCache(debtRevert.opComplex, debtRevert.userId, revertedDebtValue);
+        }
       });
     };
 
@@ -8483,13 +8109,15 @@ export async function registerOperationPaymentsBatch(params: {
       });
 
       // Descontar users/{userId}.debt con clamp >= 0
+      let nextUserDebt: number | null = null;
       if (clearedDebt > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
         const uOrigin = uData?.complexId;
         if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
+          nextUserDebt = Math.max(0, currentUserDebt - clearedDebt);
           t.update(userRef, {
-            debt: Math.max(0, currentUserDebt - clearedDebt),
+            debt: nextUserDebt,
             updatedAt: serverTimestamp()
           });
         }
@@ -8520,10 +8148,14 @@ export async function registerOperationPaymentsBatch(params: {
         clearedCurrentAccountDebt: clearedDebt,
         totalCollected: balances.totalCollected,
         netCollected: balances.netCollected,
+        nextUserDebt,
       };
     });
 
     if (!(result as any)?.alreadyProcessed && targetComplexId) {
+      if ((result as any).nextUserDebt !== null && (result as any).nextUserDebt !== undefined && opUserId) {
+        patchClientDebtInCache(targetComplexId, opUserId, Number((result as any).nextUserDebt));
+      }
       patchFinanceEntityInCache(targetComplexId, 'operations', params.operationId, {
         totalCollected: (result as any).totalCollected,
         netCollected: (result as any).netCollected,
@@ -8809,6 +8441,7 @@ export async function settleLegacyOrVirtualDebt(params: {
       const canTouchUser = await precheckUserDocAccessible(settleClientId, targetComplexId);
       if (canTouchUser) {
         const userRef = doc(db, USERS_COLLECTION, settleClientId);
+        let settledNextDebt: number | null = null;
         await runTransaction(db, async (t) => {
           const userSnap = await t.get(userRef);
           if (!userSnap.exists()) return;
@@ -8816,12 +8449,16 @@ export async function settleLegacyOrVirtualDebt(params: {
           const uOrigin = uData?.complexId;
           if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
             const currentDebt = Math.max(0, Number(uData?.debt || 0));
+            settledNextDebt = Math.max(0, currentDebt - totalAmount);
             t.update(userRef, {
-              debt: Math.max(0, currentDebt - totalAmount),
+              debt: settledNextDebt,
               updatedAt: serverTimestamp()
             });
           }
         });
+        if (settledNextDebt !== null) {
+          patchClientDebtInCache(targetComplexId, settleClientId, settledNextDebt);
+        }
       }
     } catch (uErr) {
       console.warn('[Firestore] Error actualizando deuda de usuario:', uErr);
@@ -8943,8 +8580,8 @@ export async function registerBookingPaymentInFirestore(params: {
       const hasOpDebt = opExists && Number(opDataExisting?.currentAccountDebtAmount || 0) > 0;
       const resolvedDebtUserId = opDataExisting?.userId || bookingClientId;
       if (!canReadUserNow && hasOpDebt && !isSyntheticUserId(resolvedDebtUserId)) {
-        const cachedRaw = rawClientsByComplexMap.get(targetComplexId);
-        canReadUserNow = Boolean(cachedRaw && cachedRaw.has(String(resolvedDebtUserId)));
+        const cachedClient = getCachedClientById(targetComplexId, String(resolvedDebtUserId), { allowStale: true });
+        canReadUserNow = Boolean(cachedClient);
       }
 
       const userRef = (hasOpDebt && canReadUserNow && !isSyntheticUserId(resolvedDebtUserId))
@@ -9061,13 +8698,15 @@ export async function registerBookingPaymentInFirestore(params: {
       }
 
       // 2.4 Descontar deuda de usuario si correspondía
+      let bookingPayNextUserDebt: number | null = null;
       if (clearedDebt > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
         const uOrigin = uData?.complexId;
         if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
+          bookingPayNextUserDebt = Math.max(0, currentUserDebt - clearedDebt);
           t.update(userRef, {
-            debt: Math.max(0, currentUserDebt - clearedDebt),
+            debt: bookingPayNextUserDebt,
             updatedAt: serverTimestamp()
           });
         }
@@ -9136,6 +8775,7 @@ export async function registerBookingPaymentInFirestore(params: {
         success: true,
         movementId: movId,
         bookingPatch: bookingUpdatePayload,
+        nextUserDebt: bookingPayNextUserDebt,
         opPatch: {
           totalCollected: newPaid,
           netCollected: opExists && opDataExisting ? newPaid - (opDataExisting.totalRefunded || 0) : newPaid,
@@ -9146,6 +8786,9 @@ export async function registerBookingPaymentInFirestore(params: {
       };
     });
     if (!(txRes as any)?.alreadyProcessed) {
+      if ((txRes as any).nextUserDebt !== null && (txRes as any).nextUserDebt !== undefined && resolvedClientIdForCache) {
+        patchClientDebtInCache(targetComplexId, resolvedClientIdForCache, Number((txRes as any).nextUserDebt));
+      }
       if ((txRes as any).bookingPatch) {
         const cleanPatch = { ...(txRes as any).bookingPatch };
         delete cleanPatch.updatedAt;
@@ -9428,10 +9071,18 @@ export async function cancelBookingWithPolicy(
         const uOrigin = uData?.complexId;
         if (!uOrigin || isSameComplex(uOrigin, targetComplexId || params.complexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
+          const nextUserDebt = Math.max(0, currentUserDebt - debtToExtinguish);
           t.update(userRef, {
-            debt: Math.max(0, currentUserDebt - debtToExtinguish),
+            debt: nextUserDebt,
             updatedAt: serverTimestamp()
           });
+          if (userIdToSync && !isSyntheticUserId(userIdToSync)) {
+            patchClientDebtInCache(
+              String(targetComplexId || params.complexId),
+              userIdToSync,
+              nextUserDebt
+            );
+          }
         }
       }
     }

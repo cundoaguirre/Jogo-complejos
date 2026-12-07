@@ -955,6 +955,28 @@ export function invalidateFinanceCache(
           if (entryUserId) {
             return userIdSet.has(entryUserId);
           }
+          const metaIds = Array.isArray((entry.extraMeta as any)?.playerCandidateIds)
+            ? ((entry.extraMeta as any).playerCandidateIds as any[])
+                .map((id) => String(id ?? '').trim())
+                .filter(Boolean)
+            : [];
+          if (metaIds.length > 0) {
+            return metaIds.some((id) => userIdSet.has(id));
+          }
+          const scopeKeyStr = String(entry.filters?.scopeKey ?? '').trim();
+          if (scopeKeyStr) {
+            const idsMatch = /(?:^|\|)ids:([^|]*)/.exec(scopeKeyStr);
+            const scopeIds = idsMatch?.[1]
+              ? idsMatch[1]
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+              : [];
+            if (scopeIds.length > 0) {
+              return scopeIds.some((id) => userIdSet.has(id));
+            }
+            return false;
+          }
           return true;
         }
         return true;

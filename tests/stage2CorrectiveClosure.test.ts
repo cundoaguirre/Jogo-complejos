@@ -9,6 +9,7 @@ import ts from 'typescript';
 import * as sharedDataNs from '../src/shared/data';
 import * as bookingsNs from '../src/lib/bookings';
 import * as financeQueriesNs from '../src/lib/financeQueries';
+import * as clientsNs from '../src/lib/clients';
 import {
   sharedEntityStore,
   sharedQueryPageStore,
@@ -382,6 +383,9 @@ function loadFirestoreSyncWithMocks(firestoreMocks: Record<string, any>): typeof
     }
     if (specifier === './financeQueries') {
       return financeQueriesNs;
+    }
+    if (specifier === './clients') {
+      return clientsNs;
     }
     return nodeRequire(specifier);
   };

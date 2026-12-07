@@ -11,6 +11,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import * as sharedDataNs from '../src/shared/data';
 import * as bookingsNs from '../src/lib/bookings';
 import * as financeQueriesNs from '../src/lib/financeQueries';
+import * as clientsNs from '../src/lib/clients';
 import {
   resetClientSessionState,
   resetSharedDataStoresForTests,
@@ -652,6 +653,7 @@ function createInMemoryFirestoreSyncEnv(initialDocs: Array<{ collection: string;
     if (specifier === '../shared/data') return sharedDataNs;
     if (specifier === './bookings') return bookingsNs;
     if (specifier === './financeQueries') return financeQueriesNs;
+    if (specifier === './clients') return clientsNs;
     return nodeRequire(specifier);
   };
 

@@ -474,7 +474,11 @@ export async function fetchPlayerCommercialFinanceData(
             representation: 'firestore_raw',
             updatedAtMs: requestStartedAtMs,
             expectedEpoch: startOpsEpoch,
-            extraMeta: { playerScopeKey: keys.scopeKey },
+            extraMeta: {
+              playerScopeKey: keys.scopeKey,
+              playerCandidateIds: keys.candidateIds,
+              playerCandidatePhones: keys.candidatePhones,
+            },
           });
 
           sharedQueryPageStore.setCompleteResult({
@@ -487,7 +491,11 @@ export async function fetchPlayerCommercialFinanceData(
             representation: 'firestore_raw',
             updatedAtMs: requestStartedAtMs,
             expectedEpoch: startTxEpoch,
-            extraMeta: { playerScopeKey: keys.scopeKey },
+            extraMeta: {
+              playerScopeKey: keys.scopeKey,
+              playerCandidateIds: keys.candidateIds,
+              playerCandidatePhones: keys.candidatePhones,
+            },
           });
         }
 

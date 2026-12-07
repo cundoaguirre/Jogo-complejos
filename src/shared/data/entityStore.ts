@@ -370,14 +370,17 @@ export class EntityStore {
       collection: cleanCollection,
     });
 
+    const entityKey = buildEntityKey(cleanComplexId, cleanCollection, cleanDocId);
+    const existing = this.entriesByKey.get(entityKey);
+
     if (params.data && typeof params.data === 'object') {
-      const rawDocComplexId = (params.data as Record<string, any>).complexId;
-      if (
-        rawDocComplexId !== undefined &&
-        rawDocComplexId !== null &&
-        String(rawDocComplexId).trim() !== '' &&
-        String(rawDocComplexId).trim() !== cleanComplexId
-      ) {
+      const dataObj = params.data as Record<string, any>;
+      const rawDocComplexId = dataObj.complexId;
+      const cleanDocComplexId =
+        rawDocComplexId !== undefined && rawDocComplexId !== null
+          ? String(rawDocComplexId).trim()
+          : '';
+      if (cleanDocComplexId !== '' && cleanDocComplexId !== cleanComplexId) {
         throw new DataStoreError(
           `Contaminación cruzada bloqueada: el documento "${cleanDocId}" pertenece a "${String(rawDocComplexId)}" y no a "${cleanComplexId}".`,
           {
@@ -395,14 +398,12 @@ export class EntityStore {
       this.globalEpochFloor,
       this.epochsByComplexCollection.get(scopeKey) ?? 0
     );
-    const entityKey = buildEntityKey(cleanComplexId, cleanCollection, cleanDocId);
 
     if (params.expectedEpoch !== undefined && params.expectedEpoch !== currentEpoch) {
       return { stored: false, reason: 'stale_epoch', key: entityKey };
     }
 
     const updatedAtMs = params.updatedAtMs ?? Date.now();
-    const existing = this.entriesByKey.get(entityKey);
     const isPatch = params.mode === 'patch';
 
     const incomingFidelity: EntityFidelity =
@@ -1160,6 +1161,22 @@ export class EntityStore {
     }
 
     return removed;
+  }
+
+  listScopeComplexIds(collection: DataCollectionName): string[] {
+    const cleanCollection = assertValidScopeSegment(collection, 'collection');
+    const out = new Set<string>();
+    for (const [scopeKey, keySet] of this.keysByComplexCollection.entries()) {
+      if (!keySet || keySet.size === 0) continue;
+      const sepIdx = scopeKey.indexOf('::');
+      if (sepIdx < 0) continue;
+      const scopeComplex = scopeKey.slice(0, sepIdx);
+      const scopeCol = scopeKey.slice(sepIdx + 2);
+      if (scopeCol === cleanCollection && scopeComplex) {
+        out.add(scopeComplex);
+      }
+    }
+    return Array.from(out);
   }
 
   getStats(complexId?: string, collection?: DataCollectionName): EntityStoreStats {

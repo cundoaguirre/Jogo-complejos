@@ -1008,15 +1008,18 @@ test('ETAPA 2 — Integración transversal, eliminación de lecturas innecesaria
     assert.match(delProdBody, /limit\(50\)/);
     assert.equal(/collection\(db,\s*['"]transactions['"]\)/.test(delProdBody), false);
 
-    // saveClientInFirestore usa queries acotadas con limit(200) en lugar de escaneo completo
+    // saveClientInFirestore usa queries acotadas con limit(200) vía su adapter compartido en lugar de escaneo completo
+    const clientAdapterIdx = syncSrc.indexOf('function getFirestoreSyncClientMutationAdapter');
     const saveClientIdx = syncSrc.indexOf('export async function saveClientInFirestore');
-    assert.ok(saveClientIdx >= 0);
+    assert.ok(clientAdapterIdx >= 0);
+    assert.ok(saveClientIdx > clientAdapterIdx);
     const nextFnIdx = syncSrc.indexOf('export function formatPhoneForWhatsApp', saveClientIdx);
     const saveClientBody = syncSrc.slice(
-      saveClientIdx,
+      clientAdapterIdx,
       nextFnIdx > saveClientIdx ? nextFnIdx : saveClientIdx + 20000
     );
     assert.match(saveClientBody, /limit\(200\)/);
+    assert.match(saveClientBody, /saveClientWithAdapter/);
   });
 
   await t.test('8. Comparativa cuantificada ANTES vs DESPUÉS en sesión completa sobre complejo con historial acumulado', async () => {

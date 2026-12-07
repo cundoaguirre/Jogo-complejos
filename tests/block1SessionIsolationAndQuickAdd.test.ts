@@ -9,6 +9,7 @@ import ts from 'typescript';
 import * as sharedDataNs from '../src/shared/data';
 import * as bookingsNs from '../src/lib/bookings';
 import * as financeQueriesNs from '../src/lib/financeQueries';
+import * as clientsNs from '../src/lib/clients';
 import {
   getSessionGeneration,
   isSessionGenerationCurrent,
@@ -382,6 +383,9 @@ function loadFirestoreSyncWithMocks(
     if (specifier === './financeQueries') {
       return financeQueriesNs;
     }
+    if (specifier === './clients') {
+      return clientsNs;
+    }
     return nodeRequire(specifier);
   };
 
@@ -505,7 +509,7 @@ test('BLOQUE 1 / B1 — Aislamiento total de sesión, limpieza transversal y blo
         clientUpdates.push(users);
       });
       const clientSnapRecs = env.snapshots.filter((s) => s.target.collection === 'users');
-      assert.equal(clientSnapRecs.length, 2, 'subscribeToClients debe abrir 2 listeners canónicos');
+      assert.equal(clientSnapRecs.length, 1, 'subscribeToClients debe abrir exactamente 1 listener canónico (complexId == targetId)');
       clientSnapRecs[0].onNext(
         env.makeQuerySnap('users', [
           { id: 'cli_a1', data: { id: 'cli_a1', complexId, name: 'Cliente Confidencial A', phone: '1155550001' } },

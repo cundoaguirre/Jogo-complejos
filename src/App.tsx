@@ -54,8 +54,8 @@ import {
   fetchBookingById,
   subscribeToBookingsCacheInvalidation,
 } from './lib/bookings';
-import { doc, getDoc } from 'firebase/firestore';
-import { db, auth } from './lib/firebase';
+import { auth } from './lib/firebase';
+import { getSessionGeneration, isSessionGenerationCurrent } from './shared/data';
 import { 
   getActiveComplexId,
   formatBookingToMatch,
@@ -66,6 +66,7 @@ import {
   saveCourtInFirestore,
   deleteCourtInFirestore,
   subscribeToClients,
+  fetchClientById,
   getHiddenClientsForComplex,
   persistClientRegistration,
   saveClientInFirestore,
@@ -619,7 +620,7 @@ const UserDetailModal = ({
     ].filter(id => id && !String(id).startsWith('derived_'));
 
     if (isDerivedUser && candidateLookupIds.length > 0) {
-      // Resolver primero en memoria contra existingUsers antes de consultar Firestore
+      // Resolver primero en memoria contra existingUsers antes de consultar sharedEntityStore/Firestore
       const localMatch = existingUsers.find(u =>
         !u.isDerived && candidateLookupIds.some(cid => String(u.id) === String(cid) || String(u.canonicalId || '') === String(cid))
       );
@@ -640,16 +641,28 @@ const UserDetailModal = ({
         return;
       }
 
+      const targetComplexId = String(complexId || '').trim();
+      if (!targetComplexId) return;
+
       let isMounted = true;
+      const startGen = getSessionGeneration();
+      const targetUserKey = String(user.id || '');
       (async () => {
         try {
           for (const rawId of candidateLookupIds) {
-            const docId = String(rawId);
-            const userSnap = await getDoc(doc(db, 'users', docId));
-            if (userSnap.exists() && isMounted) {
-              const uData = userSnap.data();
+            if (!isMounted || !isSessionGenerationCurrent(startGen)) return;
+            const docId = String(rawId).trim();
+            if (!docId) continue;
+            const res = await fetchClientById({
+              complexId: targetComplexId,
+              clientId: docId,
+              allowHidden: true,
+            });
+            if (!isMounted || !isSessionGenerationCurrent(startGen)) return;
+            if (res.client) {
+              const uData = res.client as Record<string, any>;
               setCurrentUser(prev => {
-                if (!prev) return prev;
+                if (!prev || String(prev.id || '') !== targetUserKey) return prev;
                 return {
                   ...prev,
                   gender: toCanonicalGender(prev.gender || uData.gender || uData.sexo),
@@ -676,7 +689,7 @@ const UserDetailModal = ({
         isMounted = false;
       };
     }
-  }, [user, existingUsers]);
+  }, [user, existingUsers, complexId]);
 
   const {
     operations,
@@ -5611,13 +5624,20 @@ export default function App() {
 
     setSelectedUser(derivedUser);
 
+    const targetComplexId = String(activeComplexId || '').trim();
     const lookupDocId = candidateObj?.userId || candidateObj?.canonicalId || (strId && !strId.startsWith('phone_') && !strId.startsWith('derived_') ? strId : null);
-    if (lookupDocId) {
-      getDoc(doc(db, 'users', String(lookupDocId))).then(snap => {
-        if (snap.exists()) {
-          const u = snap.data();
+    if (lookupDocId && targetComplexId) {
+      const startGen = getSessionGeneration();
+      fetchClientById({
+        complexId: targetComplexId,
+        clientId: String(lookupDocId),
+        allowHidden: true,
+      }).then(res => {
+        if (!isSessionGenerationCurrent(startGen)) return;
+        if (res.client) {
+          const u = res.client as Record<string, any>;
           setSelectedUser(prev => {
-            if (!prev) return prev;
+            if (!prev || String(prev.id) !== derivedId) return prev;
             return {
               ...prev,
               gender: toCanonicalGender(prev.gender || u.gender || u.sexo),
