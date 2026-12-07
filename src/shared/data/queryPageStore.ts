@@ -723,6 +723,49 @@ export class QueryPageStore {
     return true;
   }
 
+  /**
+   * Remueve un `documentId` eliminado explícitamente de una entrada `complete` e íntegra
+   * (p. ej. `FULL_COMPLEX` tras `deleteBookingFromCache`) sin disparar relectura completa.
+   */
+  removeDocIdFromIntactCompleteQuery(
+    descriptor: QueryIdentityDescriptor,
+    documentId: string,
+    options?: { updatedAtMs?: number }
+  ): boolean {
+    const cleanDocId = String(documentId ?? '').trim();
+    if (!cleanDocId) return false;
+
+    const queryKey = buildCanonicalQueryKey(descriptor);
+    const entry = this.queriesByKey.get(queryKey);
+    if (!entry) return false;
+
+    const currentEpoch = this.entityStore.getCollectionEpoch(entry.complexId, entry.collection);
+    if (
+      entry.forcedStale ||
+      entry.integrityBroken ||
+      entry.completeness !== 'complete' ||
+      entry.status !== 'success' ||
+      entry.epoch !== currentEpoch
+    ) {
+      return false;
+    }
+
+    if (!entry.docIds.includes(cleanDocId)) {
+      return false;
+    }
+
+    entry.docIds = entry.docIds.filter((id) => id !== cleanDocId);
+    entry.pages = entry.pages.map((p) =>
+      p.docIds.includes(cleanDocId)
+        ? { ...p, docIds: p.docIds.filter((id) => id !== cleanDocId) }
+        : p
+    );
+    if (options?.updatedAtMs !== undefined) {
+      entry.updatedAtMs = options.updatedAtMs;
+    }
+    return true;
+  }
+
   getQuery<TCursor = unknown>(queryKey: string): QueryEntry<TCursor> | null {
     const entry = this.queriesByKey.get(queryKey);
     return entry ? cloneQueryEntry<TCursor>(entry) : null;

@@ -125,10 +125,16 @@ export function useReportsModalData({
     };
   }, [isOpen, cancelActiveRequest]);
 
-  // Marcar forceRefresh si ocurren invalidaciones mientras el modal está abierto
+  // Marcar forceRefresh si ocurren invalidaciones relevantes mientras el modal está abierto
   useEffect(() => {
     if (!targetComplexId) return;
-    const unsubBookings = subscribeToBookingsCacheInvalidation(targetComplexId, () => {
+    const unsubBookings = subscribeToBookingsCacheInvalidation(targetComplexId, (event) => {
+      if (
+        event?.mutationKind === 'updated_irrelevant' ||
+        event?.mutationKind === 'updated_participants'
+      ) {
+        return;
+      }
       forceNextFetchRef.current = true;
     });
     const unsubFinance = subscribeToFinanceCacheInvalidation(targetComplexId, () => {

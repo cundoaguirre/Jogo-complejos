@@ -104,9 +104,9 @@ export function useCohortBookings({
 
   useEffect(() => {
     if (!targetId) return;
-    return subscribeToBookingsCacheInvalidation(targetId, () => {
+    return subscribeToBookingsCacheInvalidation(targetId, (event) => {
       if (enabledRef.current) {
-        refresh(true);
+        refresh(!event?.fullComplexUpdatedInPlace);
       }
     });
   }, [targetId, refresh]);

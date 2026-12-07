@@ -1037,13 +1037,13 @@ test('ETAPA 3 — Paginación real de 10 registros por sección en Agenda y Fina
       const initialDocsRead = mock.getTotalDocsRead();
       const initialQueryCount = mock.getCalls('getDocs').length;
 
-      // 3) Paginar Movimientos (+10 -> 20) sin consultar Operaciones ni ventana KPI
+      // 3) Paginar Movimientos (+10 -> 20) reutilizando ventana ya cargada sin consultar Operaciones ni re-leer ventana KPI
       mock.resetCalls();
       await h1.runAct(async () => {
         await h1.current.loadMoreActiveSection();
       });
       assert.equal(mock.getCalls('getDocs', 'operations').length, 0);
-      assert.ok(mock.getCalls('getDocs', 'financial_movements').length >= 1);
+      assert.equal(mock.getCalls('getDocs', 'financial_movements').length, 0);
       assert.equal(h1.current.groupedTimelineItems.flatMap((g) => g.items).length, 20);
 
       // 4) Cambiar a Operaciones -> máximo 10 iniciales; cargar más Operaciones (+10 -> 20) sin re-consultar Movimientos

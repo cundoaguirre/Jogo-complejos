@@ -65,5 +65,6 @@ export {
   fetchOperationById,
   fetchTransactionById,
   getCachedFinanceHistoryQuery,
+  storeDerivedFinanceHistoryPage,
   type CachedFinanceHistorySnapshot,
 } from './financeQueries';

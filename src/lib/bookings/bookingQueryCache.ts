@@ -1224,6 +1224,14 @@ export function deleteBookingFromCache(
   const deletedDate =
     options?.knownDate ?? (existing ? extractCanonicalBookingDate(existing) : null);
 
+  sharedQueryPageStore.removeDocIdFromIntactCompleteQuery(
+    {
+      complexId: cleanComplexId,
+      collection: 'bookings',
+      namespace: BOOKING_QUERY_NAMESPACES.FULL_COMPLEX,
+    },
+    cleanId
+  );
   sharedEntityStore.deleteEntity(
     cleanComplexId,
     'bookings',

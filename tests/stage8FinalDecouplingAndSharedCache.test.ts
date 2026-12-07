@@ -335,6 +335,10 @@ test('Stage 8 A: Retiro definitivo de suscripción global subscribeToBookings/ac
   const firestoreSyncSrc = fs.readFileSync(path.join(root, 'src/lib/firestoreSync.ts'), 'utf8');
   const analyticsHookSrc = fs.readFileSync(path.join(root, 'src/modules/analytics/useCohortBookings.ts'), 'utf8');
   const analyticsQueriesSrc = fs.readFileSync(path.join(root, 'src/lib/analyticsCohortQueries.ts'), 'utf8');
+  const complexBookingsQuerySrc = fs.readFileSync(
+    path.join(root, 'src/lib/bookings/complexBookingsQuery.ts'),
+    'utf8'
+  );
   const indexesJson = JSON.parse(fs.readFileSync(path.join(root, 'firestore.indexes.json'), 'utf8'));
 
   // 1. App.tsx ya no importa ni usa subscribeToBookings ni mantiene estado global activeBookings
@@ -348,8 +352,9 @@ test('Stage 8 A: Retiro definitivo de suscripción global subscribeToBookings/ac
   assert.match(appSrc, /computeRetentionCohorts\s*\(/);
   assert.doesNotMatch(analyticsHookSrc, /\bonSnapshot\s*\(/);
   assert.doesNotMatch(analyticsQueriesSrc, /\bonSnapshot\s*\(/);
-  assert.match(analyticsQueriesSrc, /getCachedFullComplexBookings/);
-  assert.match(analyticsQueriesSrc, /storeFullComplexBookingsCache/);
+  assert.match(analyticsQueriesSrc, /fetchFullComplexBookings/);
+  assert.match(complexBookingsQuerySrc, /getCachedFullComplexBookings/);
+  assert.match(complexBookingsQuerySrc, /storeFullComplexBookingsCache/);
 
   // 3. firestoreSync.ts retiró subscribeToBookings, sharedSubscribeBookings y getCachedBookingsForComplex
   assert.equal((firestoreSyncModule as any).subscribeToBookings, undefined);

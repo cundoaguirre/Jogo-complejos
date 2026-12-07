@@ -5234,7 +5234,14 @@ export default function App() {
   useEffect(() => {
     if (!activeComplexId || !selectedMatchId) return;
     let cancelled = false;
-    return subscribeToBookingsCacheInvalidation(activeComplexId, () => {
+    return subscribeToBookingsCacheInvalidation(activeComplexId, (event) => {
+      if (
+        event?.bookingIds &&
+        event.bookingIds.length > 0 &&
+        !event.bookingIds.includes(selectedMatchId)
+      ) {
+        return;
+      }
       void fetchBookingById(activeComplexId, selectedMatchId, {
         users: unifiedCrmUsersRef.current,
       })

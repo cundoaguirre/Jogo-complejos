@@ -76,10 +76,12 @@ function createEmptyWeeklyBillingState(scopedComplexId = ''): WeeklyBillingHookS
  * Reemplaza el cálculo sobre `activeBookings` globales en `App.tsx` por consultas acotadas
  * (`createdSource === 'jogo'`, reutilización de caché y paginación por cursor).
  */
+const EMPTY_SUBCOLLECTION_OBLIGATIONS: any[] = [];
+
 export function useWeeklyBilling({
   complexId,
   complexDoc,
-  subcollectionObligations = [],
+  subcollectionObligations = EMPTY_SUBCOLLECTION_OBLIGATIONS,
   users,
   pageSize = DEFAULT_WEEKLY_BILLING_PAGE_SIZE,
   fastLimit = DEFAULT_WEEKLY_BILLING_FAST_LIMIT,
@@ -129,6 +131,12 @@ export function useWeeklyBilling({
     if (!targetId) return;
     return subscribeToBookingsCacheInvalidation(targetId, (event) => {
       if (event?.createdSource === 'complejo') {
+        return;
+      }
+      if (
+        event?.mutationKind === 'updated_irrelevant' ||
+        event?.mutationKind === 'updated_participants'
+      ) {
         return;
       }
       if (
@@ -453,6 +461,16 @@ export function usePlayedBookingsSync({
     if (!targetId || !complexDoc || !enabled) return;
 
     return subscribeToBookingsCacheInvalidation(targetId, (event) => {
+      if (
+        event?.mutationKind === 'updated_irrelevant' ||
+        event?.mutationKind === 'updated_participants' ||
+        event?.mutationKind === 'updated_owner' ||
+        event?.mutationKind === 'updated_payment' ||
+        event?.mutationKind === 'cancelled' ||
+        event?.mutationKind === 'deleted'
+      ) {
+        return;
+      }
       if (event?.range) {
         const schedule = normalizeComplexSchedule(complexDocRef.current);
         const tomorrowYmd = addDaysToYmd(getTodayYmdInTimeZone(schedule.timeZone), 1);

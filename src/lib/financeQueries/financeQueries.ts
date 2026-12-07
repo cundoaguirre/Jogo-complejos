@@ -215,6 +215,10 @@ export interface CachedFinanceHistorySnapshot {
   hasMore: boolean;
   pagesLoaded: number;
   completeness: 'none' | 'partial' | 'complete' | 'stale';
+  bufferedTail?: FinanceRawRecord[];
+  nextBeforeMs?: number | null;
+  firestoreExhausted?: boolean;
+  viaWindow?: boolean;
 }
 
 /**
@@ -234,6 +238,10 @@ export function getCachedFinanceHistoryQuery(params: {
 }): CachedFinanceHistorySnapshot | null {
   const cleanComplexId = assertValidFinanceComplexId(params.complexId, 'cache_lookup');
   const timeZone = params.timeZone || 'America/Argentina/Buenos_Aires';
+  const collectionName =
+    params.target === 'movements'
+      ? FINANCIAL_MOVEMENTS_COLLECTION_NAME
+      : OPERATIONS_COLLECTION_NAME;
   const descriptor = buildFinanceHistoryDescriptor({
     complexId: cleanComplexId,
     target: params.target,
@@ -260,13 +268,116 @@ export function getCachedFinanceHistoryQuery(params: {
   });
   if (!strictRes.isIntact) return null;
 
+  const extra = entry.extraMeta as
+    | {
+        bufferedTailIds?: string[];
+        nextBeforeMs?: number | null;
+        firestoreExhausted?: boolean;
+        viaWindow?: boolean;
+      }
+    | undefined;
+
+  let bufferedTail: FinanceRawRecord[] | undefined;
+  let tailComplete = true;
+  if (extra && Array.isArray(extra.bufferedTailIds)) {
+    const resolvedTail: FinanceRawRecord[] = [];
+    for (const id of extra.bufferedTailIds) {
+      const entity = sharedEntityStore.getEntity<FinanceRawRecord>(
+        cleanComplexId,
+        collectionName,
+        id,
+        { allowStale: false, minFidelity: 'raw', nowMs: params.nowMs, touchAccess: false }
+      );
+      if (!entity) {
+        tailComplete = false;
+        break;
+      }
+      resolvedTail.push(entity);
+    }
+    bufferedTail = tailComplete ? resolvedTail : [];
+  }
+
   return {
     items: strictRes.items,
     nextCursor: entry.hasMore ? entry.nextCursor : null,
     hasMore: entry.hasMore,
     pagesLoaded: entry.pages.length,
     completeness: entry.completeness,
+    ...(bufferedTail !== undefined ? { bufferedTail } : {}),
+    ...(extra && extra.nextBeforeMs !== undefined ? { nextBeforeMs: extra.nextBeforeMs } : {}),
+    ...(extra && extra.firestoreExhausted !== undefined
+      ? {
+          firestoreExhausted: tailComplete ? extra.firestoreExhausted : false,
+        }
+      : {}),
+    ...(extra && extra.viaWindow !== undefined ? { viaWindow: Boolean(extra.viaWindow) } : {}),
   };
+}
+
+/**
+ * Registra en `QueryPageStore` una página del timeline financiero derivada desde la ventana en memoria
+ * para preservar la continuidad de páginas/scroll al navegar entre pestañas sin releer Firestore.
+ */
+export function storeDerivedFinanceHistoryPage(params: {
+  complexId: string;
+  target: 'movements' | 'operations';
+  beforeMs: number;
+  afterMs?: number;
+  filterKey?: string;
+  pageSize: number;
+  timeZone?: string;
+  pageIndex: number;
+  reset?: boolean;
+  items: ReadonlyArray<FinanceRawRecord>;
+  hasMore: boolean;
+  nextCursor: FinanceHistoryCursor | null;
+  bufferedTailIds?: ReadonlyArray<string>;
+  nextBeforeMs?: number | null;
+  firestoreExhausted?: boolean;
+  viaWindow?: boolean;
+  expectedEpoch?: number;
+  updatedAtMs?: number;
+}): boolean {
+  const cleanComplexId = assertValidFinanceComplexId(params.complexId, 'cache_lookup');
+  const timeZone = params.timeZone || 'America/Argentina/Buenos_Aires';
+  const descriptor = buildFinanceHistoryDescriptor({
+    complexId: cleanComplexId,
+    target: params.target,
+    beforeMs: params.beforeMs,
+    afterMs: params.afterMs,
+    filterKey: params.filterKey,
+    pageSize: params.pageSize,
+    timeZone,
+  });
+
+  const res = sharedQueryPageStore.appendPage<FinanceRawRecord, FinanceHistoryCursor>({
+    descriptor,
+    pageIndex: params.pageIndex,
+    docs: params.items,
+    cursor: params.nextCursor,
+    previousCursor: null,
+    hasMore: params.hasMore,
+    rawDocCount: params.items.length,
+    reset: Boolean(params.reset),
+    updatedAtMs: params.updatedAtMs ?? Date.now(),
+    expectedEpoch: params.expectedEpoch,
+    provenance: 'window_query',
+    fidelity: 'raw',
+    representation: 'firestore_raw',
+    coverage: {
+      kind: 'paged_list',
+      ...(params.afterMs !== undefined ? { startMs: params.afterMs } : {}),
+      endMs: params.beforeMs,
+      timeZone,
+    },
+    extraMeta: {
+      bufferedTailIds: params.bufferedTailIds ? Array.from(params.bufferedTailIds) : [],
+      nextBeforeMs: params.nextBeforeMs ?? null,
+      firestoreExhausted: Boolean(params.firestoreExhausted),
+      viaWindow: params.viaWindow !== false,
+    },
+  });
+  return res.stored;
 }
 
 /**
@@ -499,6 +610,60 @@ export async function fetchFinancePendingDebts(
 
   const adapter = options?.adapter ?? defaultFinanceQueryAdapter;
   const reqKey = `finance_pending::${cleanComplexId}::${includeLegacyBookings}::${includeLegacyTransactions}`;
+
+  if (!options?.forceRefresh) {
+    const supersetKeys: string[] = [];
+    if (!includeLegacyBookings && !includeLegacyTransactions) {
+      supersetKeys.push(
+        `finance_pending::${cleanComplexId}::true::true`,
+        `finance_pending::${cleanComplexId}::false::true`,
+        `finance_pending::${cleanComplexId}::true::false`
+      );
+    } else if (!includeLegacyBookings) {
+      supersetKeys.push(`finance_pending::${cleanComplexId}::true::${includeLegacyTransactions}`);
+    } else if (!includeLegacyTransactions) {
+      supersetKeys.push(`finance_pending::${cleanComplexId}::${includeLegacyBookings}::true`);
+    }
+
+    const activeSupersetKey = supersetKeys.find((k) =>
+      sharedInFlightCoordinator.hasInFlight(k, adapter)
+    );
+    if (activeSupersetKey) {
+      try {
+        const supersetPayload = await sharedInFlightCoordinator.run<
+          Omit<FetchFinancePendingDebtsResult, 'fromCache'>
+        >({
+          scope: adapter,
+          key: activeSupersetKey,
+          signal: options?.signal,
+          abortMessage: 'Consulta financiera de deudas pendientes cancelada.',
+          task: async () => {
+            // Fallback defensivo si el superconjunto cerró justo entre el check y run()
+            return fetchFinancePendingDebts(cleanComplexId, {
+              ...options,
+              includeLegacyBookings: true,
+              includeLegacyTransactions: true,
+              forceRefresh: false,
+            });
+          },
+        });
+        throwIfAborted(options?.signal);
+        return {
+          operations: supersetPayload.operations,
+          legacyTransactions: includeLegacyTransactions ? supersetPayload.legacyTransactions : [],
+          legacyBookings: includeLegacyBookings ? supersetPayload.legacyBookings : [],
+          receivedAtMs: supersetPayload.receivedAtMs,
+          fromCache: false,
+        };
+      } catch (err) {
+        if ((err as any)?.name === 'AbortError') throw err;
+        throw toFinanceQueryError(err, {
+          operation: 'fetch_pending',
+          complexId: cleanComplexId,
+        });
+      }
+    }
+  }
 
   try {
     const payload = await sharedInFlightCoordinator.run<Omit<FetchFinancePendingDebtsResult, 'fromCache'>>({

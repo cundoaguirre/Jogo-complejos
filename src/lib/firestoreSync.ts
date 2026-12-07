@@ -1326,6 +1326,7 @@ export async function createBookingInFirestore(data: {
   let finalPersistedDate = data.date;
   let finalPersistedStartTime = rawStartTime;
   let finalActualCollected = deposit;
+  let createdCachePayload: Record<string, any> | null = null;
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -1506,6 +1507,11 @@ export async function createBookingInFirestore(data: {
         }
 
         transaction.set(newBookingRef, cleanFirestoreDocument(payload));
+        createdCachePayload = {
+          ...payload,
+          startAt: new Date(resolved.temporal.startAtMs).toISOString(),
+          endAt: new Date(resolved.temporal.endAtMs).toISOString(),
+        };
 
         if (price > 0 || actualCollected > 0) {
           const opRef = doc(db, OPERATIONS_COLLECTION, `${newBookingId}-booking`);
@@ -1591,35 +1597,55 @@ export async function createBookingInFirestore(data: {
     finalPersistedDate && isValidIsoDate(finalPersistedDate)
       ? { startDate: finalPersistedDate, endDate: finalPersistedDate }
       : undefined;
-  upsertBookingInCache(targetComplexId, {
-    id: newBookingId,
-    complexId: targetComplexId,
-    date: finalPersistedDate,
-    startTime: finalPersistedStartTime,
-    courtId: resolvedCourtId,
-    court_id: resolvedCourtId,
-    courtName: resolvedCourtName,
-    price,
-    deposit: finalActualCollected,
-    amount_paid: finalActualCollected,
-    status,
-    paymentStatus: finalActualCollected >= price && price > 0 ? 'pagado' : (finalActualCollected > 0 ? 'seña' : 'pendiente'),
-    payment_status: finalActualCollected >= price && price > 0 ? 'paid' : (finalActualCollected > 0 ? 'partial' : 'pending'),
-    userId: resolvedUserId,
-    host_id: resolvedUserId,
-    userName: resolvedUserName,
-    clientName: resolvedUserName,
-    host_name: resolvedUserName,
-    userPhone: bookingPhone,
-    clientPhone: bookingPhone,
-    createdSource: createdSourceTag,
-  });
+  upsertBookingInCache(
+    targetComplexId,
+    (createdCachePayload as any) || {
+      id: newBookingId,
+      complexId: targetComplexId,
+      date: finalPersistedDate,
+      startTime: finalPersistedStartTime,
+      courtId: resolvedCourtId,
+      court_id: resolvedCourtId,
+      courtName: resolvedCourtName,
+      price,
+      deposit: finalActualCollected,
+      amount_paid: finalActualCollected,
+      status,
+      paymentStatus:
+        finalActualCollected >= price && price > 0
+          ? 'pagado'
+          : finalActualCollected > 0
+            ? 'seña'
+            : 'pendiente',
+      payment_status:
+        finalActualCollected >= price && price > 0
+          ? 'paid'
+          : finalActualCollected > 0
+            ? 'partial'
+            : 'pending',
+      userId: resolvedUserId,
+      host_id: resolvedUserId,
+      userName: resolvedUserName,
+      clientName: resolvedUserName,
+      host_name: resolvedUserName,
+      userPhone: bookingPhone,
+      clientPhone: bookingPhone,
+      createdSource: createdSourceTag,
+    }
+  );
+  const createdAffectsFinance = price > 0 || finalActualCollected > 0;
   invalidateBookingsCache(targetComplexId, {
     ...(createdRange ? { range: createdRange } : {}),
     bookingIds: [newBookingId],
     createdSource: createdSourceTag,
     reason: 'booking_created',
     preserveEntityStore: true,
+    preserveFullComplex: true,
+    mutationKind: 'created',
+    affectsFinance: createdAffectsFinance,
+    affectsSchedule: true,
+    affectsStatus: true,
+    affectsMembership: true,
   });
   if (price > 0 || finalActualCollected > 0) {
     const nowMs = Date.now();
@@ -1672,6 +1698,21 @@ export async function updateBookingInFirestore(
   const invalidationDates: string[] = [];
   let previousUserIdForSync = '';
   let previousUserPhoneForSync = '';
+  let txMeta = {
+    hasFinancialImpact: false,
+    hasDeltaPayment: false,
+    temporalChanged: false,
+    courtChanged: false,
+    statusChanged: false,
+    cancelledTransition: false,
+    ownerChanged: false,
+    participantsChanged: false,
+    opExisted: false,
+    opPatchForCache: null as Record<string, any> | null,
+    bookingCachePatch: null as Record<string, any> | null,
+    nextUserId: '',
+    nextUserPhone: '',
+  };
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -1738,6 +1779,8 @@ export async function updateBookingInFirestore(
         let oldDescriptors: LockKeyDescriptor[] = [];
         let newDescriptors: LockKeyDescriptor[] = [];
         let resolvedPersistence: ResolvedBookingPersistence | null = null;
+        let temporalPlanHasTemporalPatch = false;
+        let temporalPlanSlotChanged = false;
         let shouldCheckSlotAndWindow = false;
         const lockSnapshotsByKey: Record<string, { exists: boolean; data: Record<string, any> | null }> = {};
         let affectedCourtsByLockCourtId: Record<string, string[]> = {};
@@ -1760,6 +1803,8 @@ export async function updateBookingInFirestore(
             wasCancelled,
             isCancelled,
           });
+          temporalPlanHasTemporalPatch = temporalPlan.hasTemporalPatch;
+          temporalPlanSlotChanged = temporalPlan.slotChanged;
           shouldCheckSlotAndWindow = temporalPlan.shouldCheckSlotAndWindow;
           if (temporalPlan.errorReason) {
             throw new Error(temporalPlan.errorReason);
@@ -1871,13 +1916,17 @@ export async function updateBookingInFirestore(
         delete sanitizedPatch.start_time;
         delete sanitizedPatch.end_time;
 
+        let cacheTemporalPatch: Record<string, any> | null = null;
         if (!isCancelled && isScheduleChange && resolvedPersistence) {
-          Object.assign(
-            sanitizedPatch,
-            buildPersistedBookingTemporalFields(resolvedPersistence, (ms) =>
-              Timestamp.fromMillis(ms)
-            )
+          const persistedTemporal = buildPersistedBookingTemporalFields(resolvedPersistence, (ms) =>
+            Timestamp.fromMillis(ms)
           );
+          Object.assign(sanitizedPatch, persistedTemporal);
+          cacheTemporalPatch = {
+            ...persistedTemporal,
+            startAt: new Date(resolvedPersistence.temporal.startAtMs).toISOString(),
+            endAt: new Date(resolvedPersistence.temporal.endAtMs).toISOString(),
+          };
         }
 
         if (curr.createdSource === 'jogo') {
@@ -2002,6 +2051,100 @@ export async function updateBookingInFirestore(
           }
         }
 
+        const currStatusNorm = String(curr.status || '').toLowerCase().trim();
+        const nextStatusNorm = String(newStatus || '').toLowerCase().trim();
+        const wasCancelledBefore = isBookingCancelledStatus(currStatusNorm);
+        const statusActuallyChanged = nextStatusNorm !== currStatusNorm;
+        const cancelledTransition = isCancelled && !wasCancelledBefore;
+
+        const currCanonicalDate = extractCanonicalBookingDate(curr) || String(curr.date || '').trim();
+        const nextCanonicalDate = resolvedPersistence?.persistedDate || String(newDate || '').trim();
+        const currStartTimeStr = String(curr.startTime || curr.start_time || '').trim();
+        const nextStartTimeStr = resolvedPersistence?.persistedStartTime || String(newStart || '').trim();
+        const currEndTimeStr = String(curr.endTime || curr.end_time || '').trim();
+        const nextEndTimeStr =
+          resolvedPersistence?.persistedEndTime ||
+          (patch.endTime !== undefined ? String(patch.endTime).trim() : currEndTimeStr);
+        const currDurationNum = Number(curr.durationMinutes || curr.duration || 0);
+        const nextDurationNum =
+          resolvedPersistence?.temporal?.durationMinutes ??
+          (patch.durationMinutes !== undefined
+            ? Number(patch.durationMinutes)
+            : patch.duration !== undefined
+              ? Number(patch.duration)
+              : currDurationNum);
+
+        const currStartAtParsedMs =
+          curr.startAt !== undefined ? parseTemporalValue(curr.startAt)?.utcMs : undefined;
+        const currStartAtMs =
+          typeof currStartAtParsedMs === 'number' && Number.isFinite(currStartAtParsedMs)
+            ? currStartAtParsedMs
+            : (typeof curr.startAtMs === 'number' && Number.isFinite(curr.startAtMs)
+                ? curr.startAtMs
+                : undefined);
+
+        const hasAnyTemporalPatchField = Boolean(
+          temporalPlanHasTemporalPatch ||
+            patch.start_time !== undefined ||
+            patch.end_time !== undefined ||
+            patch.duration !== undefined
+        );
+        const temporalActuallyChanged = Boolean(
+          hasAnyTemporalPatchField &&
+            (temporalPlanSlotChanged ||
+              (nextCanonicalDate && nextCanonicalDate !== currCanonicalDate) ||
+              (nextStartTimeStr && nextStartTimeStr !== currStartTimeStr) ||
+              (nextEndTimeStr && nextEndTimeStr !== currEndTimeStr) ||
+              (nextDurationNum > 0 && nextDurationNum !== currDurationNum) ||
+              (resolvedPersistence?.temporal?.startAtMs !== undefined &&
+                currStartAtMs !== undefined &&
+                Number(resolvedPersistence.temporal.startAtMs) !== currStartAtMs))
+        );
+        const courtActuallyChanged =
+          newCourtId !== oldCourtId ||
+          (patch.courtName !== undefined &&
+            String(patch.courtName).trim() !== String(curr.courtName || '').trim());
+
+        const currOwnerId = String(curr.userId || curr.host_id || '').trim();
+        const nextOwnerId = hasExplicitClientIdPatch ? effectiveUserId : currOwnerId;
+        const currOwnerPhone = String(curr.userPhone || curr.clientPhone || curr.host_phone || '').trim();
+        const nextOwnerPhone =
+          patch.userPhone !== undefined || patch.clientPhone !== undefined
+            ? String(patch.userPhone ?? patch.clientPhone ?? '').trim()
+            : currOwnerPhone;
+        const currOwnerName = String(curr.userName || curr.clientName || curr.host_name || '').trim();
+        const nextOwnerName =
+          patch.userName !== undefined || patch.clientName !== undefined
+            ? String(patch.userName ?? patch.clientName ?? '').trim()
+            : currOwnerName;
+        const ownerActuallyChanged =
+          (hasExplicitClientIdPatch && nextOwnerId !== currOwnerId) ||
+          nextOwnerPhone !== currOwnerPhone ||
+          nextOwnerName !== currOwnerName;
+
+        const participantsChanged =
+          patch.players !== undefined && JSON.stringify(patch.players) !== JSON.stringify(curr.players);
+
+        const currPayStatusRaw = String(curr.paymentStatus || curr.payment_status || '').toLowerCase().trim();
+        const priceOrPaidChanged =
+          Math.abs(nextPrice - currPrice) > 0.001 ||
+          Math.abs(nextTotalPaid - currPaid) > 0.001 ||
+          deltaPaidAmount > 0;
+        const explicitPayStatusChanged =
+          (patch.paymentStatus !== undefined || patch.payment_status !== undefined) &&
+          String(patch.paymentStatus ?? patch.payment_status ?? '').toLowerCase().trim() !== currPayStatusRaw;
+        const createdNewOp = !opSnap.exists() && !isCancelled && (nextPrice > 0 || nextTotalPaid > 0);
+        const hasFinancialImpact = Boolean(
+          priceOrPaidChanged ||
+            explicitPayStatusChanged ||
+            (cancelledTransition &&
+              (opSnap.exists() || currPrice > 0 || nextPrice > 0 || currPaid > 0 || nextTotalPaid > 0)) ||
+            createdNewOp ||
+            (opSnap.exists() && ownerActuallyChanged) ||
+            clearedDebt > 0
+        );
+
+        const cacheNowIso = new Date().toISOString();
         const persistedPatchDate = extractCanonicalBookingDate(sanitizedPatch);
         if (persistedPatchDate) invalidationDates.push(persistedPatchDate);
         if (isCancelled) {
@@ -2009,27 +2152,49 @@ export async function updateBookingInFirestore(
             ...sanitizedPatch,
             status: 'cancelado',
             cancelledSource: 'complejo',
-            cancelledAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString()
+            cancelledAt: cacheNowIso,
+            updatedAt: cacheNowIso
           }));
         } else {
           transaction.update(docRef, cleanFirestoreDocument({
             ...sanitizedPatch,
-            updatedAt: new Date().toISOString()
+            updatedAt: cacheNowIso
           }));
         }
 
+        const bookingCachePatch: Record<string, any> = {
+          ...sanitizedPatch,
+          ...(cacheTemporalPatch || {}),
+          updatedAt: cacheNowIso,
+          ...(isCancelled
+            ? {
+                status: 'cancelado',
+                cancelledSource: 'complejo',
+                cancelledAt: cacheNowIso,
+              }
+            : {}),
+        };
+        delete bookingCachePatch.idempotencyKeys;
+
+        let opPatchForCache: Record<string, any> | null = null;
         if (opSnap.exists()) {
           const opPatch: Record<string, any> = {
             updatedAt: serverTimestamp()
+          };
+          const plainOpPatch: Record<string, any> = {
+            updatedAt: cacheNowIso,
           };
           if (isCancelled) {
             opPatch.paymentStatus = 'cancelled';
             opPatch.status = 'cancelado';
             opPatch.amountPending = 0;
+            plainOpPatch.paymentStatus = 'cancelled';
+            plainOpPatch.status = 'cancelado';
+            plainOpPatch.amountPending = 0;
           } else {
             if (patch.status) {
               opPatch.status = patch.status;
+              plainOpPatch.status = patch.status;
             }
             if (hasExplicitDelta || patch.price !== undefined || patch.price_total !== undefined) {
               opPatch.contractualAmount = nextPrice;
@@ -2037,34 +2202,68 @@ export async function updateBookingInFirestore(
               opPatch.netCollected = opBalances.netCollected;
               opPatch.amountPending = opBalances.amountPending;
               opPatch.paymentStatus = opBalances.paymentStatus;
+              plainOpPatch.contractualAmount = nextPrice;
+              plainOpPatch.totalCollected = nextTotalPaid;
+              plainOpPatch.netCollected = opBalances.netCollected;
+              plainOpPatch.amountPending = opBalances.amountPending;
+              plainOpPatch.paymentStatus = opBalances.paymentStatus;
               if (deltaPaidAmount > 0 && opData?.currentAccountDebtAmount > 0) {
                 opPatch.currentAccountDebtAmount = remainingOpDebt;
+                plainOpPatch.currentAccountDebtAmount = remainingOpDebt;
               }
             } else if (patch.payment_status || patch.paymentStatus) {
               const ps = patch.payment_status || patch.paymentStatus;
-              opPatch.paymentStatus = ps === 'pagado' ? 'paid' : (ps === 'seña' ? 'partial' : (ps === 'pendiente' ? 'unpaid' : ps));
+              const mappedPs = ps === 'pagado' ? 'paid' : (ps === 'seña' ? 'partial' : (ps === 'pendiente' ? 'unpaid' : ps));
+              opPatch.paymentStatus = mappedPs;
+              plainOpPatch.paymentStatus = mappedPs;
             }
           }
           if (patch.userId !== undefined || patch.host_id !== undefined) {
             opPatch.userId = bookingClientId;
             opPatch.clientId = bookingClientId;
             opPatch.responsibleType = bookingClientId ? 'user' : 'anonymous';
+            plainOpPatch.userId = bookingClientId;
+            plainOpPatch.clientId = bookingClientId;
+            plainOpPatch.responsibleType = bookingClientId ? 'user' : 'anonymous';
           }
           if (patch.userName !== undefined || patch.clientName !== undefined) {
             const nextOpName = String(patch.userName ?? patch.clientName ?? '').trim() || 'Cliente';
             opPatch.userName = nextOpName;
             opPatch.clientName = nextOpName;
+            plainOpPatch.userName = nextOpName;
+            plainOpPatch.clientName = nextOpName;
           }
           if (patch.userPhone !== undefined || patch.clientPhone !== undefined) {
             const nextOpPhone = String(patch.userPhone ?? patch.clientPhone ?? '');
             opPatch.userPhone = nextOpPhone;
             opPatch.clientPhone = nextOpPhone;
+            plainOpPatch.userPhone = nextOpPhone;
+            plainOpPatch.clientPhone = nextOpPhone;
           }
           if (builtDeltaMov && deltaPaidAmount > 0) {
             opPatch.idempotencyKeys = arrayUnion(movementIdemKey);
           }
           transaction.update(opRef, cleanFirestoreDocument(opPatch));
-        } else if (!isCancelled && (nextPrice > 0 || nextTotalPaid > 0)) {
+          opPatchForCache = plainOpPatch;
+        }
+
+        txMeta = {
+          hasFinancialImpact,
+          hasDeltaPayment: Boolean(builtDeltaMov && deltaPaidAmount > 0),
+          temporalChanged: temporalActuallyChanged,
+          courtChanged: courtActuallyChanged,
+          statusChanged: statusActuallyChanged,
+          cancelledTransition,
+          ownerChanged: ownerActuallyChanged,
+          participantsChanged,
+          opExisted: opSnap.exists(),
+          opPatchForCache,
+          bookingCachePatch,
+          nextUserId: nextOwnerId,
+          nextUserPhone: nextOwnerPhone,
+        };
+
+        if (!opSnap.exists() && !isCancelled && (nextPrice > 0 || nextTotalPaid > 0)) {
           transaction.set(opRef, {
             id: `${strBookingId}-booking`,
             complexId: targetComplexId,
@@ -2168,60 +2367,98 @@ export async function updateBookingInFirestore(
             endDate: validInvalidationDates[validInvalidationDates.length - 1],
           }
         : undefined;
-    const isDateOrTimeMutation = Boolean(
-      patch.date !== undefined ||
-        patch.startTime !== undefined ||
-        patch.endTime !== undefined ||
-        patch.start_time !== undefined ||
-        patch.end_time !== undefined ||
-        patch.startAt !== undefined ||
-        patch.endAt !== undefined ||
-        patch.startAtMs !== undefined ||
-        patch.endAtMs !== undefined ||
-        patch.duration !== undefined ||
-        patch.durationMinutes !== undefined
-    );
-    const isStatusMutation = patch.status !== undefined;
-    const cachePatchPayload: Record<string, any> = { ...patch, updatedAt: new Date().toISOString() };
+    const hasScheduleOrStatusOrCancelDiff =
+      txMeta.temporalChanged ||
+      txMeta.courtChanged ||
+      txMeta.statusChanged ||
+      txMeta.cancelledTransition;
+    const mutationKind = txMeta.cancelledTransition
+      ? 'cancelled'
+      : txMeta.hasFinancialImpact
+        ? 'updated_payment'
+        : txMeta.temporalChanged || txMeta.courtChanged
+          ? 'updated_schedule'
+          : txMeta.statusChanged
+            ? 'updated_status'
+            : txMeta.ownerChanged
+              ? 'updated_owner'
+              : txMeta.participantsChanged
+                ? 'updated_participants'
+                : 'updated_irrelevant';
+
+    const cachePatchPayload: Record<string, any> = txMeta.bookingCachePatch
+      ? { ...txMeta.bookingCachePatch }
+      : { ...patch, updatedAt: new Date().toISOString() };
     delete cachePatchPayload.payments;
     delete cachePatchPayload.deltaPaid;
     delete cachePatchPayload.deltaPayments;
+
     patchBookingsInCache(affectedComplexId, [{ id: strBookingId, patch: cachePatchPayload }]);
+    if (txMeta.opExisted && txMeta.opPatchForCache) {
+      patchFinanceEntityInCache(
+        affectedComplexId,
+        'operations',
+        `${strBookingId}-booking`,
+        txMeta.opPatchForCache
+      );
+    }
+
     invalidateBookingsCache(affectedComplexId, {
       ...(updatedRange ? { range: updatedRange } : {}),
       bookingIds: [strBookingId],
       createdSource: resolvedBookingCreatedSource,
-      reason: isStatusMutation ? 'booking_status_updated' : 'booking_updated',
+      reason: txMeta.cancelledTransition
+        ? 'booking_cancelled'
+        : txMeta.statusChanged
+          ? 'booking_status_updated'
+          : 'booking_updated',
       preserveEntityStore: true,
-      preservePageListOnUpdate: !isDateOrTimeMutation && !isStatusMutation,
+      preserveFullComplex: true,
+      preservePageListOnUpdate: !hasScheduleOrStatusOrCancelDiff,
+      preserveAgendaSections: !hasScheduleOrStatusOrCancelDiff,
+      preserveRangeEntries: !txMeta.temporalChanged && !txMeta.cancelledTransition,
+      mutationKind,
+      affectsFinance: txMeta.hasFinancialImpact,
+      affectsSchedule: txMeta.temporalChanged || txMeta.courtChanged,
+      affectsStatus: txMeta.statusChanged || txMeta.cancelledTransition,
+      affectsMembership: txMeta.temporalChanged || txMeta.cancelledTransition,
     });
-    const nowMs = Date.now();
-    const hasDeltaPayment = Boolean(patch.deltaPaid !== undefined || patch.deltaPayments !== undefined);
-    const touchedUsers = [patch.userId || previousUserIdForSync]
-      .filter((u): u is string => Boolean(u && String(u) !== '0' && !String(u).startsWith('derived_')));
-    invalidateFinanceCache(affectedComplexId, {
-      collections: hasDeltaPayment ? ['operations', 'financial_movements'] : ['operations'],
-      operationIds: [`${strBookingId}-booking`],
-      bookingIds: [strBookingId],
-      timeWindowMs: { startMs: nowMs, endMs: nowMs },
-      affectsPending: true,
-      userIds: touchedUsers,
-      reason: 'booking_updated',
-    });
+
+    if (txMeta.hasFinancialImpact) {
+      const nowMs = Date.now();
+      const touchedUsers = [txMeta.nextUserId || patch.userId || previousUserIdForSync]
+        .filter((u): u is string => Boolean(u && String(u) !== '0' && !String(u).startsWith('derived_')));
+      invalidateFinanceCache(affectedComplexId, {
+        collections: txMeta.hasDeltaPayment ? ['operations', 'financial_movements'] : ['operations'],
+        operationIds: [`${strBookingId}-booking`],
+        bookingIds: [strBookingId],
+        timeWindowMs: { startMs: nowMs, endMs: nowMs },
+        affectsPending: true,
+        userIds: touchedUsers,
+        reason: txMeta.cancelledTransition ? 'booking_cancelled' : 'booking_updated',
+      });
+    }
   }
 
-  // Lifecycle metrics synchronization
-  const finalUserId = patch.userId;
-  const finalPhone = patch.userPhone || patch.clientPhone;
-  if ((finalUserId && finalUserId !== '0') || finalPhone) {
-    syncUserMetricsWithBookings(finalUserId || '', finalPhone, resolvedBookingComplexId || patch.complexId);
-  }
-  if (
-    previousUserIdForSync &&
-    previousUserIdForSync !== '0' &&
-    previousUserIdForSync !== String(finalUserId || '')
-  ) {
-    syncUserMetricsWithBookings(previousUserIdForSync, previousUserPhoneForSync, resolvedBookingComplexId || patch.complexId);
+  // Lifecycle metrics synchronization: omitir cuando solo cambian notas, cancha, participantes o cobros sin alterar titular/estado/horario
+  const shouldSyncUserMetrics =
+    txMeta.ownerChanged ||
+    txMeta.statusChanged ||
+    txMeta.cancelledTransition ||
+    txMeta.temporalChanged;
+  if (shouldSyncUserMetrics) {
+    const finalUserId = txMeta.nextUserId || patch.userId;
+    const finalPhone = txMeta.nextUserPhone || patch.userPhone || patch.clientPhone;
+    if ((finalUserId && finalUserId !== '0') || finalPhone) {
+      syncUserMetricsWithBookings(finalUserId || '', finalPhone, resolvedBookingComplexId || patch.complexId);
+    }
+    if (
+      previousUserIdForSync &&
+      previousUserIdForSync !== '0' &&
+      previousUserIdForSync !== String(finalUserId || '')
+    ) {
+      syncUserMetricsWithBookings(previousUserIdForSync, previousUserPhoneForSync, resolvedBookingComplexId || patch.complexId);
+    }
   }
 }
 
@@ -2619,20 +2856,35 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
           deletedTxIds.forEach((id) =>
             deleteFinanceEntityFromCache(targetComplexId, 'transactions', id, 'booking_deleted')
           );
+          const hadFinancialImpact =
+            deletedMovIds.size > 0 ||
+            deletedTxIds.size > 0 ||
+            debtToRevert > 0 ||
+            dependencyDeleteRefs.some((d) => d.kind === 'op' || d.kind === 'mov' || d.kind === 'tx') ||
+            Number(bData.price ?? bData.price_total ?? 0) > 0 ||
+            Number(bData.deposit ?? bData.amount_paid ?? 0) > 0;
           invalidateBookingsCache(targetComplexId, {
             ...(deletedInvalidationRange ? { range: deletedInvalidationRange } : {}),
             bookingIds: [strId],
             createdSource: deletedCreatedSource,
             reason: 'booking_deleted',
             preserveEntityStore: true,
+            preserveFullComplex: true,
+            mutationKind: 'deleted',
+            affectsFinance: hadFinancialImpact,
+            affectsSchedule: true,
+            affectsStatus: true,
+            affectsMembership: true,
           });
-          invalidateFinanceCache(targetComplexId, {
-            operationIds: Array.from(deletedOpIds),
-            bookingIds: [strId],
-            affectsPending: true,
-            userIds: userId && String(userId) !== '0' ? [String(userId)] : [],
-            reason: 'booking_deleted',
-          });
+          if (hadFinancialImpact) {
+            invalidateFinanceCache(targetComplexId, {
+              operationIds: Array.from(deletedOpIds),
+              bookingIds: [strId],
+              affectsPending: true,
+              userIds: userId && String(userId) !== '0' ? [String(userId)] : [],
+              reason: 'booking_deleted',
+            });
+          }
         }
         return { success: true, deletedUserId: null };
       }
@@ -2719,20 +2971,35 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
     deletedTxIds.forEach((id) =>
       deleteFinanceEntityFromCache(targetComplexId, 'transactions', id, 'booking_deleted')
     );
+    const hadFinancialImpact =
+      deletedMovIds.size > 0 ||
+      deletedTxIds.size > 0 ||
+      debtToRevert > 0 ||
+      dependencyDeleteRefs.some((d) => d.kind === 'op' || d.kind === 'mov' || d.kind === 'tx') ||
+      Number(bData.price ?? bData.price_total ?? 0) > 0 ||
+      Number(bData.deposit ?? bData.amount_paid ?? 0) > 0;
     invalidateBookingsCache(targetComplexId, {
       ...(deletedInvalidationRange ? { range: deletedInvalidationRange } : {}),
       bookingIds: [strId],
       createdSource: deletedCreatedSource,
       reason: 'booking_deleted',
       preserveEntityStore: true,
+      preserveFullComplex: true,
+      mutationKind: 'deleted',
+      affectsFinance: hadFinancialImpact,
+      affectsSchedule: true,
+      affectsStatus: true,
+      affectsMembership: true,
     });
-    invalidateFinanceCache(targetComplexId, {
-      operationIds: Array.from(deletedOpIds),
-      bookingIds: [strId],
-      affectsPending: true,
-      userIds: userId && String(userId) !== '0' ? [String(userId)] : [],
-      reason: 'booking_deleted',
-    });
+    if (hadFinancialImpact) {
+      invalidateFinanceCache(targetComplexId, {
+        operationIds: Array.from(deletedOpIds),
+        bookingIds: [strId],
+        affectsPending: true,
+        userIds: userId && String(userId) !== '0' ? [String(userId)] : [],
+        reason: 'booking_deleted',
+      });
+    }
   }
 
   return { success: true, deletedUserId };
@@ -3662,7 +3929,15 @@ export async function saveClientInFirestore(
               : {}),
             bookingIds: bookingPatchesForCache.map((p) => p.id),
             preserveEntityStore: true,
+            preserveFullComplex: true,
             preservePageListOnUpdate: true,
+            preserveAgendaSections: true,
+            preserveRangeEntries: true,
+            mutationKind: 'updated_owner',
+            affectsFinance: opPatchesForCache.length > 0,
+            affectsSchedule: false,
+            affectsStatus: false,
+            affectsMembership: false,
             reason: 'client_cascade_updated',
           });
         }
@@ -7391,7 +7666,13 @@ export async function cancelOperationWithSettlement(
         bookingIds: [opBookingId],
         createdSource: 'complejo',
         preserveEntityStore: true,
-        preservePageListOnUpdate: true,
+        preserveFullComplex: true,
+        preservePageListOnUpdate: false,
+        mutationKind: 'cancelled',
+        affectsFinance: true,
+        affectsSchedule: true,
+        affectsStatus: true,
+        affectsMembership: true,
         reason: 'cancel_operation',
       });
     }
@@ -7628,6 +7909,12 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
           bookingIds: [String(finalBookingId)],
           reason: 'booking_record_deleted',
           preserveEntityStore: true,
+          preserveFullComplex: true,
+          mutationKind: 'deleted',
+          affectsFinance: true,
+          affectsSchedule: true,
+          affectsStatus: true,
+          affectsMembership: true,
         });
         invalidateFinanceCache(targetDelComplex, {
           collections: ['operations', 'financial_movements', 'transactions'],
@@ -7948,6 +8235,16 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
     if (bId) {
       invalidateBookingsCache(targetInvalidateComplex, {
         bookingIds: [bId],
+        preserveEntityStore: true,
+        preserveFullComplex: true,
+        preserveAgendaSections: true,
+        preserveRangeEntries: true,
+        preservePageListOnUpdate: true,
+        mutationKind: 'updated_payment',
+        affectsFinance: true,
+        affectsSchedule: false,
+        affectsStatus: false,
+        affectsMembership: false,
         reason: 'financial_record_deleted',
       });
     }
@@ -8252,7 +8549,15 @@ export async function registerOperationPaymentsBatch(params: {
             : {}),
           bookingIds: [opBookingId],
           preserveEntityStore: true,
+          preserveFullComplex: true,
           preservePageListOnUpdate: true,
+          preserveAgendaSections: true,
+          preserveRangeEntries: true,
+          mutationKind: 'updated_payment',
+          affectsFinance: true,
+          affectsSchedule: false,
+          affectsStatus: false,
+          affectsMembership: false,
           reason: 'operation_payments_batch',
         });
       }
@@ -8444,7 +8749,15 @@ export async function settleLegacyOrVirtualDebt(params: {
             : {}),
           bookingIds: [String(params.bookingId)],
           preserveEntityStore: true,
+          preserveFullComplex: true,
           preservePageListOnUpdate: true,
+          preserveAgendaSections: true,
+          preserveRangeEntries: true,
+          mutationKind: 'updated_payment',
+          affectsFinance: true,
+          affectsSchedule: false,
+          affectsStatus: false,
+          affectsMembership: false,
           reason: 'settle_legacy_debt',
         });
       }
@@ -8848,7 +9161,15 @@ export async function registerBookingPaymentInFirestore(params: {
           : {}),
         bookingIds: [strBookingId],
         preserveEntityStore: true,
+        preserveFullComplex: true,
         preservePageListOnUpdate: true,
+        preserveAgendaSections: true,
+        preserveRangeEntries: true,
+        mutationKind: 'updated_payment',
+        affectsFinance: true,
+        affectsSchedule: false,
+        affectsStatus: false,
+        affectsMembership: false,
         reason: 'booking_payment',
       });
       const nowMs = Date.now();
@@ -9120,12 +9441,14 @@ export async function cancelBookingWithPolicy(
       refundAmount: plan.refundAmount,
       retainedAmount: plan.retainedAmount,
       finalPaymentStatus: plan.finalPaymentStatus,
-      refundMovementId
+      refundMovementId,
+      hadFinancialImpact: contractualAmount > 0 || totalCollected > 0 || Boolean(opRef),
     };
   });
 
   const complexToInvalidate = resolvedComplexIdForCache || String(params.complexId || '').trim();
   if (complexToInvalidate && !result.alreadyProcessed) {
+    const cancelHasFinance = Boolean((result as any).hadFinancialImpact);
     patchBookingsInCache(complexToInvalidate, [
       {
         id: params.bookingId,
@@ -9139,13 +9462,15 @@ export async function cancelBookingWithPolicy(
         },
       },
     ]);
-    patchFinanceEntityInCache(complexToInvalidate, 'operations', `${params.bookingId}-booking`, {
-      retainedAmount: result.retainedAmount,
-      amountPending: 0,
-      paymentStatus: result.finalPaymentStatus,
-      status: 'cancelado',
-      currentAccountDebtAmount: 0,
-    });
+    if (cancelHasFinance) {
+      patchFinanceEntityInCache(complexToInvalidate, 'operations', `${params.bookingId}-booking`, {
+        retainedAmount: result.retainedAmount,
+        amountPending: 0,
+        paymentStatus: result.finalPaymentStatus,
+        status: 'cancelado',
+        currentAccountDebtAmount: 0,
+      });
+    }
     invalidateBookingsCache(complexToInvalidate, {
       ...(bookingDateForCache
         ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
@@ -9153,19 +9478,26 @@ export async function cancelBookingWithPolicy(
       bookingIds: [params.bookingId],
       createdSource: 'complejo',
       preserveEntityStore: true,
-      preservePageListOnUpdate: true,
+      preserveFullComplex: true,
+      mutationKind: 'cancelled',
+      affectsFinance: cancelHasFinance,
+      affectsSchedule: true,
+      affectsStatus: true,
+      affectsMembership: true,
       reason: 'cancel_booking_policy',
     });
-    const nowMs = Date.now();
-    invalidateFinanceCache(complexToInvalidate, {
-      collections: ['operations', 'financial_movements'],
-      operationIds: [`${params.bookingId}-booking`],
-      bookingIds: [params.bookingId],
-      timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
-      affectsPending: true,
-      userIds: userIdToSync && !isSyntheticUserId(userIdToSync) ? [userIdToSync] : [],
-      reason: 'cancel_booking_policy',
-    });
+    if (cancelHasFinance) {
+      const nowMs = Date.now();
+      invalidateFinanceCache(complexToInvalidate, {
+        collections: ['operations', 'financial_movements'],
+        operationIds: [`${params.bookingId}-booking`],
+        bookingIds: [params.bookingId],
+        timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
+        affectsPending: true,
+        userIds: userIdToSync && !isSyntheticUserId(userIdToSync) ? [userIdToSync] : [],
+        reason: 'cancel_booking_policy',
+      });
+    }
   }
 
   if (userIdToSync) {

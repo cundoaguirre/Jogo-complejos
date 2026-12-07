@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { sharedEntityStore } from '../../../shared/data';
 import { parseTemporalValue } from '../../../shared/temporal';
-import type { BookingQueryAdapter } from '../../../lib/bookings';
+import { formatBookingToMatch, subscribeToBookingsCacheInvalidation, type BookingQueryAdapter } from '../../../lib/bookings';
 import {
   DEFAULT_FINANCE_CACHE_TTL_MS,
   fetchBookingById,
@@ -11,6 +12,7 @@ import {
   fetchOperationById,
   fetchTransactionById,
   getCachedFinanceHistoryQuery,
+  storeDerivedFinanceHistoryPage,
   subscribeToFinanceCacheInvalidation,
   toFinanceQueryError,
   type FinanceHistoryCursor,
@@ -18,7 +20,6 @@ import {
   type FinanceQueryError,
   type FinanceRawRecord,
 } from '../../../lib/financeQueries';
-import { subscribeToBookingsCacheInvalidation } from '../../../lib/bookings';
 import type { FinancialMovementDocument, OperationDocument } from '../../../types';
 import type { FinanceCoverageContext } from '../types/finance.types';
 import type { PurgeLocalFinanceRecordParams } from './useFinanceSubscriptions';
@@ -215,6 +216,76 @@ function resolveBookingCoverageTimeMs(
   return null;
 }
 
+interface SharedFinanceWindowPayload {
+  key: string;
+  operations: OperationDocument[];
+  financialMovements: FinancialMovementDocument[];
+}
+
+interface TimelineCursorState<T> {
+  bufferedTail: T[];
+  nextBeforeMs: number | null;
+  firestoreCursor: FinanceHistoryCursor | null;
+  firestoreExhausted: boolean;
+  viaWindow?: boolean;
+  loadedPagesCount?: number;
+}
+
+function resolveTimelineSortMs(
+  rec: Record<string, any>,
+  target: 'movements' | 'operations',
+  timeZone: string
+): number {
+  const candidates =
+    target === 'movements'
+      ? [rec.paidAt, rec.effectiveDate, rec.createdAt, rec.updatedAt]
+      : [rec.createdAt, rec.effectiveDate, rec.paidAt, rec.updatedAt];
+  for (const cand of candidates) {
+    if (cand === undefined || cand === null || cand === '') continue;
+    const parsed = parseTemporalValue(cand, timeZone);
+    if (parsed.valid && parsed.utcMs !== null) {
+      return parsed.utcMs;
+    }
+  }
+  return 0;
+}
+
+function filterAndSortInWindowTimeline<T extends Record<string, any>>(params: {
+  records: ReadonlyArray<T>;
+  target: 'movements' | 'operations';
+  windowStartMs: number;
+  beforeMs: number;
+  afterMs?: number;
+  timeZone: string;
+  predicate?: (record: FinanceRawRecord) => boolean;
+}): T[] {
+  const lowerBound =
+    typeof params.afterMs === 'number' && Number.isFinite(params.afterMs)
+      ? Math.max(params.windowStartMs, params.afterMs)
+      : params.windowStartMs;
+  const seen = new Set<string>();
+  const rows: Array<{ rec: T; sortMs: number; id: string }> = [];
+
+  for (const rec of params.records) {
+    if (!rec || rec.id === undefined || rec.id === null) continue;
+    const id = String(rec.id);
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    const sortMs = resolveTimelineSortMs(rec, params.target, params.timeZone);
+    if (sortMs >= params.beforeMs || sortMs < lowerBound) continue;
+    if (params.predicate && !params.predicate(rec as FinanceRawRecord)) continue;
+    rows.push({ rec, sortMs, id });
+  }
+
+  rows.sort((a, b) => {
+    if (b.sortMs !== a.sortMs) return b.sortMs - a.sortMs;
+    return b.id < a.id ? -1 : b.id > a.id ? 1 : 0;
+  });
+
+  return rows.map((r) => r.rec);
+}
+
 const DEFAULT_PAGE_SIZE = DEFAULT_FINANCE_TIMELINE_PAGE_SIZE;
 const MAX_BATCH_HYDRATIONS = 15;
 
@@ -279,6 +350,23 @@ export function useFinanceQueries({
   const opCursorRef = useRef<FinanceHistoryCursor | null>(null);
   const timelineMovCursorRef = useRef<FinanceHistoryCursor | null>(null);
   const timelineOpCursorRef = useRef<FinanceHistoryCursor | null>(null);
+  const timelineMovCursorStateRef = useRef<TimelineCursorState<FinancialMovementDocument>>({
+    bufferedTail: [],
+    nextBeforeMs: null,
+    firestoreCursor: null,
+    firestoreExhausted: true,
+  });
+  const timelineOpCursorStateRef = useRef<TimelineCursorState<OperationDocument>>({
+    bufferedTail: [],
+    nextBeforeMs: null,
+    firestoreCursor: null,
+    firestoreExhausted: true,
+  });
+  const windowRunRef = useRef<{
+    key: string;
+    promise: Promise<SharedFinanceWindowPayload | null>;
+  } | null>(null);
+  const resolvedWindowSnapshotRef = useRef<SharedFinanceWindowPayload | null>(null);
 
   const movPredicateRef = useRef(movementPredicate);
   movPredicateRef.current = movementPredicate;
@@ -330,7 +418,76 @@ export function useFinanceQueries({
       hydratedTxIdsRef.current.clear();
       refresh(true);
     });
-    const unsubBookings = subscribeToBookingsCacheInvalidation(targetId, () => {
+    const unsubBookings = subscribeToBookingsCacheInvalidation(targetId, (event) => {
+      if (event?.affectsFinance === false) {
+        if (event.bookingIds && event.bookingIds.length > 0) {
+          const affectedIds = new Set(event.bookingIds.map((id) => String(id).trim()).filter(Boolean));
+          if (event.mutationKind === 'deleted') {
+            affectedIds.forEach((id) => hydratedBookingIdsRef.current.delete(id));
+            setState((prev) => {
+              if (prev.scopedComplexId !== targetId) return prev;
+              return {
+                ...prev,
+                windowBookings: prev.windowBookings.filter((b) => !affectedIds.has(String(b?.id ?? ''))),
+                pendingBookings: prev.pendingBookings.filter((b) => !affectedIds.has(String(b?.id ?? ''))),
+                resolvedBookings: prev.resolvedBookings.filter((b) => !affectedIds.has(String(b?.id ?? ''))),
+              };
+            });
+          } else {
+            const latestBookingsById = new Map<string, any>();
+            const latestOpsById = new Map<string, OperationDocument>();
+            for (const id of affectedIds) {
+              hydratedBookingIdsRef.current.delete(id);
+              const rawBk = sharedEntityStore.getEntity<Record<string, any>>(targetId, 'bookings', id, {
+                allowStale: true,
+                touchAccess: false,
+              });
+              if (rawBk) {
+                latestBookingsById.set(id, formatBookingToMatch(rawBk));
+              }
+              const opId = `${id}-booking`;
+              const rawOp = sharedEntityStore.getEntity<OperationDocument>(targetId, 'operations', opId, {
+                allowStale: true,
+                touchAccess: false,
+              });
+              if (rawOp) {
+                latestOpsById.set(opId, rawOp);
+              }
+            }
+            if (latestBookingsById.size > 0 || latestOpsById.size > 0) {
+              const replaceBooking = (list: any[]) =>
+                latestBookingsById.size === 0
+                  ? list
+                  : list.map((b) => latestBookingsById.get(String(b?.id ?? '')) ?? b);
+              const replaceOp = (list: OperationDocument[]) =>
+                latestOpsById.size === 0
+                  ? list
+                  : list.map((o) => latestOpsById.get(String(o?.id ?? '')) ?? o);
+              setState((prev) => {
+                if (prev.scopedComplexId !== targetId) return prev;
+                return {
+                  ...prev,
+                  windowBookings: replaceBooking(prev.windowBookings),
+                  pendingBookings: replaceBooking(prev.pendingBookings),
+                  resolvedBookings: replaceBooking(prev.resolvedBookings),
+                  windowOperations: replaceOp(prev.windowOperations),
+                  pendingOperations: replaceOp(prev.pendingOperations),
+                  historyOperations: replaceOp(prev.historyOperations),
+                  resolvedOperations: replaceOp(prev.resolvedOperations),
+                };
+              });
+              if (latestOpsById.size > 0) {
+                setTimelineOpState((prev) =>
+                  prev.scopedComplexId === targetId
+                    ? { ...prev, items: replaceOp(prev.items) }
+                    : prev
+                );
+              }
+            }
+          }
+        }
+        return;
+      }
       hydratedBookingIdsRef.current.clear();
       refresh(true);
     });
@@ -351,6 +508,20 @@ export function useFinanceQueries({
       opCursorRef.current = null;
       timelineMovCursorRef.current = null;
       timelineOpCursorRef.current = null;
+      timelineMovCursorStateRef.current = {
+        bufferedTail: [],
+        nextBeforeMs: null,
+        firestoreCursor: null,
+        firestoreExhausted: true,
+      };
+      timelineOpCursorStateRef.current = {
+        bufferedTail: [],
+        nextBeforeMs: null,
+        firestoreCursor: null,
+        firestoreExhausted: true,
+      };
+      resolvedWindowSnapshotRef.current = null;
+      windowRunRef.current = null;
       hydratedMovOpIdsRef.current.clear();
       hydratedOpIdsRef.current.clear();
       hydratedBookingIdsRef.current.clear();
@@ -372,6 +543,8 @@ export function useFinanceQueries({
     }
 
     if (!targetId) {
+      windowRunRef.current = null;
+      resolvedWindowSnapshotRef.current = null;
       setState(createEmptyLoadedState(''));
       setLoading(false);
       setLoadingMore(false);
@@ -383,6 +556,22 @@ export function useFinanceQueries({
     const isExplicitReload = reloadNonce.count !== lastHandledReloadCountRef.current;
     lastHandledReloadCountRef.current = reloadNonce.count;
     const forceRefresh = isExplicitReload && reloadNonce.force;
+
+    const windowShareKey = `${targetId}::${windowStartMs}::${windowEndMs}::${timeZone}`;
+    let resolveWindowShare!: (value: SharedFinanceWindowPayload | null) => void;
+    let settledWindowShare = false;
+    const finishWindowShare = (value: SharedFinanceWindowPayload | null) => {
+      if (settledWindowShare) return;
+      settledWindowShare = true;
+      resolveWindowShare(value);
+    };
+    const windowSharePromise = new Promise<SharedFinanceWindowPayload | null>((resolve) => {
+      resolveWindowShare = resolve;
+    });
+    windowRunRef.current = {
+      key: windowShareKey,
+      promise: windowSharePromise,
+    };
 
     setLoading(true);
     setError(null);
@@ -413,7 +602,18 @@ export function useFinanceQueries({
           }),
         ]);
 
-        if (controller.signal.aborted || requestIdRef.current !== requestId) return;
+        if (controller.signal.aborted || requestIdRef.current !== requestId) {
+          finishWindowShare(null);
+          return;
+        }
+
+        const sharedPayload: SharedFinanceWindowPayload = {
+          key: windowShareKey,
+          operations: windowRes.operations as OperationDocument[],
+          financialMovements: windowRes.financialMovements as FinancialMovementDocument[],
+        };
+        resolvedWindowSnapshotRef.current = sharedPayload;
+        finishWindowShare(sharedPayload);
 
         // Hidratar movimientos reales de operaciones pendientes parciales históricas para evitar
         // que directMovementAdapter sintetice _mov_auto fantasmas y pre-hidratar modales
@@ -631,6 +831,7 @@ export function useFinanceQueries({
         }));
         setError(null);
       } catch (err: any) {
+        finishWindowShare(null);
         if (controller.signal.aborted || err?.name === 'AbortError' || requestIdRef.current !== requestId) {
           return;
         }
@@ -641,6 +842,7 @@ export function useFinanceQueries({
           })
         );
       } finally {
+        finishWindowShare(null);
         if (!controller.signal.aborted && requestIdRef.current === requestId) {
           setLoading(false);
         }
@@ -650,6 +852,7 @@ export function useFinanceQueries({
     void run();
 
     return () => {
+      finishWindowShare(null);
       controller.abort();
     };
   }, [
@@ -666,13 +869,19 @@ export function useFinanceQueries({
     bookingAdapter,
   ]);
 
-  // Timeline independiente 1: Movimientos paginados de a 10 registros con cursor real
+  // Timeline independiente 1: Movimientos paginados de a 10 registros (reutiliza ventana cuando aplica)
   useEffect(() => {
     if (!enableTimelinePagination) return;
     const reqId = ++movTimelineReqIdRef.current;
 
     if (!targetId) {
       timelineMovCursorRef.current = null;
+      timelineMovCursorStateRef.current = {
+        bufferedTail: [],
+        nextBeforeMs: null,
+        firestoreCursor: null,
+        firestoreExhausted: true,
+      };
       setTimelineMovState(createEmptyTimelineSlice('', false));
       return;
     }
@@ -694,6 +903,14 @@ export function useFinanceQueries({
       });
       if (cached) {
         timelineMovCursorRef.current = cached.nextCursor;
+        timelineMovCursorStateRef.current = {
+          bufferedTail: (cached.bufferedTail as FinancialMovementDocument[] | undefined) ?? [],
+          nextBeforeMs: cached.nextBeforeMs ?? null,
+          firestoreCursor: cached.nextCursor,
+          firestoreExhausted: cached.firestoreExhausted ?? !cached.hasMore,
+          viaWindow: Boolean(cached.viaWindow),
+          loadedPagesCount: cached.pagesLoaded,
+        };
         setTimelineMovState({
           scopedComplexId: targetId,
           items: cached.items as FinancialMovementDocument[],
@@ -708,6 +925,12 @@ export function useFinanceQueries({
 
     const controller = new AbortController();
     timelineMovCursorRef.current = null;
+    timelineMovCursorStateRef.current = {
+      bufferedTail: [],
+      nextBeforeMs: null,
+      firestoreCursor: null,
+      firestoreExhausted: true,
+    };
     setTimelineMovState({
       scopedComplexId: targetId,
       items: [],
@@ -717,8 +940,147 @@ export function useFinanceQueries({
       error: null,
     });
 
+    const expectedWindowKey = `${targetId}::${windowStartMs}::${windowEndMs}::${timeZone}`;
+    const canSliceFromWindow = effectiveTimelineBeforeMs <= windowEndMs + 1;
+    const startMovEpoch = sharedEntityStore.getCollectionEpoch(targetId, 'financial_movements');
+
     const run = async () => {
       try {
+        if (canSliceFromWindow) {
+          let windowData: SharedFinanceWindowPayload | null = null;
+          if (windowRunRef.current?.key === expectedWindowKey) {
+            windowData = await windowRunRef.current.promise;
+          } else if (resolvedWindowSnapshotRef.current?.key === expectedWindowKey) {
+            windowData = resolvedWindowSnapshotRef.current;
+          }
+
+          if (controller.signal.aborted || !isMountedRef.current || movTimelineReqIdRef.current !== reqId) {
+            return;
+          }
+
+          if (windowData) {
+            const inWindowMatching = filterAndSortInWindowTimeline<FinancialMovementDocument>({
+              records: windowData.financialMovements,
+              target: 'movements',
+              windowStartMs,
+              beforeMs: effectiveTimelineBeforeMs,
+              afterMs: timelineAfterMs,
+              timeZone,
+              predicate: movPredicateRef.current,
+            });
+            const canGoBeforeWindow =
+              timelineAfterMs === undefined || timelineAfterMs < windowStartMs;
+
+            if (inWindowMatching.length >= pageSize || !canGoBeforeWindow) {
+              const firstItems = inWindowMatching.slice(0, pageSize);
+              const tail = inWindowMatching.slice(pageSize);
+              const hasMore = tail.length > 0 || canGoBeforeWindow;
+              timelineMovCursorRef.current = null;
+              timelineMovCursorStateRef.current = {
+                bufferedTail: tail,
+                nextBeforeMs: canGoBeforeWindow ? windowStartMs : null,
+                firestoreCursor: null,
+                firestoreExhausted: !canGoBeforeWindow,
+                viaWindow: true,
+                loadedPagesCount: 1,
+              };
+              storeDerivedFinanceHistoryPage({
+                complexId: targetId,
+                target: 'movements',
+                beforeMs: effectiveTimelineBeforeMs,
+                afterMs: timelineAfterMs,
+                filterKey: movementFilterKey,
+                pageSize,
+                timeZone,
+                pageIndex: 0,
+                reset: true,
+                items: firstItems,
+                hasMore,
+                nextCursor: null,
+                bufferedTailIds: tail.map((i) => String(i.id)),
+                nextBeforeMs: canGoBeforeWindow ? windowStartMs : null,
+                firestoreExhausted: !canGoBeforeWindow,
+                viaWindow: true,
+                expectedEpoch: startMovEpoch,
+              });
+              setTimelineMovState({
+                scopedComplexId: targetId,
+                items: firstItems,
+                hasMore,
+                loading: false,
+                loadingMore: false,
+                error: null,
+              });
+              return;
+            }
+
+            const inWindowIds = new Set(inWindowMatching.map((m) => String(m.id)));
+            const histPage = await fetchFinanceHistoryPage({
+              complexId: targetId,
+              target: 'movements',
+              beforeMs: windowStartMs,
+              afterMs: timelineAfterMs,
+              filterKey: movementFilterKey,
+              itemPredicate: movPredicateRef.current,
+              excludeIds: inWindowIds,
+              cursor: null,
+              pageSize,
+              timeZone,
+              useCache: !forceRefresh,
+              forceRefresh,
+              freshnessTtlMs,
+              signal: controller.signal,
+              adapter,
+            });
+
+            if (controller.signal.aborted || !isMountedRef.current || movTimelineReqIdRef.current !== reqId) {
+              return;
+            }
+
+            const combined = [...inWindowMatching, ...(histPage.items as FinancialMovementDocument[])];
+            const firstItems = combined.slice(0, pageSize);
+            const tail = combined.slice(pageSize);
+            const hasMore = tail.length > 0 || histPage.hasMore;
+            timelineMovCursorRef.current = histPage.nextCursor;
+            timelineMovCursorStateRef.current = {
+              bufferedTail: tail,
+              nextBeforeMs: null,
+              firestoreCursor: histPage.nextCursor,
+              firestoreExhausted: !histPage.hasMore,
+              viaWindow: true,
+              loadedPagesCount: 1,
+            };
+            storeDerivedFinanceHistoryPage({
+              complexId: targetId,
+              target: 'movements',
+              beforeMs: effectiveTimelineBeforeMs,
+              afterMs: timelineAfterMs,
+              filterKey: movementFilterKey,
+              pageSize,
+              timeZone,
+              pageIndex: 0,
+              reset: true,
+              items: firstItems,
+              hasMore,
+              nextCursor: histPage.nextCursor,
+              bufferedTailIds: tail.map((i) => String(i.id)),
+              nextBeforeMs: null,
+              firestoreExhausted: !histPage.hasMore,
+              viaWindow: true,
+              expectedEpoch: startMovEpoch,
+            });
+            setTimelineMovState({
+              scopedComplexId: targetId,
+              items: firstItems,
+              hasMore,
+              loading: false,
+              loadingMore: false,
+              error: null,
+            });
+            return;
+          }
+        }
+
         const page = await fetchFinanceHistoryPage({
           complexId: targetId,
           target: 'movements',
@@ -740,6 +1102,12 @@ export function useFinanceQueries({
           return;
         }
         timelineMovCursorRef.current = page.nextCursor;
+        timelineMovCursorStateRef.current = {
+          bufferedTail: [],
+          nextBeforeMs: null,
+          firestoreCursor: page.nextCursor,
+          firestoreExhausted: !page.hasMore,
+        };
         setTimelineMovState({
           scopedComplexId: targetId,
           items: page.items as FinancialMovementDocument[],
@@ -774,6 +1142,8 @@ export function useFinanceQueries({
   }, [
     enableTimelinePagination,
     targetId,
+    windowStartMs,
+    windowEndMs,
     effectiveTimelineBeforeMs,
     timelineAfterMs,
     movementFilterKey,
@@ -784,13 +1154,19 @@ export function useFinanceQueries({
     adapter,
   ]);
 
-  // Timeline independiente 2: Operaciones paginadas de a 10 registros con cursor real
+  // Timeline independiente 2: Operaciones paginadas de a 10 registros (reutiliza ventana cuando aplica)
   useEffect(() => {
     if (!enableTimelinePagination) return;
     const reqId = ++opTimelineReqIdRef.current;
 
     if (!targetId) {
       timelineOpCursorRef.current = null;
+      timelineOpCursorStateRef.current = {
+        bufferedTail: [],
+        nextBeforeMs: null,
+        firestoreCursor: null,
+        firestoreExhausted: true,
+      };
       setTimelineOpState(createEmptyTimelineSlice('', false));
       return;
     }
@@ -812,6 +1188,14 @@ export function useFinanceQueries({
       });
       if (cached) {
         timelineOpCursorRef.current = cached.nextCursor;
+        timelineOpCursorStateRef.current = {
+          bufferedTail: (cached.bufferedTail as OperationDocument[] | undefined) ?? [],
+          nextBeforeMs: cached.nextBeforeMs ?? null,
+          firestoreCursor: cached.nextCursor,
+          firestoreExhausted: cached.firestoreExhausted ?? !cached.hasMore,
+          viaWindow: Boolean(cached.viaWindow),
+          loadedPagesCount: cached.pagesLoaded,
+        };
         setTimelineOpState({
           scopedComplexId: targetId,
           items: cached.items as OperationDocument[],
@@ -826,6 +1210,12 @@ export function useFinanceQueries({
 
     const controller = new AbortController();
     timelineOpCursorRef.current = null;
+    timelineOpCursorStateRef.current = {
+      bufferedTail: [],
+      nextBeforeMs: null,
+      firestoreCursor: null,
+      firestoreExhausted: true,
+    };
     setTimelineOpState({
       scopedComplexId: targetId,
       items: [],
@@ -835,8 +1225,147 @@ export function useFinanceQueries({
       error: null,
     });
 
+    const expectedWindowKey = `${targetId}::${windowStartMs}::${windowEndMs}::${timeZone}`;
+    const canSliceFromWindow = effectiveTimelineBeforeMs <= windowEndMs + 1;
+    const startOpEpoch = sharedEntityStore.getCollectionEpoch(targetId, 'operations');
+
     const run = async () => {
       try {
+        if (canSliceFromWindow) {
+          let windowData: SharedFinanceWindowPayload | null = null;
+          if (windowRunRef.current?.key === expectedWindowKey) {
+            windowData = await windowRunRef.current.promise;
+          } else if (resolvedWindowSnapshotRef.current?.key === expectedWindowKey) {
+            windowData = resolvedWindowSnapshotRef.current;
+          }
+
+          if (controller.signal.aborted || !isMountedRef.current || opTimelineReqIdRef.current !== reqId) {
+            return;
+          }
+
+          if (windowData) {
+            const inWindowMatching = filterAndSortInWindowTimeline<OperationDocument>({
+              records: windowData.operations,
+              target: 'operations',
+              windowStartMs,
+              beforeMs: effectiveTimelineBeforeMs,
+              afterMs: timelineAfterMs,
+              timeZone,
+              predicate: opPredicateRef.current,
+            });
+            const canGoBeforeWindow =
+              timelineAfterMs === undefined || timelineAfterMs < windowStartMs;
+
+            if (inWindowMatching.length >= pageSize || !canGoBeforeWindow) {
+              const firstItems = inWindowMatching.slice(0, pageSize);
+              const tail = inWindowMatching.slice(pageSize);
+              const hasMore = tail.length > 0 || canGoBeforeWindow;
+              timelineOpCursorRef.current = null;
+              timelineOpCursorStateRef.current = {
+                bufferedTail: tail,
+                nextBeforeMs: canGoBeforeWindow ? windowStartMs : null,
+                firestoreCursor: null,
+                firestoreExhausted: !canGoBeforeWindow,
+                viaWindow: true,
+                loadedPagesCount: 1,
+              };
+              storeDerivedFinanceHistoryPage({
+                complexId: targetId,
+                target: 'operations',
+                beforeMs: effectiveTimelineBeforeMs,
+                afterMs: timelineAfterMs,
+                filterKey: operationFilterKey,
+                pageSize,
+                timeZone,
+                pageIndex: 0,
+                reset: true,
+                items: firstItems,
+                hasMore,
+                nextCursor: null,
+                bufferedTailIds: tail.map((i) => String(i.id)),
+                nextBeforeMs: canGoBeforeWindow ? windowStartMs : null,
+                firestoreExhausted: !canGoBeforeWindow,
+                viaWindow: true,
+                expectedEpoch: startOpEpoch,
+              });
+              setTimelineOpState({
+                scopedComplexId: targetId,
+                items: firstItems,
+                hasMore,
+                loading: false,
+                loadingMore: false,
+                error: null,
+              });
+              return;
+            }
+
+            const inWindowIds = new Set(inWindowMatching.map((o) => String(o.id)));
+            const histPage = await fetchFinanceHistoryPage({
+              complexId: targetId,
+              target: 'operations',
+              beforeMs: windowStartMs,
+              afterMs: timelineAfterMs,
+              filterKey: operationFilterKey,
+              itemPredicate: opPredicateRef.current,
+              excludeIds: inWindowIds,
+              cursor: null,
+              pageSize,
+              timeZone,
+              useCache: !forceRefresh,
+              forceRefresh,
+              freshnessTtlMs,
+              signal: controller.signal,
+              adapter,
+            });
+
+            if (controller.signal.aborted || !isMountedRef.current || opTimelineReqIdRef.current !== reqId) {
+              return;
+            }
+
+            const combined = [...inWindowMatching, ...(histPage.items as OperationDocument[])];
+            const firstItems = combined.slice(0, pageSize);
+            const tail = combined.slice(pageSize);
+            const hasMore = tail.length > 0 || histPage.hasMore;
+            timelineOpCursorRef.current = histPage.nextCursor;
+            timelineOpCursorStateRef.current = {
+              bufferedTail: tail,
+              nextBeforeMs: null,
+              firestoreCursor: histPage.nextCursor,
+              firestoreExhausted: !histPage.hasMore,
+              viaWindow: true,
+              loadedPagesCount: 1,
+            };
+            storeDerivedFinanceHistoryPage({
+              complexId: targetId,
+              target: 'operations',
+              beforeMs: effectiveTimelineBeforeMs,
+              afterMs: timelineAfterMs,
+              filterKey: operationFilterKey,
+              pageSize,
+              timeZone,
+              pageIndex: 0,
+              reset: true,
+              items: firstItems,
+              hasMore,
+              nextCursor: histPage.nextCursor,
+              bufferedTailIds: tail.map((i) => String(i.id)),
+              nextBeforeMs: null,
+              firestoreExhausted: !histPage.hasMore,
+              viaWindow: true,
+              expectedEpoch: startOpEpoch,
+            });
+            setTimelineOpState({
+              scopedComplexId: targetId,
+              items: firstItems,
+              hasMore,
+              loading: false,
+              loadingMore: false,
+              error: null,
+            });
+            return;
+          }
+        }
+
         const page = await fetchFinanceHistoryPage({
           complexId: targetId,
           target: 'operations',
@@ -858,6 +1387,12 @@ export function useFinanceQueries({
           return;
         }
         timelineOpCursorRef.current = page.nextCursor;
+        timelineOpCursorStateRef.current = {
+          bufferedTail: [],
+          nextBeforeMs: null,
+          firestoreCursor: page.nextCursor,
+          firestoreExhausted: !page.hasMore,
+        };
         setTimelineOpState({
           scopedComplexId: targetId,
           items: page.items as OperationDocument[],
@@ -892,6 +1427,8 @@ export function useFinanceQueries({
   }, [
     enableTimelinePagination,
     targetId,
+    windowStartMs,
+    windowEndMs,
     effectiveTimelineBeforeMs,
     timelineAfterMs,
     operationFilterKey,
@@ -1048,37 +1585,137 @@ export function useFinanceQueries({
       if (!targetId || !enableTimelinePagination) return;
 
       if (target === 'movements') {
-        const cursor = timelineMovCursorRef.current;
-        if (!timelineMovState.hasMore && !cursor) return;
+        const cursorState = timelineMovCursorStateRef.current;
+        const cursor = cursorState.firestoreCursor ?? timelineMovCursorRef.current;
+        const canFetchMore =
+          timelineMovState.hasMore || cursorState.bufferedTail.length > 0 || !cursorState.firestoreExhausted || Boolean(cursor);
+        if (!canFetchMore) return;
         if (timelineMovState.loading || timelineMovState.loadingMore) return;
 
-        const reqId = ++movTimelineReqIdRef.current;
-        setTimelineMovState((prev) => ({ ...prev, loadingMore: true, error: null }));
-
-        try {
-          const excludeIds = new Set(timelineMovState.items.map((m) => String(m.id)));
-          const page = await fetchFinanceHistoryPage({
-            complexId: targetId,
-            target: 'movements',
-            beforeMs: cursor ? cursor.beforeMs : effectiveTimelineBeforeMs,
-            afterMs: cursor ? cursor.afterMs : timelineAfterMs,
-            filterKey: movementFilterKey,
-            itemPredicate: movPredicateRef.current,
-            cursor,
-            pageSize,
-            timeZone,
-            excludeIds,
-            adapter,
-          });
-
-          if (!isMountedRef.current || movTimelineReqIdRef.current !== reqId) return;
-          timelineMovCursorRef.current = page.nextCursor;
+        if (cursorState.bufferedTail.length >= pageSize) {
+          const nextBatch = cursorState.bufferedTail.slice(0, pageSize);
+          const remainingTail = cursorState.bufferedTail.slice(pageSize);
+          cursorState.bufferedTail = remainingTail;
+          const nextHasMore = remainingTail.length > 0 || !cursorState.firestoreExhausted;
+          if (cursorState.viaWindow) {
+            const pageIndex =
+              cursorState.loadedPagesCount ?? Math.max(1, Math.ceil(timelineMovState.items.length / pageSize));
+            cursorState.loadedPagesCount = pageIndex + 1;
+            storeDerivedFinanceHistoryPage({
+              complexId: targetId,
+              target: 'movements',
+              beforeMs: effectiveTimelineBeforeMs,
+              afterMs: timelineAfterMs,
+              filterKey: movementFilterKey,
+              pageSize,
+              timeZone,
+              pageIndex,
+              reset: false,
+              items: nextBatch,
+              hasMore: nextHasMore,
+              nextCursor: cursorState.firestoreCursor,
+              bufferedTailIds: remainingTail.map((i) => String(i.id)),
+              nextBeforeMs: cursorState.nextBeforeMs,
+              firestoreExhausted: cursorState.firestoreExhausted,
+              viaWindow: true,
+            });
+          }
           setTimelineMovState((prev) =>
             prev.scopedComplexId === targetId
               ? {
                   ...prev,
-                  items: mergeUniqueById(prev.items, page.items as FinancialMovementDocument[]),
-                  hasMore: page.hasMore,
+                  items: mergeUniqueById(prev.items, nextBatch),
+                  hasMore: nextHasMore,
+                  loadingMore: false,
+                  error: null,
+                }
+              : prev
+          );
+          return;
+        }
+
+        const reqId = ++movTimelineReqIdRef.current;
+        const startMovEpoch = sharedEntityStore.getCollectionEpoch(targetId, 'financial_movements');
+        const wasViaWindow = Boolean(cursorState.viaWindow);
+        const nextPageIndex =
+          cursorState.loadedPagesCount ?? Math.max(1, Math.ceil(timelineMovState.items.length / pageSize));
+        setTimelineMovState((prev) => ({ ...prev, loadingMore: true, error: null }));
+
+        try {
+          const collected: FinancialMovementDocument[] = [...cursorState.bufferedTail];
+          let workingCursor = cursorState.firestoreCursor ?? timelineMovCursorRef.current;
+          let workingBeforeMs = cursorState.nextBeforeMs ?? effectiveTimelineBeforeMs;
+          let workingExhausted = cursorState.firestoreExhausted && !workingCursor && cursorState.nextBeforeMs === null;
+          const excludeIds = new Set([
+            ...timelineMovState.items.map((m) => String(m.id)),
+            ...collected.map((m) => String(m.id)),
+          ]);
+
+          while (collected.length < pageSize && !workingExhausted) {
+            const page = await fetchFinanceHistoryPage({
+              complexId: targetId,
+              target: 'movements',
+              beforeMs: workingCursor ? workingCursor.beforeMs : workingBeforeMs,
+              afterMs: workingCursor ? workingCursor.afterMs : timelineAfterMs,
+              filterKey: movementFilterKey,
+              itemPredicate: movPredicateRef.current,
+              cursor: workingCursor,
+              pageSize,
+              timeZone,
+              excludeIds,
+              adapter,
+            });
+            if (!isMountedRef.current || movTimelineReqIdRef.current !== reqId) return;
+            for (const item of page.items as FinancialMovementDocument[]) {
+              const id = String(item.id);
+              if (!excludeIds.has(id)) {
+                excludeIds.add(id);
+                collected.push(item);
+              }
+            }
+            workingCursor = page.nextCursor;
+            workingExhausted = !page.hasMore;
+          }
+
+          const nextBatch = collected.slice(0, pageSize);
+          const nextTail = collected.slice(pageSize);
+          const nextHasMore = nextTail.length > 0 || !workingExhausted;
+          timelineMovCursorRef.current = workingCursor;
+          timelineMovCursorStateRef.current = {
+            bufferedTail: nextTail,
+            nextBeforeMs: null,
+            firestoreCursor: workingCursor,
+            firestoreExhausted: workingExhausted,
+            viaWindow: wasViaWindow,
+            loadedPagesCount: nextPageIndex + 1,
+          };
+          if (wasViaWindow) {
+            storeDerivedFinanceHistoryPage({
+              complexId: targetId,
+              target: 'movements',
+              beforeMs: effectiveTimelineBeforeMs,
+              afterMs: timelineAfterMs,
+              filterKey: movementFilterKey,
+              pageSize,
+              timeZone,
+              pageIndex: nextPageIndex,
+              reset: false,
+              items: nextBatch,
+              hasMore: nextHasMore,
+              nextCursor: workingCursor,
+              bufferedTailIds: nextTail.map((i) => String(i.id)),
+              nextBeforeMs: null,
+              firestoreExhausted: workingExhausted,
+              viaWindow: true,
+              expectedEpoch: startMovEpoch,
+            });
+          }
+          setTimelineMovState((prev) =>
+            prev.scopedComplexId === targetId
+              ? {
+                  ...prev,
+                  items: mergeUniqueById(prev.items, nextBatch),
+                  hasMore: nextHasMore,
                   loadingMore: false,
                   error: null,
                 }
@@ -1099,37 +1736,137 @@ export function useFinanceQueries({
         return;
       }
 
-      const cursor = timelineOpCursorRef.current;
-      if (!timelineOpState.hasMore && !cursor) return;
+      const cursorState = timelineOpCursorStateRef.current;
+      const cursor = cursorState.firestoreCursor ?? timelineOpCursorRef.current;
+      const canFetchMore =
+        timelineOpState.hasMore || cursorState.bufferedTail.length > 0 || !cursorState.firestoreExhausted || Boolean(cursor);
+      if (!canFetchMore) return;
       if (timelineOpState.loading || timelineOpState.loadingMore) return;
 
-      const reqId = ++opTimelineReqIdRef.current;
-      setTimelineOpState((prev) => ({ ...prev, loadingMore: true, error: null }));
-
-      try {
-        const excludeIds = new Set(timelineOpState.items.map((o) => String(o.id)));
-        const page = await fetchFinanceHistoryPage({
-          complexId: targetId,
-          target: 'operations',
-          beforeMs: cursor ? cursor.beforeMs : effectiveTimelineBeforeMs,
-          afterMs: cursor ? cursor.afterMs : timelineAfterMs,
-          filterKey: operationFilterKey,
-          itemPredicate: opPredicateRef.current,
-          cursor,
-          pageSize,
-          timeZone,
-          excludeIds,
-          adapter,
-        });
-
-        if (!isMountedRef.current || opTimelineReqIdRef.current !== reqId) return;
-        timelineOpCursorRef.current = page.nextCursor;
+      if (cursorState.bufferedTail.length >= pageSize) {
+        const nextBatch = cursorState.bufferedTail.slice(0, pageSize);
+        const remainingTail = cursorState.bufferedTail.slice(pageSize);
+        cursorState.bufferedTail = remainingTail;
+        const nextHasMore = remainingTail.length > 0 || !cursorState.firestoreExhausted;
+        if (cursorState.viaWindow) {
+          const pageIndex =
+            cursorState.loadedPagesCount ?? Math.max(1, Math.ceil(timelineOpState.items.length / pageSize));
+          cursorState.loadedPagesCount = pageIndex + 1;
+          storeDerivedFinanceHistoryPage({
+            complexId: targetId,
+            target: 'operations',
+            beforeMs: effectiveTimelineBeforeMs,
+            afterMs: timelineAfterMs,
+            filterKey: operationFilterKey,
+            pageSize,
+            timeZone,
+            pageIndex,
+            reset: false,
+            items: nextBatch,
+            hasMore: nextHasMore,
+            nextCursor: cursorState.firestoreCursor,
+            bufferedTailIds: remainingTail.map((i) => String(i.id)),
+            nextBeforeMs: cursorState.nextBeforeMs,
+            firestoreExhausted: cursorState.firestoreExhausted,
+            viaWindow: true,
+          });
+        }
         setTimelineOpState((prev) =>
           prev.scopedComplexId === targetId
             ? {
                 ...prev,
-                items: mergeUniqueById(prev.items, page.items as OperationDocument[]),
-                hasMore: page.hasMore,
+                items: mergeUniqueById(prev.items, nextBatch),
+                hasMore: nextHasMore,
+                loadingMore: false,
+                error: null,
+              }
+            : prev
+        );
+        return;
+      }
+
+      const reqId = ++opTimelineReqIdRef.current;
+      const startOpEpoch = sharedEntityStore.getCollectionEpoch(targetId, 'operations');
+      const wasViaWindow = Boolean(cursorState.viaWindow);
+      const nextPageIndex =
+        cursorState.loadedPagesCount ?? Math.max(1, Math.ceil(timelineOpState.items.length / pageSize));
+      setTimelineOpState((prev) => ({ ...prev, loadingMore: true, error: null }));
+
+      try {
+        const collected: OperationDocument[] = [...cursorState.bufferedTail];
+        let workingCursor = cursorState.firestoreCursor ?? timelineOpCursorRef.current;
+        let workingBeforeMs = cursorState.nextBeforeMs ?? effectiveTimelineBeforeMs;
+        let workingExhausted = cursorState.firestoreExhausted && !workingCursor && cursorState.nextBeforeMs === null;
+        const excludeIds = new Set([
+          ...timelineOpState.items.map((o) => String(o.id)),
+          ...collected.map((o) => String(o.id)),
+        ]);
+
+        while (collected.length < pageSize && !workingExhausted) {
+          const page = await fetchFinanceHistoryPage({
+            complexId: targetId,
+            target: 'operations',
+            beforeMs: workingCursor ? workingCursor.beforeMs : workingBeforeMs,
+            afterMs: workingCursor ? workingCursor.afterMs : timelineAfterMs,
+            filterKey: operationFilterKey,
+            itemPredicate: opPredicateRef.current,
+            cursor: workingCursor,
+            pageSize,
+            timeZone,
+            excludeIds,
+            adapter,
+          });
+          if (!isMountedRef.current || opTimelineReqIdRef.current !== reqId) return;
+          for (const item of page.items as OperationDocument[]) {
+            const id = String(item.id);
+            if (!excludeIds.has(id)) {
+              excludeIds.add(id);
+              collected.push(item);
+            }
+          }
+          workingCursor = page.nextCursor;
+          workingExhausted = !page.hasMore;
+        }
+
+        const nextBatch = collected.slice(0, pageSize);
+        const nextTail = collected.slice(pageSize);
+        const nextHasMore = nextTail.length > 0 || !workingExhausted;
+        timelineOpCursorRef.current = workingCursor;
+        timelineOpCursorStateRef.current = {
+          bufferedTail: nextTail,
+          nextBeforeMs: null,
+          firestoreCursor: workingCursor,
+          firestoreExhausted: workingExhausted,
+          viaWindow: wasViaWindow,
+          loadedPagesCount: nextPageIndex + 1,
+        };
+        if (wasViaWindow) {
+          storeDerivedFinanceHistoryPage({
+            complexId: targetId,
+            target: 'operations',
+            beforeMs: effectiveTimelineBeforeMs,
+            afterMs: timelineAfterMs,
+            filterKey: operationFilterKey,
+            pageSize,
+            timeZone,
+            pageIndex: nextPageIndex,
+            reset: false,
+            items: nextBatch,
+            hasMore: nextHasMore,
+            nextCursor: workingCursor,
+            bufferedTailIds: nextTail.map((i) => String(i.id)),
+            nextBeforeMs: null,
+            firestoreExhausted: workingExhausted,
+            viaWindow: true,
+            expectedEpoch: startOpEpoch,
+          });
+        }
+        setTimelineOpState((prev) =>
+          prev.scopedComplexId === targetId
+            ? {
+                ...prev,
+                items: mergeUniqueById(prev.items, nextBatch),
+                hasMore: nextHasMore,
                 loadingMore: false,
                 error: null,
               }

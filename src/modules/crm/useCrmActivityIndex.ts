@@ -105,9 +105,9 @@ export function useCrmBookings({
   // si está inactivo, `invalidateBookingsCache` ya limpió la caché y refrescará al reabrir CRM.
   useEffect(() => {
     if (!targetId) return;
-    return subscribeToBookingsCacheInvalidation(targetId, () => {
+    return subscribeToBookingsCacheInvalidation(targetId, (event) => {
       if (enabledRef.current) {
-        refresh(true);
+        refresh(!event?.fullComplexUpdatedInPlace);
       }
     });
   }, [targetId, refresh]);
