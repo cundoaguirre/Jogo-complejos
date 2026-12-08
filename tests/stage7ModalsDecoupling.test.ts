@@ -635,10 +635,17 @@ test('Stage 7 Guardas estructurales: UserDetailModal y ReportsModal desacoplados
   assert.equal(reportQueriesSrc.includes('getCachedCrmComplexBookings'), false);
   assert.equal(pdfSrc.includes('getCachedCrmComplexBookings'), false);
 
+  const fullComplexQueriesSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/lib/bookings/fullComplexBookingQueries.ts'),
+    'utf8'
+  );
+  const userDetailCombinedSrc = `${userDetailQueriesSrc}\n${fullComplexQueriesSrc}`;
+
   // Guardas de paginación, abort y requestIdRef
-  assert.match(userDetailQueriesSrc, /orderBy\(/);
-  assert.match(userDetailQueriesSrc, /limit\(/);
-  assert.match(userDetailQueriesSrc, /startAfter\(/);
+  assert.match(userDetailQueriesSrc, /fetchFullComplexBookings/);
+  assert.match(userDetailCombinedSrc, /orderBy\(/);
+  assert.match(userDetailCombinedSrc, /limit\(/);
+  assert.match(userDetailCombinedSrc, /startAfter\(/);
   assert.match(userDetailHookSrc, /requestIdRef/);
   assert.match(userDetailHookSrc, /AbortController/);
   assert.match(userDetailHookSrc, /subscribeToBookingsCacheInvalidation/);
@@ -651,11 +658,11 @@ test('Stage 7 Guardas estructurales: UserDetailModal y ReportsModal desacoplados
   assert.match(reportsHookSrc, /subscribeToBookingsCacheInvalidation/);
   assert.match(reportsHookSrc, /subscribeToFinanceCacheInvalidation/);
 
-  // firestore.indexes.json intacto (2 índices en bookings)
+  // firestore.indexes.json intacto (3 índices compuestos en bookings)
   const bookingIndexes = (indexesJson.indexes || []).filter(
     (i: any) => i.collectionGroup === 'bookings'
   );
-  assert.equal(bookingIndexes.length, 2);
+  assert.equal(bookingIndexes.length, 3);
 });
 
 // =============================================================================

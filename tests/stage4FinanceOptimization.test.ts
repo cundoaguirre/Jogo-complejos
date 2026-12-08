@@ -1456,12 +1456,27 @@ test('JOGO ETAPA 4 — Optimización integral de lecturas Firestore en Finanzas'
       'cancelBookingWithPolicy',
     ];
 
+    const clientMutationsSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/lib/clients/clientMutations.ts'),
+      'utf8'
+    );
+    const clientCacheSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/lib/clients/clientQueryCache.ts'),
+      'utf8'
+    );
+
     for (const fnName of requiredWriteFunctions) {
       const startIdx = syncSrc.indexOf(`function ${fnName}`);
       assert.ok(startIdx >= 0, `No se encontró ${fnName} en firestoreSync.ts`);
       const nextFnMatch = syncSrc.slice(startIdx + 50).search(/\n(?:export\s+(?:async\s+)?)?function\s+[a-zA-Z0-9_]+\s*\(/);
       const body = nextFnMatch >= 0 ? syncSrc.slice(startIdx, startIdx + 50 + nextFnMatch) : syncSrc.slice(startIdx);
-      assert.match(body, /invalidateFinanceCache\(/, `Falta invalidateFinanceCache() en ${fnName}`);
+      if (fnName === 'saveClientInFirestore') {
+        assert.match(body, /saveClientWithAdapter\(/, 'saveClientInFirestore debe delegar en saveClientWithAdapter');
+        assert.match(clientMutationsSrc, /invalidateFinanceCache\(/, 'Falta invalidateFinanceCache() en clientMutations.ts');
+        assert.match(clientCacheSrc, /invalidateFinanceCache\(/, 'Falta invalidateFinanceCache() en clientQueryCache.ts');
+      } else {
+        assert.match(body, /invalidateFinanceCache\(/, `Falta invalidateFinanceCache() en ${fnName}`);
+      }
     }
   });
 

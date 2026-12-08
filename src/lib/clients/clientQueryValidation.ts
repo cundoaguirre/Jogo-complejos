@@ -1,4 +1,5 @@
 import { isSameComplex, isUserHiddenForComplex, normalizePhoneNumber } from '../crmActivityIndex';
+import { resolveExplicitClientOriginComplexId } from '../../shared/data';
 import {
   ClientQueryError,
   DEFAULT_CLIENT_PAGE_SIZE,
@@ -71,9 +72,10 @@ export function isSyntheticClientId(rawId: unknown): boolean {
 }
 
 /**
- * Un documento `/users/{id}` solo pertenece al complejo `complexId` si su `complexId` coincide
- * (o si aún no tiene `complexId` asignado por compatibilidad legacy).
- * Los clientes son estrictamente independientes por complejo; no existe asociación multi-complejo.
+ * Un documento `/users/{id}` solo pertenece al complejo `complexId` si acredita pertenencia
+ * explícita y no conflictiva (`complexId`, o campos legacy explícitos y consistentes como
+ * `complejoId` / `originComplexId` / `originComplejoId`). Un documento sin pertenencia
+ * demostrable no se asume propiedad del complejo que lo consulta.
  */
 export function isClientAccessibleToComplex(
   docData: Record<string, any> | null | undefined,
@@ -83,11 +85,8 @@ export function isClientAccessibleToComplex(
   const cleanComplexId = String(complexId ?? '').trim();
   if (!cleanComplexId) return false;
 
-  const docOrigin =
-    docData.complexId !== undefined && docData.complexId !== null
-      ? String(docData.complexId).trim()
-      : '';
-  return !docOrigin || isSameComplex(docOrigin, cleanComplexId);
+  const docOrigin = resolveExplicitClientOriginComplexId(docData);
+  return Boolean(docOrigin && isSameComplex(docOrigin, cleanComplexId));
 }
 
 export function isClientVisibleInComplex(

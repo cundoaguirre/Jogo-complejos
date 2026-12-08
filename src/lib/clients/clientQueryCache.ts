@@ -1,7 +1,5 @@
 import {
   cloneEntityData,
-  getSessionGeneration,
-  isSessionGenerationCurrent,
   registerSessionResetHandler,
   sharedEntityStore,
   sharedQueryPageStore,
@@ -28,17 +26,7 @@ import {
 const writeGuardEpochByComplex = new Map<string, number>();
 let clientEpochFloor = 0;
 
-const activeListenerIdsByComplex = new Map<string, Set<string>>();
 const invalidationListeners = new Map<string, Set<(event?: ClientCacheInvalidationEvent) => void>>();
-
-sharedEntityStore.registerProtectedProvider(
-  'clients_active_listeners',
-  'pinned',
-  (complexId, collection) => {
-    if (collection !== 'clients') return new Set<string>();
-    return activeListenerIdsByComplex.get(complexId) ?? new Set<string>();
-  }
-);
 
 export function getClientsCacheEpoch(complexId: string): number {
   const cleanComplexId = assertValidClientComplexId(complexId, 'cache_lookup');
@@ -159,9 +147,6 @@ export function isClientsScopeCompleteInMemory(
 ): boolean {
   const cleanComplexId = String(complexId ?? '').trim();
   if (!cleanComplexId) return false;
-  if (activeListenerIdsByComplex.has(cleanComplexId)) {
-    return true;
-  }
   const descriptor = buildFullComplexClientsDescriptor(
     cleanComplexId,
     Boolean(options?.includeHidden)
@@ -173,67 +158,6 @@ export function isClientsScopeCompleteInMemory(
     verifyEntitiesIntact: true,
     minFidelity: 'raw',
   });
-}
-
-export function syncClientsListenerSnapshot(
-  complexId: string,
-  rawDocs: ReadonlyArray<Record<string, any> & { id: string }>,
-  options?: {
-    sessionGeneration?: number;
-    updatedAtMs?: number;
-  }
-): ClientRawRecord[] {
-  const cleanComplexId = assertValidClientComplexId(complexId, 'cache_lookup');
-  if (
-    options?.sessionGeneration !== undefined &&
-    !isSessionGenerationCurrent(options.sessionGeneration)
-  ) {
-    return [];
-  }
-
-  const nowMs = options?.updatedAtMs ?? Date.now();
-  const prevIds = activeListenerIdsByComplex.get(cleanComplexId) ?? new Set<string>();
-  const nextIds = new Set<string>();
-  const sanitizedDocs: ClientRawRecord[] = [];
-
-  for (const raw of rawDocs) {
-    if (!raw?.id) continue;
-    const id = String(raw.id).trim();
-    if (!id || !isClientAccessibleToComplex(raw, cleanComplexId)) continue;
-    nextIds.add(id);
-    sanitizedDocs.push({ ...cloneEntityData(raw), id } as ClientRawRecord);
-  }
-
-  activeListenerIdsByComplex.set(cleanComplexId, nextIds);
-
-  for (const oldId of prevIds) {
-    if (!nextIds.has(oldId)) {
-      sharedEntityStore.deleteEntity(cleanComplexId, 'clients', oldId, 'listener_snapshot_removed');
-    }
-  }
-
-  if (sanitizedDocs.length > 0) {
-    sharedEntityStore.upsertEntities({
-      complexId: cleanComplexId,
-      collection: 'clients',
-      docs: sanitizedDocs,
-      provenance: 'live_listener',
-      fidelity: 'raw',
-      representation: 'raw',
-      updatedAtMs: nowMs,
-      forceOverwrite: true,
-    });
-  }
-
-  return sanitizedDocs
-    .filter((u) => isClientVisibleInComplex(u, cleanComplexId))
-    .sort((a, b) => compareDocIdsAsc(String(a.id), String(b.id)));
-}
-
-export function releaseClientsListenerSnapshot(complexId: string): void {
-  const cleanComplexId = String(complexId ?? '').trim();
-  if (!cleanComplexId) return;
-  activeListenerIdsByComplex.delete(cleanComplexId);
 }
 
 export function upsertClientInCache(
@@ -269,6 +193,8 @@ export function patchClientInCache(
   patch: Record<string, any>,
   options?: {
     updatedAtMs?: number;
+    notify?: boolean;
+    reason?: string;
   }
 ): boolean {
   const cleanComplexId = assertValidClientComplexId(complexId, 'cache_lookup');
@@ -281,8 +207,9 @@ export function patchClientInCache(
     cleanId,
     { allowStale: true, touchAccess: false }
   );
-  if (!existing) return false;
+  if (!existing || !isClientAccessibleToComplex(existing, cleanComplexId)) return false;
 
+  const updatedAtMs = options?.updatedAtMs ?? Date.now();
   const res = sharedEntityStore.upsertEntity({
     complexId: cleanComplexId,
     collection: 'clients',
@@ -293,8 +220,17 @@ export function patchClientInCache(
     fidelity: 'raw',
     representation: 'raw',
     forceOverwrite: true,
-    updatedAtMs: options?.updatedAtMs ?? Date.now(),
+    updatedAtMs,
   });
+  if (res.stored && options?.notify !== false) {
+    notifyClientsCacheInvalidation(cleanComplexId, {
+      complexId: cleanComplexId,
+      reason: options?.reason ?? 'client_patched',
+      clientIds: [cleanId],
+      isPatchOnly: true,
+      invalidatedAtMs: updatedAtMs,
+    });
+  }
   return res.stored;
 }
 
@@ -306,8 +242,6 @@ export function deleteClientFromCache(
   const cleanComplexId = assertValidClientComplexId(complexId, 'cache_lookup');
   const cleanId = String(clientId ?? '').trim();
   if (!cleanId) return false;
-  const listenerSet = activeListenerIdsByComplex.get(cleanComplexId);
-  listenerSet?.delete(cleanId);
   return sharedEntityStore.deleteEntity(cleanComplexId, 'clients', cleanId, reason);
 }
 
@@ -505,10 +439,15 @@ export function markClientHiddenInCache(
     : [];
   const nextHidden = Array.from(new Set([...prevHidden, ...aliases]));
 
-  return patchClientInCache(cleanComplexId, cleanId, {
-    hiddenForComplexIds: nextHidden,
-    updatedAt: new Date().toISOString(),
-  });
+  return patchClientInCache(
+    cleanComplexId,
+    cleanId,
+    {
+      hiddenForComplexIds: nextHidden,
+      updatedAt: new Date().toISOString(),
+    },
+    { notify: false, reason: 'client_hidden_mark' }
+  );
 }
 
 export function getClientsCacheStats(complexId?: string): ClientCacheStats {
@@ -517,9 +456,7 @@ export function getClientsCacheStats(complexId?: string): ClientCacheStats {
   const queryStats = sharedQueryPageStore.getStats(cleanComplexId, 'clients');
 
   return {
-    activeChannelCount: cleanComplexId
-      ? Number(activeListenerIdsByComplex.has(cleanComplexId))
-      : activeListenerIdsByComplex.size,
+    activeChannelCount: 0,
     entityStoreCount: entityStats.totalEntities,
     queryPageCount: queryStats.totalQueries,
     retainedScopeCount: sharedEntityStore.listScopeComplexIds('clients').length,
@@ -527,7 +464,6 @@ export function getClientsCacheStats(complexId?: string): ClientCacheStats {
 }
 
 export function resetClientsQueryStateForTests(): void {
-  activeListenerIdsByComplex.clear();
   writeGuardEpochByComplex.clear();
   clientEpochFloor = 0;
   invalidationListeners.clear();

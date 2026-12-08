@@ -615,49 +615,9 @@ export function useFinanceQueries({
         resolvedWindowSnapshotRef.current = sharedPayload;
         finishWindowShare(sharedPayload);
 
-        // Hidratar movimientos reales de operaciones pendientes parciales históricas para evitar
-        // que directMovementAdapter sintetice _mov_auto fantasmas y pre-hidratar modales
-        const loadedMovOpIds = new Set<string>();
-        for (const m of windowRes.financialMovements) {
-          if (m.operationId) loadedMovOpIds.add(String(m.operationId));
-          if (m.ticketCode) loadedMovOpIds.add(String(m.ticketCode));
-        }
-
-        const allPendingPartialOps = pendingRes.operations.filter((op) => {
-          const collected = Number(op.totalCollected ?? op.amount_paid ?? 0);
-          if (!(collected > 0) || !op.id) return false;
-          const opId = String(op.id);
-          if (loadedMovOpIds.has(opId)) return false;
-          if (op.ticketCode && loadedMovOpIds.has(String(op.ticketCode))) return false;
-          const opTimeMs = resolveDocTimeMs(op, timeZone);
-          if (opTimeMs !== null && opTimeMs >= windowStartMs) return false;
-          return true;
-        });
-        const pendingPartialOpsToHydrate = allPendingPartialOps.slice(0, MAX_BATCH_HYDRATIONS);
-        const truncatedPendingPartialOpIds = allPendingPartialOps
-          .slice(MAX_BATCH_HYDRATIONS)
-          .map((op) => String(op.id))
-          .filter((opId) => !hydratedMovOpIdsRef.current.has(opId));
-
-        let hydratedPendingMovs: FinancialMovementDocument[] = [];
-        if (pendingPartialOpsToHydrate.length > 0) {
-          const movGroups = await Promise.all(
-            pendingPartialOpsToHydrate.map((op) =>
-              fetchMovementsByOperationId(targetId, String(op.id), {
-                adapter,
-                signal: controller.signal,
-              }).then((movs) => {
-                hydratedMovOpIdsRef.current.add(String(op.id));
-                return movs as FinancialMovementDocument[];
-              })
-            )
-          );
-          hydratedPendingMovs = movGroups.flat();
-        }
-
-        if (controller.signal.aborted || requestIdRef.current !== requestId) return;
-
         // Compatibilidad con consumidores legacy sin timeline paginada independiente
+        // Se ejecuta antes de hidratar operaciones parciales pendientes para evitar lecturas
+        // redundantes de movimientos ya presentes en historyPage(0).
         let firstMovPageItems: FinancialMovementDocument[] = [];
         let firstOpPageItems: OperationDocument[] = [];
         let hasMoreMovs = false;
@@ -750,6 +710,48 @@ export function useFinanceQueries({
           opCursorRef.current = null;
         }
 
+        // Hidratar movimientos reales de operaciones pendientes parciales históricas para evitar
+        // que directMovementAdapter sintetice _mov_auto fantasmas y pre-hidratar modales
+        const loadedMovOpIds = new Set<string>();
+        for (const m of [...windowRes.financialMovements, ...firstMovPageItems]) {
+          if (m.operationId) loadedMovOpIds.add(String(m.operationId));
+          if (m.ticketCode) loadedMovOpIds.add(String(m.ticketCode));
+        }
+
+        const allPendingPartialOps = pendingRes.operations.filter((op) => {
+          const collected = Number(op.totalCollected ?? op.amount_paid ?? 0);
+          if (!(collected > 0) || !op.id) return false;
+          const opId = String(op.id);
+          if (loadedMovOpIds.has(opId)) return false;
+          if (op.ticketCode && loadedMovOpIds.has(String(op.ticketCode))) return false;
+          const opTimeMs = resolveDocTimeMs(op, timeZone);
+          if (opTimeMs !== null && opTimeMs >= windowStartMs) return false;
+          return true;
+        });
+        const pendingPartialOpsToHydrate = allPendingPartialOps.slice(0, MAX_BATCH_HYDRATIONS);
+        const truncatedPendingPartialOpIds = allPendingPartialOps
+          .slice(MAX_BATCH_HYDRATIONS)
+          .map((op) => String(op.id))
+          .filter((opId) => !hydratedMovOpIdsRef.current.has(opId));
+
+        let hydratedPendingMovs: FinancialMovementDocument[] = [];
+        if (pendingPartialOpsToHydrate.length > 0) {
+          const movGroups = await Promise.all(
+            pendingPartialOpsToHydrate.map((op) =>
+              fetchMovementsByOperationId(targetId, String(op.id), {
+                adapter,
+                signal: controller.signal,
+              }).then((movs) => {
+                hydratedMovOpIdsRef.current.add(String(op.id));
+                return movs as FinancialMovementDocument[];
+              })
+            )
+          );
+          hydratedPendingMovs = movGroups.flat();
+        }
+
+        if (controller.signal.aborted || requestIdRef.current !== requestId) return;
+
         // Resolver reservas vinculadas faltantes (p. ej. reserva futura pagada hoy o reserva de deuda histórica)
         const loadedBookingIds = new Set<string>([
           ...windowRes.bookings.map((b) => String(b.id)),
@@ -777,13 +779,14 @@ export function useFinanceQueries({
         firstOpPageItems.forEach(collectBookingId);
 
         const candidateBookingIdList = Array.from(candidateBookingIds);
-        const truncatedLinkedBookingIds = candidateBookingIdList
-          .slice(MAX_BATCH_HYDRATIONS)
-          .filter((bId) => !hydratedBookingIdsRef.current.has(bId));
+        const bookingsPendingHydration = forceRefresh
+          ? candidateBookingIdList
+          : candidateBookingIdList.filter((bId) => !hydratedBookingIdsRef.current.has(bId));
+        const truncatedLinkedBookingIds = bookingsPendingHydration.slice(MAX_BATCH_HYDRATIONS);
 
         let resolvedExtraBookings: any[] = [];
-        if (candidateBookingIdList.length > 0) {
-          const batchIds = candidateBookingIdList.slice(0, MAX_BATCH_HYDRATIONS);
+        if (bookingsPendingHydration.length > 0) {
+          const batchIds = bookingsPendingHydration.slice(0, MAX_BATCH_HYDRATIONS);
           const fetchedBookings = await Promise.all(
             batchIds.map((bId) =>
               fetchBookingById(targetId, bId, {

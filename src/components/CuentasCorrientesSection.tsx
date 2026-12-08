@@ -16,7 +16,6 @@ import {
 import { motion, AnimatePresence } from 'framer-motion';
 import type { User as UserType } from '../types';
 import { 
-  subscribeToClients,
   settleFiadoTransaction,
   resolveClientName 
 } from '../lib/firestoreSync';
@@ -27,6 +26,7 @@ import {
   type FinanceQueryAdapter,
 } from '../lib/financeQueries';
 import { sharedEntityStore } from '../shared/data';
+import { useComplexClients } from '../lib/clients';
 
 interface CuentasCorrientesSectionProps {
   complexId?: string;
@@ -42,9 +42,18 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
   const targetId = String(complexId || '').trim();
 
   const [transactions, setTransactions] = useState<any[]>([]);
-  const [clients, setClients] = useState<UserType[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [settleError, setSettleError] = useState<string | null>(null);
+
+  const {
+    clients,
+    isLoading: isClientsLoading,
+    error: clientsError,
+    retry: retryClients,
+  } = useComplexClients({
+    complexId: targetId,
+    enabled: Boolean(targetId),
+  });
   
   // Settle modal state
   const [settlingTx, setSettlingTx] = useState<{
@@ -98,11 +107,10 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
     [targetId, financeQueryAdapter]
   );
 
-  // Bounded pending debt fetch + client subscription + invalidation refresh (0 full /transactions snapshot)
+  // Bounded pending debt fetch + invalidation refresh (0 full /transactions or /users snapshot)
   useEffect(() => {
     if (!targetId) {
       setTransactions([]);
-      setClients([]);
       return;
     }
 
@@ -113,14 +121,9 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
       void loadPendingTransactions();
     });
 
-    const unsubClients = subscribeToClients(targetId, (cList) => {
-      setClients(cList);
-    });
-
     return () => {
       controller.abort();
       unsubInvalidation();
-      unsubClients();
     };
   }, [targetId, loadPendingTransactions]);
 
@@ -247,12 +250,34 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
           </div>
         </div>
 
+        {clientsError && (
+          <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 flex items-center justify-between gap-3 text-xs text-red-700 dark:text-red-300">
+            <div className="flex items-center gap-2">
+              <AlertCircle size={15} className="shrink-0" />
+              <span>No se pudo cargar el padrón de clientes con deuda.</span>
+            </div>
+            <button
+              type="button"
+              onClick={retryClients}
+              className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer shrink-0"
+            >
+              Reintentar
+            </button>
+          </div>
+        )}
+
         {/* List of Fiado Transactions */}
         {pendingFiados.length === 0 ? (
           <div className="text-center py-10 text-gray-400">
-            <CheckCircle size={40} className="mx-auto text-emerald-500 mb-2 opacity-80" />
-            <p className="text-sm font-bold text-gray-800 dark:text-slate-200">¡Al día! No hay cuentas pendientes</p>
-            <p className="text-xs text-gray-500 mt-1">Todos los fiados y ventas han sido saldados.</p>
+            {isClientsLoading && debtors.length === 0 ? (
+              <p className="text-xs text-gray-500">Cargando clientes y cuentas corrientes...</p>
+            ) : (
+              <>
+                <CheckCircle size={40} className="mx-auto text-emerald-500 mb-2 opacity-80" />
+                <p className="text-sm font-bold text-gray-800 dark:text-slate-200">¡Al día! No hay cuentas pendientes</p>
+                <p className="text-xs text-gray-500 mt-1">Todos los fiados y ventas han sido saldados.</p>
+              </>
+            )}
           </div>
         ) : (
           <div className="divide-y divide-gray-100 dark:divide-slate-800">

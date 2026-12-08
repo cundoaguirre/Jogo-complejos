@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import {
-  subscribeToClients,
   subscribeToCourts,
   subscribeToExpenseCategories,
   subscribeToExpenseItems,
   subscribeToVenueProfile
 } from '../../../lib/firestoreSync';
+import { useComplexClients } from '../../../lib/clients';
 import type {
   Court,
   Product,
@@ -27,9 +27,8 @@ export interface UseFinanceSubscriptionsOptions {
 
 /**
  * Encapsula únicamente las suscripciones livianas de configuración y catálogos
- * necesarias para el módulo Finanzas (canchas, clientes, perfil y gastos bajo demanda),
- * eliminando las suscripciones históricas globales a /operations, /financial_movements,
- * /transactions y /bookings.
+ * necesarias para el módulo Finanzas (canchas, perfil y gastos bajo demanda),
+ * reutilizando clientes cacheados en memoria sin descarga global de `/users`.
  */
 export function useFinanceSubscriptions(
   targetId: string,
@@ -43,15 +42,19 @@ export function useFinanceSubscriptions(
   } = options;
 
   const [courts, setCourts] = useState<Court[]>([]);
-  const [users, setUsers] = useState<any[]>([]);
   const [venueProfile, setVenueProfile] = useState<any>(null);
   const [expenseCategories, setExpenseCategories] = useState<ProductCategory[]>([]);
   const [expenseItems, setExpenseItems] = useState<Product[]>([]);
 
+  const { clients: users } = useComplexClients({
+    complexId: targetId,
+    enabled: Boolean(targetId && !skipUsersSubscription),
+    mode: 'cached_only',
+  });
+
   useEffect(() => {
     if (!targetId) {
       setCourts([]);
-      setUsers([]);
       setVenueProfile(null);
       return;
     }
@@ -62,12 +65,6 @@ export function useFinanceSubscriptions(
           setCourts(Array.isArray(courtList) ? courtList : []);
         });
 
-    const unsubClients = skipUsersSubscription
-      ? undefined
-      : subscribeToClients(targetId, (cList) => {
-          setUsers(Array.isArray(cList) ? cList : []);
-        });
-
     const unsubVenue = skipVenueProfileSubscription
       ? undefined
       : subscribeToVenueProfile(targetId, (prof) => {
@@ -76,10 +73,9 @@ export function useFinanceSubscriptions(
 
     return () => {
       unsubCourts?.();
-      unsubClients?.();
       unsubVenue?.();
     };
-  }, [targetId, skipCourtsSubscription, skipUsersSubscription, skipVenueProfileSubscription]);
+  }, [targetId, skipCourtsSubscription, skipVenueProfileSubscription]);
 
   useEffect(() => {
     if (!targetId || !includeExpenseCatalog) return;

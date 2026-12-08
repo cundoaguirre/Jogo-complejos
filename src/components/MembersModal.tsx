@@ -24,6 +24,7 @@ import {
   serverTimestamp 
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { subscribeToComplejoDoc } from '../lib/firestoreSync';
 import { useFirebase } from './FirebaseContext';
 import { getPublicAppOrigin } from '../lib/invitations';
 import type { ComplexMember, ComplexUserRole } from '../types';
@@ -91,17 +92,13 @@ export const MembersModal: React.FC<MembersModalProps> = ({
       return;
     }
 
-    const compRef = doc(db, 'complejos', complexId);
-    const unsubComp = onSnapshot(compRef, (snap) => {
-      if (snap.exists()) {
-        const data = snap.data();
+    const unsubComp = subscribeToComplejoDoc(complexId, ({ exists, data }) => {
+      if (exists && data) {
         setInviteEnabled(Boolean(data.memberInviteEnabled));
         const remoteToken = data.memberInviteToken || '';
         setInviteToken(remoteToken);
         setLocalToken(remoteToken);
       }
-    }, (err) => {
-      console.warn('[MembersModal] Error listening to complex settings:', err);
     });
 
     return () => unsubComp();

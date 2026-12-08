@@ -896,11 +896,11 @@ test('ETAPA 2 — Verificación SSR de UI explícita e invariantes de arquitectu
   assert.match(idleHistoricalHtml, /Histórico completo bajo demanda/);
   assert.match(idleHistoricalHtml, /Cargar historial/);
 
-  // 4. firestore.indexes.json mantiene únicamente los 2 índices verificados de /bookings
+  // 4. firestore.indexes.json mantiene únicamente los 3 índices verificados de /bookings
   const bookingIndexes = (indexesJson.indexes || []).filter(
     (idx: any) => idx.collectionGroup === 'bookings'
   );
-  assert.equal(bookingIndexes.length, 2);
+  assert.equal(bookingIndexes.length, 3);
   assert.deepEqual(
     bookingIndexes.map((idx: any) => idx.fields),
     [
@@ -910,6 +910,11 @@ test('ETAPA 2 — Verificación SSR de UI explícita e invariantes de arquitectu
       ],
       [
         { fieldPath: 'complexId', order: 'ASCENDING' },
+        { fieldPath: 'date', order: 'DESCENDING' },
+      ],
+      [
+        { fieldPath: 'complexId', order: 'ASCENDING' },
+        { fieldPath: 'status', order: 'ASCENDING' },
         { fieldPath: 'date', order: 'DESCENDING' },
       ],
     ]

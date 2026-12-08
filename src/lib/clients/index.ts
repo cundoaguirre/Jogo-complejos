@@ -53,10 +53,8 @@ export {
   listCachedClientsForComplex,
   markClientHiddenInCache,
   patchClientInCache,
-  releaseClientsListenerSnapshot,
   resetClientsQueryStateForTests,
   subscribeToClientsCacheInvalidation,
-  syncClientsListenerSnapshot,
   upsertClientInCache,
 } from './clientQueryCache';
 
@@ -80,3 +78,11 @@ export {
   type ClientCascadeWriteItem,
   type ClientMutationAdapter,
 } from './clientMutations';
+
+export {
+  useComplexClients,
+  type UseComplexClientsMode,
+  type UseComplexClientsParams,
+  type UseComplexClientsResult,
+} from './useComplexClients';
+

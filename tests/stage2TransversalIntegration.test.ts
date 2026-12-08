@@ -999,14 +999,20 @@ test('ETAPA 2 — Integración transversal, eliminación de lecturas innecesaria
     assert.match(syncSrc, /wasAlreadyCoveredByBookingCascade/);
     assert.match(syncSrc, /deleteFinanceEntityFromCache/);
 
-    // G: Eliminación de producto acotada y precheck en EntityStore
+    // G: Eliminación de producto acotada y precheck en EntityStore (vía deleteProductWithAdapter + adapter compartida)
     assert.match(syncSrc, /precheckOperationExists/);
+    const catMutationsSrc = fs.readFileSync(path.join(repoRoot, 'src/lib/catalogs/catalogMutations.ts'), 'utf8');
     const delProdIdx = syncSrc.indexOf('export async function deleteProductInFirestore');
     assert.ok(delProdIdx >= 0);
-    const delProdBody = syncSrc.slice(delProdIdx, delProdIdx + 2400);
-    assert.match(delProdBody, /INVENTORY_MOVEMENTS_COLLECTION|inventory_movements/);
-    assert.match(delProdBody, /limit\(50\)/);
+    const delProdBody = syncSrc.slice(delProdIdx, delProdIdx + 600);
+    assert.match(delProdBody, /deleteProductWithAdapter/);
+    const checkSalesIdx = syncSrc.indexOf('checkProductHasHistoricalSales:');
+    assert.ok(checkSalesIdx >= 0);
+    const checkSalesBody = syncSrc.slice(checkSalesIdx, checkSalesIdx + 1600);
+    assert.match(checkSalesBody, /INVENTORY_MOVEMENTS_COLLECTION|inventory_movements/);
+    assert.match(checkSalesBody, /limit\(50\)/);
     assert.equal(/collection\(db,\s*['"]transactions['"]\)/.test(delProdBody), false);
+    assert.equal(/collection\(db,\s*['"]transactions['"]\)/.test(catMutationsSrc), false);
 
     // saveClientInFirestore usa queries acotadas con limit(200) vía su adapter compartido en lugar de escaneo completo
     const clientAdapterIdx = syncSrc.indexOf('function getFirestoreSyncClientMutationAdapter');

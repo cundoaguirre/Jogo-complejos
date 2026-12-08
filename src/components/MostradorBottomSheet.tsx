@@ -285,6 +285,8 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 
   // Selected product for Detail Bottom Sheet
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const selectedProductIdRef = useRef<string | null>(null);
+  selectedProductIdRef.current = selectedProduct?.id ? String(selectedProduct.id) : null;
 
   // Stock Adjustment inline modal inside detail
   const [isAdjustStockOpen, setIsAdjustStockOpen] = useState(false);
@@ -296,7 +298,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
   // Product movements history
   const [productMovements, setProductMovements] = useState<InventoryMovement[]>([]);
 
-  // Real-time subscriptions
+  // Real-time subscriptions (shared consolidated channels)
   useEffect(() => {
     if (!isOpen) return;
 
@@ -307,8 +309,9 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
     const unsubProds = subscribeToProducts(targetId, (prods) => {
       setProducts(prods);
       // Keep selected product in sync if open
-      if (selectedProduct) {
-        const updated = prods.find(p => p.id === selectedProduct.id);
+      const activeProdId = selectedProductIdRef.current;
+      if (activeProdId) {
+        const updated = prods.find(p => String(p.id) === activeProdId);
         if (updated) setSelectedProduct(updated);
       }
     });
@@ -332,7 +335,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
       unsubExpItems();
       unsubEntities();
     };
-  }, [targetId, isOpen, selectedProduct?.id]);
+  }, [targetId, isOpen]);
 
   // Reset complex-scoped selection and movements when switching complexes
   useEffect(() => {

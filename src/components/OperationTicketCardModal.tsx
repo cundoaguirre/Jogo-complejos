@@ -44,6 +44,7 @@ import {
 import { shareOrDownloadTicketImage, TicketImageData } from '../lib/ticketImageGenerator';
 import { useFirebase } from './FirebaseContext';
 import { ConfirmDeleteCardModal } from './ConfirmDeleteCardModal';
+import { useComplexClients } from '../lib/clients';
 
 const normalizePhoneDigits = (phone?: string) => String(phone || '').replace(/\D/g, '');
 
@@ -103,7 +104,7 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
   onClose,
   operation,
   movements = [],
-  users = [],
+  users: propUsers = [],
   bookings = [],
   complexId = '',
   onOpenFullTicket,
@@ -125,6 +126,26 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
   const [isUpdatingPlayers, setIsUpdatingPlayers] = useState(false);
   const [isPlayersExpanded, setIsPlayersExpanded] = useState(true);
   const { isStaff } = useFirebase();
+
+  const effectiveComplexId = complexId || operation?.complexId || '';
+  const { clients: sharedClients } = useComplexClients({
+    complexId: effectiveComplexId,
+    enabled: Boolean(isOpen && addPlayerModalOpen && effectiveComplexId),
+  });
+
+  const users = useMemo(() => {
+    const map = new Map<string, User>();
+    sharedClients.forEach((c) => {
+      if (c?.id) map.set(String(c.id), c);
+    });
+    propUsers.forEach((u) => {
+      if (u?.id) {
+        const existing = map.get(String(u.id));
+        map.set(String(u.id), existing ? { ...existing, ...u } : u);
+      }
+    });
+    return Array.from(map.values());
+  }, [sharedClients, propUsers]);
 
   // Venue profile subscription
   const [venueProfile, setVenueProfile] = useState<any>(() =>

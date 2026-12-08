@@ -4,6 +4,9 @@ export type DataCollectionName =
   | 'financial_movements'
   | 'transactions'
   | 'clients'
+  | 'complejos'
+  | 'products'
+  | 'categories'
   | (string & {});
 
 export type EntityProvenance =
@@ -237,6 +240,7 @@ export interface QueryInvalidationScope {
   namespace?: string;
   queryKeys?: string[];
   range?: QueryCoverageDateRange;
+  ranges?: QueryCoverageDateRange[];
   timeWindowMs?: { startMs: number; endMs: number };
   reason?: string;
   createdSource?: string;

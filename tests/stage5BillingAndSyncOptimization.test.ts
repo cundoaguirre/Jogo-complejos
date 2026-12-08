@@ -365,10 +365,10 @@ test('Stage 5 Guardas estructurales: App.tsx desacoplado de activeBookings para 
   assert.match(appContent, /buildCrmActivityIndex\s*\(/);
   assert.match(appContent, /<ReportsModal[\s\S]*?\/>/);
 
-  // firestore.indexes.json mantiene exactamente los 2 índices de bookings (compatibilidad con Etapa 1-4)
+  // firestore.indexes.json mantiene exactamente los 3 índices de bookings (Etapa 1-4 + sección Cancelados en Agenda)
   const indexesJson = JSON.parse(fs.readFileSync(indexesPath, 'utf8'));
   const bookingIndexes = (indexesJson.indexes || []).filter((i: any) => i.collectionGroup === 'bookings');
-  assert.equal(bookingIndexes.length, 2, 'Los índices compuestos de bookings deben permanecer intactos');
+  assert.equal(bookingIndexes.length, 3, 'Los índices compuestos de bookings deben permanecer intactos');
 
   // Guardas de concurrencia y cooldown en useWeeklyBillingAndSync.ts + cero escaneo completo en weeklyBillingQueries.ts
   const billingHookContent = fs.readFileSync(billingHookPath, 'utf8');

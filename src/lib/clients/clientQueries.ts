@@ -315,7 +315,12 @@ export async function findClientByPhone(
         minFidelity: 'raw',
       });
       if (resolved.isIntact) {
-        const hit = resolved.items[0] ?? null;
+        const hit =
+          resolved.items.find(
+            (item) =>
+              isClientAccessibleToComplex(item, cleanComplexId) &&
+              (includeHidden || !isUserHiddenForComplex(item, cleanComplexId))
+          ) ?? null;
         return {
           client: hit,
           found: Boolean(hit),
@@ -471,8 +476,13 @@ export async function fetchClientsPage(
         ? resolved.pages.find((p) => areClientCursorsEqual(p.previousCursor, validCursor))
         : resolved.pages[0];
       if (targetPage) {
+        const safeItems = targetPage.items.filter((item) =>
+          includeHidden
+            ? isClientAccessibleToComplex(item, cleanComplexId)
+            : isClientVisibleInComplex(item, cleanComplexId)
+        );
         return {
-          items: targetPage.items,
+          items: safeItems,
           nextCursor: targetPage.hasMore ? targetPage.cursor : null,
           hasMore: targetPage.hasMore,
           fromCache: true,
@@ -678,7 +688,11 @@ export async function fetchFullComplexClients(
       })
     ) {
       return {
-        clients: resolved.items,
+        clients: resolved.items.filter((item) =>
+          includeHidden
+            ? isClientAccessibleToComplex(item, cleanComplexId)
+            : isClientVisibleInComplex(item, cleanComplexId)
+        ),
         fromCache: true,
         docsRead: 0,
         pagesFetched: 0,

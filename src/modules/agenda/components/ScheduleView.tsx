@@ -100,13 +100,13 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
         historicalIds: m.historicalIds,
         phone: m.host_phone || m.userPhone || m.clientPhone,
         email: m.userEmail || m.clientEmail
-      });
+      }, complexId);
       if (matched && matched.name && !isGenericPlaceholderName(matched.name)) {
         return matched.name;
       }
     }
     return m.host_name || m.userName || m.clientName || 'Cliente';
-  }, [users]);
+  }, [users, complexId]);
 
   const [venueProfile, setVenueProfile] = useState<any>(() =>
     complexId ? getCachedVenueProfile(complexId) : null
@@ -219,11 +219,16 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     });
   };
 
+  const effectiveControlledBookings = controlledBookings ?? initialBookings;
+  const isControlledBookingsMode = effectiveControlledBookings !== undefined;
+
   // Suscripciones acotadas de Agenda para canchas y perfil del complejo (las reservas se cargan vía useAgendaBookings)
   useEffect(() => {
     hasUserSelectedDateRef.current = false;
-    if (!complexId) {
-      setVenueProfile(null);
+    if (!complexId || isControlledBookingsMode) {
+      if (!complexId) {
+        setVenueProfile(null);
+      }
       return;
     }
 
@@ -260,7 +265,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       unsubCourts();
       unsubVenue();
     };
-  }, [complexId]);
+  }, [complexId, isControlledBookingsMode]);
 
   // Persistir selección de canchas al cambiar
   useEffect(() => {
@@ -310,7 +315,6 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 
   const isListVisible = viewMode === 'list';
   const isCalendarVisible = viewMode === 'calendar';
-  const effectiveControlledBookings = controlledBookings ?? initialBookings;
 
   const {
     calendarBookings,

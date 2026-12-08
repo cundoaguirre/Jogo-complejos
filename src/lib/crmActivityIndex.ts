@@ -24,6 +24,10 @@ import {
   resolveTemporalTimeZone,
   type BookingTemporalContext,
 } from '../shared/temporal';
+import {
+  inspectExplicitClientOrigin,
+  resolveExplicitClientOriginComplexId,
+} from '../shared/data';
 
 /**
  * Normaliza un número telefónico argentino eliminando formato y prefijos redundantes:
@@ -347,24 +351,21 @@ export function findMatchingLocalUser(
   if (!users || users.length === 0 || !criteria) return null;
 
   const includeHidden = Boolean(options?.includeHidden);
-  const complexAliases = getComplexAliasIds(complexId);
+  const cleanComplexId = String(complexId ?? '').trim();
 
-  // Filtrar candidatos si complexId está especificado y excluir usuarios inactivos o ocultos en la sede
+  // Filtrar candidatos exigiendo pertenencia explícita al complejo cuando complexId está especificado
   const candidateUsers = (users || []).filter(u => {
     if (!u) return false;
-    if (!includeHidden && isUserHiddenForComplex(u, complexId)) {
+    if (!includeHidden && isUserHiddenForComplex(u, cleanComplexId || undefined)) {
       return false;
     }
-    if (complexId) {
-      const uOrigin = (u as any).complexId;
-      const assoc = Array.isArray(u.associatedComplexIds) ? u.associatedComplexIds.map(String) : [];
-      const isAssociated = complexAliases.some(a => assoc.includes(a));
-      const hiddenArr = Array.isArray((u as any).hiddenForComplexIds) ? (u as any).hiddenForComplexIds.map(String) : [];
-      const wasHiddenHere = includeHidden && complexAliases.some(a => hiddenArr.includes(a));
-      if (uOrigin && !isSameComplex(uOrigin, complexId) && !isAssociated && !wasHiddenHere) {
-        return false;
-      }
-      if (!uOrigin && assoc.length > 0 && !isAssociated && !wasHiddenHere) {
+    const originInspection = inspectExplicitClientOrigin(u as Record<string, any>);
+    if (originInspection.hasConflict) {
+      return false;
+    }
+    if (cleanComplexId) {
+      const explicitOrigin = originInspection.originComplexId;
+      if (!explicitOrigin || !isSameComplex(explicitOrigin, cleanComplexId)) {
         return false;
       }
     }
@@ -744,6 +745,12 @@ export function buildCrmActivityIndex(
   ].filter(u => {
     if (!u) return false;
     if (isUserHiddenForComplex(u, normComplexId)) return false;
+    if (normComplexId && !u.isDerived) {
+      const explicitOrigin = resolveExplicitClientOriginComplexId(u as Record<string, any>);
+      if (!explicitOrigin || !isSameComplex(explicitOrigin, normComplexId)) {
+        return false;
+      }
+    }
     return true;
   });
 

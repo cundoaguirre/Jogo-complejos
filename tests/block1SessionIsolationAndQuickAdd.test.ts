@@ -408,7 +408,7 @@ function resetEverythingForTest() {
 test('BLOQUE 1 / B1 — Aislamiento total de sesión, limpieza transversal y bloqueo de promesas/callbacks tardíos', async (t) => {
   await t.test(
     'B1.1 Logout tras navegar Agenda, Finanzas, Usuarios, UserDetail y Analytics limpia stores, suscripciones, navegación y tracking',
-    () => {
+    async () => {
       resetEverythingForTest();
       const complexId = 'comp_session_a';
       syncAuthenticatedSessionUid('uid_user_a');
@@ -504,17 +504,14 @@ test('BLOQUE 1 / B1 — Aislamiento total de sesión, limpieza transversal y blo
         retainedAtMs: Date.now(),
         sourceConsumer: 'crm',
       });
-      let clientUpdates: any[] = [];
-      fsSync.subscribeToClients(complexId, (users) => {
-        clientUpdates.push(users);
+      env.store.set('users/cli_a1', {
+        id: 'cli_a1',
+        complexId,
+        name: 'Cliente Confidencial A',
+        phone: '1155550001',
       });
-      const clientSnapRecs = env.snapshots.filter((s) => s.target.collection === 'users');
-      assert.equal(clientSnapRecs.length, 1, 'subscribeToClients debe abrir exactamente 1 listener canónico (complexId == targetId)');
-      clientSnapRecs[0].onNext(
-        env.makeQuerySnap('users', [
-          { id: 'cli_a1', data: { id: 'cli_a1', complexId, name: 'Cliente Confidencial A', phone: '1155550001' } },
-        ])
-      );
+      const clientsRes = await fsSync.fetchFullComplexClients({ complexId });
+      assert.equal(clientsRes.clients.length, 1);
       assert.equal(fsSync.findHiddenOrExistingClientInCache(complexId, { id: 'cli_a1' })?.name, 'Cliente Confidencial A');
 
       // Complejo doc shared subscription + weekly billing tracker
@@ -745,7 +742,7 @@ test('BLOQUE 1 / B1 — Aislamiento total de sesión, limpieza transversal y blo
 
   await t.test(
     'B1.4 Cambio de cuenta o pérdida de acceso desmonta suscripciones activas e ignora emisiones tardías de listeners viejos',
-    () => {
+    async () => {
       resetEverythingForTest();
       const complexId = 'comp_delayed_snapshot';
       syncAuthenticatedSessionUid('uid_revoked');
@@ -754,8 +751,29 @@ test('BLOQUE 1 / B1 — Aislamiento total de sesión, limpieza transversal y blo
       const fsSync = loadFirestoreSyncWithMocks(env.firestoreMocks, 'uid_revoked');
 
       let delayedBookingCallbacks = 0;
-      let delayedClientCallbacks = 0;
       let lateRangeTrigger!: (payload: any) => void;
+
+      env.store.set('users/u_ghost', {
+        id: 'u_ghost',
+        complexId,
+        name: 'Fantasma',
+        phone: '110000',
+      });
+      let resolveGhostDoc!: () => void;
+      const ghostDocGate = new Promise<void>((resolve) => {
+        resolveGhostDoc = resolve;
+      });
+      const origGetDoc = env.firestoreMocks.getDoc;
+      const gatedMocks = {
+        ...env.firestoreMocks,
+        getDoc: async (ref: any) => {
+          if (ref?.path === 'users/u_ghost') {
+            await ghostDocGate;
+          }
+          return origGetDoc(ref);
+        },
+      };
+      const gatedFsSync = loadFirestoreSyncWithMocks(gatedMocks, 'uid_owner');
 
       registerRangeSubscription({
         complexId,
@@ -769,33 +787,30 @@ test('BLOQUE 1 / B1 — Aislamiento total de sesión, limpieza transversal y blo
         },
       });
 
-      fsSync.subscribeToClients(complexId, () => {
-        delayedClientCallbacks += 1;
-      });
-      const oldUserSnap = env.snapshots.find((s) => s.target.collection === 'users');
-      assert.ok(oldUserSnap);
+      const inFlightGhostClient = gatedFsSync.fetchClientById({ complexId, clientId: 'u_ghost' });
+      await new Promise((r) => setTimeout(r, 10));
 
-      // Pérdida de acceso / cambio de cuenta
+      // Pérdida de acceso / cambio de cuenta antes de que resuelva el request in-flight
       const sessionGenBefore = getSessionGeneration();
       syncAuthenticatedSessionUid(null);
       assert.equal(isSessionGenerationCurrent(sessionGenBefore), false);
 
-      // Emisiones tardías de listeners ya invalidados
+      // Emisiones / resoluciones tardías ya invalidados por generación de sesión
       lateRangeTrigger({
         rawDocs: [{ id: 'bk_ghost', complexId, date: '2026-09-01', status: 'confirmado' }],
         fromCache: false,
         receivedAtMs: Date.now(),
       });
-      oldUserSnap.onNext(
-        env.makeQuerySnap('users', [
-          { id: 'u_ghost', data: { id: 'u_ghost', complexId, name: 'Fantasma', phone: '110000' } },
-        ])
+      resolveGhostDoc();
+      await assert.rejects(
+        inFlightGhostClient,
+        (err: any) => err?.name === 'AbortError' || err?.code === 'query-aborted'
       );
 
       assert.equal(delayedBookingCallbacks, 0);
-      assert.equal(delayedClientCallbacks, 0);
       assert.equal(sharedEntityStore.getEntity(complexId, 'bookings', 'bk_ghost'), null);
-      assert.equal(fsSync.findHiddenOrExistingClientInCache(complexId, { id: 'u_ghost' }), null);
+      assert.equal(sharedEntityStore.getEntity(complexId, 'clients', 'u_ghost'), null);
+      assert.equal(gatedFsSync.findHiddenOrExistingClientInCache(complexId, { id: 'u_ghost' }), null);
     }
   );
 
@@ -811,7 +826,7 @@ test('BLOQUE 1 / B1 — Aislamiento total de sesión, limpieza transversal y blo
 
   await t.test(
     'B1.6 Limpieza de sesión jamás elimina ni modifica datos persistidos en Firestore',
-    () => {
+    async () => {
       resetEverythingForTest();
       const complexId = 'comp_persist_safe';
       const env = createInMemoryFirestoreWithSnapshots([
@@ -828,7 +843,7 @@ test('BLOQUE 1 / B1 — Aislamiento total de sesión, limpieza transversal y blo
       ]);
       const fsSync = loadFirestoreSyncWithMocks(env.firestoreMocks, 'uid_owner');
 
-      fsSync.subscribeToClients(complexId, () => {});
+      await fsSync.fetchFullComplexClients({ complexId });
       resetClientSessionState('logout');
 
       assert.equal(env.writeLog.length, 0, 'Logout no debe ejecutar setDoc/updateDoc/deleteDoc en Firestore');

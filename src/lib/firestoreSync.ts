@@ -46,11 +46,7 @@ import {
 } from './financialMath';
 import { calculateCancellationFinancialPlan } from './cancellationPolicy';
 import { isBookingPlayed } from './userMetrics';
-import { consumeProductBatchesFifo, reduceProductBatchesFifo, restoreProductBatches, type FifoConsumeResult } from './inventoryFifo';
-import { 
-  normalizeUnifiedCourt, 
-  resolveUnifiedSchedule
-} from './complexProfileSync';
+import { consumeProductBatchesFifo, restoreProductBatches, type FifoConsumeResult } from './inventoryFifo';
 import {
   findMatchingLocalUser,
   isSameComplex,
@@ -62,7 +58,6 @@ import {
 import { getCourtPriceForDuration, sanitizePricesByDuration } from './scheduleUtils';
 import {
   calendarDateToAnchorUtcMs,
-  DEFAULT_WEEKLY_HOURS,
   getComplexNowParts,
   normalizeComplexSchedule,
   parseTemporalValue,
@@ -112,6 +107,7 @@ import {
   getSessionGeneration,
   isSessionGenerationCurrent,
   registerSessionResetHandler,
+  resolveExplicitClientOriginComplexId,
   sharedEntityStore,
 } from '../shared/data';
 import {
@@ -137,12 +133,10 @@ import {
   patchClientDebtInCache,
   patchClientInCache,
   persistClientRegistrationWithAdapter,
-  releaseClientsListenerSnapshot,
   resetClientsQueryStateForTests,
   saveClientWithAdapter,
   shouldRunClientCascade,
   subscribeToClientsCacheInvalidation,
-  syncClientsListenerSnapshot,
   upsertClientInCache,
   type ClientCascadeCheckParams,
   type ClientMutationAdapter,
@@ -158,6 +152,67 @@ import {
   type FindClientByPhoneOptions,
   type FindClientByPhoneResult,
 } from './clients';
+import {
+  CATALOG_QUERY_NAMESPACES,
+  CatalogQueryError,
+  DEFAULT_CATALOG_CACHE_TTL_MS,
+  DEFAULT_EXPENSE_RUBROS,
+  adjustProductStockWithAdapter,
+  clearCatalogSubscriptionsState,
+  createCatalogSubscriptionHub,
+  deleteCourtWithAdapter,
+  deleteExpenseCategoryWithAdapter,
+  deleteExpenseEntityWithAdapter,
+  deleteExpenseItemWithAdapter,
+  deleteProductWithAdapter,
+  fetchCommercialProducts as fetchCommercialProductsCore,
+  fetchComplexDoc as fetchComplexDocCore,
+  fetchExpenseCategories as fetchExpenseCategoriesCore,
+  fetchExpenseEntities as fetchExpenseEntitiesCore,
+  fetchExpenseItems as fetchExpenseItemsCore,
+  fetchProductById as fetchProductByIdCore,
+  getCachedCommercialProducts,
+  getCachedComplejoDocSnapshot,
+  getCachedExpenseCategories,
+  getCachedExpenseEntities,
+  getCachedExpenseItems,
+  getCachedProductById,
+  getCatalogsCacheStats,
+  invalidateCatalogCache,
+  isCatalogDocOwnedByComplex,
+  normalizeRubroSlug,
+  patchProductStockInCache,
+  resetCatalogsQueryStateForTests,
+  resolveComplexTimeZoneWithCache,
+  saveCourtWithAdapter,
+  saveExpenseCategoryWithAdapter,
+  saveExpenseEntityWithAdapter,
+  saveExpenseItemWithAdapter,
+  saveInventoryCategoriesWithAdapter,
+  saveProductWithAdapter,
+  saveSupplierConceptWithAdapter,
+  saveVenueProfileWithAdapter,
+  seedDefaultExpenseCategoriesWithAdapter,
+  subscribeToCatalogsCacheInvalidation,
+  toggleExpenseCategoryStatusWithAdapter,
+  toggleExpenseEntityStatusWithAdapter,
+  toggleExpenseItemStatusWithAdapter,
+  type CatalogMutationAdapter,
+  type CatalogQueryAdapter,
+  type CatalogRawRecord,
+  type CatalogSubscriptionAdapter,
+  type ComplejoDocSnapshot,
+  type FetchCatalogListOptions,
+  type FetchComplexDocOptions,
+  type FetchComplexDocResult,
+  type FetchExpenseCategoriesResult,
+  type FetchExpenseEntitiesResult,
+  type FetchProductByIdOptions,
+  type FetchProductByIdResult,
+  type FetchProductsResult,
+  type SaveExpenseEntityInput,
+  type VenueProfileRecord,
+} from './catalogs';
 
 function resolveBookingCanonicalDateForCache(
   docData: Record<string, any> | null | undefined
@@ -244,6 +299,35 @@ export {
   type FetchFullComplexClientsResult,
   type FindClientByPhoneOptions,
   type FindClientByPhoneResult,
+};
+
+export {
+  CATALOG_QUERY_NAMESPACES,
+  CatalogQueryError,
+  DEFAULT_CATALOG_CACHE_TTL_MS,
+  DEFAULT_EXPENSE_RUBROS,
+  getCachedCommercialProducts,
+  getCachedComplejoDocSnapshot,
+  getCachedExpenseCategories,
+  getCachedExpenseEntities,
+  getCachedExpenseItems,
+  getCachedProductById,
+  getCatalogsCacheStats,
+  invalidateCatalogCache,
+  patchProductStockInCache,
+  subscribeToCatalogsCacheInvalidation,
+  type CatalogQueryAdapter,
+  type CatalogRawRecord,
+  type ComplejoDocSnapshot,
+  type FetchCatalogListOptions,
+  type FetchComplexDocOptions,
+  type FetchComplexDocResult,
+  type FetchExpenseCategoriesResult,
+  type FetchExpenseEntitiesResult,
+  type FetchProductByIdOptions,
+  type FetchProductByIdResult,
+  type FetchProductsResult,
+  type VenueProfileRecord,
 };
 
 export {
@@ -474,32 +558,322 @@ export function createSharedSubscription<T>(
   return subscribe;
 }
 
-export const subscribeToComplejoDoc = createSharedSubscription<{ exists: boolean; id: string; data: any }>(
-  (targetId, emit) => {
-    const cleanId = String(targetId || '').trim();
-    if (!cleanId) {
-      emit({ exists: false, id: '', data: null });
-      return () => {};
-    }
-    try {
-      const compRef = doc(db, COMPLEJOS_COLLECTION, cleanId);
-      return onSnapshot(
-        compRef,
-        (snap) => {
-          emit({ exists: snap.exists(), id: snap.id, data: snap.exists() ? snap.data() : null });
-        },
-        (err) => {
-          console.warn(`[Firestore] Error en snapshot compartido complejos/${cleanId}:`, err);
-          emit({ exists: false, id: cleanId, data: null });
-        }
+const firestoreSyncCatalogQueryAdapter: CatalogQueryAdapter = {
+  fetchComplejoDoc: async (complexId) => {
+    const snap = await getDoc(doc(db, COMPLEJOS_COLLECTION, complexId));
+    return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+  },
+  queryProductsByComplex: async (complexId) => {
+    const q = query(collection(db, PRODUCTS_COLLECTION), where('complexId', '==', complexId));
+    const snap = await getDocs(q);
+    const rows: CatalogRawRecord[] = [];
+    snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
+    return rows;
+  },
+  fetchProductById: async (productId) => {
+    const snap = await getDoc(doc(db, PRODUCTS_COLLECTION, productId));
+    return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+  },
+  queryCategoriesByType: async ({ complexId, catalogType }) => {
+    const q = query(
+      collection(db, CATEGORIES_COLLECTION),
+      where('complexId', '==', complexId),
+      where('catalogType', '==', catalogType)
+    );
+    const snap = await getDocs(q);
+    const rows: CatalogRawRecord[] = [];
+    snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
+    return rows;
+  },
+  fetchCategoryById: async (categoryId) => {
+    const snap = await getDoc(doc(db, CATEGORIES_COLLECTION, categoryId));
+    return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+  },
+};
+
+const firestoreSyncCatalogSubscriptionAdapter: CatalogSubscriptionAdapter = {
+  subscribeComplejoDoc: (complexId, onData, onError) => {
+    const compRef = doc(db, COMPLEJOS_COLLECTION, complexId);
+    return onSnapshot(
+      compRef,
+      (snap) => {
+        onData({
+          exists: snap.exists(),
+          id: snap.id,
+          data: snap.exists() ? snap.data() : null,
+        });
+      },
+      onError
+    );
+  },
+  subscribeProducts: (complexId, onDocs, onError) => {
+    const q = query(collection(db, PRODUCTS_COLLECTION), where('complexId', '==', complexId));
+    return onSnapshot(
+      q,
+      (snap) => {
+        const rows: CatalogRawRecord[] = [];
+        snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
+        onDocs(rows);
+      },
+      onError
+    );
+  },
+  subscribeCategoriesByType: (complexId, catalogType, onDocs, onError) => {
+    const q = query(
+      collection(db, CATEGORIES_COLLECTION),
+      where('complexId', '==', complexId),
+      where('catalogType', '==', catalogType)
+    );
+    return onSnapshot(
+      q,
+      (snap) => {
+        const rows: CatalogRawRecord[] = [];
+        snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
+        onDocs(rows);
+      },
+      onError
+    );
+  },
+  getComplexCounterDoc: async (complexId) => {
+    const snap = await getDoc(doc(db, COMPLEX_COUNTERS_COLLECTION, complexId));
+    return {
+      exists: snap.exists(),
+      data: snap.exists() ? snap.data() : null,
+    };
+  },
+  getCurrentAuthUid: () => auth.currentUser?.uid || null,
+  seedDefaultExpenseCategories: async (complexId) => {
+    return seedDefaultExpenseCategoriesWithAdapter(complexId, getFirestoreSyncCatalogMutationAdapter());
+  },
+};
+
+function getFirestoreSyncCatalogMutationAdapter(): CatalogMutationAdapter {
+  return {
+    queryAdapter: firestoreSyncCatalogQueryAdapter,
+    getCurrentAuthUid: () => auth.currentUser?.uid || null,
+    serverTimestamp: () => serverTimestamp(),
+    generateId: (prefix) => `${prefix}_${Date.now()}_${generateUUID().slice(0, 6)}`,
+    setComplejoMerge: async (complexId, payload) => {
+      await setDoc(doc(db, COMPLEJOS_COLLECTION, complexId), payload, { merge: true });
+    },
+    updateComplejoFields: async (complexId, patch) => {
+      await updateDoc(doc(db, COMPLEJOS_COLLECTION, complexId), patch);
+    },
+    fetchProductDoc: async (productId) => {
+      const snap = await getDoc(doc(db, PRODUCTS_COLLECTION, productId));
+      return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+    },
+    setProductDocMerge: async (productId, payload) => {
+      await setDoc(doc(db, PRODUCTS_COLLECTION, productId), payload, { merge: true });
+    },
+    setProductDoc: async (productId, payload) => {
+      await setDoc(doc(db, PRODUCTS_COLLECTION, productId), payload);
+    },
+    updateProductFields: async (productId, patch) => {
+      await updateDoc(doc(db, PRODUCTS_COLLECTION, productId), patch);
+    },
+    deleteProductDoc: async (productId) => {
+      await deleteDoc(doc(db, PRODUCTS_COLLECTION, productId));
+    },
+    fetchCategoryDoc: async (categoryId) => {
+      const snap = await getDoc(doc(db, CATEGORIES_COLLECTION, categoryId));
+      return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+    },
+    setCategoryDocMerge: async (categoryId, payload) => {
+      await setDoc(doc(db, CATEGORIES_COLLECTION, categoryId), payload, { merge: true });
+    },
+    updateCategoryFields: async (categoryId, patch) => {
+      await updateDoc(doc(db, CATEGORIES_COLLECTION, categoryId), patch);
+    },
+    deleteCategoryDoc: async (categoryId) => {
+      await deleteDoc(doc(db, CATEGORIES_COLLECTION, categoryId));
+    },
+    setComplexCounterMerge: async (complexId, payload) => {
+      await setDoc(doc(db, COMPLEX_COUNTERS_COLLECTION, complexId), payload, { merge: true });
+    },
+    commitDefaultExpenseCategoriesBatch: async ({ complexId, entries, counterPayload }) => {
+      const batch = writeBatch(db);
+      for (const entry of entries) {
+        batch.set(doc(db, CATEGORIES_COLLECTION, entry.id), entry.payload, { merge: true });
+      }
+      try {
+        batch.set(doc(db, COMPLEX_COUNTERS_COLLECTION, complexId), counterPayload, { merge: true });
+      } catch {}
+      await batch.commit();
+    },
+    cascadeRenameExpenseCategoryItems: async ({ complexId, categoryId, previousName, newName }) => {
+      const q = query(
+        collection(db, PRODUCTS_COLLECTION),
+        where('complexId', '==', complexId),
+        where('catalogType', '==', 'expense')
       );
-    } catch (e) {
-      console.warn(`[Firestore] Error al suscribir complejos/${cleanId}:`, e);
-      emit({ exists: false, id: cleanId, data: null });
-      return () => {};
-    }
-  }
-);
+      const itemsSnap = await getDocs(q);
+      if (itemsSnap.empty) return [];
+      const batch = writeBatch(db);
+      const updatedIds: string[] = [];
+      itemsSnap.forEach((d) => {
+        const itData = d.data();
+        if (
+          itData.categoryId === previousName ||
+          itData.categoryName === previousName ||
+          itData.categoryId === categoryId
+        ) {
+          batch.update(d.ref, {
+            categoryId: newName,
+            categoryName: newName,
+            updatedAt: serverTimestamp(),
+          });
+          updatedIds.push(d.id);
+        }
+      });
+      if (updatedIds.length > 0) {
+        await batch.commit();
+      }
+      return updatedIds;
+    },
+    checkProductHasHistoricalSales: async ({ complexId, productId }) => {
+      const cachedTxs = sharedSubscribeTransactions.getCached(complexId);
+      if (
+        Array.isArray(cachedTxs) &&
+        cachedTxs.some(
+          (tx: any) =>
+            Array.isArray(tx.items) &&
+            tx.items.some((it: any) => it.productId === productId || it.id === productId)
+        )
+      ) {
+        return true;
+      }
+      const cachedOps = sharedSubscribeOperations.getCached(complexId);
+      if (
+        Array.isArray(cachedOps) &&
+        cachedOps.some(
+          (op: any) =>
+            Array.isArray(op.items) &&
+            op.items.some((it: any) => it.productId === productId || it.id === productId)
+        )
+      ) {
+        return true;
+      }
+
+      const qInvMov = query(
+        collection(db, INVENTORY_MOVEMENTS_COLLECTION),
+        where('complexId', '==', complexId),
+        where('productId', '==', productId),
+        limit(50)
+      );
+      const invSnap = await getDocs(qInvMov);
+      for (const d of invSnap.docs) {
+        const mType = String(d.data()?.type || '').toLowerCase();
+        if (mType === 'sale' || mType === 'pos_sale') {
+          return true;
+        }
+      }
+
+      if (invSnap.docs.length >= 50) {
+        const [saleSnap, posSaleSnap] = await Promise.all([
+          getDocs(
+            query(
+              collection(db, INVENTORY_MOVEMENTS_COLLECTION),
+              where('complexId', '==', complexId),
+              where('productId', '==', productId),
+              where('type', '==', 'sale'),
+              limit(1)
+            )
+          ),
+          getDocs(
+            query(
+              collection(db, INVENTORY_MOVEMENTS_COLLECTION),
+              where('complexId', '==', complexId),
+              where('productId', '==', productId),
+              where('type', '==', 'pos_sale'),
+              limit(1)
+            )
+          ),
+        ]);
+        if (!saleSnap.empty || !posSaleSnap.empty) {
+          return true;
+        }
+        const paginated = await paginateComplexCollectionByDocId({
+          collectionName: INVENTORY_MOVEMENTS_COLLECTION,
+          complexId,
+          pageSize: 200,
+          earlyStopMatch: (_docId, data) => {
+            if (String(data?.productId || '') !== String(productId)) return false;
+            const mType = String(data?.type || '').toLowerCase();
+            return mType === 'sale' || mType === 'pos_sale';
+          },
+        });
+        return paginated.matchedEarly;
+      }
+      return false;
+    },
+    appendInventoryMovement: async (payload) => {
+      const movRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
+      await setDoc(movRef, payload);
+    },
+    fetchComplexTimeZone: (cId) => fetchComplexTimeZoneForSync(cId),
+    getNowParts: (tz) => getComplexNowParts(tz),
+  };
+}
+
+const firestoreSyncCatalogHub = createCatalogSubscriptionHub(() => firestoreSyncCatalogSubscriptionAdapter);
+registeredSharedSubscriptionClearers.add(firestoreSyncCatalogHub.clear);
+
+export const subscribeToComplejoDoc = firestoreSyncCatalogHub.subscribeToComplejoDoc;
+
+export async function fetchComplexDoc(
+  options: Omit<FetchComplexDocOptions, 'adapter'> & { adapter?: CatalogQueryAdapter }
+): Promise<FetchComplexDocResult> {
+  return fetchComplexDocCore({
+    ...options,
+    adapter: options.adapter ?? firestoreSyncCatalogQueryAdapter,
+  });
+}
+
+export async function fetchCommercialProducts(
+  options: Omit<FetchCatalogListOptions, 'adapter'> & { adapter?: CatalogQueryAdapter }
+): Promise<FetchProductsResult> {
+  return fetchCommercialProductsCore({
+    ...options,
+    adapter: options.adapter ?? firestoreSyncCatalogQueryAdapter,
+  });
+}
+
+export async function fetchExpenseItems(
+  options: Omit<FetchCatalogListOptions, 'adapter'> & { adapter?: CatalogQueryAdapter }
+): Promise<FetchProductsResult> {
+  return fetchExpenseItemsCore({
+    ...options,
+    adapter: options.adapter ?? firestoreSyncCatalogQueryAdapter,
+  });
+}
+
+export async function fetchProductById(
+  options: Omit<FetchProductByIdOptions, 'adapter'> & { adapter?: CatalogQueryAdapter }
+): Promise<FetchProductByIdResult> {
+  return fetchProductByIdCore({
+    ...options,
+    adapter: options.adapter ?? firestoreSyncCatalogQueryAdapter,
+  });
+}
+
+export async function fetchExpenseCategories(
+  options: Omit<FetchCatalogListOptions, 'adapter'> & { adapter?: CatalogQueryAdapter }
+): Promise<FetchExpenseCategoriesResult> {
+  return fetchExpenseCategoriesCore({
+    ...options,
+    adapter: options.adapter ?? firestoreSyncCatalogQueryAdapter,
+  });
+}
+
+export async function fetchExpenseEntities(
+  options: Omit<FetchCatalogListOptions, 'adapter'> & { adapter?: CatalogQueryAdapter }
+): Promise<FetchExpenseEntitiesResult> {
+  return fetchExpenseEntitiesCore({
+    ...options,
+    adapter: options.adapter ?? firestoreSyncCatalogQueryAdapter,
+  });
+}
 
 setComplexDocCacheReader((targetId) => subscribeToComplejoDoc.getCached(targetId));
 
@@ -678,131 +1052,30 @@ export function calculateDurationMinutes(startTime: string, endTime: string): nu
 // 2.1. Colección Canónica: complejos & Manejo de Canchas (courts array)
 // =========================================================================
 
-export const defaultComplexHours = DEFAULT_WEEKLY_HOURS.map((h) => ({ ...h }));
-
 /**
  * Escucha las canchas del complejo activo leyendo EXCLUSIVAMENTE
  * desde el array courts del documento complejos/{activeComplejoId}
  */
 export function subscribeToCourts(
-  complexId: string, 
+  complexId: string,
   onUpdate: (courts: Court[]) => void
 ): () => void {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    onUpdate([]);
-    return () => {};
-  }
-  return subscribeToComplejoDoc(targetId, ({ exists, data }) => {
-    if (exists && data) {
-      const courtsArray = Array.isArray(data.courts) ? data.courts : (Array.isArray(data.canchas) ? data.canchas : []);
-      const mappedCourts: Court[] = courtsArray.map((c: any, idx: number) => normalizeUnifiedCourt(c, idx) as unknown as Court);
-      onUpdate(mappedCourts);
-    } else {
-      onUpdate([]);
-    }
-  });
+  return firestoreSyncCatalogHub.subscribeToCourts(complexId, onUpdate);
 }
 
 /**
  * Guarda o edita una Cancha actualizando el array courts en complejos/{activeComplejoId}
  */
 export async function saveCourtInFirestore(
-  complexId: string, 
+  complexId: string,
   court: Partial<Court>
 ): Promise<string> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para guardar cancha.');
-  }
-  const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
-  const courtId = court.id ? String(court.id) : `c_${Date.now()}`;
-
-  const cSnap = await getDoc(compRef);
-  let existingCourts: any[] = [];
-  if (cSnap.exists()) {
-    const data = cSnap.data();
-    if (Array.isArray(data.courts)) {
-      existingCourts = [...data.courts];
-    } else if (Array.isArray(data.canchas)) {
-      existingCourts = [...data.canchas];
-    }
-  }
-
-  const normalizedBlockedCourts = Array.isArray((court as any).blockedCourts)
-    ? (court as any).blockedCourts.map(String)
-    : [];
-
-  const cleanedPricesByDuration = sanitizePricesByDuration((court as any).pricesByDuration);
-  const resolvedDefaultDuration =
-    Number((court as any).defaultDurationMinutes ?? (court as any).defaultDuration) || 60;
-  const resolvedHourPrice = cleanedPricesByDuration
-    ? cleanedPricesByDuration[60] ??
-      getCourtPriceForDuration(
-        {
-          defaultDurationMinutes: resolvedDefaultDuration,
-          pricesByDuration: cleanedPricesByDuration,
-        },
-        60
-      )
-    : getCourtPriceForDuration(court, 60);
-
-  const courtItem: Record<string, any> = {
-    id: courtId,
-    name: (court.name || 'Cancha').trim(),
-    sport: court.sport || court.type || 'fútbol 5',
-    type: court.sport || court.type || 'fútbol 5',
-    surface: court.surface || 'sintético',
-    price: Number(resolvedHourPrice || 0),
-    price_per_hour: Number(resolvedHourPrice || 0),
-    status: court.status === 'inactiva' ? 'inactiva' : 'activa',
-    is_roofed: Boolean(court.is_roofed ?? (court as any).isCovered),
-    isCovered: Boolean(court.is_roofed ?? (court as any).isCovered),
-    blockedCourts: normalizedBlockedCourts,
-    defaultDurationMinutes: resolvedDefaultDuration,
-    ...(cleanedPricesByDuration ? { pricesByDuration: cleanedPricesByDuration } : {}),
-  };
-
-  const idx = existingCourts.findIndex(c => String(c.id) === String(courtId));
-  if (idx >= 0) {
-    const mergedCourt = { ...existingCourts[idx], ...courtItem };
-    if (!cleanedPricesByDuration) {
-      delete mergedCourt.pricesByDuration;
-    }
-    existingCourts[idx] = mergedCourt;
-  } else {
-    existingCourts.push(courtItem);
-  }
-
-  // Guardado bidireccional y simétrico de canchas superpuestas (bloqueo mutuo)
-  existingCourts = existingCourts.map(otherCourt => {
-    const otherId = String(otherCourt.id);
-    if (otherId === String(courtId)) return otherCourt;
-
-    let otherBlocked: string[] = Array.isArray(otherCourt.blockedCourts)
-      ? otherCourt.blockedCourts.map(String)
-      : [];
-
-    if (normalizedBlockedCourts.includes(otherId)) {
-      if (!otherBlocked.includes(String(courtId))) {
-        otherBlocked = [...otherBlocked, String(courtId)];
-      }
-    } else {
-      otherBlocked = otherBlocked.filter(id => id !== String(courtId));
-    }
-
-    return {
-      ...otherCourt,
-      blockedCourts: otherBlocked
-    };
-  });
-
-  await setDoc(compRef, { 
-    courts: existingCourts, 
-    updatedAt: new Date().toISOString() 
-  }, { merge: true });
-
-  console.log('[Firestore] Cancha guardada en complejos/' + targetId + ' courts array:', courtId);
+  const courtId = await saveCourtWithAdapter(
+    complexId,
+    court,
+    getFirestoreSyncCatalogMutationAdapter()
+  );
+  console.log('[Firestore] Cancha guardada en complejos/' + String(complexId || '').trim() + ' courts array:', courtId);
   return courtId;
 }
 
@@ -810,68 +1083,11 @@ export async function saveCourtInFirestore(
  * Elimina una Cancha del array courts en complejos/{activeComplejoId}
  */
 export async function deleteCourtInFirestore(courtId: string | number, complexId?: string): Promise<void> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) return;
-  const strId = String(courtId);
-  const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
-
-  const cSnap = await getDoc(compRef);
-  if (cSnap.exists()) {
-    const data = cSnap.data();
-    let existingCourts = Array.isArray(data.courts) ? [...data.courts] : (Array.isArray(data.canchas) ? [...data.canchas] : []);
-    existingCourts = existingCourts
-      .filter(c => String(c.id) !== strId)
-      .map(c => ({
-        ...c,
-        blockedCourts: Array.isArray(c.blockedCourts) ? c.blockedCourts.filter((bId: any) => String(bId) !== strId) : []
-      }));
-    await setDoc(compRef, { 
-      courts: existingCourts, 
-      updatedAt: new Date().toISOString() 
-    }, { merge: true });
-    console.log('[Firestore] Cancha removida de complejos/' + targetId + ' courts array:', strId);
-  }
-}
-
-function mapComplejoDocToVenueProfile(id: string, data: any) {
-  const { hours, weeklySchedule, openTime, closeTime, crossesMidnight, timeZone } = resolveUnifiedSchedule(data);
-  return {
-    id,
-    name: data.name || data.company || '',
-    company: data.company || data.name || '',
-    phone: data.phone || '',
-    email: data.email || '',
-    address: data.address || '',
-    instagram: data.instagram || '',
-    description: data.description || data.notes || '',
-    alias: data.alias || '',
-    ownerName: data.ownerName || '',
-    ownerPhone: data.ownerPhone || '',
-    ownerEmail: data.ownerEmail || '',
-    managerName: data.managerName || '',
-    managerPhone: data.managerPhone || '',
-    managerEmail: data.managerEmail || '',
-    contactChannel: data.contactChannel || 'WhatsApp',
-    hours,
-    weeklySchedule,
-    openTime,
-    closeTime,
-    crossesMidnight,
-    timeZone,
-    services: data.services || {},
-    photos: Array.isArray(data.photos) ? data.photos : [],
-    courts: Array.isArray(data.courts) ? data.courts.map(normalizeUnifiedCourt) : []
-  };
+  await deleteCourtWithAdapter(courtId, complexId, getFirestoreSyncCatalogMutationAdapter());
 }
 
 export function getCachedVenueProfile(complexId: string): any | null {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) return null;
-  const cached = subscribeToComplejoDoc.getCached(targetId);
-  if (cached?.exists && cached.data) {
-    return mapComplejoDocToVenueProfile(cached.id, cached.data);
-  }
-  return null;
+  return firestoreSyncCatalogHub.getCachedVenueProfile(complexId);
 }
 
 function resolveComplexTimeZoneForSync(
@@ -899,12 +1115,12 @@ async function fetchComplexTimeZoneForSync(complexId?: string | null): Promise<s
     return resolveTemporalTimeZone(cached.data);
   }
   try {
-    const compSnap = await getDoc(doc(db, COMPLEJOS_COLLECTION, targetId));
-    if (compSnap.exists()) {
-      return resolveTemporalTimeZone(compSnap.data());
-    }
-  } catch {}
-  return resolveTemporalTimeZone(null);
+    return await resolveComplexTimeZoneWithCache(targetId, {
+      adapter: firestoreSyncCatalogQueryAdapter,
+    });
+  } catch {
+    return resolveTemporalTimeZone(null);
+  }
 }
 
 function getSortTimeMsForComplex(item: any, complexId?: string | null): number {
@@ -926,15 +1142,7 @@ export function subscribeToVenueProfile(
   complexId: string,
   onUpdate: (profile: any) => void
 ): () => void {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    return () => {};
-  }
-  return subscribeToComplejoDoc(targetId, ({ exists, id, data }) => {
-    if (exists && data) {
-      onUpdate(mapComplejoDocToVenueProfile(id, data));
-    }
-  });
+  return firestoreSyncCatalogHub.subscribeToVenueProfile(complexId, onUpdate);
 }
 
 /**
@@ -944,46 +1152,11 @@ export async function saveVenueProfileInFirestore(
   complexId: string,
   profile: any
 ): Promise<void> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para guardar el perfil del complejo.');
-  }
-  const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
-  const rawHours = Array.isArray(profile.hours) && profile.hours.length > 0
-    ? profile.hours
-    : defaultComplexHours;
-  const resolvedTimeZone = resolveComplexTimeZone(profile.timeZone);
-  const normalizedSchedule = normalizeComplexSchedule({
-    hours: rawHours,
-    timeZone: resolvedTimeZone,
-  });
-
-  await setDoc(compRef, {
-    name: profile.name || '',
-    company: profile.name || profile.company || '',
-    phone: profile.phone || '',
-    email: profile.email || '',
-    address: profile.address || '',
-    instagram: profile.instagram || '',
-    description: profile.description || '',
-    alias: profile.alias || '',
-    ownerName: profile.ownerName || '',
-    ownerPhone: profile.ownerPhone || '',
-    ownerEmail: profile.ownerEmail || '',
-    managerName: profile.managerName || '',
-    managerPhone: profile.managerPhone || '',
-    managerEmail: profile.managerEmail || '',
-    hours: normalizedSchedule.hours,
-    weeklySchedule: normalizedSchedule.weeklySchedule,
-    openTime: normalizedSchedule.openTime,
-    closeTime: normalizedSchedule.closeTime,
-    crossesMidnight: normalizedSchedule.crossesMidnight,
-    timeZone: normalizedSchedule.timeZone,
-    services: profile.services || {},
-    photos: Array.isArray(profile.photos) ? profile.photos : [],
-    hoursUpdatedAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
-  }, { merge: true });
+  return saveVenueProfileWithAdapter(
+    complexId,
+    profile,
+    getFirestoreSyncCatalogMutationAdapter()
+  );
 }
 
 // =========================================================================
@@ -1068,9 +1241,9 @@ export async function syncUserMetricsWithBookings(
 
     if (!targetDocRef || !uData) return;
 
-    const effectiveComplexId = complexId || uData.complexId;
+    const effectiveComplexId = complexId || resolveExplicitClientOriginComplexId(uData);
     const effectiveCacheKey = effectiveComplexId ? String(effectiveComplexId).trim() : undefined;
-    if (effectiveCacheKey && !isClientAccessibleToComplex(uData, effectiveCacheKey)) {
+    if (!effectiveCacheKey || !isClientAccessibleToComplex(uData, effectiveCacheKey)) {
       return;
     }
     if (effectiveCacheKey && resolvedUserDocId && !isSyntheticUserId(resolvedUserDocId)) {
@@ -1231,10 +1404,12 @@ export async function getOverlappingCourtIds(complexId: string, targetCourtId: s
         ? getOverlappingCourtIdsFromList(cachedComp.data, targetCourtId)
         : [String(targetCourtId)];
     }
-    const compRef = doc(db, COMPLEJOS_COLLECTION, cacheKey);
-    const snap = await getDoc(compRef);
-    if (!snap.exists()) return [String(targetCourtId)];
-    return getOverlappingCourtIdsFromList(snap.data(), targetCourtId);
+    const fetched = await fetchComplexDocCore({
+      complexId: cacheKey,
+      adapter: firestoreSyncCatalogQueryAdapter,
+    });
+    if (!fetched.exists || !fetched.data) return [String(targetCourtId)];
+    return getOverlappingCourtIdsFromList(fetched.data, targetCourtId);
   } catch (e) {
     console.warn('[BookingLock] Error reading overlapping courts:', e);
     return [String(targetCourtId)];
@@ -1260,8 +1435,11 @@ async function loadComplexDataForBookingOps(complexId: string): Promise<any | nu
     return cached.exists ? cached.data : null;
   }
   try {
-    const snap = await getDoc(doc(db, COMPLEJOS_COLLECTION, cacheKey));
-    return snap.exists() ? snap.data() : null;
+    const fetched = await fetchComplexDocCore({
+      complexId: cacheKey,
+      adapter: firestoreSyncCatalogQueryAdapter,
+    });
+    return fetched.exists ? fetched.data : null;
   } catch (e) {
     console.warn('[BookingLock] Error leyendo complejo para normalización:', e);
     return null;
@@ -1677,7 +1855,7 @@ export async function createBookingInFirestore(data: {
         const prevCachedUser = getCachedClientById(targetComplexId, effectiveReactivateUserId, { allowStale: true });
         if (
           prevCachedUser &&
-          (!prevCachedUser.complexId || isSameComplex(prevCachedUser.complexId, targetComplexId)) &&
+          isClientAccessibleToComplex(prevCachedUser, targetComplexId) &&
           (isUserHiddenForComplex(prevCachedUser, targetComplexId) || prevCachedUser.status === 'inactivo')
         ) {
           const aliases = getComplexAliasIds(targetComplexId);
@@ -2436,8 +2614,7 @@ export async function updateBookingInFirestore(
 
         if (userRef && userSnap && userSnap.exists()) {
           const uData = userSnap.data();
-          const uOrigin = uData?.complexId;
-          const isOwnOrigin = !uOrigin || isSameComplex(uOrigin, targetComplexId);
+          const isOwnOrigin = isClientAccessibleToComplex(uData, targetComplexId);
           const userPatch: Record<string, any> = !isCancelled
             ? (buildUserReactivationPatch(uData, targetComplexId) || {})
             : {};
@@ -2903,8 +3080,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
     }
 
     if (debtToRevert > 0 && userExists && cachedUserData) {
-      const uOrigin = cachedUserData?.complexId;
-      if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
+      if (isClientAccessibleToComplex(cachedUserData, targetComplexId)) {
         const currentDebt = Math.max(0, Number(cachedUserData?.debt || 0));
         const nextDebt = Math.max(0, currentDebt - debtToRevert);
         cachedUserData = { ...cachedUserData, debt: nextDebt };
@@ -2967,7 +3143,7 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
         uData.isOwner === true
       );
       const isPermanentOrForeignUser = uData && (
-        (uData.complexId && !isSameComplex(uData.complexId, targetComplexId)) ||
+        !isClientAccessibleToComplex(uData, targetComplexId) ||
         Boolean(uData.canonicalId || uData.canonicalUserId || uData.personId) ||
         (uData.phone && uData.name && !isGenericPlaceholderName(uData.name))
       );
@@ -3075,7 +3251,13 @@ export async function permanentlyDeleteBookingInFirestore(bookingId: string | nu
         }
       }
 
-      if (!hasRemainingBooking && !hasRemainingOp && (!uData?.complexId || isSameComplex(uData.complexId, targetComplexId))) {
+      if (
+        !hasRemainingBooking &&
+        !hasRemainingOp &&
+        userExists &&
+        uData &&
+        isClientAccessibleToComplex(uData, targetComplexId)
+      ) {
         const aliases = getComplexAliasIds(targetComplexId);
         await updateDoc(userDocRef, {
           hiddenForComplexIds: arrayUnion(...aliases),
@@ -3475,62 +3657,6 @@ function buildUserReactivationPatch(uData: Record<string, any> | undefined, targ
   });
 }
 
-/**
- * Escucha clientes en la colección canónica 'users' filtrando exclusivamente por el complejo propio
- * (`complexId == targetId`). Los clientes son independientes por complejo.
- * Almacena toda entidad recibida en sharedEntityStore('clients').
- */
-const sharedSubscribeClients = createSharedSubscription<User[]>((targetId, emit) => {
-  const subSessionGen = getSessionGeneration();
-  let subDisposed = false;
-
-  try {
-    const colRef = collection(db, USERS_COLLECTION);
-    const qOwn = query(colRef, where('complexId', '==', targetId));
-
-    const unsubOwn = onSnapshot(qOwn, (snap) => {
-      if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
-      const rawDocs: Array<Record<string, any> & { id: string }> = [];
-      snap.forEach((d) => {
-        rawDocs.push({ id: d.id, ...d.data() });
-      });
-      const visibleUsers = syncClientsListenerSnapshot(targetId, rawDocs, {
-        sessionGeneration: subSessionGen,
-      });
-      emit(visibleUsers);
-    }, (err) => {
-      console.warn('[Firestore] Escucha users (complexId):', err);
-    });
-
-    return () => {
-      subDisposed = true;
-      releaseClientsListenerSnapshot(targetId);
-      unsubOwn();
-    };
-  } catch (e) {
-    console.error('[Firestore] Error subscribing to clients:', e);
-    if (!subDisposed && isSessionGenerationCurrent(subSessionGen)) {
-      emit([]);
-    }
-    return () => {
-      subDisposed = true;
-      releaseClientsListenerSnapshot(targetId);
-    };
-  }
-});
-
-export function subscribeToClients(
-  complexId: string, 
-  onUpdate: (users: User[]) => void
-): () => void {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    onUpdate([]);
-    return () => {};
-  }
-  return sharedSubscribeClients(targetId, onUpdate);
-}
-
 export async function persistClientRegistration(
   complexId: string,
   clientInput: Partial<User> & Record<string, any>
@@ -3608,6 +3734,7 @@ export function formatPhoneForWhatsApp(rawPhone?: string | null): string {
  */
 export async function deleteClientInFirestore(clientId: string | number, complexId?: string): Promise<void> {
   return deleteClientNonDestructiveWithAdapter(clientId, complexId, {
+    queryAdapter: firestoreSyncClientQueryAdapter,
     updateClientFields: async (id, patch) => {
       await updateDoc(doc(db, USERS_COLLECTION, id), patch);
     },
@@ -3616,54 +3743,9 @@ export async function deleteClientInFirestore(clientId: string | number, complex
   });
 }
 
-// -------------------------------------------------------------
-// Aliases para máxima compatibilidad con código existente
-// -------------------------------------------------------------
-export const syncTurnoToFirestore = (data: any, complexId?: string) => {
-  const cId = complexId || getActiveComplexId();
-  if (data.id && typeof data.id === 'string' && data.id.length > 5) {
-    return updateBookingInFirestore(data.id, { ...data, complexId: cId });
-  }
-  return createBookingInFirestore({ ...data, complexId: cId });
-};
-
-export const updateTurnoStatusInFirestore = (id: string | number, status: string) => {
-  return updateBookingInFirestore(id, { status });
-};
-
-export const syncCourtToFirestore = (court: Partial<Court>, complexId?: string) => {
-  return saveCourtInFirestore(complexId || getActiveComplexId(), court);
-};
-
-export const deleteCourtFromFirestore = (courtId: string | number, complexId?: string) => {
-  return deleteCourtInFirestore(courtId, complexId || getActiveComplexId());
-};
-
-export const syncUsuarioToFirestore = (user: Partial<User>, complexId?: string) => {
-  return saveClientInFirestore(complexId || getActiveComplexId(), user);
-};
-
-export const deleteUsuarioFromFirestore = (userId: string | number, complexId?: string) => {
-  return deleteClientInFirestore(userId, complexId || getActiveComplexId());
-};
-
-export const syncComplejoToFirestore = (profile: any, complexId?: string) => {
-  return saveVenueProfileInFirestore(complexId || getActiveComplexId(), profile);
-};
-
-export const listenToFirestoreUsuarios = (cb: (users: User[]) => void, complexId?: string) => {
-  return subscribeToClients(complexId || getActiveComplexId(), cb);
-};
-
-export const listenToFirestoreCourts = (cb: (courts: Court[]) => void, complexId?: string) => {
-  return subscribeToCourts(complexId || getActiveComplexId(), cb);
-};
-
 // ============================================================================
 // DIRECTIVA MAESTRA POS, INVENTARIO Y FINANZAS
 // ============================================================================
-
-export const DEFAULT_INVENTORY_CATEGORIES: string[] = [];
 
 /**
  * Escucha las categorías de mostrador desde complejos/{complejoId}.inventoryCategories
@@ -3673,18 +3755,7 @@ export function subscribeToInventoryCategories(
   complexId: string,
   cb: (categories: string[]) => void
 ): () => void {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    cb([]);
-    return () => {};
-  }
-  return subscribeToComplejoDoc(targetId, ({ exists, data }) => {
-    if (exists && data && Array.isArray(data.inventoryCategories)) {
-      cb(data.inventoryCategories);
-      return;
-    }
-    cb([]);
-  });
+  return firestoreSyncCatalogHub.subscribeToInventoryCategories(complexId, cb);
 }
 
 /**
@@ -3694,32 +3765,12 @@ export async function saveInventoryCategories(
   complexId: string,
   categories: string[]
 ): Promise<void> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para guardar categorías de inventario.');
-  }
-  const compRef = doc(db, COMPLEJOS_COLLECTION, targetId);
-  await updateDoc(compRef, {
-    inventoryCategories: categories
-  });
+  return saveInventoryCategoriesWithAdapter(
+    complexId,
+    categories,
+    getFirestoreSyncCatalogMutationAdapter()
+  );
 }
-
-/**
- * Escucha los productos del complejo activo.
- * Cero productos predeterminados, comienza 100% vacío.
- */
-export const DEFAULT_EXPENSE_RUBROS: string[] = [
-  'Servicios',
-  'Mantenimiento',
-  'Proveedores',
-  'Sueldos y Personal',
-  'Limpieza',
-  'Impuestos y Tasas',
-  'Insumos y Mostrador',
-  'Otros'
-];
-
-const seededComplexesTracker = new Set<string>();
 
 export function clearFirestoreSyncSessionState(): void {
   for (const clearFn of Array.from(registeredSharedSubscriptionClearers)) {
@@ -3728,7 +3779,8 @@ export function clearFirestoreSyncSessionState(): void {
     } catch {}
   }
   resetClientsQueryStateForTests();
-  seededComplexesTracker.clear();
+  resetCatalogsQueryStateForTests();
+  clearCatalogSubscriptionsState();
 }
 
 registerSessionResetHandler(() => {
@@ -3740,153 +3792,17 @@ registerSessionResetHandler(() => {
  * como documentos reales para que tengan un ID válido y persistan en Firestore.
  */
 export async function seedDefaultExpenseCategoriesInFirestore(complexId: string): Promise<ProductCategory[]> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) return [];
-  const batch = writeBatch(db);
-  const defaults: ProductCategory[] = [];
-
-  for (const rubro of DEFAULT_EXPENSE_RUBROS) {
-    const rubroSlug = rubro.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, '_');
-    const catId = `exp_rubro_${targetId}_${rubroSlug}`;
-    const catDocRef = doc(db, CATEGORIES_COLLECTION, catId);
-    batch.set(catDocRef, {
-      complexId: targetId,
-      name: rubro,
-      description: `Rubro de egresos: ${rubro}`,
-      catalogType: 'expense',
-      status: 'activo',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp()
-    }, { merge: true });
-
-    defaults.push({
-      id: catId,
-      complexId: targetId,
-      name: rubro,
-      description: '',
-      catalogType: 'expense',
-      status: 'activo'
-    });
-  }
-
-  try {
-    const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
-    batch.set(counterRef, {
-      expenseCategoriesInitialized: true,
-      complexId: targetId,
-      updatedAt: serverTimestamp()
-    }, { merge: true });
-  } catch (e) {
-    // Si complex_counters no está accesible, no bloquea las categorías
-  }
-
-  await batch.commit();
-  return defaults;
-}
-
-/**
- * Escucha los rubros de gastos configurados en /categories con catalogType: 'expense'.
- * Si el complejo no tiene rubros creados, los siembra automáticamente en Firestore como documentos reales.
- */
-const sharedSubscribeExpenseCategories = createSharedSubscription<ProductCategory[]>((targetId, emit) => {
-  const subSessionGen = getSessionGeneration();
-  let subDisposed = false;
-
-  const colRef = collection(db, CATEGORIES_COLLECTION);
-  const q = query(
-    colRef,
-    where('complexId', '==', targetId),
-    where('catalogType', '==', 'expense')
+  return seedDefaultExpenseCategoriesWithAdapter(
+    complexId,
+    getFirestoreSyncCatalogMutationAdapter()
   );
-
-  let isSeeding = false;
-
-  const unsub = onSnapshot(q, async (snap) => {
-    if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
-
-    const list: ProductCategory[] = [];
-    snap.forEach((d) => {
-      const data = d.data();
-      if (data.catalogType === 'expense') {
-        list.push({
-          id: d.id,
-          complexId: data.complexId || targetId,
-          name: data.name || '',
-          description: data.description || '',
-          catalogType: 'expense',
-          status: data.status === 'inactivo' ? 'inactivo' : 'activo',
-          createdAt: data.createdAt,
-          updatedAt: data.updatedAt
-        });
-      }
-    });
-
-    const isSeededLocally = typeof window !== 'undefined' && localStorage.getItem(`jogo_expense_rubros_seeded_${targetId}`) === 'true';
-
-    if (list.length === 0 && !isSeeding && !seededComplexesTracker.has(targetId) && !isSeededLocally) {
-      seededComplexesTracker.add(targetId);
-      const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
-      try {
-        const counterSnap = await getDoc(counterRef);
-        if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
-        const alreadyInit = counterSnap.exists() && counterSnap.data()?.expenseCategoriesInitialized;
-        if (!alreadyInit) {
-          isSeeding = true;
-          const defaults = await seedDefaultExpenseCategoriesInFirestore(targetId);
-          if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
-          if (typeof window !== 'undefined') {
-            localStorage.setItem(`jogo_expense_rubros_seeded_${targetId}`, 'true');
-          }
-          emit(defaults);
-          return;
-        }
-      } catch (seedErr) {
-        if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
-        console.warn('[Firestore] Error comprobando/sembrando rubros de gastos:', seedErr);
-        if (!isSeededLocally) {
-          try {
-            isSeeding = true;
-            const defaults = await seedDefaultExpenseCategoriesInFirestore(targetId);
-            if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
-            if (typeof window !== 'undefined') {
-              localStorage.setItem(`jogo_expense_rubros_seeded_${targetId}`, 'true');
-            }
-            emit(defaults);
-            return;
-          } catch (e) {
-            console.warn('[Firestore] Fallo al sembrar rubros directamente:', e);
-          }
-        }
-      } finally {
-        isSeeding = false;
-      }
-    }
-
-    if (!subDisposed && isSessionGenerationCurrent(subSessionGen)) {
-      emit(list);
-    }
-  }, (err) => {
-    if (subDisposed || !isSessionGenerationCurrent(subSessionGen)) return;
-    console.warn('[Firestore] Error escuchando rubros de gastos:', err);
-    emit([]);
-  });
-
-  return () => {
-    subDisposed = true;
-    unsub();
-  };
-});
+}
 
 export function subscribeToExpenseCategories(
   complexId: string,
   cb: (categories: ProductCategory[]) => void
 ): () => void {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    cb([]);
-    return () => {};
-  }
-  return sharedSubscribeExpenseCategories(targetId, cb);
+  return firestoreSyncCatalogHub.subscribeToExpenseCategories(complexId, cb);
 }
 
 /**
@@ -3897,66 +3813,11 @@ export async function saveExpenseCategoryInFirestore(
   complexId: string,
   category: { id?: string; name: string; oldName?: string; status?: 'activo' | 'inactivo'; description?: string }
 ): Promise<string> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para guardar rubro de gastos.');
-  }
-  const newName = category.name.trim();
-  const catId = category.id?.trim() || `exp_rubro_${Date.now()}_${generateUUID().slice(0, 6)}`;
-  const catRef = doc(db, CATEGORIES_COLLECTION, catId);
-
-  await setDoc(catRef, {
-    complexId: targetId,
-    name: newName,
-    description: category.description || '',
-    catalogType: 'expense',
-    status: category.status || 'activo',
-    updatedAt: serverTimestamp(),
-    createdAt: serverTimestamp()
-  }, { merge: true });
-
-  // Marcar flag de inicialización en el contador del complejo de forma autorizada
-  try {
-    const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
-    await setDoc(counterRef, { expenseCategoriesInitialized: true, complexId: targetId }, { merge: true });
-  } catch (e) {
-    // ignorar
-  }
-
-  // Si se modificó el nombre de la categoría, actualizar los conceptos que apuntaban al nombre anterior
-  const previousName = category.oldName?.trim();
-  if (previousName && previousName !== newName) {
-    try {
-      const q = query(
-        collection(db, PRODUCTS_COLLECTION),
-        where('complexId', '==', targetId),
-        where('catalogType', '==', 'expense')
-      );
-      const itemsSnap = await getDocs(q);
-      if (!itemsSnap.empty) {
-        const batch = writeBatch(db);
-        let count = 0;
-        itemsSnap.forEach(d => {
-          const itData = d.data();
-          if (itData.categoryId === previousName || itData.categoryName === previousName || itData.categoryId === catId) {
-            batch.update(d.ref, {
-              categoryId: newName,
-              categoryName: newName,
-              updatedAt: serverTimestamp()
-            });
-            count++;
-          }
-        });
-        if (count > 0) {
-          await batch.commit();
-        }
-      }
-    } catch (migErr) {
-      console.warn('[Firestore] Error migrando conceptos asociados al renombrar categoría:', migErr);
-    }
-  }
-
-  return catId;
+  return saveExpenseCategoryWithAdapter(
+    complexId,
+    category,
+    getFirestoreSyncCatalogMutationAdapter()
+  );
 }
 
 /**
@@ -3967,37 +3828,12 @@ export async function deleteExpenseCategoryInFirestore(
   complexId: string,
   hardDelete: boolean = true
 ): Promise<{ deleted: boolean; status: 'deleted' | 'inactivo' }> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para eliminar rubro de gastos.');
-  }
-  const catRef = doc(db, CATEGORIES_COLLECTION, categoryId);
-
-  // Asegurar que no se vuelva a auto-sembrar si el usuario elimina un rubro
-  try {
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(`jogo_expense_rubros_seeded_${targetId}`, 'true');
-    }
-    const counterRef = doc(db, COMPLEX_COUNTERS_COLLECTION, targetId);
-    setDoc(counterRef, { expenseCategoriesInitialized: true, complexId: targetId }, { merge: true }).catch(() => {});
-  } catch (e) {}
-
-  try {
-    await deleteDoc(catRef);
-    return { deleted: true, status: 'deleted' };
-  } catch (err: any) {
-    console.warn('[Firestore] Error eliminando rubro directamente, aplicando baja lógica:', err);
-    try {
-      await updateDoc(catRef, {
-        status: 'inactivo',
-        updatedAt: serverTimestamp()
-      });
-      return { deleted: true, status: 'inactivo' };
-    } catch (updateErr) {
-      console.error('[Firestore] Error al actualizar estado inactivo de rubro:', updateErr);
-      throw updateErr;
-    }
-  }
+  return deleteExpenseCategoryWithAdapter(
+    categoryId,
+    complexId,
+    hardDelete,
+    getFirestoreSyncCatalogMutationAdapter()
+  );
 }
 
 /**
@@ -4005,62 +3841,22 @@ export async function deleteExpenseCategoryInFirestore(
  */
 export async function toggleExpenseCategoryStatus(
   categoryId: string,
-  status: 'activo' | 'inactivo'
+  status: 'activo' | 'inactivo',
+  complexId?: string
 ): Promise<void> {
-  const catRef = doc(db, CATEGORIES_COLLECTION, categoryId);
-  await updateDoc(catRef, {
+  return toggleExpenseCategoryStatusWithAdapter(
+    categoryId,
     status,
-    updatedAt: serverTimestamp()
-  });
-}
-
-/**
- * Escucha los ítems o conceptos de gasto configurados en /products con catalogType: 'expense'
- */
-const sharedSubscribeExpenseItems = createSharedSubscription<Product[]>((targetId, emit) => {
-  const colRef = collection(db, PRODUCTS_COLLECTION);
-  const q = query(
-    colRef,
-    where('complexId', '==', targetId),
-    where('catalogType', '==', 'expense')
+    getFirestoreSyncCatalogMutationAdapter(),
+    complexId
   );
-
-  return onSnapshot(q, (snap) => {
-    const list: Product[] = [];
-    snap.forEach((d) => {
-      const data = d.data();
-      list.push({
-        id: d.id,
-        complexId: data.complexId || targetId,
-        name: data.name || 'Sin nombre',
-        categoryId: data.categoryId || '',
-        categoryName: data.categoryName || data.categoryId || '',
-        purchasePrice: Number(data.price || data.purchasePrice || 0),
-        salePrice: Number(data.price || data.salePrice || 0),
-        stock: 0,
-        status: data.status === 'inactivo' ? 'inactivo' : 'activo',
-        catalogType: 'expense',
-        createdAt: data.createdAt,
-        updatedAt: data.updatedAt
-      });
-    });
-    emit(list);
-  }, (err) => {
-    console.warn('[Firestore] Error escuchando ítems de gastos:', err);
-    emit([]);
-  });
-});
+}
 
 export function subscribeToExpenseItems(
   complexId: string,
   cb: (items: Product[]) => void
 ): () => void {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    cb([]);
-    return () => {};
-  }
-  return sharedSubscribeExpenseItems(targetId, cb);
+  return firestoreSyncCatalogHub.subscribeToExpenseItems(complexId, cb);
 }
 
 /**
@@ -4068,43 +3864,21 @@ export function subscribeToExpenseItems(
  */
 export async function saveExpenseItemInFirestore(
   complexId: string,
-  item: { 
-    id?: string; 
-    name: string; 
-    categoryId: string; 
+  item: {
+    id?: string;
+    name: string;
+    categoryId: string;
     categoryName?: string;
-    price: number; 
+    price: number;
     status?: 'activo' | 'inactivo';
     isSupplier?: boolean;
   }
 ): Promise<string> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para guardar concepto de gasto.');
-  }
-  const itemId = item.id || `exp_item_${Date.now()}_${generateUUID().slice(0, 6)}`;
-  const itemRef = doc(db, PRODUCTS_COLLECTION, itemId);
-
-  const cleanCategory = item.categoryId.trim();
-  const cleanName = item.name.trim();
-
-  await setDoc(itemRef, {
-    complexId: targetId,
-    name: cleanName,
-    categoryId: cleanCategory,
-    categoryName: (item.categoryName || cleanCategory).trim(),
-    price: Number(item.price || 0),
-    salePrice: Number(item.price || 0),
-    purchasePrice: Number(item.price || 0),
-    stock: 0,
-    catalogType: 'expense',
-    status: item.status || 'activo',
-    isSupplier: Boolean(item.isSupplier),
-    updatedAt: serverTimestamp(),
-    createdAt: serverTimestamp()
-  }, { merge: true });
-
-  return itemId;
+  return saveExpenseItemWithAdapter(
+    complexId,
+    item,
+    getFirestoreSyncCatalogMutationAdapter()
+  );
 }
 
 /**
@@ -4115,28 +3889,12 @@ export async function deleteExpenseItemInFirestore(
   complexId: string,
   hardDelete: boolean = true
 ): Promise<{ deleted: boolean; status: 'deleted' | 'inactivo' }> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para eliminar concepto de gasto.');
-  }
-  const itemRef = doc(db, PRODUCTS_COLLECTION, itemId);
-  
-  try {
-    await deleteDoc(itemRef);
-    return { deleted: true, status: 'deleted' };
-  } catch (err: any) {
-    console.warn('[Firestore] Error eliminando concepto directamente, aplicando baja lógica:', err);
-    try {
-      await updateDoc(itemRef, {
-        status: 'inactivo',
-        updatedAt: serverTimestamp()
-      });
-      return { deleted: true, status: 'inactivo' };
-    } catch (updateErr) {
-      console.error('[Firestore] Error al actualizar estado inactivo de concepto:', updateErr);
-      throw updateErr;
-    }
-  }
+  return deleteExpenseItemWithAdapter(
+    itemId,
+    complexId,
+    hardDelete,
+    getFirestoreSyncCatalogMutationAdapter()
+  );
 }
 
 /**
@@ -4144,62 +3902,22 @@ export async function deleteExpenseItemInFirestore(
  */
 export async function toggleExpenseItemStatus(
   itemId: string,
-  status: 'activo' | 'inactivo'
+  status: 'activo' | 'inactivo',
+  complexId?: string
 ): Promise<void> {
-  const itemRef = doc(db, PRODUCTS_COLLECTION, itemId);
-  await updateDoc(itemRef, {
+  return toggleExpenseItemStatusWithAdapter(
+    itemId,
     status,
-    updatedAt: serverTimestamp()
-  });
+    getFirestoreSyncCatalogMutationAdapter(),
+    complexId
+  );
 }
-
-/**
- * Escucha en tiempo real las entidades de gastos del complejo dentro de /categories con catalogType: 'entity'
- */
-const sharedSubscribeExpenseEntities = createSharedSubscription<ExpenseEntity[]>((targetId, emit) => {
-  const colRef = collection(db, CATEGORIES_COLLECTION);
-  const q = query(colRef, where('complexId', '==', targetId));
-
-  return onSnapshot(q, (snapshot) => {
-    const list: ExpenseEntity[] = [];
-    snapshot.forEach((d) => {
-      const data = d.data();
-      if (data.catalogType === 'entity') {
-        list.push({
-          id: d.id,
-          complexId: data.complexId || targetId,
-          name: data.name || '',
-          type: (data.type as ExpenseEntityType) || 'Otro',
-          location: data.location || '',
-          cuit: data.cuit || '',
-          phone: data.phone || '',
-          email: data.email || '',
-          notes: data.notes || '',
-          status: (data.status as 'activo' | 'inactivo') || 'activo',
-          createdAt: data.createdAt,
-          updatedAt: data.updatedAt
-        });
-      }
-    });
-
-    list.sort((a, b) => a.name.localeCompare(b.name, 'es', { sensitivity: 'base' }));
-    emit(list);
-  }, (err) => {
-    console.warn('[Firestore] Error escuchando expense entities:', err);
-    emit([]);
-  });
-});
 
 export function subscribeToExpenseEntities(
   complexId: string,
   cb: (entities: ExpenseEntity[]) => void
 ): () => void {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    cb([]);
-    return () => {};
-  }
-  return sharedSubscribeExpenseEntities(targetId, cb);
+  return firestoreSyncCatalogHub.subscribeToExpenseEntities(complexId, cb);
 }
 
 /**
@@ -4207,85 +3925,13 @@ export function subscribeToExpenseEntities(
  */
 export async function saveExpenseEntityInFirestore(
   complexId: string,
-  entity: Partial<ExpenseEntity> & { name: string; type: ExpenseEntityType }
+  entity: SaveExpenseEntityInput
 ): Promise<ExpenseEntity> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para guardar entidad de gasto.');
-  }
-  const cleanName = (entity.name || '').trim();
-  if (!cleanName) {
-    throw new Error('El nombre de la entidad es obligatorio.');
-  }
-
-  // Normalizar nombre para prevención de duplicados (minúsculas, sin tildes ni caracteres extra)
-  const normalize = (str: string) =>
-    str.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, ' ').trim();
-  const normalizedName = normalize(cleanName);
-
-  const cleanCuit = (entity.cuit || '').replace(/\D/g, '');
-
-  // Chequeo de duplicados en la colección categories con catalogType === 'entity'
-  const colRef = collection(db, CATEGORIES_COLLECTION);
-  const q = query(colRef, where('complexId', '==', targetId));
-  const snap = await getDocs(q);
-  for (const d of snap.docs) {
-    if (entity.id && d.id === entity.id) continue;
-    const data = d.data();
-    if (data.catalogType !== 'entity') continue;
-
-    // Verificar nombre
-    if (data.name && normalize(data.name) === normalizedName) {
-      throw new Error(`Ya existe una entidad registrada con el nombre "${cleanName}".`);
-    }
-
-    // Verificar CUIT si fue provisto
-    if (cleanCuit.length >= 8 && data.cuit) {
-      const existingCuit = String(data.cuit).replace(/\D/g, '');
-      if (existingCuit === cleanCuit) {
-        throw new Error(`Ya existe una entidad ("${data.name}") con el mismo CUIT/CUIL (${entity.cuit}).`);
-      }
-    }
-  }
-
-  const isNew = !entity.id;
-  const entityId = entity.id || `ent_${Date.now()}_${generateUUID().slice(0, 6)}`;
-  const entityRef = doc(colRef, entityId);
-
-  const payload: any = {
-    complexId: targetId,
-    catalogType: 'entity',
-    name: cleanName,
-    type: entity.type,
-    location: entity.location?.trim() || '',
-    cuit: entity.cuit?.trim() || '',
-    phone: entity.phone?.trim() || '',
-    email: entity.email?.trim() || '',
-    notes: entity.notes?.trim() || '',
-    status: entity.status || 'activo',
-    updatedAt: serverTimestamp()
-  };
-
-  if (isNew) {
-    payload.createdAt = serverTimestamp();
-  }
-
-  await setDoc(entityRef, payload, { merge: true });
-
-  return {
-    id: entityId,
-    complexId: targetId,
-    name: cleanName,
-    type: entity.type,
-    location: payload.location,
-    cuit: payload.cuit,
-    phone: payload.phone,
-    email: payload.email,
-    notes: payload.notes,
-    status: payload.status as 'activo' | 'inactivo',
-    createdAt: isNew ? new Date().toISOString() : entity.createdAt,
-    updatedAt: new Date().toISOString()
-  };
+  return saveExpenseEntityWithAdapter(
+    complexId,
+    entity,
+    getFirestoreSyncCatalogMutationAdapter()
+  );
 }
 
 /**
@@ -4293,25 +3939,29 @@ export async function saveExpenseEntityInFirestore(
  */
 export async function toggleExpenseEntityStatus(
   entityId: string,
-  currentStatus: 'activo' | 'inactivo'
+  currentStatus: 'activo' | 'inactivo',
+  complexId?: string
 ): Promise<'activo' | 'inactivo'> {
-  const nextStatus: 'activo' | 'inactivo' = currentStatus === 'activo' ? 'inactivo' : 'activo';
-  const ref = doc(db, CATEGORIES_COLLECTION, entityId);
-  await updateDoc(ref, {
-    status: nextStatus,
-    updatedAt: serverTimestamp()
-  });
-  return nextStatus;
+  return toggleExpenseEntityStatusWithAdapter(
+    entityId,
+    currentStatus,
+    getFirestoreSyncCatalogMutationAdapter(),
+    complexId
+  );
 }
 
 /**
  * Elimina una entidad de gasto
  */
 export async function deleteExpenseEntityInFirestore(
-  entityId: string
+  entityId: string,
+  complexId?: string
 ): Promise<void> {
-  const ref = doc(db, CATEGORIES_COLLECTION, entityId);
-  await deleteDoc(ref);
+  return deleteExpenseEntityWithAdapter(
+    entityId,
+    getFirestoreSyncCatalogMutationAdapter(),
+    complexId
+  );
 }
 
 /**
@@ -4325,89 +3975,11 @@ export async function saveSupplierConceptInFirestore(
     price?: number;
   }
 ): Promise<Product> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para guardar proveedor.');
-  }
-  const cleanName = supplier.name.trim();
-  const categoryName = (supplier.categoryName || 'Proveedores').trim();
-  
-  const colRef = collection(db, PRODUCTS_COLLECTION);
-  const q = query(
-    colRef,
-    where('complexId', '==', targetId),
-    where('catalogType', '==', 'expense')
+  return saveSupplierConceptWithAdapter(
+    complexId,
+    supplier,
+    getFirestoreSyncCatalogMutationAdapter()
   );
-  const snap = await getDocs(q);
-  const normNew = cleanName.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
-  
-  let existing: Product | null = null;
-  snap.forEach(d => {
-    const data = d.data();
-    const normCur = (data.name || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
-    if (normCur === normNew) {
-      existing = {
-        id: d.id,
-        complexId: data.complexId || targetId,
-        name: data.name,
-        categoryId: data.categoryId || categoryName,
-        categoryName: data.categoryName || categoryName,
-        purchasePrice: Number(data.price || data.purchasePrice || 0),
-        salePrice: Number(data.price || data.salePrice || 0),
-        stock: 0,
-        status: data.status || 'activo',
-        catalogType: 'expense'
-      };
-    }
-  });
-
-  if (existing) {
-    return existing;
-  }
-
-  // Asegurar la categoría si no existe aún
-  const catSlug = categoryName.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, '_');
-  const catRef = doc(db, CATEGORIES_COLLECTION, `exp_cat_${targetId}_${catSlug}`);
-  await setDoc(catRef, {
-    complexId: targetId,
-    name: categoryName,
-    catalogType: 'expense',
-    status: 'activo',
-    updatedAt: serverTimestamp()
-  }, { merge: true });
-
-  const itemId = `exp_supplier_${Date.now()}_${generateUUID().slice(0, 6)}`;
-  const itemRef = doc(db, PRODUCTS_COLLECTION, itemId);
-  const newProduct: Product = {
-    id: itemId,
-    complexId: targetId,
-    name: cleanName,
-    categoryId: categoryName,
-    categoryName: categoryName,
-    purchasePrice: Number(supplier.price || 0),
-    salePrice: Number(supplier.price || 0),
-    stock: 0,
-    status: 'activo',
-    catalogType: 'expense'
-  };
-
-  await setDoc(itemRef, {
-    complexId: targetId,
-    name: cleanName,
-    categoryId: categoryName,
-    categoryName: categoryName,
-    price: Number(supplier.price || 0),
-    purchasePrice: Number(supplier.price || 0),
-    salePrice: Number(supplier.price || 0),
-    stock: 0,
-    catalogType: 'expense',
-    status: 'activo',
-    isSupplier: true,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  });
-
-  return newProduct;
 }
 
 /**
@@ -4663,51 +4235,11 @@ export async function executeExpenseOperation(params: {
  * Escucha los productos de venta del complejo activo.
  * Ignora ítems con catalogType: 'expense'.
  */
-const sharedSubscribeProducts = createSharedSubscription<Product[]>((targetId, emit) => {
-  const colRef = collection(db, PRODUCTS_COLLECTION);
-  const q = query(colRef, where('complexId', '==', targetId));
-
-  return onSnapshot(q, (snap) => {
-    const list: Product[] = [];
-    snap.forEach((d) => {
-      const data = d.data();
-      if (data.catalogType === 'expense') return;
-
-      const rawBatches = Array.isArray(data.batches) ? data.batches : [];
-      list.push({
-        id: d.id,
-        complexId: data.complexId || targetId,
-        name: data.name || 'Sin nombre',
-        categoryId: data.categoryId || '',
-        categoryName: data.categoryName || data.categoryId || '',
-        purchasePrice: Number(data.purchasePrice || 0),
-        salePrice: Number(data.salePrice || 0),
-        stock: Number(data.stock || 0),
-        status: data.status === 'inactivo' ? 'inactivo' : 'activo',
-        catalogType: 'sale',
-        batches: rawBatches,
-        createdAt: data.createdAt,
-        updatedAt: data.updatedAt
-      });
-    });
-
-    emit(list);
-  }, (err) => {
-    console.warn('[Firestore] Error escuchando productos:', err);
-    emit([]);
-  });
-});
-
 export function subscribeToProducts(
   complexId: string,
   cb: (products: Product[]) => void
 ): () => void {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    cb([]);
-    return () => {};
-  }
-  return sharedSubscribeProducts(targetId, cb);
+  return firestoreSyncCatalogHub.subscribeToProducts(complexId, cb);
 }
 
 /**
@@ -4719,146 +4251,11 @@ export async function saveProductInFirestore(
   complexId: string,
   product: Partial<Product>
 ): Promise<string> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para guardar producto.');
-  }
-  const colRef = collection(db, PRODUCTS_COLLECTION);
-  const isNew = !product.id;
-  const prodId = product.id || `prod_${Date.now()}`;
-  const prodRef = doc(colRef, prodId);
-
-  let existingData: any = null;
-  if (!isNew) {
-    const snap = await getDoc(prodRef);
-    if (snap.exists()) {
-      existingData = snap.data();
-    }
-  }
-
-  const newStock = Number(product.stock !== undefined ? product.stock : (existingData?.stock || 0));
-  const oldStock = existingData ? Number(existingData.stock || 0) : 0;
-  const delta = newStock - oldStock;
-
-  let resolvedComplexTz: string | null = null;
-  const getComplexTz = async () => {
-    if (!resolvedComplexTz) {
-      resolvedComplexTz = await fetchComplexTimeZoneForSync(targetId);
-    }
-    return resolvedComplexTz;
-  };
-
-  // Manejo de tandas PEPS
-  let batches: ProductBatch[] = Array.isArray(product.batches)
-    ? [...product.batches]
-    : (existingData && Array.isArray(existingData.batches) ? [...existingData.batches] : []);
-
-  if (isNew && newStock > 0 && batches.length === 0) {
-    batches.push({
-      id: generateUUID(),
-      quantity: newStock,
-      initialQuantity: newStock,
-      unitCost: Number(product.purchasePrice || 0),
-      purchasePlace: 'Inventario inicial',
-      createdAt: new Date().toISOString()
-    });
-  } else if (!isNew && delta !== 0 && !product.batches) {
-    // Ajuste manual de stock desde formulario de datos:
-    // Mantener la suma de tandas igual al nuevo stock
-    if (batches.length === 0 && oldStock > 0) {
-      batches.push({
-        id: `batch_compat_${prodId.slice(0, 8)}`,
-        quantity: oldStock,
-        initialQuantity: oldStock,
-        unitCost: Number(existingData?.purchasePrice || product.purchasePrice || 0),
-        purchasePlace: 'Inventario inicial',
-        createdAt: existingData?.createdAt || new Date().toISOString()
-      });
-    }
-
-    if (delta > 0) {
-      batches.push({
-        id: generateUUID(),
-        quantity: delta,
-        initialQuantity: delta,
-        unitCost: Number(product.purchasePrice || existingData?.purchasePrice || 0),
-        purchasePlace: 'Ajuste manual',
-        createdAt: new Date().toISOString()
-      });
-    } else {
-      const complexTz = await getComplexTz();
-      batches = reduceProductBatchesFifo(batches, Math.abs(delta), complexTz);
-    }
-  }
-
-  const payload: any = {
-    complexId: targetId,
-    name: (product.name || existingData?.name || '').trim(),
-    categoryId: (product.categoryId || existingData?.categoryId || '').trim(),
-    categoryName: (product.categoryName || product.categoryId || existingData?.categoryId || '').trim(),
-    purchasePrice: Number(product.purchasePrice !== undefined ? product.purchasePrice : (existingData?.purchasePrice || 0)),
-    salePrice: Number(product.salePrice !== undefined ? product.salePrice : (existingData?.salePrice || 0)),
-    stock: newStock,
-    status: product.status || existingData?.status || 'activo',
-    catalogType: product.catalogType || existingData?.catalogType || 'sale',
-    batches,
-    updatedAt: serverTimestamp()
-  };
-
-  if (isNew) {
-    payload.createdAt = serverTimestamp();
-  }
-
-  await setDoc(prodRef, payload, { merge: true });
-
-  const shouldLogInventoryMovement = (isNew && payload.stock > 0) || (!isNew && delta !== 0);
-  const nowParts = shouldLogInventoryMovement
-    ? getComplexNowParts(await getComplexTz())
-    : null;
-  const dateStr = nowParts?.ymd || '';
-  const hoursStr = nowParts?.hhmm || '';
-
-  if (isNew && payload.stock > 0) {
-    try {
-      const movRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
-      await setDoc(movRef, {
-        productId: prodId,
-        complexId: targetId,
-        type: 'initial',
-        typeLabel: 'Stock inicial',
-        quantity: Number(payload.stock),
-        resultingStock: Number(payload.stock),
-        date: dateStr,
-        time: hoursStr,
-        actorName: 'Administrador',
-        notes: 'Carga inicial de producto',
-        createdAt: serverTimestamp()
-      });
-    } catch (e) {
-      console.warn('[Inventory] Error registrando stock inicial:', e);
-    }
-  } else if (!isNew && delta !== 0) {
-    try {
-      const movRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
-      await setDoc(movRef, {
-        productId: prodId,
-        complexId: targetId,
-        type: 'adjustment',
-        typeLabel: 'Ajuste manual',
-        quantity: delta,
-        resultingStock: newStock,
-        date: dateStr,
-        time: hoursStr,
-        actorName: 'Administrador',
-        notes: 'Ajuste manual de inventario',
-        createdAt: serverTimestamp()
-      });
-    } catch (e) {
-      console.warn('[Inventory] Error registrando ajuste manual:', e);
-    }
-  }
-
-  return prodId;
+  return saveProductWithAdapter(
+    complexId,
+    product,
+    getFirestoreSyncCatalogMutationAdapter()
+  );
 }
 
 /**
@@ -4930,80 +4327,7 @@ export async function adjustProductStockInFirestore(params: {
   notes?: string;
   actorName?: string;
 }): Promise<number> {
-  const targetId = String(params.complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para ajustar stock.');
-  }
-  const prodRef = doc(db, PRODUCTS_COLLECTION, params.productId);
-  const snap = await getDoc(prodRef);
-  if (!snap.exists()) {
-    throw new Error('Producto no encontrado');
-  }
-
-  const prodData = snap.data();
-  const currentStock = Number(prodData.stock || 0);
-  let newStock = Math.max(0, currentStock + params.delta);
-  let batches: ProductBatch[] = Array.isArray(prodData.batches) ? [...prodData.batches] : [];
-
-  if (params.delta < 0) {
-    const fifoResult = consumeProductBatchesFifo(
-      prodData,
-      params.productId,
-      Math.abs(params.delta)
-    );
-    newStock = fifoResult.newStock;
-    batches = fifoResult.updatedBatches;
-  } else {
-    if (batches.length === 0 && currentStock > 0) {
-      batches.push({
-        id: `batch_compat_${params.productId.slice(0, 8)}`,
-        quantity: currentStock,
-        initialQuantity: currentStock,
-        unitCost: Number(prodData.purchasePrice || 0),
-        purchasePlace: 'Inventario inicial',
-        createdAt: prodData.createdAt || new Date().toISOString()
-      });
-    }
-
-    if (params.delta > 0) {
-      batches.push({
-        id: generateUUID(),
-        quantity: params.delta,
-        initialQuantity: params.delta,
-        unitCost: Number(prodData.purchasePrice || 0),
-        purchasePlace: 'Ajuste manual',
-        createdAt: new Date().toISOString()
-      });
-    }
-  }
-
-  await updateDoc(prodRef, {
-    stock: newStock,
-    batches,
-    updatedAt: serverTimestamp()
-  });
-
-  const complexTz = await fetchComplexTimeZoneForSync(targetId);
-  const nowParts = getComplexNowParts(complexTz);
-  const dateStr = nowParts.ymd;
-  const hoursStr = nowParts.hhmm;
-
-  const movRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
-  await setDoc(movRef, {
-    productId: params.productId,
-    complexId: targetId,
-    type: params.type,
-    typeLabel: params.typeLabel,
-    quantity: params.delta,
-    resultingStock: newStock,
-    date: dateStr,
-    time: hoursStr,
-    actorName: params.actorName || 'Administrador',
-    notes: params.notes || '',
-    createdAt: serverTimestamp()
-  });
-
-  return newStock;
+  return adjustProductStockWithAdapter(params, getFirestoreSyncCatalogMutationAdapter());
 }
 
 /**
@@ -5118,6 +4442,16 @@ export async function registerMerchandisePurchaseInFirestore(params: {
     }
 
     const prodData = prodSnap.data();
+    if (!isCatalogDocOwnedByComplex(prodData, targetId)) {
+      throw new CatalogQueryError(
+        `Acceso bloqueado: el producto "${params.productId}" no pertenece al complejo "${targetId}".`,
+        {
+          code: 'cross-complex-blocked',
+          operation: 'mutate_catalog',
+          complexId: targetId,
+        }
+      );
+    }
     const currentStock = Number(prodData.stock || 0);
     const newStock = currentStock + qty;
 
@@ -5321,6 +4655,11 @@ export async function registerMerchandisePurchaseInFirestore(params: {
   });
 
   if (!(purchaseResult as any).alreadyProcessed) {
+    patchProductStockInCache(targetId, params.productId, {
+      stock: purchaseResult.newStock,
+      batches: purchaseResult.batches,
+      purchasePrice: cost,
+    });
     const nowMs = Date.now();
     invalidateFinanceCache(targetId, {
       collections: ['operations', 'financial_movements'],
@@ -5351,102 +4690,11 @@ export async function deleteProductInFirestore(
   productId: string,
   complexId: string
 ): Promise<void> {
-  const targetId = String(complexId || '').trim();
-  if (!targetId) {
-    throw new Error('complexId requerido para eliminar producto.');
-  }
-  // Verificar si el producto tiene ventas históricas sin escanear colecciones completas:
-  // 1) Caché / EntityStore primero (0 lecturas)
-  let hasSales = false;
-  const cachedTxs =
-    sharedSubscribeTransactions.getCached(targetId) ??
-    sharedEntityStore.listEntities<any>(targetId, 'transactions', undefined, { allowStale: true });
-  if (Array.isArray(cachedTxs) && cachedTxs.length > 0) {
-    hasSales = cachedTxs.some((tx: any) =>
-      Array.isArray(tx.items) && tx.items.some((it: any) => it.productId === productId || it.id === productId)
-    );
-  }
-
-  if (!hasSales) {
-    const cachedOps =
-      sharedSubscribeOperations.getCached(targetId) ??
-      sharedEntityStore.listEntities<any>(targetId, 'operations', undefined, { allowStale: true });
-    if (Array.isArray(cachedOps) && cachedOps.length > 0) {
-      hasSales = cachedOps.some((op: any) =>
-        Array.isArray(op.items) && op.items.some((it: any) => it.productId === productId || it.id === productId)
-      );
-    }
-  }
-
-  // 2) Si no se detectó en caché, consultar movimientos de inventario del producto acotados (limit(50))
-  //    y, si el producto tiene >= 50 movimientos sin venta detectada en esa primera ventana, verificar ventas
-  //    puntuales (type == 'sale' / 'pos_sale') y continuar con cursor por documentId sin nuevos índices.
-  if (!hasSales) {
-    const qInvMov = query(
-      collection(db, INVENTORY_MOVEMENTS_COLLECTION),
-      where('complexId', '==', targetId),
-      where('productId', '==', productId),
-      limit(50)
-    );
-    const invSnap = await getDocs(qInvMov);
-    for (const d of invSnap.docs) {
-      const mType = String(d.data()?.type || '').toLowerCase();
-      if (mType === 'sale' || mType === 'pos_sale') {
-        hasSales = true;
-        break;
-      }
-    }
-
-    if (!hasSales && invSnap.docs.length >= 50) {
-      const [saleSnap, posSaleSnap] = await Promise.all([
-        getDocs(
-          query(
-            collection(db, INVENTORY_MOVEMENTS_COLLECTION),
-            where('complexId', '==', targetId),
-            where('productId', '==', productId),
-            where('type', '==', 'sale'),
-            limit(1)
-          )
-        ),
-        getDocs(
-          query(
-            collection(db, INVENTORY_MOVEMENTS_COLLECTION),
-            where('complexId', '==', targetId),
-            where('productId', '==', productId),
-            where('type', '==', 'pos_sale'),
-            limit(1)
-          )
-        ),
-      ]);
-      if (!saleSnap.empty || !posSaleSnap.empty) {
-        hasSales = true;
-      } else {
-        const paginated = await paginateComplexCollectionByDocId({
-          collectionName: INVENTORY_MOVEMENTS_COLLECTION,
-          complexId: targetId,
-          pageSize: 200,
-          earlyStopMatch: (_docId, data) => {
-            if (String(data?.productId || '') !== String(productId)) return false;
-            const mType = String(data?.type || '').toLowerCase();
-            return mType === 'sale' || mType === 'pos_sale';
-          },
-        });
-        hasSales = paginated.matchedEarly;
-      }
-    }
-  }
-
-  const prodRef = doc(db, PRODUCTS_COLLECTION, productId);
-  if (hasSales) {
-    // Regla de Eliminación: cambiar status a 'inactivo'
-    await updateDoc(prodRef, {
-      status: 'inactivo',
-      updatedAt: serverTimestamp()
-    });
-  } else {
-    // Sin ventas: borrado definitivo
-    await deleteDoc(prodRef);
-  }
+  return deleteProductWithAdapter(
+    productId,
+    complexId,
+    getFirestoreSyncCatalogMutationAdapter()
+  );
 }
 
 /**
@@ -5578,9 +4826,8 @@ export async function settleFiadoTransaction(params: {
         const userSnap = await t.get(userRef);
         if (!userSnap.exists()) return;
         const uData = userSnap.data();
-        const uOrigin = uData?.complexId;
         const txComplex = txData.complexId;
-        if (!uOrigin || isSameComplex(uOrigin, txComplex)) {
+        if (isClientAccessibleToComplex(uData, txComplex)) {
           const currentDebt = Math.max(0, Number(uData?.debt || 0));
           const nextDebt = Math.max(0, currentDebt - Number(params.fiadoAmount));
           t.update(userRef, {
@@ -5847,6 +5094,16 @@ export async function createOperationWithInitialPayment(
         throw new Error(`Producto '${itName}' no encontrado en el inventario.`);
       }
       const prodData = snap.data();
+      if (!isCatalogDocOwnedByComplex(prodData, params.complexId)) {
+        throw new CatalogQueryError(
+          `Acceso bloqueado: el producto '${prodId}' no pertenece al complejo '${params.complexId}'.`,
+          {
+            code: 'cross-complex-blocked',
+            operation: 'mutate_catalog',
+            complexId: params.complexId,
+          }
+        );
+      }
       const currentStock = Number(prodData.stock || 0);
       if (currentStock < requestedQty) {
         const itName = prodData.name || params.items?.find(it => it.productId === prodId)?.name || prodId;
@@ -6085,26 +5342,18 @@ export async function createOperationWithInitialPayment(
     }
 
     // 3.5 Asignación de deuda en users/{userId}.debt y reactivación automática en el complejo activo si estaba oculto
-    if (userRef) {
-      if (userSnap && userSnap.exists()) {
-        const uData = userSnap.data();
-        const uOrigin = uData?.complexId;
-        const isOwnOrigin = !uOrigin || isSameComplex(uOrigin, params.complexId);
-        const userPatch: Record<string, any> = buildUserReactivationPatch(uData, params.complexId) || {};
+    if (userRef && userSnap && userSnap.exists()) {
+      const uData = userSnap.data();
+      const isOwnOrigin = isClientAccessibleToComplex(uData, params.complexId);
+      const userPatch: Record<string, any> = buildUserReactivationPatch(uData, params.complexId) || {};
 
-        if (currentAccountDebtAmount > 0 && isOwnOrigin) {
-          userPatch.debt = increment(currentAccountDebtAmount);
-          userPatch.updatedAt = serverTimestamp();
-        }
+      if (currentAccountDebtAmount > 0 && isOwnOrigin) {
+        userPatch.debt = increment(currentAccountDebtAmount);
+        userPatch.updatedAt = serverTimestamp();
+      }
 
-        if (Object.keys(userPatch).length > 0) {
-          t.update(userRef, userPatch);
-        }
-      } else if (!userSnap && currentAccountDebtAmount > 0) {
-        t.set(userRef, {
-          debt: increment(currentAccountDebtAmount),
-          updatedAt: serverTimestamp()
-        }, { merge: true });
+      if (Object.keys(userPatch).length > 0) {
+        t.update(userRef, userPatch);
       }
     }
 
@@ -6122,6 +5371,12 @@ export async function createOperationWithInitialPayment(
       updatedBooking = true;
     }
 
+    const updatedProducts = Array.from(fifoResultsMap.entries()).map(([productId, fifo]) => ({
+      productId,
+      stock: fifo.newStock,
+      batches: fifo.updatedBatches,
+    }));
+
     return {
       success: true,
       operationId,
@@ -6130,19 +5385,29 @@ export async function createOperationWithInitialPayment(
       amountPending: balances.amountPending,
       currentAccountDebtAmount,
       movementId: createdMovementIds[0] || null,
-      movementIds: createdMovementIds
+      movementIds: createdMovementIds,
+      updatedProducts,
     };
   });
 
   if (!(result as any)?.alreadyProcessed && params.complexId) {
     const cleanOpComplexId = String(params.complexId).trim();
+    const updatedProducts = Array.isArray((result as any).updatedProducts)
+      ? (result as any).updatedProducts as Array<{ productId: string; stock: number; batches: ProductBatch[] }>
+      : [];
+    for (const updProd of updatedProducts) {
+      patchProductStockInCache(cleanOpComplexId, updProd.productId, {
+        stock: updProd.stock,
+        batches: updProd.batches,
+      });
+    }
     if (
       resolvedParamUserId &&
       !isSyntheticUserId(resolvedParamUserId) &&
       Number((result as any).currentAccountDebtAmount || 0) > 0
     ) {
       const cachedClient = getCachedClientById(cleanOpComplexId, resolvedParamUserId, { allowStale: true });
-      if (cachedClient && (!cachedClient.complexId || isSameComplex(cachedClient.complexId, cleanOpComplexId))) {
+      if (cachedClient && isClientAccessibleToComplex(cachedClient, cleanOpComplexId)) {
         patchClientDebtInCache(
           cleanOpComplexId,
           resolvedParamUserId,
@@ -6184,7 +5449,16 @@ export async function createOperationWithInitialPayment(
     });
   }
 
-  return result;
+  return {
+    success: result.success,
+    operationId: result.operationId,
+    ticketCode: result.ticketCode,
+    paymentStatus: result.paymentStatus,
+    amountPending: result.amountPending,
+    currentAccountDebtAmount: result.currentAccountDebtAmount,
+    movementId: result.movementId,
+    movementIds: result.movementIds,
+  };
 }
 
 function isPermissionDeniedError(err: unknown): boolean {
@@ -6466,8 +5740,7 @@ export async function registerOperationPayment(
       let nextUserDebt: number | null = null;
       if (clearedDebt > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
-        const uOrigin = uData?.complexId;
-        if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
+        if (isClientAccessibleToComplex(uData, targetComplexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
           nextUserDebt = Math.max(0, currentUserDebt - clearedDebt);
           t.update(userRef, {
@@ -6630,6 +5903,11 @@ export async function registerHistoricalDebtPayment(
     }
 
     const userData = userSnap.data();
+    if (!isClientAccessibleToComplex(userData, params.complexId)) {
+      throw new Error(
+        `Acceso denegado: el cliente '${params.userId}' no pertenece al complejo activo '${params.complexId}'.`
+      );
+    }
     const currentDebt = Math.max(0, Number(userData.debt || 0));
 
     if (currentDebt <= 0) {
@@ -7145,8 +6423,7 @@ export async function cancelOperationWithSettlement(
     // 3.3 Si había deuda fiada sin cobrar, descontarla de users/{userId}.debt con clamp >= 0
     if (debtToExtinguish > 0 && userRef && userSnap && userSnap.exists()) {
       const uData = userSnap.data();
-      const uOrigin = uData?.complexId;
-      if (!uOrigin || isSameComplex(uOrigin, params.complexId)) {
+      if (isClientAccessibleToComplex(uData, params.complexId)) {
         const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
         const nextDebtVal = Math.max(0, currentUserDebt - debtToExtinguish);
         t.update(userRef, {
@@ -7194,6 +6471,7 @@ export async function cancelOperationWithSettlement(
     const dateStr = nowParts.ymd;
     const hoursStr = nowParts.hhmm;
 
+    const updatedProducts: Array<{ productId: string; stock: number; batches: ProductBatch[] }> = [];
     for (const pEntry of productEntries) {
       if (!pEntry.snap.exists()) continue;
       const pData = pEntry.snap.data();
@@ -7203,6 +6481,11 @@ export async function cancelOperationWithSettlement(
           stock: restored.newStock,
           batches: restored.updatedBatches,
           updatedAt: serverTimestamp()
+        });
+        updatedProducts.push({
+          productId: pEntry.pId,
+          stock: restored.newStock,
+          batches: restored.updatedBatches,
         });
         const invMovRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
         t.set(invMovRef, {
@@ -7229,6 +6512,11 @@ export async function cancelOperationWithSettlement(
           batches: filteredBatches,
           updatedAt: serverTimestamp()
         });
+        updatedProducts.push({
+          productId: pEntry.pId,
+          stock: newStock,
+          batches: filteredBatches,
+        });
         const invMovRef = doc(collection(db, INVENTORY_MOVEMENTS_COLLECTION));
         t.set(invMovRef, {
           productId: pEntry.pId,
@@ -7253,11 +6541,21 @@ export async function cancelOperationWithSettlement(
       refundMovementId,
       retainedAmount: balances.retainedAmount,
       totalRefunded: balances.totalRefunded,
+      updatedProducts,
     };
   });
 
   if (params.complexId && !(result as any)?.alreadyProcessed) {
     const cleanCancelComplexId = String(params.complexId).trim();
+    const updatedProducts = Array.isArray((result as any).updatedProducts)
+      ? (result as any).updatedProducts as Array<{ productId: string; stock: number; batches: ProductBatch[] }>
+      : [];
+    for (const updProd of updatedProducts) {
+      patchProductStockInCache(cleanCancelComplexId, updProd.productId, {
+        stock: updProd.stock,
+        batches: updProd.batches,
+      });
+    }
     patchFinanceEntityInCache(cleanCancelComplexId, 'operations', params.operationId, {
       totalRefunded: (result as any).totalRefunded,
       retainedAmount: (result as any).retainedAmount,
@@ -7308,7 +6606,11 @@ export async function cancelOperationWithSettlement(
     });
   }
 
-  return result;
+  return {
+    success: result.success,
+    paymentStatus: result.paymentStatus,
+    refundMovementId: result.refundMovementId,
+  };
 }
 
 /**
@@ -7758,6 +7060,7 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
   const totalDeleteRefs = subDocRefs.length + anchorRefs.length;
 
   // B.3. Ejecutar reversiones y eliminaciones de forma atómica / idempotente ante reintentos
+  const revertedProductsForCache: Array<{ productId: string; stock: number; batches: ProductBatch[] }> = [];
   if (totalReversalWrites > 0 || totalDeleteRefs > 0) {
     const runAtomicAnchorAndReversalTx = async (refsInsideTx: any[]) => {
       await runTransaction(db, async (t) => {
@@ -7774,36 +7077,48 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
         const userDocRef = debtRevert ? doc(db, USERS_COLLECTION, debtRevert.userId) : null;
         const userDocSnap = userDocRef ? await t.get(userDocRef) : null;
 
+        revertedProductsForCache.length = 0;
         productSnaps.forEach((pSnap, idx) => {
           if (!pSnap.exists()) return;
           const spec = productReads[idx];
           const pData = pSnap.data() as Record<string, any>;
+          const prodIdResolved = pSnap.id || spec.ref.id;
           if (spec.mode === 'sale') {
-            const restored = restoreProductBatches(pData, pSnap.id || spec.ref.id, spec.qty, () => generateUUID());
+            const restored = restoreProductBatches(pData, prodIdResolved, spec.qty, () => generateUUID());
             t.update(spec.ref, {
               stock: restored.newStock,
               batches: restored.updatedBatches,
               updatedAt: serverTimestamp()
             } as any);
+            revertedProductsForCache.push({
+              productId: prodIdResolved,
+              stock: restored.newStock,
+              batches: restored.updatedBatches,
+            });
           } else {
             const currentStock = Number(pData.stock || 0);
+            const nextStock = Math.max(0, currentStock - spec.qty);
             const existingBatches: ProductBatch[] = Array.isArray(pData.batches) ? pData.batches : [];
             const filteredBatches = effectiveOpId
               ? existingBatches.filter(b => b.operationId !== String(effectiveOpId))
               : existingBatches;
             t.update(spec.ref, {
-              stock: Math.max(0, currentStock - spec.qty),
+              stock: nextStock,
               batches: filteredBatches,
               updatedAt: serverTimestamp()
             } as any);
+            revertedProductsForCache.push({
+              productId: prodIdResolved,
+              stock: nextStock,
+              batches: filteredBatches,
+            });
           }
         });
 
         let revertedDebtValue: number | null = null;
         if (debtRevert && userDocRef && userDocSnap && userDocSnap.exists()) {
           const uData = userDocSnap.data();
-          const uOrigin = uData?.complexId;
-          if (!uOrigin || isSameComplex(uOrigin, debtRevert.opComplex)) {
+          if (isClientAccessibleToComplex(uData, debtRevert.opComplex)) {
             const currentDebt = Math.max(0, Number(uData?.debt || 0));
             const nextDebt = Math.max(0, currentDebt - debtRevert.debtAmt);
             t.update(userDocRef, {
@@ -7846,6 +7161,12 @@ export async function permanentlyDeleteFinancialRecordInFirestore(params: {
 
   const targetInvalidateComplex = String(params.complexId || movDocData?.complexId || opDocData?.complexId || '').trim();
   if (targetInvalidateComplex) {
+    for (const revProd of revertedProductsForCache) {
+      patchProductStockInCache(targetInvalidateComplex, revProd.productId, {
+        stock: revProd.stock,
+        batches: revProd.batches,
+      });
+    }
     if (effectiveOpId) {
       deleteFinanceEntityFromCache(targetInvalidateComplex, 'operations', String(effectiveOpId), 'financial_record_deleted');
     }
@@ -8112,8 +7433,7 @@ export async function registerOperationPaymentsBatch(params: {
       let nextUserDebt: number | null = null;
       if (clearedDebt > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
-        const uOrigin = uData?.complexId;
-        if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
+        if (isClientAccessibleToComplex(uData, targetComplexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
           nextUserDebt = Math.max(0, currentUserDebt - clearedDebt);
           t.update(userRef, {
@@ -8446,8 +7766,7 @@ export async function settleLegacyOrVirtualDebt(params: {
           const userSnap = await t.get(userRef);
           if (!userSnap.exists()) return;
           const uData = userSnap.data();
-          const uOrigin = uData?.complexId;
-          if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
+          if (isClientAccessibleToComplex(uData, targetComplexId)) {
             const currentDebt = Math.max(0, Number(uData?.debt || 0));
             settledNextDebt = Math.max(0, currentDebt - totalAmount);
             t.update(userRef, {
@@ -8701,8 +8020,7 @@ export async function registerBookingPaymentInFirestore(params: {
       let bookingPayNextUserDebt: number | null = null;
       if (clearedDebt > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
-        const uOrigin = uData?.complexId;
-        if (!uOrigin || isSameComplex(uOrigin, targetComplexId)) {
+        if (isClientAccessibleToComplex(uData, targetComplexId)) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
           bookingPayNextUserDebt = Math.max(0, currentUserDebt - clearedDebt);
           t.update(userRef, {
@@ -9068,8 +8386,7 @@ export async function cancelBookingWithPolicy(
 
       if (debtToExtinguish > 0 && userRef && userSnap && userSnap.exists()) {
         const uData = userSnap.data();
-        const uOrigin = uData?.complexId;
-        if (!uOrigin || isSameComplex(uOrigin, targetComplexId || params.complexId)) {
+        if (isClientAccessibleToComplex(uData, String(targetComplexId || params.complexId))) {
           const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
           const nextUserDebt = Math.max(0, currentUserDebt - debtToExtinguish);
           t.update(userRef, {

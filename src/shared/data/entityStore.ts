@@ -120,6 +120,62 @@ export function buildEntityKey(
   return `${complexId}::${collection}::${documentId}`;
 }
 
+export interface ClientOriginResolution {
+  originComplexId: string | null;
+  hasExplicitOrigin: boolean;
+  hasConflict: boolean;
+}
+
+/**
+ * Resuelve el origen explícito y no conflictivo de un documento de cliente (`/users`).
+ * - Si existe `complexId`, exige que cualquier campo legacy presente (`complejoId`,
+ *   `originComplejoId`, `originComplexId`) coincida exactamente con él.
+ * - Si falta `complexId`, solo admite compatibilidad legacy cuando existen campos
+ *   de origen explícitos y consistentes apuntando a un único complejo.
+ * - Si faltan ambos o hay conflicto entre campos, devuelve `originComplexId: null`.
+ */
+export function inspectExplicitClientOrigin(
+  docData: Record<string, any> | null | undefined
+): ClientOriginResolution {
+  if (!docData || typeof docData !== 'object') {
+    return { originComplexId: null, hasExplicitOrigin: false, hasConflict: false };
+  }
+
+  const cleanField = (val: unknown): string =>
+    val !== undefined && val !== null ? String(val).trim() : '';
+
+  const canonicalComplexId = cleanField(docData.complexId);
+  const legacyOriginFields = [
+    cleanField(docData.complejoId),
+    cleanField(docData.originComplejoId),
+    cleanField(docData.originComplexId),
+  ].filter(Boolean);
+
+  if (canonicalComplexId) {
+    if (legacyOriginFields.some((id) => id !== canonicalComplexId)) {
+      return { originComplexId: null, hasExplicitOrigin: true, hasConflict: true };
+    }
+    return { originComplexId: canonicalComplexId, hasExplicitOrigin: true, hasConflict: false };
+  }
+
+  const uniqueLegacyIds = Array.from(new Set(legacyOriginFields));
+  if (uniqueLegacyIds.length === 0) {
+    return { originComplexId: null, hasExplicitOrigin: false, hasConflict: false };
+  }
+  if (uniqueLegacyIds.length > 1) {
+    return { originComplexId: null, hasExplicitOrigin: true, hasConflict: true };
+  }
+
+  return { originComplexId: uniqueLegacyIds[0], hasExplicitOrigin: true, hasConflict: false };
+}
+
+export function resolveExplicitClientOriginComplexId(
+  docData: Record<string, any> | null | undefined
+): string | null {
+  const res = inspectExplicitClientOrigin(docData);
+  return res.hasConflict ? null : res.originComplexId;
+}
+
 export function buildCollectionScopeKey(
   complexId: string,
   collection: DataCollectionName
@@ -372,6 +428,7 @@ export class EntityStore {
 
     const entityKey = buildEntityKey(cleanComplexId, cleanCollection, cleanDocId);
     const existing = this.entriesByKey.get(entityKey);
+    const isPatch = params.mode === 'patch';
 
     if (params.data && typeof params.data === 'object') {
       const dataObj = params.data as Record<string, any>;
@@ -391,6 +448,89 @@ export class EntityStore {
           }
         );
       }
+
+      if (cleanCollection === 'complejos' && cleanDocId !== cleanComplexId) {
+        throw new DataStoreError(
+          `Contaminación cruzada bloqueada: el documento complejos/"${cleanDocId}" no corresponde al complejo "${cleanComplexId}".`,
+          {
+            code: 'cross-complex-contamination',
+            complexId: cleanComplexId,
+            collection: cleanCollection,
+            documentId: cleanDocId,
+          }
+        );
+      }
+
+      if (cleanCollection === 'products' || cleanCollection === 'categories') {
+        const candidateCatalogData =
+          isPatch && existing
+            ? { ...(existing.data as Record<string, any>), ...dataObj }
+            : dataObj;
+        const resolvedCatalogComplex =
+          candidateCatalogData.complexId !== undefined && candidateCatalogData.complexId !== null
+            ? String(candidateCatalogData.complexId).trim()
+            : '';
+        if (!resolvedCatalogComplex || resolvedCatalogComplex !== cleanComplexId) {
+          throw new DataStoreError(
+            `Aislamiento multi-tenant bloqueado: el documento ${cleanCollection}/"${cleanDocId}" no acredita complexId="${cleanComplexId}".`,
+            {
+              code: 'cross-complex-contamination',
+              complexId: cleanComplexId,
+              collection: cleanCollection,
+              documentId: cleanDocId,
+            }
+          );
+        }
+      }
+
+      if (cleanCollection === 'clients') {
+        const incomingOrigin = inspectExplicitClientOrigin(dataObj);
+        if (
+          incomingOrigin.hasConflict ||
+          (incomingOrigin.hasExplicitOrigin && incomingOrigin.originComplexId !== cleanComplexId)
+        ) {
+          throw new DataStoreError(
+            `Contaminación cruzada bloqueada: el cliente "${cleanDocId}" posee un origen de complejo ajeno o conflictivo respecto a "${cleanComplexId}".`,
+            {
+              code: 'cross-complex-contamination',
+              complexId: cleanComplexId,
+              collection: cleanCollection,
+              documentId: cleanDocId,
+            }
+          );
+        }
+
+        const candidateClientData =
+          isPatch && existing
+            ? { ...(existing.data as Record<string, any>), ...dataObj }
+            : dataObj;
+        const resolvedOrigin = inspectExplicitClientOrigin(candidateClientData);
+        if (
+          resolvedOrigin.hasConflict ||
+          !resolvedOrigin.originComplexId ||
+          resolvedOrigin.originComplexId !== cleanComplexId
+        ) {
+          throw new DataStoreError(
+            `Aislamiento multi-tenant bloqueado: el cliente "${cleanDocId}" no acredita pertenencia explícita al complejo "${cleanComplexId}".`,
+            {
+              code: 'cross-complex-contamination',
+              complexId: cleanComplexId,
+              collection: cleanCollection,
+              documentId: cleanDocId,
+            }
+          );
+        }
+      }
+    } else if (cleanCollection === 'clients' || cleanCollection === 'products' || cleanCollection === 'categories') {
+      throw new DataStoreError(
+        `Aislamiento multi-tenant bloqueado: el documento ${cleanCollection}/"${cleanDocId}" carece de datos de pertenencia para "${cleanComplexId}".`,
+        {
+          code: 'cross-complex-contamination',
+          complexId: cleanComplexId,
+          collection: cleanCollection,
+          documentId: cleanDocId,
+        }
+      );
     }
 
     const scopeKey = buildCollectionScopeKey(cleanComplexId, cleanCollection);
@@ -404,7 +544,6 @@ export class EntityStore {
     }
 
     const updatedAtMs = params.updatedAtMs ?? Date.now();
-    const isPatch = params.mode === 'patch';
 
     const incomingFidelity: EntityFidelity =
       isPatch && existing
@@ -636,6 +775,17 @@ export class EntityStore {
     const entry = this.entriesByKey.get(entityKey);
     if (!entry) return null;
 
+    if (cleanCollection === 'clients') {
+      const originRes = inspectExplicitClientOrigin(entry.data as Record<string, any>);
+      if (
+        originRes.hasConflict ||
+        !originRes.originComplexId ||
+        originRes.originComplexId !== cleanComplexId
+      ) {
+        return null;
+      }
+    }
+
     if (
       options?.minFidelity &&
       FIDELITY_PRIORITY[entry.meta.fidelity] < FIDELITY_PRIORITY[options.minFidelity]
@@ -749,6 +899,16 @@ export class EntityStore {
     for (const entityKey of keySet) {
       const entry = this.entriesByKey.get(entityKey);
       if (!entry) continue;
+      if (cleanCollection === 'clients') {
+        const originRes = inspectExplicitClientOrigin(entry.data as Record<string, any>);
+        if (
+          originRes.hasConflict ||
+          !originRes.originComplexId ||
+          originRes.originComplexId !== cleanComplexId
+        ) {
+          continue;
+        }
+      }
       if (
         options?.minFidelity &&
         FIDELITY_PRIORITY[entry.meta.fidelity] < FIDELITY_PRIORITY[options.minFidelity]

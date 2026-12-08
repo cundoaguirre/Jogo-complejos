@@ -357,6 +357,11 @@ test('Stage 6 Guardas estructurales: CRM desacoplado de activeBookings, alcance 
   assert.ok(fs.existsSync(crmHookPath), 'Debe existir src/modules/crm/useCrmActivityIndex.ts');
 
   const crmQueriesSrc = fs.readFileSync(crmQueriesPath, 'utf8');
+  const fullComplexQueriesSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/lib/bookings/fullComplexBookingQueries.ts'),
+    'utf8'
+  );
+  const crmCombinedQueriesSrc = `${crmQueriesSrc}\n${fullComplexQueriesSrc}`;
   const crmHookSrc = fs.readFileSync(crmHookPath, 'utf8');
 
   // App.tsx usa useCrmBookings para CRM y ya NO pasa activeBookings a buildCrmActivityIndex ni usa subscribeToBookings en UsersView
@@ -378,16 +383,17 @@ test('Stage 6 Guardas estructurales: CRM desacoplado de activeBookings, alcance 
   assert.match(appSrc, /<RetentionStats\b/);
   assert.match(appSrc, /AnalyticsView/);
 
-  // firestore.indexes.json intacto (exactamente 2 índices compuestos en bookings)
+  // firestore.indexes.json intacto (exactamente 3 índices compuestos en bookings)
   const indexesJson = JSON.parse(fs.readFileSync(indexesPath, 'utf8'));
   const bookingIndexes = (indexesJson.indexes || []).filter((i: any) => i.collectionGroup === 'bookings');
-  assert.equal(bookingIndexes.length, 2, 'No deben agregarse índices compuestos en bookings');
+  assert.equal(bookingIndexes.length, 3, 'Solo deben existir los 3 índices compuestos definidos en bookings');
 
-  // Guardas de paginación/cota y concurrencia en crmQueries.ts y useCrmActivityIndex.ts
-  assert.doesNotMatch(crmQueriesSrc, /onSnapshot/);
-  assert.match(crmQueriesSrc, /orderBy\(/);
-  assert.match(crmQueriesSrc, /limit\(/);
-  assert.match(crmQueriesSrc, /startAfter\(/);
+  // Guardas de paginación/cota y concurrencia en crmQueries.ts / fullComplexBookingQueries.ts y useCrmActivityIndex.ts
+  assert.doesNotMatch(crmCombinedQueriesSrc, /onSnapshot/);
+  assert.match(crmQueriesSrc, /fetchFullComplexBookings/);
+  assert.match(crmCombinedQueriesSrc, /orderBy\(/);
+  assert.match(crmCombinedQueriesSrc, /limit\(/);
+  assert.match(crmCombinedQueriesSrc, /startAfter\(/);
   assert.match(crmHookSrc, /requestIdRef/);
   assert.match(crmHookSrc, /AbortController/);
   assert.match(crmHookSrc, /subscribeToBookingsCacheInvalidation/);

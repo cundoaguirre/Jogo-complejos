@@ -92,6 +92,9 @@ export function resolveClientName(
       linkedDocOrBooking?.clientEmail ||
       linkedDocOrBooking?.email;
 
+    const targetComplexId = String(
+      docOrRecord?.complexId || linkedDocOrBooking?.complexId || ''
+    ).trim() || undefined;
     const matchedUser = findMatchingLocalUser(users as User[], {
       id: rawId,
       canonicalId: rawCanon,
@@ -99,7 +102,7 @@ export function resolveClientName(
       historicalIds: rawHistList,
       phone: rawPhone,
       email: rawEmail,
-    });
+    }, targetComplexId);
     if (matchedUser && matchedUser.name && !isGenericClientPlaceholder(matchedUser.name)) {
       return matchedUser.name.trim();
     }

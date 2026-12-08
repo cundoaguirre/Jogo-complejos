@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { doc, getDoc } from 'firebase/firestore';
 import {
   BookingQueryError,
   fetchBookingsInDateRange,
   type BookingQueryAdapter,
   type BookingRangeCoverage,
 } from '../../../lib/bookings';
-import { db } from '../../../lib/firebase';
-import { COMPLEJOS_COLLECTION, getCachedVenueProfile } from '../../../lib/firestoreSync';
+import { resolveComplexTimeZoneWithCache } from '../../../lib/catalogs';
+import { getCachedVenueProfile } from '../../../lib/firestoreSync';
 import { DEFAULT_COMPLEX_TIMEZONE, resolveTemporalTimeZone } from '../../../shared/temporal';
 import type { Match } from '../../../types';
 import {
@@ -61,24 +60,10 @@ async function defaultResolveComplexTimeZone(
   if (cached) {
     return resolveTemporalTimeZone(cached);
   }
-  if (signal?.aborted) {
-    const abortErr = new Error('Consulta de zona horaria cancelada.');
-    abortErr.name = 'AbortError';
-    throw abortErr;
-  }
-  try {
-    const snap = await getDoc(doc(db, COMPLEJOS_COLLECTION, complexId));
-    if (snap.exists()) {
-      return resolveTemporalTimeZone(snap.data());
-    }
-  } catch (err) {
-    // Si falla el perfil del complejo por falta de conectividad, no ocultamos un error de permisos
-    const code = (err as any)?.code;
-    if (code === 'permission-denied' || code === 'unavailable') {
-      throw err;
-    }
-  }
-  return DEFAULT_COMPLEX_TIMEZONE;
+  return resolveComplexTimeZoneWithCache(complexId, {
+    signal,
+    fallbackTimeZone: DEFAULT_COMPLEX_TIMEZONE,
+  });
 }
 
 function isAbortLikeError(err: unknown): boolean {

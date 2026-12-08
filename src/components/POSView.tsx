@@ -25,13 +25,13 @@ import type { Product, User } from '../types';
 import { 
   subscribeToProducts, 
   subscribeToInventoryCategories, 
-  subscribeToClients,
   createOperationWithInitialPayment,
   isGenericClientPlaceholder
 } from '../lib/firestoreSync';
 import { isUserHiddenForComplex } from '../lib/crmActivityIndex';
 import { usePOSCart } from './POSCartContext';
 import { auth } from '../lib/firebase';
+import { useComplexClients } from '../lib/clients';
 
 interface POSViewProps {
   complexId?: string;
@@ -63,7 +63,15 @@ export const POSView: React.FC<POSViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
 
   // State: Clients
-  const [clients, setClients] = useState<User[]>([]);
+  const {
+    clients,
+    isLoading: isClientsLoading,
+    error: clientsError,
+    retry: retryClients,
+  } = useComplexClients({
+    complexId: targetId,
+    enabled: Boolean(targetId),
+  });
   const [selectedClient, setSelectedClient] = useState<User | null>(null);
   const [clientSearch, setClientSearch] = useState('');
   const [isClientDropdownOpen, setIsClientDropdownOpen] = useState(false);
@@ -100,7 +108,7 @@ export const POSView: React.FC<POSViewProps> = ({
   // Mobile cart sheet visibility
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false);
 
-  // Subscriptions to Firestore
+  // Subscriptions to Firestore catalogs (shared consolidated channels)
   useEffect(() => {
     const unsubProds = subscribeToProducts(targetId, (prods) => {
       setProducts(prods);
@@ -110,14 +118,9 @@ export const POSView: React.FC<POSViewProps> = ({
       setCategories(cats);
     });
 
-    const unsubClients = subscribeToClients(targetId, (cls) => {
-      setClients(cls);
-    });
-
     return () => {
       unsubProds();
       unsubCats();
-      unsubClients();
     };
   }, [targetId]);
 
@@ -642,8 +645,23 @@ export const POSView: React.FC<POSViewProps> = ({
                   className="w-full h-9.5 px-3 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-xs font-medium text-gray-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500"
                 />
 
-                {isClientDropdownOpen && filteredClients.length > 0 && (
+                {isClientDropdownOpen && (filteredClients.length > 0 || isClientsLoading || clientsError) && (
                   <div className="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 rounded-xl shadow-xl z-50 max-h-48 overflow-y-auto divide-y divide-gray-100 dark:divide-slate-800">
+                    {clientsError && (
+                      <div className="p-2.5 flex items-center justify-between gap-2 text-xs text-red-600 bg-red-50 dark:bg-red-950/30">
+                        <span>Error cargando clientes</span>
+                        <button
+                          type="button"
+                          onClick={retryClients}
+                          className="px-2 py-0.5 rounded bg-red-600 text-white font-bold cursor-pointer"
+                        >
+                          Reintentar
+                        </button>
+                      </div>
+                    )}
+                    {isClientsLoading && filteredClients.length === 0 && (
+                      <div className="p-2.5 text-xs text-gray-400 text-center">Cargando clientes...</div>
+                    )}
                     {filteredClients.map((c, cIdx) => (
                       <button
                         type="button"

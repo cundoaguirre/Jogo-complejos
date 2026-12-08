@@ -56,6 +56,7 @@ import {
 } from './lib/bookings';
 import { auth } from './lib/firebase';
 import { getSessionGeneration, isSessionGenerationCurrent } from './shared/data';
+import { patchClientInCache, useComplexClients } from './lib/clients';
 import { 
   getActiveComplexId,
   formatBookingToMatch,
@@ -65,8 +66,8 @@ import {
   subscribeToCourts,
   saveCourtInFirestore,
   deleteCourtInFirestore,
-  subscribeToClients,
   fetchClientById,
+  findClientByPhone,
   getHiddenClientsForComplex,
   persistClientRegistration,
   saveClientInFirestore,
@@ -610,7 +611,7 @@ const UserDetailModal = ({
     setCurrentUser(user);
     if (!user) return;
 
-    // Los usuarios no derivados ya llegan completos desde subscribeToClients en memoria (0 lecturas extra)
+    // Los usuarios no derivados ya llegan completos desde sharedEntityStore / useComplexClients (0 lecturas extra)
     const isDerivedUser = Boolean(user.isDerived) || String(user.id || '').startsWith('derived_');
     const candidateLookupIds = [
       user.canonicalId,
@@ -2061,7 +2062,8 @@ const MatchDetailModal = ({
                   email: match.userEmail || match.clientEmail
                 };
 
-                const resolvedHostUser = users && users.length > 0 ? findMatchingLocalUser(users, hostCriteria) : null;
+                const matchComplexScope = String((match as any)?.complexId || '').trim() || undefined;
+                const resolvedHostUser = users && users.length > 0 ? findMatchingLocalUser(users, hostCriteria, matchComplexScope) : null;
 
                 const displayHostName = resolvedHostUser?.name || match.host_name || match.userName || match.clientName || 'Cliente';
                 const displayHostPhone = resolvedHostUser?.phone || hostPhone;
@@ -2153,7 +2155,8 @@ const MatchDetailModal = ({
                     email: typeof player === 'object' ? (player.email || player.userEmail) : undefined
                   };
 
-                  const resolvedPlayerUser = users && users.length > 0 ? findMatchingLocalUser(users, playerCriteria) : null;
+                  const playerComplexScope = String((match as any)?.complexId || '').trim() || undefined;
+                  const resolvedPlayerUser = users && users.length > 0 ? findMatchingLocalUser(users, playerCriteria, playerComplexScope) : null;
 
                   const displayPlayerName = resolvedPlayerUser?.name || (pRawName && !isGenericPlaceholderName(pRawName) ? pRawName.trim() : `Jugador ${pIdx + 1}`);
                   const displayPlayerPhone = resolvedPlayerUser?.phone || (pRawPhone ? String(pRawPhone).trim() : '');
@@ -3324,18 +3327,15 @@ const RetentionStats = ({
   complexId?: string;
   complexDoc?: any;
 }) => {
-  const [users, setUsers] = useState<User[]>([]);
-
-  useEffect(() => {
-    if (!complexId) {
-      setUsers([]);
-      return;
-    }
-    const unsubU = subscribeToClients(complexId, (u) => setUsers(Array.isArray(u) ? u : []));
-    return () => {
-      unsubU();
-    };
-  }, [complexId]);
+  const {
+    clients: users,
+    isLoading: isUsersLoading,
+    error: usersError,
+    retry: retryUsers,
+  } = useComplexClients({
+    complexId,
+    enabled: Boolean(complexId),
+  });
 
   const venueCtx = complexDoc ?? (complexId ? getCachedVenueProfile(complexId) : undefined);
 
@@ -3354,6 +3354,8 @@ const RetentionStats = ({
   const cohorts = useMemo(() => {
     return computeRetentionCohorts(users, bookings, venueCtx);
   }, [users, bookings, venueCtx]);
+
+  const retentionError = bookingsError || usersError;
 
   return (
     <div 
@@ -3389,28 +3391,31 @@ const RetentionStats = ({
         </div>
         
         <div className="p-4 md:p-6 overflow-auto flex-1 no-scrollbar">
-          {bookingsError && (
+          {retentionError && (
             <div className="mb-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-xs text-red-700 font-medium">
                 <AlertCircle size={16} className="shrink-0" />
-                <span>{bookingsError.message || 'No se pudieron cargar las reservas para cohortes.'}</span>
+                <span>{retentionError.message || 'No se pudieron cargar los datos para cohortes.'}</span>
               </div>
               <button
                 type="button"
-                onClick={retryBookings}
+                onClick={() => {
+                  if (bookingsError) retryBookings();
+                  if (usersError) retryUsers();
+                }}
                 className="shrink-0 px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 cursor-pointer"
               >
                 Reintentar
               </button>
             </div>
           )}
-          {(isBookingsLoading || isBookingsPartial) && (
+          {(isBookingsLoading || isBookingsPartial || isUsersLoading) && (
             <div className="mb-3 flex items-center gap-2 text-xs text-gray-500">
               <Loader2 size={14} className="animate-spin text-[#129D44]" />
               <span>
                 {isBookingsPartial
                   ? 'Cargando lotes adicionales del historial...'
-                  : 'Cargando historial de reservas...'}
+                  : 'Cargando clientes e historial de reservas...'}
               </span>
             </div>
           )}
@@ -3476,7 +3481,6 @@ const UsersView = ({
   crmError?: { message?: string } | null,
   onRetryCrm?: () => void
 }) => {
-  const [users, setUsers] = useState<User[]>([]);
   const [search, setSearch] = useState('');
   const [showNewUserModal, setShowNewUserModal] = useState(false);
 
@@ -3502,22 +3506,21 @@ const UsersView = ({
     enabled: Boolean(isStandalone && complexId),
   });
 
-  useEffect(() => {
-    let isMounted = true;
-    if (!complexId || unifiedUsers !== undefined) return;
+  const {
+    clients: standaloneUsers,
+    hiddenClients: standaloneHiddenClients,
+    isLoading: standaloneClientsLoading,
+    error: standaloneClientsError,
+    retry: standaloneClientsRetry,
+  } = useComplexClients({
+    complexId: isStandalone ? complexId : '',
+    enabled: Boolean(isStandalone && complexId),
+  });
 
-    // Real-time Firestore sync for users
-    const unsubUsers = subscribeToClients(complexId, (clientsList) => {
-      if (Array.isArray(clientsList) && isMounted) {
-        setUsers(clientsList);
-      }
-    });
-
-    return () => {
-      isMounted = false;
-      unsubUsers();
-    };
-  }, [complexId, unifiedUsers]);
+  const handleStandaloneRetry = useCallback(() => {
+    standaloneRetry();
+    standaloneClientsRetry();
+  }, [standaloneRetry, standaloneClientsRetry]);
 
   // Construir el índice de actividad unificado del CRM con organizadores, participantes y clientes registrados
   const computedIndex = useMemo(() => {
@@ -3525,13 +3528,14 @@ const UsersView = ({
       return { crmUsers: unifiedUsers, userMetricsMap: userMetrics };
     }
     const venueCtx = complexId ? getCachedVenueProfile(complexId) : undefined;
-    return buildCrmActivityIndex(users, standaloneBookings, complexId, new Date(), [], getHiddenClientsForComplex(complexId), venueCtx);
-  }, [users, standaloneBookings, complexId, unifiedUsers, userMetrics]);
+    const effectiveHidden = standaloneHiddenClients.length > 0 ? standaloneHiddenClients : getHiddenClientsForComplex(complexId);
+    return buildCrmActivityIndex(standaloneUsers, standaloneBookings, complexId, new Date(), [], effectiveHidden, venueCtx);
+  }, [standaloneUsers, standaloneHiddenClients, standaloneBookings, complexId, unifiedUsers, userMetrics]);
 
   const { crmUsers, userMetricsMap } = computedIndex;
-  const effectiveLoading = isStandalone ? standaloneLoading : Boolean(isLoadingCrm);
-  const effectiveError = isStandalone ? standaloneError : crmError;
-  const effectiveRetry = isStandalone ? standaloneRetry : onRetryCrm;
+  const effectiveLoading = isStandalone ? (standaloneLoading || standaloneClientsLoading) : Boolean(isLoadingCrm);
+  const effectiveError = isStandalone ? (standaloneError || standaloneClientsError) : crmError;
+  const effectiveRetry = isStandalone ? handleStandaloneRetry : onRetryCrm;
 
   const handleCreateUser = async (userData: any): Promise<string> => {
     const createdId = await persistClientRegistration(complexId, userData);
@@ -3665,7 +3669,7 @@ const UsersView = ({
         isOpen={showNewUserModal} 
         onClose={() => setShowNewUserModal(false)} 
         onSave={handleCreateUser}
-        existingUsers={crmUsers || users}
+        existingUsers={crmUsers || standaloneUsers}
       />
 
       {/* Gran tarjeta blanca, con bordes superiores redondeados y borde gris fino */}
@@ -3883,25 +3887,15 @@ const UsersView = ({
 export const ClientsView = UsersView;
 
 const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; complexDoc?: any }) => {
-  const [users, setUsers] = useState<User[]>([]);
-  const [isUsersLoading, setIsUsersLoading] = useState(true);
-
-  useEffect(() => {
-    if (!complexId) {
-      setUsers([]);
-      setIsUsersLoading(false);
-      return;
-    }
-    setIsUsersLoading(true);
-    const unsubU = subscribeToClients(complexId, (u) => {
-      setUsers(Array.isArray(u) ? u : []);
-      setIsUsersLoading(false);
-    });
-
-    return () => {
-      unsubU();
-    };
-  }, [complexId]);
+  const {
+    clients: users,
+    isLoading: isUsersLoading,
+    error: usersError,
+    retry: retryUsers,
+  } = useComplexClients({
+    complexId,
+    enabled: Boolean(complexId),
+  });
 
   const venueCtx = complexDoc ?? (complexId ? getCachedVenueProfile(complexId) : undefined);
 
@@ -3921,7 +3915,9 @@ const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; com
     return computeRetentionCohorts(users, bookings, venueCtx);
   }, [users, bookings, venueCtx]);
 
-  if (isUsersLoading && isBookingsLoading && users.length === 0 && bookings.length === 0) {
+  const analyticsError = bookingsError || usersError;
+
+  if (isUsersLoading && isBookingsLoading && users.length === 0 && bookings.length === 0 && !analyticsError) {
     return <div className="p-6 text-center text-gray-500">Cargando métricas...</div>;
   }
 
@@ -3930,26 +3926,29 @@ const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; com
       <div className="bg-white p-6 rounded-2xl border border-gray-100 shadow-sm">
         <div className="flex items-center justify-between gap-3 mb-6">
           <h2 className="font-bold text-lg">Cohortes de Retención</h2>
-          {(isBookingsLoading || isBookingsPartial) && (
+          {(isBookingsLoading || isBookingsPartial || isUsersLoading) && (
             <div className="flex items-center gap-2 text-xs text-gray-500">
               <Loader2 size={14} className="animate-spin text-[#129D44]" />
               <span>
                 {isBookingsPartial
                   ? 'Cargando lotes adicionales del historial...'
-                  : 'Cargando reservas...'}
+                  : 'Cargando datos de retención...'}
               </span>
             </div>
           )}
         </div>
-        {bookingsError && (
+        {analyticsError && (
           <div className="mb-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs text-red-700 font-medium">
               <AlertCircle size={16} className="shrink-0" />
-              <span>{bookingsError.message || 'No se pudieron cargar las reservas para analíticas.'}</span>
+              <span>{analyticsError.message || 'No se pudieron cargar los datos para analíticas.'}</span>
             </div>
             <button
               type="button"
-              onClick={retryBookings}
+              onClick={() => {
+                if (bookingsError) retryBookings();
+                if (usersError) retryUsers();
+              }}
               className="shrink-0 px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 cursor-pointer"
             >
               Reintentar
@@ -5224,7 +5223,6 @@ export default function App() {
   };
 
   const [courts, setCourts] = useState<Court[]>([]);
-  const [users, setUsers] = useState<User[]>([]);
   const [dayBookingsCount, setDayBookingsCount] = useState<number>(0);
   const [financePeriod, setFinancePeriod] = useState<FinancePeriod>('today');
   const [isFinanceAmountsHidden, setIsFinanceAmountsHidden] = useState(false);
@@ -5327,15 +5325,10 @@ export default function App() {
   // Sincronización en tiempo real estrictamente ligada al complejo asignado del operador autenticado
   useEffect(() => {
     if (!activeComplexId || !user) {
-      setUsers([]);
       setCourts([]);
       setSubcollectionObligations([]);
       return;
     }
-
-    const unsubUsers = subscribeToClients(activeComplexId, (firestoreUsers) => {
-      setUsers(firestoreUsers);
-    });
 
     const unsubCourts = subscribeToCourts(activeComplexId, (firestoreCourts) => {
       setCourts(firestoreCourts);
@@ -5346,7 +5339,6 @@ export default function App() {
     });
 
     return () => {
-      unsubUsers();
       unsubCourts();
       unsubObligations();
     };
@@ -5384,7 +5376,6 @@ export default function App() {
     setShowRetentionStats(false);
     setShowFinanceChart(false);
     setDayBookingsCount(0);
-    setUsers([]);
     setCourts([]);
     setSubcollectionObligations([]);
     setActiveTab('finance');
@@ -5438,6 +5429,24 @@ export default function App() {
     };
   }, [activeComplexId, user]);
 
+  // Clientes compartidos bajo demanda y sin suscripción global de arranque a /users
+  const shouldLoadFullClientsInApp = Boolean(
+    user &&
+      activeComplexId &&
+      (activeTab === 'users' || isCreateMatchOpen || Boolean(agendaSettleModalTarget))
+  );
+  const {
+    clients: users,
+    hiddenClients,
+    isLoading: isCrmClientsLoading,
+    error: crmClientsError,
+    retry: retryCrmClients,
+  } = useComplexClients({
+    complexId: user ? activeComplexId : '',
+    enabled: Boolean(user && activeComplexId),
+    mode: shouldLoadFullClientsInApp ? 'full' : 'cached_only',
+  });
+
   // Reservas acotadas y paginadas para CRM (desacoplado de activeBookings global)
   const {
     bookings: crmBookings,
@@ -5452,8 +5461,9 @@ export default function App() {
 
   // Índice de actividad unificado de jugadores del complejo activo (registrados + organizadores y participantes de reservas)
   const { crmUsers: unifiedCrmUsers, userMetricsMap: unifiedUserMetricsMap } = useMemo(() => {
-    return buildCrmActivityIndex(users, crmBookings, activeComplexId, new Date(), [], getHiddenClientsForComplex(activeComplexId), activeComplex);
-  }, [users, crmBookings, activeComplexId, activeComplex]);
+    const effectiveHidden = hiddenClients.length > 0 ? hiddenClients : getHiddenClientsForComplex(activeComplexId);
+    return buildCrmActivityIndex(users, crmBookings, activeComplexId, new Date(), [], effectiveHidden, activeComplex);
+  }, [users, hiddenClients, crmBookings, activeComplexId, activeComplex]);
   unifiedCrmUsersRef.current = unifiedCrmUsers;
 
   // Cálculo desacoplado de obligaciones semanales (Carril B: Turnos de Jogo) sin depender de activeBookings global
@@ -5556,7 +5566,7 @@ export default function App() {
       historicalIds: candidateObj?.historicalIds,
       phone: rawPhone,
       email: rawEmail,
-    });
+    }, activeComplexId);
 
     const isFromJogoBooking = Boolean(
       candidateObj?.createdSource === 'jogo' ||
@@ -5626,37 +5636,60 @@ export default function App() {
 
     const targetComplexId = String(activeComplexId || '').trim();
     const lookupDocId = candidateObj?.userId || candidateObj?.canonicalId || (strId && !strId.startsWith('phone_') && !strId.startsWith('derived_') ? strId : null);
-    if (lookupDocId && targetComplexId) {
+    if ((lookupDocId || validPhone) && targetComplexId) {
       const startGen = getSessionGeneration();
-      fetchClientById({
-        complexId: targetComplexId,
-        clientId: String(lookupDocId),
-        allowHidden: true,
-      }).then(res => {
+      const applyResolvedClient = (u: Record<string, any>) => {
         if (!isSessionGenerationCurrent(startGen)) return;
-        if (res.client) {
-          const u = res.client as Record<string, any>;
-          setSelectedUser(prev => {
-            if (!prev || String(prev.id) !== derivedId) return prev;
-            return {
-              ...prev,
-              gender: toCanonicalGender(prev.gender || u.gender || u.sexo),
-              birthDate: prev.birthDate || u.birthDate || u.birthdate || u.fechaNacimiento || '',
-              address: prev.address || u.address || u.direccion || '',
-              city: prev.city || u.city || u.ciudad || '',
-              preferredFoot: prev.preferredFoot || u.preferredFoot || u.pieHabil || u.piernaHabil || '',
-              phone: prev.phone || u.phone || '',
-              email: (prev.email && !prev.email.includes('@sin-correo.com')) ? prev.email : (u.email || prev.email || ''),
-              acquisitionChannel: (isFromJogoBooking || prev.acquisitionChannel === 'Jogo' || u.acquisitionChannel === 'Jogo' || u.createdSource === 'jogo')
-                ? 'Jogo'
-                : (prev.acquisitionChannel && prev.acquisitionChannel !== 'Reserva' 
-                    ? prev.acquisitionChannel 
-                    : (u.acquisitionChannel && u.acquisitionChannel !== 'Reserva' ? u.acquisitionChannel : prev.acquisitionChannel)),
-              acquisitionDate: prev.acquisitionDate || u.acquisitionDate || u.createdAt || prev.acquisitionDate,
-            };
-          });
-        }
-      }).catch(err => console.warn('[handleUserClick] Canonical user lookup error:', err));
+        setSelectedUser(prev => {
+          if (!prev || String(prev.id) !== derivedId) return prev;
+          return {
+            ...prev,
+            gender: toCanonicalGender(prev.gender || u.gender || u.sexo),
+            birthDate: prev.birthDate || u.birthDate || u.birthdate || u.fechaNacimiento || '',
+            address: prev.address || u.address || u.direccion || '',
+            city: prev.city || u.city || u.ciudad || '',
+            preferredFoot: prev.preferredFoot || u.preferredFoot || u.pieHabil || u.piernaHabil || '',
+            phone: prev.phone || u.phone || '',
+            email: (prev.email && !prev.email.includes('@sin-correo.com')) ? prev.email : (u.email || prev.email || ''),
+            acquisitionChannel: (isFromJogoBooking || prev.acquisitionChannel === 'Jogo' || u.acquisitionChannel === 'Jogo' || u.createdSource === 'jogo')
+              ? 'Jogo'
+              : (prev.acquisitionChannel && prev.acquisitionChannel !== 'Reserva' 
+                  ? prev.acquisitionChannel 
+                  : (u.acquisitionChannel && u.acquisitionChannel !== 'Reserva' ? u.acquisitionChannel : prev.acquisitionChannel)),
+            acquisitionDate: prev.acquisitionDate || u.acquisitionDate || u.createdAt || prev.acquisitionDate,
+          };
+        });
+      };
+
+      const lookupPromise = lookupDocId
+        ? fetchClientById({
+            complexId: targetComplexId,
+            clientId: String(lookupDocId),
+            allowHidden: true,
+          }).then(res => {
+            if (res.client) return res.client;
+            if (validPhone) {
+              return findClientByPhone({
+                complexId: targetComplexId,
+                phone: validPhone,
+                includeHidden: true,
+              }).then(phoneRes => phoneRes.client);
+            }
+            return null;
+          })
+        : findClientByPhone({
+            complexId: targetComplexId,
+            phone: validPhone,
+            includeHidden: true,
+          }).then(phoneRes => phoneRes.client);
+
+      lookupPromise
+        .then(clientDoc => {
+          if (clientDoc) {
+            applyResolvedClient(clientDoc as Record<string, any>);
+          }
+        })
+        .catch(err => console.warn('[handleUserClick] Canonical user lookup error:', err));
     }
   };
 
@@ -5676,15 +5709,11 @@ export default function App() {
 
   const handleUserUpdated = (updatedUser: User) => {
     setSelectedUser(prev => prev ? { ...prev, ...updatedUser } : updatedUser);
-    setUsers(prev => {
-      const idx = prev.findIndex(u => String(u.id) === String(updatedUser.id) || (updatedUser.phone && u.phone === updatedUser.phone));
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = { ...copy[idx], ...updatedUser };
-        return copy;
-      }
-      return [...prev, updatedUser];
-    });
+    if (activeComplexId && updatedUser?.id && !String(updatedUser.id).startsWith('derived_')) {
+      patchClientInCache(activeComplexId, String(updatedUser.id), updatedUser as Record<string, any>, {
+        reason: 'user_detail_updated',
+      });
+    }
   };
 
   const handleCreateMatch = async (bookingData: any) => {
@@ -6123,9 +6152,12 @@ export default function App() {
                   complexId={activeComplexId}
                   unifiedUsers={unifiedCrmUsers}
                   userMetrics={unifiedUserMetricsMap}
-                  isLoadingCrm={isCrmBookingsLoading}
-                  crmError={crmBookingsError}
-                  onRetryCrm={retryCrmBookings}
+                  isLoadingCrm={isCrmBookingsLoading || isCrmClientsLoading}
+                  crmError={crmBookingsError || crmClientsError}
+                  onRetryCrm={() => {
+                    retryCrmBookings();
+                    retryCrmClients();
+                  }}
                   onUserClick={handleUserClick} 
                 />
               )}

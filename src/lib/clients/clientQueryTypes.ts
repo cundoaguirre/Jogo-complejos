@@ -176,6 +176,7 @@ export interface ClientCacheInvalidationEvent {
   complexId?: string;
   reason?: string;
   clientIds?: string[];
+  isPatchOnly?: boolean;
   invalidatedAtMs: number;
 }
 

@@ -38,9 +38,12 @@ export {
   buildCollectionScopeKey,
   buildEntityKey,
   cloneEntityData,
+  inspectExplicitClientOrigin,
+  resolveExplicitClientOriginComplexId,
   resolveRelatedBookingId,
   resolveRelatedOperationId,
   sharedEntityStore,
+  type ClientOriginResolution,
   type ProtectedEntityIdsProvider,
 } from './entityStore';
 

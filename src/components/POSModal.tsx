@@ -24,7 +24,6 @@ import type { Product, User, ProductCategory, FinancialPaymentMethod, ExpenseEnt
 import { 
   subscribeToProducts, 
   subscribeToInventoryCategories, 
-  subscribeToClients,
   createOperationWithInitialPayment,
   isGenericClientPlaceholder,
   subscribeToExpenseCategories,
@@ -37,6 +36,7 @@ import { usePOSCart } from './POSCartContext';
 import { playAddToCartSound, playCashRegisterSound } from '../lib/posAudio';
 import { auth } from '../lib/firebase';
 import { cn } from '../lib/utils';
+import { useComplexClients } from '../lib/clients';
 
 const DEFAULT_PAYMENT_METHODS = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
 const EXPENSE_PAYMENT_METHODS = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
@@ -90,8 +90,16 @@ export const POSModal: React.FC<POSModalProps> = ({
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Clients State
-  const [clients, setClients] = useState<User[]>([]);
+  // Clients State (compartido y bajo demanda solo cuando isOpen)
+  const {
+    clients,
+    isLoading: isClientsLoading,
+    error: clientsError,
+    retry: retryClients,
+  } = useComplexClients({
+    complexId: targetId,
+    enabled: Boolean(targetId && isOpen),
+  });
   const [selectedClient, setSelectedClient] = useState<User | null>(null);
   const [isClientSearchOpen, setIsClientSearchOpen] = useState(false);
   const [clientSearchText, setClientSearchText] = useState('');
@@ -240,7 +248,7 @@ export const POSModal: React.FC<POSModalProps> = ({
     };
   }, []);
 
-  // Subscriptions to Firestore data
+  // Subscriptions to Firestore catalog data (shared consolidated channels)
   useEffect(() => {
     if (!isOpen) return;
 
@@ -250,10 +258,6 @@ export const POSModal: React.FC<POSModalProps> = ({
 
     const unsubCats = subscribeToInventoryCategories(targetId, (cats) => {
       setCategories(cats);
-    });
-
-    const unsubClients = subscribeToClients(targetId, (cls) => {
-      setClients(cls);
     });
 
     const unsubExpCats = subscribeToExpenseCategories(targetId, (expCats) => {
@@ -271,7 +275,6 @@ export const POSModal: React.FC<POSModalProps> = ({
     return () => {
       unsubProds();
       unsubCats();
-      unsubClients();
       unsubExpCats();
       unsubExpItems();
       unsubEntities();
@@ -389,7 +392,7 @@ export const POSModal: React.FC<POSModalProps> = ({
       });
   }, [products, searchQuery, selectedCategories]);
 
-  // Todos los usuarios registrados: unificación completa de propUsers y subscribeToClients
+  // Todos los usuarios registrados: unificación completa de propUsers y clientes compartidos (useComplexClients)
   const allAvailableClients = useMemo(() => {
     const map = new Map<string, User>();
     clients.forEach((c) => {
@@ -1783,8 +1786,22 @@ export const POSModal: React.FC<POSModalProps> = ({
                       </div>
 
                       <div className="max-h-28 overflow-y-auto divide-y divide-gray-100 dark:divide-slate-700 text-xs">
+                        {clientsError && (
+                          <div className="p-2 flex items-center justify-between gap-2 text-red-600 bg-red-50 dark:bg-red-950/30 rounded-lg mb-1">
+                            <span>Error cargando clientes</span>
+                            <button
+                              type="button"
+                              onClick={retryClients}
+                              className="px-2 py-0.5 rounded bg-red-600 text-white font-bold cursor-pointer"
+                            >
+                              Reintentar
+                            </button>
+                          </div>
+                        )}
                         {filteredClients.length === 0 ? (
-                          <p className="p-2 text-gray-400 text-center">No se encontraron clientes</p>
+                          <p className="p-2 text-gray-400 text-center">
+                            {isClientsLoading ? 'Cargando clientes...' : 'No se encontraron clientes'}
+                          </p>
                         ) : (
                           filteredClients.map((client, cIdx) => (
                             <div

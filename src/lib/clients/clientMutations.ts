@@ -15,6 +15,7 @@ import {
 } from '../crmActivityIndex';
 import { invalidateFinanceCache, patchFinanceEntityInCache } from '../financeQueries';
 import type { User } from '../../types';
+import { resolveExplicitClientOriginComplexId } from '../../shared/data';
 import {
   findHiddenOrExistingClientInCache,
   getCachedClientById,
@@ -25,8 +26,16 @@ import {
   upsertClientInCache,
 } from './clientQueryCache';
 import { fetchClientById, findClientByPhone } from './clientQueries';
-import type { ClientQueryAdapter, ClientRawRecord } from './clientQueryTypes';
-import { assertValidClientComplexId, isSyntheticClientId } from './clientQueryValidation';
+import {
+  ClientQueryError,
+  type ClientQueryAdapter,
+  type ClientRawRecord,
+} from './clientQueryTypes';
+import {
+  assertValidClientComplexId,
+  isClientAccessibleToComplex,
+  isSyntheticClientId,
+} from './clientQueryValidation';
 
 const SAFE_CASCADE_BATCH_CHUNK_SIZE = 400;
 
@@ -175,8 +184,7 @@ export function buildUserReactivationPatch(
   }
 ): Record<string, any> | null {
   if (!uData || !targetComplexId) return null;
-  const uOrigin = uData.complexId;
-  if (uOrigin && !isSameComplex(uOrigin, targetComplexId)) {
+  if (!isClientAccessibleToComplex(uData, targetComplexId)) {
     return null;
   }
 
@@ -252,44 +260,71 @@ export async function saveClientWithAdapter(
   let isOwnDocument = false;
   let resolvedDocId: string | null = null;
 
-  // 1. Buscar primero en EntityStore compartida (evita lecturas innecesarias)
-  const cachedByCriteria = findHiddenOrExistingClientInCache(targetId, {
-    id: client.id,
-    phone: client.phone,
-    canonicalId: client.canonicalId || (client as any).canonicalUserId,
-  });
+  // 1. Verificar primero si el llamador pasó un client.id explícito y real
+  const explicitClientId =
+    client.id !== undefined && client.id !== null && !isSyntheticClientId(client.id)
+      ? String(client.id).trim()
+      : '';
 
-  if (cachedByCriteria?.id && !isSyntheticClientId(cachedByCriteria.id)) {
-    const docOrigin = cachedByCriteria.complexId;
-    const isOriginHere = !docOrigin || isSameComplex(docOrigin, targetId);
-    if (isOriginHere) {
+  if (explicitClientId) {
+    const cachedDirect = getCachedClientById(targetId, explicitClientId, { allowStale: true });
+    if (cachedDirect && isClientAccessibleToComplex(cachedDirect, targetId)) {
+      isOwnDocument = true;
+      resolvedDocId = String(cachedDirect.id);
+      existingData = cachedDirect;
+    } else {
+      const pointResult = await fetchClientById({
+        complexId: targetId,
+        clientId: explicitClientId,
+        allowHidden: true,
+        adapter: adapter.queryAdapter,
+      });
+      if (pointResult.accessDeniedByTenant) {
+        throw new ClientQueryError(
+          'Acceso denegado: la ficha de cliente no pertenece al complejo activo ni acredita pertenencia verificable.',
+          {
+            code: 'permission-denied',
+            operation: 'mutate_client',
+            complexId: targetId,
+          }
+        );
+      }
+      if (pointResult.found && pointResult.client) {
+        if (!isClientAccessibleToComplex(pointResult.client, targetId)) {
+          throw new ClientQueryError(
+            'Acceso denegado: la ficha de cliente no pertenece al complejo activo ni acredita pertenencia verificable.',
+            {
+              code: 'permission-denied',
+              operation: 'mutate_client',
+              complexId: targetId,
+            }
+          );
+        }
+        isOwnDocument = true;
+        resolvedDocId = String(pointResult.client.id);
+        existingData = pointResult.client;
+      }
+    }
+  }
+
+  // 2. Si no se resolvió por ID explícito, buscar ficha local propia por teléfono o canonicalId en caché
+  if (!isOwnDocument) {
+    const cachedByCriteria = findHiddenOrExistingClientInCache(targetId, {
+      phone: client.phone,
+      canonicalId: client.canonicalId || (client as any).canonicalUserId,
+    });
+    if (
+      cachedByCriteria?.id &&
+      !isSyntheticClientId(cachedByCriteria.id) &&
+      isClientAccessibleToComplex(cachedByCriteria, targetId)
+    ) {
       isOwnDocument = true;
       resolvedDocId = String(cachedByCriteria.id);
       existingData = cachedByCriteria;
     }
-  } else if (client.id && !isSyntheticClientId(client.id)) {
-    try {
-      const pointResult = await fetchClientById({
-        complexId: targetId,
-        clientId: String(client.id),
-        allowHidden: true,
-        adapter: adapter.queryAdapter,
-      });
-      if (pointResult.found && pointResult.client) {
-        const docData = pointResult.client;
-        const docOrigin = docData.complexId;
-        if (!docOrigin || isSameComplex(docOrigin, targetId)) {
-          isOwnDocument = true;
-          resolvedDocId = String(docData.id);
-          existingData = docData;
-        }
-      }
-    } catch {
-      // Ignorar si no existe o no tiene permiso de lectura previo
-    }
   }
 
-  // 2. Fallback acotado si el alcance de clientes del complejo no está hidratado en memoria
+  // 3. Fallback acotado si el alcance de clientes del complejo no está hidratado en memoria
   if (!isOwnDocument && !isClientsScopeCompleteInMemory(targetId, { includeHidden: true })) {
     const candidatePhone = client.phone;
     const canonId = client.canonicalId || (client as any).canonicalUserId;
@@ -305,8 +340,7 @@ export async function saveClientWithAdapter(
         });
         if (phoneLookup.found && phoneLookup.client) {
           const docData = phoneLookup.client;
-          const docOrigin = docData.complexId;
-          if (!docOrigin || isSameComplex(docOrigin, targetId)) {
+          if (isClientAccessibleToComplex(docData, targetId)) {
             resolvedDocId = String(docData.id);
             existingData = docData;
             isOwnDocument = true;
@@ -371,8 +405,21 @@ export async function saveClientWithAdapter(
     assignedDebt = Number(existingData.debt);
   }
 
+  const resolvedExistingOrigin = existingData
+    ? resolveExplicitClientOriginComplexId(existingData)
+    : null;
+  if (isOwnDocument && (!resolvedExistingOrigin || !isSameComplex(resolvedExistingOrigin, targetId))) {
+    throw new ClientQueryError(
+      'Acceso denegado: la ficha de cliente no acredita pertenencia explícita al complejo activo.',
+      {
+        code: 'permission-denied',
+        operation: 'mutate_client',
+        complexId: targetId,
+      }
+    );
+  }
   const preservedComplexId =
-    isOwnDocument && existingData?.complexId ? existingData.complexId : targetId;
+    isOwnDocument && resolvedExistingOrigin ? resolvedExistingOrigin : targetId;
 
   const resolvedStatus =
     client.status !== undefined
@@ -873,7 +920,7 @@ export async function deleteClientNonDestructiveWithAdapter(
   adapter: Pick<
     ClientMutationAdapter,
     'updateClientFields' | 'arrayUnion' | 'arrayRemove'
-  >
+  > & { queryAdapter?: ClientQueryAdapter }
 ): Promise<void> {
   const strId = String(clientId || '').trim();
   if (!strId || isSyntheticClientId(strId)) return;
@@ -881,6 +928,37 @@ export async function deleteClientNonDestructiveWithAdapter(
   const targetId = String(complexId || '').trim();
   if (!targetId) return;
   const aliases = getComplexAliasIds(targetId);
+
+  const cachedOwn = getCachedClientById(targetId, strId, { allowStale: true });
+  if (!cachedOwn || !isClientAccessibleToComplex(cachedOwn, targetId)) {
+    const pointResult = await fetchClientById({
+      complexId: targetId,
+      clientId: strId,
+      allowHidden: true,
+      adapter: adapter.queryAdapter,
+    });
+    if (pointResult.accessDeniedByTenant) {
+      throw new ClientQueryError(
+        'Acceso denegado: no se puede ocultar una ficha de cliente ajena o sin pertenencia verificable al complejo.',
+        {
+          code: 'permission-denied',
+          operation: 'mutate_client',
+          complexId: targetId,
+        }
+      );
+    }
+    if (!pointResult.found || !pointResult.client || !isClientAccessibleToComplex(pointResult.client, targetId)) {
+      markClientHiddenInCache(targetId, strId);
+      invalidateClientsCache(targetId, {
+        clientIds: [strId],
+        invalidatePages: true,
+        invalidateFullComplex: true,
+        invalidatePhoneLookups: true,
+        reason: 'client_hidden_not_found',
+      });
+      return;
+    }
+  }
 
   try {
     await adapter.updateClientFields(strId, {
@@ -927,9 +1005,14 @@ export function patchClientDebtInCache(
   const existing = getCachedClientById(cleanComplexId, cleanClientId, { allowStale: true });
   if (!existing) return false;
 
-  return patchClientInCache(cleanComplexId, cleanClientId, {
-    debt: Math.max(0, Number(nextDebt) || 0),
-  });
+  return patchClientInCache(
+    cleanComplexId,
+    cleanClientId,
+    {
+      debt: Math.max(0, Number(nextDebt) || 0),
+    },
+    { reason: 'client_debt_updated' }
+  );
 }
 
 export { getCachedClientById, deleteBookingFromCache };

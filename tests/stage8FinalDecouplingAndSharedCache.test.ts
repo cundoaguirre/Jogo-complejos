@@ -692,7 +692,7 @@ test('Stage 8 C1: Caché compartida bidireccional entre CRM, UserDetailModal y A
 
   // Verificar paridad CRM con caché compartida (incluye b_legacy_no_date)
   const users: User[] = [
-    { id: 'u_main', name: 'Juan', email: '', phone: '1155667788', totalBookings: 0 } as any,
+    { id: 'u_main', complexId, name: 'Juan', email: '', phone: '1155667788', totalBookings: 0 } as any,
   ];
   const crmIndex = buildCrmActivityIndex(users, crmRes.bookings, complexId, new Date('2026-05-12T12:00:00Z'));
   assert.equal(crmIndex.userMetricsMap.get('u_main')?.reservas, 2);

@@ -179,20 +179,33 @@ function doesQueryMatchInvalidationScope(
     return false;
   }
 
+  const targetRanges: QueryCoverageDateRange[] = [];
   if (scope.range) {
+    targetRanges.push(scope.range);
+  }
+  if (scope.ranges && scope.ranges.length > 0) {
+    for (const r of scope.ranges) {
+      if (r) targetRanges.push(r);
+    }
+  }
+
+  if (targetRanges.length > 0) {
     const cov = entry.coverage;
     if (cov.kind === 'range' && cov.startDate && cov.endDate) {
-      if (!doesIsoRangeOverlap({ startDate: cov.startDate, endDate: cov.endDate }, scope.range)) {
+      const entryRange = { startDate: cov.startDate, endDate: cov.endDate };
+      if (!targetRanges.some((r) => doesIsoRangeOverlap(entryRange, r))) {
         return false;
       }
     } else if (cov.kind === 'paged_list') {
       const boundStart = cov.startDate ?? '0000-01-01';
       const boundEnd = cov.endDate ?? '9999-12-31';
-      if (!doesIsoRangeOverlap({ startDate: boundStart, endDate: boundEnd }, scope.range)) {
+      const entryRange = { startDate: boundStart, endDate: boundEnd };
+      if (!targetRanges.some((r) => doesIsoRangeOverlap(entryRange, r))) {
         return false;
       }
     } else if (cov.kind === 'time_window' && cov.startDate && cov.endDate) {
-      if (!doesIsoRangeOverlap({ startDate: cov.startDate, endDate: cov.endDate }, scope.range)) {
+      const entryRange = { startDate: cov.startDate, endDate: cov.endDate };
+      if (!targetRanges.some((r) => doesIsoRangeOverlap(entryRange, r))) {
         return false;
       }
     }
@@ -547,6 +560,102 @@ export class QueryPageStore {
     }
 
     return { stored: true, entry: cloneQueryEntry(entry) };
+  }
+
+  /**
+   * Inserta o actualiza de forma segura una única entidad dentro de una query `complete` ya existente
+   * e íntegra (por ejemplo, `FULL_COMPLEX` ordenada por `documentId()`), preservando orden y completitud
+   * sin re-descargar la colección completa. Devuelve `updated: false` si la query no existe, no está completa
+   * o perdió integridad/frescura.
+   */
+  upsertDocIntoCompleteQuery<
+    T extends Record<string, any> & { id: string },
+  >(params: {
+    descriptor: QueryIdentityDescriptor;
+    doc: T;
+    sortByDocIdAsc?: boolean;
+    updatedAtMs?: number;
+    provenance?: EntityProvenance;
+    fidelity?: EntityFidelity;
+    representation?: EntityRepresentation;
+  }): { updated: boolean; reason?: string } {
+    const queryKey = buildCanonicalQueryKey(params.descriptor);
+    const entry = this.queriesByKey.get(queryKey);
+    if (!entry) {
+      return { updated: false, reason: 'query_not_found' };
+    }
+    const currentEpoch = this.entityStore.getCollectionEpoch(entry.complexId, entry.collection);
+    if (
+      entry.status !== 'success' ||
+      entry.completeness !== 'complete' ||
+      entry.forcedStale ||
+      entry.integrityBroken ||
+      entry.epoch !== currentEpoch
+    ) {
+      return { updated: false, reason: 'query_not_intact_complete' };
+    }
+
+    const docId = String(params.doc?.id || '').trim();
+    if (!docId) {
+      return { updated: false, reason: 'invalid_doc_id' };
+    }
+
+    const updatedAtMs = params.updatedAtMs ?? Date.now();
+    const upsertRes = this.entityStore.upsertEntity({
+      complexId: entry.complexId,
+      collection: entry.collection,
+      documentId: docId,
+      data: params.doc,
+      provenance: params.provenance ?? 'mutation_patch',
+      fidelity: params.fidelity ?? 'raw',
+      representation: params.representation ?? 'firestore_raw',
+      sourceQueryKey: queryKey,
+      updatedAtMs,
+      forceOverwrite: true,
+    });
+    if (!upsertRes.stored) {
+      return { updated: false, reason: upsertRes.reason || 'entity_upsert_rejected' };
+    }
+
+    if (!entry.docIds.includes(docId)) {
+      const nextDocIds = [...entry.docIds, docId];
+      if (params.sortByDocIdAsc) {
+        nextDocIds.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      }
+      entry.docIds = nextDocIds;
+      if (entry.pages.length <= 1) {
+        if (entry.pages.length === 0) {
+          entry.pages = [
+            {
+              pageIndex: 0,
+              docIds: [...nextDocIds],
+              previousCursor: null,
+              cursor: null,
+              hasMore: false,
+              rawDocCount: nextDocIds.length,
+              fetchedAtMs: updatedAtMs,
+            },
+          ];
+        } else {
+          entry.pages[0] = {
+            ...entry.pages[0],
+            docIds: [...nextDocIds],
+            rawDocCount: nextDocIds.length,
+            fetchedAtMs: updatedAtMs,
+          };
+        }
+      } else {
+        const lastIdx = entry.pages.length - 1;
+        entry.pages[lastIdx] = {
+          ...entry.pages[lastIdx],
+          docIds: [...entry.pages[lastIdx].docIds, docId],
+          rawDocCount: entry.pages[lastIdx].rawDocCount + 1,
+          fetchedAtMs: updatedAtMs,
+        };
+      }
+    }
+
+    return { updated: true };
   }
 
   appendPage<

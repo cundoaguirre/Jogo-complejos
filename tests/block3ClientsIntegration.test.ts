@@ -31,6 +31,8 @@ import {
 } from '../src/lib/financeQueries';
 import {
   CLIENT_QUERY_NAMESPACES,
+  ClientQueryError,
+  buildUserReactivationPatch,
   fetchClientById,
   fetchClientsPage,
   fetchFullComplexClients,
@@ -39,6 +41,8 @@ import {
   getClientsCacheStats,
   getHiddenClientsForComplexFromCache,
   invalidateClientsCache,
+  isClientAccessibleToComplex,
+  isClientVisibleInComplex,
   patchClientDebtInCache,
   patchClientInCache,
   resetClientsQueryStateForTests,
@@ -46,6 +50,10 @@ import {
   type ClientQueryAdapter,
   type ClientRawRecord,
 } from '../src/lib/clients';
+import {
+  buildCrmActivityIndex,
+  findMatchingLocalUser,
+} from '../src/lib/crmActivityIndex';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 const FIRESTORE_SYNC_PATH = path.join(ROOT_DIR, 'src', 'lib', 'firestoreSync.ts');
@@ -400,16 +408,55 @@ test('BLOQUE 3.1 — Integración completa de clientes (/users) independientes p
       });
       assert.equal(rOwn.stored, true);
 
-      // Documento legacy sin complexId aún permitido solo para compatibilidad hacia atrás
-      const rLegacy = sharedEntityStore.upsertEntity({
+      // Documento sin complexId ni evidencia explícita de pertenencia bloqueado (no se asume propio)
+      assert.throws(
+        () =>
+          sharedEntityStore.upsertEntity({
+            complexId: 'comp_a',
+            collection: 'clients',
+            documentId: 'u_ownerless',
+            data: {
+              id: 'u_ownerless',
+              name: 'Sin Origen',
+              associatedComplexIds: ['comp_a'],
+              hiddenForComplexIds: ['comp_a'],
+              complexName: 'Complejo A',
+            },
+            provenance: 'point_lookup',
+            fidelity: 'raw',
+          }),
+        (err: unknown) => err instanceof DataStoreError && err.code === 'cross-complex-contamination'
+      );
+
+      // Documento legacy sin complexId SOLO se acepta con evidencia explícita y consistente
+      const rLegacyExplicit = sharedEntityStore.upsertEntity({
         complexId: 'comp_a',
         collection: 'clients',
-        documentId: 'u_legacy',
-        data: { id: 'u_legacy', name: 'Legacy Sin Origen' },
+        documentId: 'u_legacy_explicit',
+        data: { id: 'u_legacy_explicit', originComplexId: 'comp_a', name: 'Legacy Con Origen' },
         provenance: 'point_lookup',
         fidelity: 'raw',
       });
-      assert.equal(rLegacy.stored, true);
+      assert.equal(rLegacyExplicit.stored, true);
+
+      // Documento con origen legacy conflictivo bloqueado
+      assert.throws(
+        () =>
+          sharedEntityStore.upsertEntity({
+            complexId: 'comp_a',
+            collection: 'clients',
+            documentId: 'u_legacy_conflict',
+            data: {
+              id: 'u_legacy_conflict',
+              complejoId: 'comp_a',
+              originComplexId: 'comp_b',
+              name: 'Legacy Conflictivo',
+            },
+            provenance: 'point_lookup',
+            fidelity: 'raw',
+          }),
+        (err: unknown) => err instanceof DataStoreError && err.code === 'cross-complex-contamination'
+      );
 
       // Cliente de comp_b bloqueado en comp_a incluso si trae associatedComplexIds o hiddenForComplexIds
       assert.throws(
@@ -1051,7 +1098,7 @@ test('BLOQUE 3.1 — Integración completa de clientes (/users) independientes p
   );
 
   await t.test(
-    '6. Consistencia de debt en EntityStore tras mutaciones financieras y listener subscribeToClients con 1 listener canónico sin fugas entre sesiones',
+    '6. Consistencia de debt en EntityStore tras mutaciones financieras y carga compartida fetchFullComplexClients sin listener global ni fugas entre sesiones',
     async () => {
       resetAllForTest();
       const complexId = 'comp_debt';
@@ -1083,17 +1130,11 @@ test('BLOQUE 3.1 — Integración completa de clientes (/users) independientes p
       ]);
       const fsSync = loadFirestoreSyncWithMocks(env.firestoreMocks, 'uid_fin');
 
-      const latestSnapshots: any[] = [];
-      const unsub = fsSync.subscribeToClients(complexId, (list) => {
-        latestSnapshots.push(list);
-      });
-      const userSnaps = env.snapshots.filter((s) => s.target.collection === 'users');
-      assert.equal(userSnaps.length, 1, 'subscribeToClients debe abrir exactamente 1 listener canónico');
-      userSnaps[0].onNext(
-        env.makeQuerySnap('users', [{ id: clientId, data: env.store.get(`users/${clientId}`)! }])
-      );
+      const clientsRes = await fsSync.fetchFullComplexClients({ complexId });
+      assert.equal(clientsRes.clients.length, 1);
+      assert.equal(env.snapshots.filter((s) => s.target.collection === 'users').length, 0, 'No debe abrir listeners globales sobre /users');
       assert.equal(getCachedClientById(complexId, clientId, { allowStale: true })?.debt, 1000);
-      assert.ok(getClientsCacheStats().activeChannelCount >= 1);
+      assert.equal(getClientsCacheStats().activeChannelCount, 0);
 
       // Pagar parcialmente la deuda -> Firestore y EntityStore actualizan debt coherentemente
       await fsSync.registerOperationPayment({
@@ -1107,8 +1148,7 @@ test('BLOQUE 3.1 — Integración completa de clientes (/users) independientes p
       assert.equal(env.store.get(`users/${clientId}`)?.debt, 600);
       assert.equal(getCachedClientById(complexId, clientId, { allowStale: true })?.debt, 600);
 
-      // Desmontar y resetear sesión
-      unsub();
+      // Resetear sesión limpia todos los stores sin fugas
       resetClientSessionState('logout');
       assert.equal(sharedEntityStore.getStats().totalEntities, 0);
       assert.equal(sharedQueryPageStore.getStats().totalQueries, 0);
@@ -1137,6 +1177,283 @@ test('BLOQUE 3.1 — Integración completa de clientes (/users) independientes p
       const fsSyncSrc = fs.readFileSync(FIRESTORE_SYNC_PATH, 'utf8');
       assert.equal(/queryAssociatedPage/.test(fsSyncSrc), false);
       assert.equal(/where\(\s*['"]associatedComplexIds['"]/.test(fsSyncSrc), false);
+    }
+  );
+
+  await t.test(
+    '8. Auditoría multi-tenant estricta: documentos /users sin complexId rechazados salvo evidencia explícita confiable en lectura, stores, mutaciones y CRM',
+    async () => {
+      resetAllForTest();
+      const compA = 'comp_iso_a';
+      const compB = 'comp_iso_b';
+
+      // A. Validación base y compatibilidad legacy explícita
+      const ownerlessDoc = {
+        id: 'u_ownerless_1',
+        name: 'Sin Complejo',
+        phone: '1155550001',
+        email: '',
+        debt: 1500,
+        status: 'inactivo',
+        hiddenForComplexIds: [compA],
+        associatedComplexIds: [compA],
+        complexName: 'Complejo A',
+      };
+      const legacyExplicitA = {
+        id: 'u_legacy_a',
+        originComplexId: compA,
+        name: 'Legacy A',
+        phone: '1155550002',
+        email: '',
+      };
+      const legacyConflict = {
+        id: 'u_legacy_conflict',
+        complejoId: compA,
+        originComplexId: compB,
+        name: 'Conflictivo',
+        phone: '1155550003',
+        email: '',
+      };
+      const foreignWithAssoc = {
+        id: 'u_foreign_b',
+        complexId: compB,
+        associatedComplexIds: [compA],
+        hiddenForComplexIds: [compA],
+        name: 'Ajeno B',
+        phone: '1155550004',
+        email: '',
+        debt: 2000,
+        status: 'inactivo',
+      };
+
+      assert.equal(isClientAccessibleToComplex(ownerlessDoc, compA), false);
+      assert.equal(isClientVisibleInComplex(ownerlessDoc, compA), false);
+      assert.equal(isClientAccessibleToComplex(legacyExplicitA, compA), true);
+      assert.equal(isClientAccessibleToComplex(legacyExplicitA, compB), false);
+      assert.equal(isClientAccessibleToComplex(legacyConflict, compA), false);
+      assert.equal(isClientAccessibleToComplex(foreignWithAssoc, compA), false);
+
+      // B. fetchClientById + EntityStore + QueryPageStore
+      const docsMap = new Map<string, ClientRawRecord>([
+        ['u_ownerless_1', ownerlessDoc],
+        ['u_legacy_a', legacyExplicitA],
+        ['u_legacy_conflict', legacyConflict],
+        ['u_foreign_b', foreignWithAssoc],
+      ]);
+      const queryAdapter: ClientQueryAdapter = {
+        async queryPage() {
+          return [];
+        },
+        async fetchById(clientId) {
+          return docsMap.get(clientId) ?? null;
+        },
+        async queryByPhoneField() {
+          return [];
+        },
+      };
+
+      const resOwnerless = await fetchClientById({
+        complexId: compA,
+        clientId: 'u_ownerless_1',
+        adapter: queryAdapter,
+      });
+      assert.equal(resOwnerless.found, false);
+      assert.equal(resOwnerless.client, null);
+      assert.equal(resOwnerless.accessDeniedByTenant, true);
+      assert.equal(getCachedClientById(compA, 'u_ownerless_1', { allowStale: true }), null);
+
+      const resConflict = await fetchClientById({
+        complexId: compA,
+        clientId: 'u_legacy_conflict',
+        adapter: queryAdapter,
+      });
+      assert.equal(resConflict.found, false);
+      assert.equal(resConflict.accessDeniedByTenant, true);
+
+      const resLegacyA = await fetchClientById({
+        complexId: compA,
+        clientId: 'u_legacy_a',
+        adapter: queryAdapter,
+      });
+      assert.equal(resLegacyA.found, true);
+      assert.equal(resLegacyA.client?.name, 'Legacy A');
+
+      // QueryPageStore también bloquea ingreso de docs sin origen demostrable
+      assert.throws(
+        () =>
+          sharedQueryPageStore.setCompleteResult({
+            descriptor: {
+              complexId: compA,
+              collection: 'clients',
+              namespace: CLIENT_QUERY_NAMESPACES.FULL_COMPLEX,
+              filters: { includeHidden: false },
+              sort: [],
+            },
+            docs: [ownerlessDoc],
+            completeness: 'complete',
+            coverage: { kind: 'full_collection' },
+            hasMore: false,
+            nextCursor: null,
+          }),
+        (err: unknown) => err instanceof DataStoreError && err.code === 'cross-complex-contamination'
+      );
+
+      // C. Reactivación, guardado, ocultamiento y flujos financieros rechazan docs sin complexId
+      assert.equal(
+        buildUserReactivationPatch(ownerlessDoc, compA, {
+          arrayUnion: (...els) => ({ __op: 'arrayUnion', els }),
+          arrayRemove: (...els) => ({ __op: 'arrayRemove', els }),
+        }),
+        null
+      );
+
+      const env = createInMemoryFirestoreHarness([
+        { collection: 'complejos', id: compA, data: { id: compA, timeZone: 'America/Argentina/Buenos_Aires' } },
+        { collection: 'users', id: 'u_ownerless_1', data: ownerlessDoc },
+        { collection: 'users', id: 'u_foreign_b', data: foreignWithAssoc },
+        {
+          collection: 'operations',
+          id: 'op_ownerless',
+          data: {
+            id: 'op_ownerless',
+            complexId: compA,
+            operationType: 'pos_sale',
+            userId: 'u_ownerless_1',
+            clientId: 'u_ownerless_1',
+            contractualAmount: 1500,
+            totalCollected: 0,
+            totalRefunded: 0,
+            amountPending: 1500,
+            currentAccountAssigned: true,
+            currentAccountDebtAmount: 1500,
+            paymentStatus: 'unpaid',
+          },
+        },
+      ]);
+      const fsSync = loadFirestoreSyncWithMocks(env.firestoreMocks, 'uid_admin');
+
+      await assert.rejects(
+        () =>
+          fsSync.saveClientInFirestore(compA, {
+            id: 'u_ownerless_1',
+            name: 'Intento Apropiación',
+            phone: '1155550001',
+          }),
+        (err: any) => err instanceof ClientQueryError || /Acceso denegado/i.test(String(err?.message))
+      );
+      assert.equal(env.store.get('users/u_ownerless_1')?.complexId, undefined);
+      assert.equal(env.store.get('users/u_ownerless_1')?.name, 'Sin Complejo');
+
+      await assert.rejects(
+        () =>
+          fsSync.saveClientInFirestore(compA, {
+            id: 'u_foreign_b',
+            name: 'Intento Ajeno',
+            phone: '1155550004',
+          }),
+        (err: any) => err instanceof ClientQueryError || /Acceso denegado/i.test(String(err?.message))
+      );
+      assert.equal(env.store.get('users/u_foreign_b')?.complexId, compB);
+
+      await assert.rejects(
+        () => fsSync.deleteClientInFirestore('u_ownerless_1', compA),
+        (err: any) => err instanceof ClientQueryError || /Acceso denegado/i.test(String(err?.message))
+      );
+      await assert.rejects(
+        () => fsSync.deleteClientInFirestore('u_foreign_b', compA),
+        (err: any) => err instanceof ClientQueryError || /Acceso denegado/i.test(String(err?.message))
+      );
+
+      await assert.rejects(
+        () =>
+          fsSync.registerHistoricalDebtPayment({
+            complexId: compA,
+            userId: 'u_ownerless_1',
+            amount: 500,
+            paymentMethod: 'cash',
+            operatorId: 'uid_admin',
+            idempotencyKey: 'hist_pay_ownerless',
+          }),
+        /Acceso denegado/i
+      );
+      assert.equal(env.store.get('users/u_ownerless_1')?.debt, 1500);
+
+      await fsSync.registerOperationPayment({
+        complexId: compA,
+        operationId: 'op_ownerless',
+        amount: 500,
+        paymentMethod: 'cash',
+        operatorId: 'uid_admin',
+        idempotencyKey: 'op_pay_ownerless',
+      });
+      // La deuda de un documento sin pertenencia demostrable no debe modificarse
+      assert.equal(env.store.get('users/u_ownerless_1')?.debt, 1500);
+
+      await fsSync.syncUserMetricsWithBookings('u_ownerless_1', '1155550001');
+      assert.equal(env.store.get('users/u_ownerless_1')?.totalBookings, undefined);
+
+      // D. findMatchingLocalUser y buildCrmActivityIndex rechazan fichas sin complexId y fichas ajenas aunque tengan associatedComplexIds/hiddenForComplexIds
+      assert.equal(
+        findMatchingLocalUser([ownerlessDoc as any], { id: 'u_ownerless_1', phone: '1155550001' }, compA),
+        null
+      );
+      assert.equal(
+        findMatchingLocalUser(
+          [ownerlessDoc as any],
+          { id: 'u_ownerless_1', phone: '1155550001' },
+          compA,
+          { includeHidden: true }
+        ),
+        null
+      );
+      assert.equal(
+        findMatchingLocalUser(
+          [foreignWithAssoc as any],
+          { id: 'u_foreign_b', phone: '1155550004' },
+          compA,
+          { includeHidden: true }
+        ),
+        null
+      );
+      assert.equal(
+        findMatchingLocalUser([legacyConflict as any], { phone: '1155550003' }, compA),
+        null
+      );
+      assert.equal(
+        findMatchingLocalUser([legacyExplicitA as any], { phone: '1155550002' }, compA)?.id,
+        'u_legacy_a'
+      );
+
+      const crmRes = buildCrmActivityIndex(
+        [ownerlessDoc as any, foreignWithAssoc as any, legacyExplicitA as any],
+        [
+          {
+            id: 'bk_crm_iso',
+            complexId: compA,
+            date: '2026-08-15',
+            startTime: '19:00',
+            userId: 'u_ownerless_1',
+            userName: 'Reserva Sin Ficha Propia',
+            userPhone: '1155550001',
+            players: [],
+          } as any,
+        ],
+        compA
+      );
+      assert.equal(
+        crmRes.crmUsers.some((u) => String(u.id) === 'u_ownerless_1' || String(u.id) === 'u_foreign_b'),
+        false,
+        'CRM no debe exponer ni vincular fichas sin pertenencia demostrable o de otra sede'
+      );
+      assert.equal(
+        crmRes.crmUsers.some((u) => String(u.id) === 'u_legacy_a'),
+        true
+      );
+      assert.equal(
+        crmRes.crmUsers.some((u) => String(u.id).startsWith('derived_')),
+        true,
+        'El participante sin ficha local válida en la sede debe quedar como derivado aislado de la sede'
+      );
     }
   );
 });

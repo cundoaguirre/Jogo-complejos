@@ -35,6 +35,7 @@ import {
   formatTimeInTimeZone,
   resolveTemporalTimeZone,
 } from '../shared/temporal';
+import { useComplexClients } from '../lib/clients';
 
 const DEFAULT_METHODS = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
 const STORAGE_PAYMENT_ORDER_KEY = 'jogo_payment_methods_order';
@@ -104,7 +105,7 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
   preselectedPlayer,
   complexId,
   operatorId,
-  users = [],
+  users: propUsers = [],
   bookings = [],
   onSuccess
 }) => {
@@ -135,6 +136,25 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
   );
   const isPurchase = Boolean(operation?.originalDoc?.operationType === 'purchase');
   const isExpenseOrPurchase = isExpense || isPurchase;
+
+  const { clients: sharedClients } = useComplexClients({
+    complexId,
+    enabled: Boolean(isOpen && complexId && !isExpenseOrPurchase && clientSearchOpen),
+  });
+
+  const users = useMemo(() => {
+    const map = new Map<string, any>();
+    sharedClients.forEach((c) => {
+      if (c?.id) map.set(String(c.id), c);
+    });
+    propUsers.forEach((u) => {
+      if (u?.id) {
+        const existing = map.get(String(u.id));
+        map.set(String(u.id), existing ? { ...existing, ...u } : u);
+      }
+    });
+    return Array.from(map.values());
+  }, [sharedClients, propUsers]);
 
   // Drag controls for native mobile sheets
   const mainDragControls = useDragControls();
