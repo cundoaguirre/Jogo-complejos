@@ -846,6 +846,81 @@ export function deleteFinanceEntityFromCache(
   return sharedEntityStore.deleteEntity(cleanComplexId, collection, cleanId, reason);
 }
 
+export function getCachedFinanceEntity(
+  complexId: string,
+  collection: FinanceCacheCollectionName,
+  documentId: string,
+  options?: {
+    allowStale?: boolean;
+    freshnessTtlMs?: number;
+    nowMs?: number;
+  }
+): FinanceRawRecord | null {
+  const cleanComplexId = assertValidFinanceComplexId(complexId, 'cache_lookup');
+  const cleanId = String(documentId ?? '').trim();
+  if (!cleanId) return null;
+  return sharedEntityStore.getEntity<FinanceRawRecord>(cleanComplexId, collection, cleanId, {
+    allowStale: options?.allowStale ?? false,
+    minFidelity: 'raw',
+    freshnessTtlMs: options?.freshnessTtlMs ?? DEFAULT_FINANCE_CACHE_TTL_MS,
+    nowMs: options?.nowMs,
+  });
+}
+
+export function listCachedFinanceEntities(
+  complexId: string,
+  collection: FinanceCacheCollectionName,
+  options?: {
+    allowStale?: boolean;
+    freshnessTtlMs?: number;
+    nowMs?: number;
+  }
+): FinanceRawRecord[] {
+  const cleanComplexId = assertValidFinanceComplexId(complexId, 'cache_lookup');
+  return sharedEntityStore.listEntities<FinanceRawRecord>(
+    cleanComplexId,
+    collection,
+    undefined,
+    {
+      allowStale: options?.allowStale ?? true,
+      minFidelity: 'raw',
+      freshnessTtlMs: options?.freshnessTtlMs,
+      nowMs: options?.nowMs,
+    }
+  );
+}
+
+export function findCachedOperationById(
+  operationId: string,
+  complexId?: string,
+  options?: {
+    allowStale?: boolean;
+    freshnessTtlMs?: number;
+    nowMs?: number;
+  }
+): FinanceRawRecord | null {
+  const cleanId = String(operationId ?? '').trim();
+  if (!cleanId) return null;
+  const cleanComplexId = String(complexId ?? '').trim();
+  if (cleanComplexId) {
+    return getCachedFinanceEntity(cleanComplexId, 'operations', cleanId, options);
+  }
+  const seenComplexIds = new Set<string>(sharedEntityStore.listScopeComplexIds('operations'));
+  for (const entry of sharedQueryPageStore.listQueries({ collection: 'operations' })) {
+    if (entry.complexId) seenComplexIds.add(entry.complexId);
+  }
+  for (const cId of seenComplexIds) {
+    const found = sharedEntityStore.getEntity<FinanceRawRecord>(cId, 'operations', cleanId, {
+      allowStale: options?.allowStale ?? false,
+      minFidelity: 'raw',
+      freshnessTtlMs: options?.freshnessTtlMs ?? DEFAULT_FINANCE_CACHE_TTL_MS,
+      nowMs: options?.nowMs,
+    });
+    if (found) return found;
+  }
+  return null;
+}
+
 const WINDOW_QUERY_PAD_MS = 24 * 60 * 60 * 1000;
 
 export function invalidateFinanceCache(

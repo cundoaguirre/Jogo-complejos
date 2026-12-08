@@ -332,8 +332,12 @@ test('JOGO ETAPA 4 — Optimización integral de lecturas Firestore en Finanzas'
     assert.equal(pdfSrc.includes('fetchFinanceWindowData'), true);
     assert.equal(pdfSrc.includes('getDocs('), false);
 
-    // firestoreSync invalida caché financiero en mutaciones financieras y de reservas
-    assert.match(syncSrc, /invalidateFinanceCache\(/);
+    // firestoreSync + módulos propietarios invalidan caché financiero en mutaciones financieras y de reservas
+    const bookingMutSrc = fs.readFileSync(path.join(repoRoot, 'src/lib/bookings/bookingMutations.ts'), 'utf8');
+    const financeMutSrc = fs.readFileSync(path.join(repoRoot, 'src/lib/financeQueries/financeMutations.ts'), 'utf8');
+    assert.match(bookingMutSrc, /invalidateFinanceCache\(/);
+    assert.match(financeMutSrc, /invalidateFinanceCache\(/);
+    assert.ok(syncSrc.includes('executeManualFinanceTransactionWithAdapter'));
 
     // firestore.indexes.json conserva 2 índices de bookings + 4 nuevos de Finanzas
     const findIdx = (col: string, secondField: string, secondOrder: string) =>
@@ -1434,28 +1438,16 @@ test('JOGO ETAPA 4 — Optimización integral de lecturas Firestore en Finanzas'
     assert.equal(page1.nextCursor, null);
   });
 
-  await t.test('12. Cobertura total de invalidación caché en todas las rutas de escritura de firestoreSync.ts', () => {
+  await t.test('12. Cobertura total de invalidación caché en todas las rutas de escritura (fachada + módulos extraídos)', () => {
     const syncSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/firestoreSync.ts'), 'utf8');
-    const requiredWriteFunctions = [
-      'createBookingInFirestore',
-      'updateBookingInFirestore',
-      'permanentlyDeleteBookingInFirestore',
-      'saveClientInFirestore',
-      'executeExpenseOperation',
-      'registerMerchandisePurchaseInFirestore',
-      'settleFiadoTransaction',
-      'createOperationWithInitialPayment',
-      'registerOperationPayment',
-      'registerHistoricalDebtPayment',
-      'executeManualFinanceTransaction',
-      'cancelOperationWithSettlement',
-      'permanentlyDeleteFinancialRecordInFirestore',
-      'registerOperationPaymentsBatch',
-      'settleLegacyOrVirtualDebt',
-      'registerBookingPaymentInFirestore',
-      'cancelBookingWithPolicy',
-    ];
-
+    const bookingMutationsSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/lib/bookings/bookingMutations.ts'),
+      'utf8'
+    );
+    const financeMutationsSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/lib/financeQueries/financeMutations.ts'),
+      'utf8'
+    );
     const clientMutationsSrc = fs.readFileSync(
       path.join(process.cwd(), 'src/lib/clients/clientMutations.ts'),
       'utf8'
@@ -1465,19 +1457,35 @@ test('JOGO ETAPA 4 — Optimización integral de lecturas Firestore en Finanzas'
       'utf8'
     );
 
-    for (const fnName of requiredWriteFunctions) {
+    const expectedDelegations: Array<[string, RegExp, string]> = [
+      ['createBookingInFirestore', /createBookingWithAdapter\(/, bookingMutationsSrc],
+      ['updateBookingInFirestore', /updateBookingWithAdapter\(/, bookingMutationsSrc],
+      ['permanentlyDeleteBookingInFirestore', /permanentlyDeleteBookingWithAdapter\(/, bookingMutationsSrc],
+      ['registerBookingPaymentInFirestore', /registerBookingPaymentWithAdapter\(/, bookingMutationsSrc],
+      ['cancelBookingWithPolicy', /cancelBookingWithPolicyWithAdapter\(/, bookingMutationsSrc],
+      ['saveClientInFirestore', /saveClientWithAdapter\(/, clientMutationsSrc],
+      ['executeExpenseOperation', /executeExpenseOperationWithAdapter\(/, financeMutationsSrc],
+      ['registerMerchandisePurchaseInFirestore', /registerMerchandisePurchaseWithAdapter\(/, financeMutationsSrc],
+      ['settleFiadoTransaction', /settleFiadoTransactionWithAdapter\(/, financeMutationsSrc],
+      ['createOperationWithInitialPayment', /createOperationWithInitialPaymentWithAdapter\(/, financeMutationsSrc],
+      ['registerOperationPayment', /registerOperationPaymentWithAdapter\(/, financeMutationsSrc],
+      ['registerHistoricalDebtPayment', /registerHistoricalDebtPaymentWithAdapter\(/, financeMutationsSrc],
+      ['executeManualFinanceTransaction', /executeManualFinanceTransactionWithAdapter\(/, financeMutationsSrc],
+      ['cancelOperationWithSettlement', /cancelOperationWithSettlementWithAdapter\(/, financeMutationsSrc],
+      ['permanentlyDeleteFinancialRecordInFirestore', /permanentlyDeleteFinancialRecordWithAdapter\(/, financeMutationsSrc],
+      ['registerOperationPaymentsBatch', /registerOperationPaymentsBatchWithAdapter\(/, financeMutationsSrc],
+      ['settleLegacyOrVirtualDebt', /settleLegacyOrVirtualDebtWithAdapter\(/, financeMutationsSrc],
+    ];
+
+    for (const [fnName, delegateRe, targetSrc] of expectedDelegations) {
       const startIdx = syncSrc.indexOf(`function ${fnName}`);
       assert.ok(startIdx >= 0, `No se encontró ${fnName} en firestoreSync.ts`);
       const nextFnMatch = syncSrc.slice(startIdx + 50).search(/\n(?:export\s+(?:async\s+)?)?function\s+[a-zA-Z0-9_]+\s*\(/);
       const body = nextFnMatch >= 0 ? syncSrc.slice(startIdx, startIdx + 50 + nextFnMatch) : syncSrc.slice(startIdx);
-      if (fnName === 'saveClientInFirestore') {
-        assert.match(body, /saveClientWithAdapter\(/, 'saveClientInFirestore debe delegar en saveClientWithAdapter');
-        assert.match(clientMutationsSrc, /invalidateFinanceCache\(/, 'Falta invalidateFinanceCache() en clientMutations.ts');
-        assert.match(clientCacheSrc, /invalidateFinanceCache\(/, 'Falta invalidateFinanceCache() en clientQueryCache.ts');
-      } else {
-        assert.match(body, /invalidateFinanceCache\(/, `Falta invalidateFinanceCache() en ${fnName}`);
-      }
+      assert.match(body, delegateRe, `${fnName} debe delegar en su módulo propietario`);
+      assert.match(targetSrc, /invalidateFinanceCache\(/, `Falta invalidateFinanceCache() para ${fnName}`);
     }
+    assert.match(clientCacheSrc, /invalidateFinanceCache\(/, 'Falta invalidateFinanceCache() en clientQueryCache.ts');
   });
 
   await t.test('13. Guardas de concurrencia en useFinanceQueries/FinanceView y propagación explícita de errores en PDF', () => {

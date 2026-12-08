@@ -989,18 +989,21 @@ test('ETAPA 2 — Integración transversal, eliminación de lecturas innecesaria
   await t.test('7. Prioridad 7 & Escenarios E + F + G: Sin fallbacks full-complex, sin doble borrado y prechecks acotados', () => {
     const repoRoot = process.cwd();
     const syncSrc = fs.readFileSync(path.join(repoRoot, 'src/lib/firestoreSync.ts'), 'utf8');
+    const bookingMutSrc = fs.readFileSync(path.join(repoRoot, 'src/lib/bookings/bookingMutations.ts'), 'utf8');
+    const financeMutSrc = fs.readFileSync(path.join(repoRoot, 'src/lib/financeQueries/financeMutations.ts'), 'utf8');
+    const combinedSyncDomainSrc = [syncSrc, bookingMutSrc, financeMutSrc].join('\n');
 
     // E: Ante failed-precondition en eliminaciones permanentes, aborta explícitamente sin fallback de complejo entero
-    assert.match(syncSrc, /se abortó para evitar escaneo completo/);
-    assert.match(syncSrc, /abortando sin scan completo/);
-    assert.equal(/console\.warn\([^\n]*falling back|where\('complexId', '==', [a-zA-Z]+\)\s*\)\s*;?\s*\/\/\s*fallback/i.test(syncSrc), false);
+    assert.match(bookingMutSrc, /se abortó para evitar escaneo completo/);
+    assert.match(financeMutSrc, /abortando sin scan completo/);
+    assert.equal(/console\.warn\([^\n]*falling back|where\('complexId', '==', [a-zA-Z]+\)\s*\)\s*;?\s*\/\/\s*fallback/i.test(combinedSyncDomainSrc), false);
 
-    // F: Guarda de doble borrado y limpieza en caché en permanentlyDeleteFinancialRecordInFirestore
-    assert.match(syncSrc, /wasAlreadyCoveredByBookingCascade/);
-    assert.match(syncSrc, /deleteFinanceEntityFromCache/);
+    // F: Guarda de doble borrado y limpieza en caché en permanentlyDeleteFinancialRecordWithAdapter
+    assert.match(financeMutSrc, /wasAlreadyCoveredByBookingCascade/);
+    assert.match(financeMutSrc, /deleteFinanceEntityFromCache/);
 
     // G: Eliminación de producto acotada y precheck en EntityStore (vía deleteProductWithAdapter + adapter compartida)
-    assert.match(syncSrc, /precheckOperationExists/);
+    assert.match(financeMutSrc, /precheckOperationExistsWithAdapter/);
     const catMutationsSrc = fs.readFileSync(path.join(repoRoot, 'src/lib/catalogs/catalogMutations.ts'), 'utf8');
     const delProdIdx = syncSrc.indexOf('export async function deleteProductInFirestore');
     assert.ok(delProdIdx >= 0);

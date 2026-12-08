@@ -9,8 +9,11 @@ import {
 } from './bookingQueryCache';
 import { defaultBookingQueryAdapter } from './bookingQueries';
 import {
+  collectScopedBookingDocs,
+  fetchBookingsDocIdCursorPage,
+} from './fullComplexBookingQueries';
+import {
   BookingQueryError,
-  type BookingPageCursor,
   type BookingQueryAdapter,
   type BookingRawRecord,
 } from './bookingQueryTypes';
@@ -152,60 +155,6 @@ function throwIfAborted(signal?: AbortSignal, operation?: FullComplexBookingsOpe
   }
 }
 
-function collectScopedComplexDocs(
-  docs: Array<{ id: string; data: () => Record<string, any> | undefined }>,
-  complexId: string,
-  targetMap: Map<string, BookingRawRecord>
-): void {
-  for (const d of docs) {
-    const docId = String(d?.id || '');
-    if (!docId || targetMap.has(docId)) continue;
-    const data = typeof d.data === 'function' ? d.data() : undefined;
-    if (!data || typeof data !== 'object') continue;
-    const docComplexId = String(data.complexId ?? '').trim();
-    if (docComplexId !== complexId) continue;
-    targetMap.set(docId, { id: docId, ...data });
-  }
-}
-
-async function fetchDocIdCursorPage(params: {
-  adapter: BookingQueryAdapter;
-  complexId: string;
-  limitCount: number;
-  cursor: BookingPageCursor | null;
-}): Promise<{
-  pageDocs: Array<{ id: string; data: () => Record<string, any> | undefined }>;
-  nextCursor: BookingPageCursor | null;
-  hasMore: boolean;
-  rawDocCount: number;
-}> {
-  const { adapter, complexId, limitCount, cursor } = params;
-  const colRef = adapter.collection(adapter.db, 'bookings');
-  const docIdField = (
-    typeof adapter.documentId === 'function' ? adapter.documentId() : '__name__'
-  ) as any;
-
-  const constraints = [
-    adapter.where('complexId', '==', complexId),
-    adapter.orderBy(docIdField, 'asc'),
-    ...(cursor ? [adapter.startAfter(cursor)] : []),
-    adapter.limit(limitCount + 1),
-  ];
-
-  const snap = await adapter.getDocs(adapter.query(colRef, ...constraints));
-  const hasMore = snap.docs.length > limitCount;
-  const pageDocs = hasMore ? snap.docs.slice(0, limitCount) : snap.docs;
-  const nextCursor =
-    hasMore && pageDocs.length > 0 ? (pageDocs[pageDocs.length - 1] as BookingPageCursor) : null;
-
-  return {
-    pageDocs,
-    nextCursor,
-    hasMore,
-    rawDocCount: snap.docs.length,
-  };
-}
-
 /**
  * Motor compartido de lectura paginada por `(complexId ASC, documentId() ASC)` para instantáneas
  * completas del complejo (`FULL_COMPLEX`), utilizado por CRM, UserDetailModal y Analytics/Retención.
@@ -280,7 +229,7 @@ export async function fetchFullComplexBookings(
       task: async (ctx) => {
         const startEpoch = getComplexCacheEpoch(cleanComplexId);
         try {
-          const firstPage = await fetchDocIdCursorPage({
+          const firstPage = await fetchBookingsDocIdCursorPage({
             adapter,
             complexId: cleanComplexId,
             limitCount: fastLimit,
@@ -290,7 +239,7 @@ export async function fetchFullComplexBookings(
           let docsRead = firstPage.rawDocCount;
           let pagesFetched = 1;
           const collectedById = new Map<string, BookingRawRecord>();
-          collectScopedComplexDocs(firstPage.pageDocs, cleanComplexId, collectedById);
+          collectScopedBookingDocs(firstPage.pageDocs, cleanComplexId, collectedById);
 
           const hasOverflow = firstPage.hasMore;
           const strategy: InternalFullComplexBookingsPayload['strategy'] = hasOverflow
@@ -320,7 +269,7 @@ export async function fetchFullComplexBookings(
                 });
               }
 
-              const nextPage = await fetchDocIdCursorPage({
+              const nextPage = await fetchBookingsDocIdCursorPage({
                 adapter,
                 complexId: cleanComplexId,
                 limitCount: pageSize,
@@ -330,7 +279,7 @@ export async function fetchFullComplexBookings(
               pagesFetched += 1;
               pageCounter += 1;
 
-              collectScopedComplexDocs(nextPage.pageDocs, cleanComplexId, collectedById);
+              collectScopedBookingDocs(nextPage.pageDocs, cleanComplexId, collectedById);
 
               if (
                 nextPage.hasMore &&

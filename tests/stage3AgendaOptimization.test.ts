@@ -527,33 +527,57 @@ test('ETAPA 3 — OPTIMIZACIÓN INTEGRAL DE LECTURAS DE FIRESTORE EN AGENDA', as
       unsubInvA();
       unsubInvB();
 
-      // Verificar en firestoreSync.ts que todas las mutaciones de bookings invalidan la caché (incluyendo delete permanente temprano)
+      // Verificar en firestoreSync.ts + módulos propietarios que todas las mutaciones de bookings invalidan la caché (incluyendo delete permanente temprano)
       const fsSyncSrc = fs.readFileSync(
         path.resolve(process.cwd(), 'src/lib/firestoreSync.ts'),
         'utf8'
       );
-      const delStart = fsSyncSrc.indexOf('export async function permanentlyDeleteBookingInFirestore');
-      const delEnd = fsSyncSrc.indexOf('export async function deleteBookingInFirestore');
-      const delFn = fsSyncSrc.slice(delStart, delEnd);
+      const bookingMutSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/lib/bookings/bookingMutations.ts'),
+        'utf8'
+      );
+      const financeMutSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'src/lib/financeQueries/financeMutations.ts'),
+        'utf8'
+      );
+
+      const facadeDelStart = fsSyncSrc.indexOf('export async function permanentlyDeleteBookingInFirestore');
+      assert.ok(facadeDelStart >= 0, 'Debe existir permanentlyDeleteBookingInFirestore en firestoreSync.ts');
+      assert.match(
+        fsSyncSrc.slice(facadeDelStart, facadeDelStart + 400),
+        /permanentlyDeleteBookingWithAdapter\(/
+      );
+
+      const delStart = bookingMutSrc.indexOf('export async function permanentlyDeleteBookingWithAdapter');
+      const delEnd = bookingMutSrc.indexOf('export async function registerBookingPaymentWithAdapter');
+      const delFn = bookingMutSrc.slice(delStart, delEnd);
       assert.equal(
         (delFn.match(/invalidateBookingsCache\(/g) || []).length >= 2,
         true,
-        'permanentlyDeleteBookingInFirestore debe invalidar la caché en ambos caminos (early return y definitivo)'
+        'permanentlyDeleteBookingWithAdapter debe invalidar la caché en ambos caminos (early return y definitivo)'
       );
-      for (const fnName of [
-        'cancelBookingWithPolicy',
-        'createOperationWithInitialPayment',
-        'registerOperationPayment',
-        'cancelOperationWithSettlement',
-        'registerOperationPaymentsBatch',
-        'settleLegacyOrVirtualDebt',
-      ]) {
-        const startIdx = fsSyncSrc.indexOf(`export async function ${fnName}`);
-        assert.ok(startIdx >= 0, `Debe existir ${fnName}`);
-        const slice = fsSyncSrc.slice(startIdx, startIdx + 28000);
+
+      const extractedChecks: Array<[string, string, string]> = [
+        ['cancelBookingWithPolicy', 'cancelBookingWithPolicyWithAdapter', bookingMutSrc],
+        ['createOperationWithInitialPayment', 'createOperationWithInitialPaymentWithAdapter', financeMutSrc],
+        ['registerOperationPayment', 'registerOperationPaymentWithAdapter', financeMutSrc],
+        ['cancelOperationWithSettlement', 'cancelOperationWithSettlementWithAdapter', financeMutSrc],
+        ['registerOperationPaymentsBatch', 'registerOperationPaymentsBatchWithAdapter', financeMutSrc],
+        ['settleLegacyOrVirtualDebt', 'settleLegacyOrVirtualDebtWithAdapter', financeMutSrc],
+      ];
+      for (const [facadeName, extractedName, ownerSrc] of extractedChecks) {
+        const facadeIdx = fsSyncSrc.indexOf(`export async function ${facadeName}`);
+        assert.ok(facadeIdx >= 0, `Debe existir ${facadeName}`);
+        assert.ok(
+          fsSyncSrc.slice(facadeIdx, facadeIdx + 1200).includes(`${extractedName}(`),
+          `${facadeName} debe delegar en ${extractedName}`
+        );
+        const startIdx = ownerSrc.indexOf(`export async function ${extractedName}`);
+        assert.ok(startIdx >= 0, `Debe existir ${extractedName}`);
+        const slice = ownerSrc.slice(startIdx, startIdx + 28000);
         assert.ok(
           slice.includes('invalidateBookingsCache('),
-          `${fnName} debe invalidar la caché de bookings al modificar una reserva`
+          `${extractedName} debe invalidar la caché de bookings al modificar una reserva`
         );
       }
     }

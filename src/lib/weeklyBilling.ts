@@ -32,7 +32,12 @@ import {
   type TemporalContext,
 } from '../shared/temporal';
 import { isBookingPlayed as isBookingPlayedTemporal } from './userMetrics';
-import { registerSessionResetHandler } from '../shared/data';
+import {
+  getSessionGeneration,
+  isSessionGenerationCurrent,
+  registerSessionResetHandler,
+} from '../shared/data';
+import { markBookingsCacheStale, patchBookingsInCache } from './bookings';
 import type { Match } from '../types';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -204,90 +209,251 @@ export const DEFAULT_BILLING_CONFIG: BillingConfig = {
   email: SUPPORT_CONFIG.email || 'soporte@jogo.app',
 };
 
-/**
- * Suscripción en tiempo real al documento settings/billing_config.
- * Si algún campo no existe o está vacío, recurre a SUPPORT_CONFIG o queda vacío
- * para que la UI muestre "Pendiente de configurar en administración".
- */
-export function subscribeBillingConfig(onUpdate: (config: BillingConfig) => void): () => void {
-  const configRef = doc(db, 'settings', 'billing_config');
+type SharedBillingChannel<T> = ((key: string, cb: (value: T) => void) => () => void) & {
+  getCached: (key: string) => T | undefined;
+  clear: () => void;
+};
 
-  const unsubscribe = onSnapshot(configRef, (snap) => {
-    if (!snap.exists()) {
-      onUpdate({
+const registeredBillingChannelClearers = new Set<() => void>();
+
+function createBillingSharedChannel<T>(
+  subscribeUpstream: (key: string, emit: (value: T) => void) => () => void
+): SharedBillingChannel<T> {
+  const channels = new Map<
+    string,
+    {
+      listeners: Set<(value: T) => void>;
+      hasValue: boolean;
+      lastValue?: T;
+      unsub?: () => void;
+      sessionGeneration: number;
+      disposed: boolean;
+    }
+  >();
+
+  const subscribe = ((key: string, cb: (value: T) => void) => {
+    const callerGen = getSessionGeneration();
+    let ch = channels.get(key);
+    if (ch && (ch.disposed || ch.sessionGeneration !== callerGen)) {
+      ch = undefined;
+    }
+
+    if (!ch) {
+      const owned = {
+        listeners: new Set<(value: T) => void>(),
+        hasValue: false,
+        sessionGeneration: callerGen,
+        disposed: false,
+      } as {
+        listeners: Set<(value: T) => void>;
+        hasValue: boolean;
+        lastValue?: T;
+        unsub?: () => void;
+        sessionGeneration: number;
+        disposed: boolean;
+      };
+      ch = owned;
+      channels.set(key, owned);
+
+      const upstreamUnsub = subscribeUpstream(key, (value: T) => {
+        const entry = channels.get(key);
+        if (
+          !entry ||
+          entry !== owned ||
+          entry.disposed ||
+          !isSessionGenerationCurrent(entry.sessionGeneration)
+        ) {
+          return;
+        }
+        entry.hasValue = true;
+        entry.lastValue = value;
+        entry.listeners.forEach((listener) => {
+          if (entry.disposed || !isSessionGenerationCurrent(entry.sessionGeneration)) {
+            return;
+          }
+          try {
+            listener(value);
+          } catch (err) {
+            console.warn('[Billing] Listener error:', err);
+          }
+        });
+      });
+
+      if (
+        owned.disposed ||
+        channels.get(key) !== owned ||
+        !isSessionGenerationCurrent(owned.sessionGeneration)
+      ) {
+        try {
+          upstreamUnsub?.();
+        } catch {}
+      } else {
+        owned.unsub = upstreamUnsub;
+      }
+    }
+
+    ch.listeners.add(cb);
+    if (ch.hasValue && !ch.disposed && isSessionGenerationCurrent(ch.sessionGeneration)) {
+      try {
+        cb(ch.lastValue as T);
+      } catch (err) {
+        console.warn('[Billing] Replay error:', err);
+      }
+    }
+
+    const captured = ch;
+    return () => {
+      captured.listeners.delete(cb);
+      if (captured.listeners.size === 0) {
+        captured.disposed = true;
+        const upstream = captured.unsub;
+        captured.unsub = undefined;
+        if (channels.get(key) === captured) {
+          channels.delete(key);
+        }
+        try {
+          upstream?.();
+        } catch {}
+      }
+    };
+  }) as SharedBillingChannel<T>;
+
+  subscribe.getCached = (key: string): T | undefined => {
+    const ch = channels.get(key);
+    if (!ch || ch.disposed || !ch.hasValue || !isSessionGenerationCurrent(ch.sessionGeneration)) {
+      return undefined;
+    }
+    return ch.lastValue;
+  };
+
+  subscribe.clear = (): void => {
+    const entries = Array.from(channels.entries());
+    channels.clear();
+    for (const [, entry] of entries) {
+      entry.disposed = true;
+      entry.listeners.clear();
+      const upstream = entry.unsub;
+      entry.unsub = undefined;
+      try {
+        upstream?.();
+      } catch {}
+    }
+  };
+
+  registeredBillingChannelClearers.add(subscribe.clear);
+  return subscribe;
+}
+
+const sharedBillingConfigChannel = createBillingSharedChannel<BillingConfig>((_key, emit) => {
+  const configRef = doc(db, 'settings', 'billing_config');
+  return onSnapshot(
+    configRef,
+    (snap) => {
+      if (!snap.exists()) {
+        emit({
+          accountHolder: '',
+          alias: '',
+          cvu: '',
+          whatsappNumber: (SUPPORT_CONFIG.whatsappNumber || '').trim(),
+          email: (SUPPORT_CONFIG.email || 'soporte@jogo.app').trim(),
+        });
+        return;
+      }
+
+      const data = snap.data() || {};
+      const accountHolder = (data.accountHolder || '').toString().trim();
+      const alias = (data.alias || '').toString().trim();
+      const cvu = (data.cvu || data.cbu || '').toString().trim();
+      const rawWa = (data.whatsappNumber || '').toString().trim();
+      const whatsappNumber = rawWa || (SUPPORT_CONFIG.whatsappNumber || '').trim();
+      const rawEmail = (data.email || '').toString().trim();
+      const email = rawEmail || (SUPPORT_CONFIG.email || 'soporte@jogo.app').trim();
+      const rawAppUrl = (data.publicAppUrl || data.appUrl || '').toString().trim();
+
+      emit({
+        accountHolder,
+        alias,
+        cvu,
+        whatsappNumber,
+        email,
+        ...(rawAppUrl ? { appUrl: rawAppUrl, publicAppUrl: rawAppUrl } : {}),
+        updatedAt: data.updatedAt ? String(data.updatedAt) : undefined,
+      });
+    },
+    (err) => {
+      console.warn('[Billing] Error listening to settings/billing_config:', err);
+      emit({
         accountHolder: '',
         alias: '',
         cvu: '',
         whatsappNumber: (SUPPORT_CONFIG.whatsappNumber || '').trim(),
         email: (SUPPORT_CONFIG.email || 'soporte@jogo.app').trim(),
       });
-      return;
     }
+  );
+});
 
-    const data = snap.data() || {};
-    const accountHolder = (data.accountHolder || '').toString().trim();
-    const alias = (data.alias || '').toString().trim();
-    const cvu = (data.cvu || data.cbu || '').toString().trim();
-    const rawWa = (data.whatsappNumber || '').toString().trim();
-    const whatsappNumber = rawWa || (SUPPORT_CONFIG.whatsappNumber || '').trim();
-    const rawEmail = (data.email || '').toString().trim();
-    const email = rawEmail || (SUPPORT_CONFIG.email || 'soporte@jogo.app').trim();
-
-    const rawAppUrl = (data.publicAppUrl || data.appUrl || '').toString().trim();
-
-    onUpdate({
-      accountHolder,
-      alias,
-      cvu,
-      whatsappNumber,
-      email,
-      ...(rawAppUrl ? { appUrl: rawAppUrl, publicAppUrl: rawAppUrl } : {}),
-      updatedAt: data.updatedAt ? String(data.updatedAt) : undefined
-    });
-  }, (err) => {
-    console.warn('[Billing] Error listening to settings/billing_config:', err);
-    onUpdate({
-      accountHolder: '',
-      alias: '',
-      cvu: '',
-      whatsappNumber: (SUPPORT_CONFIG.whatsappNumber || '').trim(),
-      email: (SUPPORT_CONFIG.email || 'soporte@jogo.app').trim(),
-    });
-  });
-
-  return unsubscribe;
-}
-
-/**
- * Suscripción en tiempo real a la subcolección complejos/{complexId}/payment_obligations
- * escrita por el ERP (Plan Jogo mensual y Turnos de Jogo semanales).
- */
-export function subscribeComplexPaymentObligations(
-  complexId: string,
-  onUpdate: (obligations: any[]) => void
-): () => void {
-  if (!complexId) {
-    onUpdate([]);
+const sharedComplexPaymentObligationsChannel = createBillingSharedChannel<any[]>((targetId, emit) => {
+  const cleanId = String(targetId || '').trim();
+  if (!cleanId) {
+    emit([]);
     return () => {};
   }
-
-  const oblColRef = collection(db, 'complejos', complexId, 'payment_obligations');
-  const unsubscribe = onSnapshot(
+  const oblColRef = collection(db, 'complejos', cleanId, 'payment_obligations');
+  return onSnapshot(
     oblColRef,
     (snapshot) => {
       const items = snapshot.docs.map((d) => ({
         id: d.id,
         ...d.data(),
       }));
-      onUpdate(items);
+      emit(items);
     },
     (err) => {
       console.warn('[Billing] Error listening to payment_obligations:', err);
-      onUpdate([]);
+      emit([]);
     }
   );
+});
 
-  return unsubscribe;
+/**
+ * Suscripción en tiempo real compartida y aislada por sesión al documento settings/billing_config.
+ */
+export function subscribeBillingConfig(onUpdate: (config: BillingConfig) => void): () => void {
+  return sharedBillingConfigChannel('default', onUpdate);
+}
+
+export function getCachedBillingConfig(): BillingConfig | undefined {
+  return sharedBillingConfigChannel.getCached('default');
+}
+
+/**
+ * Suscripción en tiempo real compartida y aislada por sesión a complejos/{complexId}/payment_obligations.
+ */
+export function subscribeComplexPaymentObligations(
+  complexId: string,
+  onUpdate: (obligations: any[]) => void
+): () => void {
+  const cleanId = String(complexId || '').trim();
+  if (!cleanId) {
+    onUpdate([]);
+    return () => {};
+  }
+  return sharedComplexPaymentObligationsChannel(cleanId, onUpdate);
+}
+
+export function getCachedComplexPaymentObligations(complexId: string): any[] | undefined {
+  const cleanId = String(complexId || '').trim();
+  if (!cleanId) return undefined;
+  return sharedComplexPaymentObligationsChannel.getCached(cleanId);
+}
+
+export function resetWeeklyBillingSubscriptionsForTests(): void {
+  registeredBillingChannelClearers.forEach((clearFn) => {
+    try {
+      clearFn();
+    } catch {}
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,6 +1472,7 @@ const syncedBookingIds = new Set<string>();
 
 registerSessionResetHandler(() => {
   syncedBookingIds.clear();
+  resetWeeklyBillingSubscriptionsForTests();
 });
 
 export function getSyncedBookingIdsSet(): Set<string> {
@@ -1401,6 +1568,17 @@ export async function syncPlayedBookings(
 
   try {
     await batch.commit();
+    const patchRes = patchBookingsInCache(
+      complexId,
+      chunk.map((bId) => ({ id: bId, patch: { status: 'jugado' } }))
+    );
+    if (patchRes.affectedRanges.length > 0) {
+      for (const affectedRange of patchRes.affectedRanges) {
+        markBookingsCacheStale(complexId, affectedRange, { preserveEntityStore: true });
+      }
+    } else {
+      markBookingsCacheStale(complexId, undefined, { preserveEntityStore: true });
+    }
     console.log(`[WeeklyBilling] Sincronizadas ${chunk.length} reservas a estado 'jugado'.`);
     return chunk.length;
   } catch (err) {

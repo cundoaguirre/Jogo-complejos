@@ -1094,14 +1094,17 @@ test('BLOQUE 2 — Consolidación de consultas, cachés, invalidaciones, Finanza
     assert.match(ccSrc, /fetchFinancePendingDebts\(/);
     assert.match(ccSrc, /subscribeToFinanceCacheInvalidation\(/);
 
-    // Problema A+B contratos en firestoreSync.ts y useWeeklyBillingAndSync.ts
-    const syncSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/firestoreSync.ts'), 'utf8');
-    assert.match(syncSrc, /const\s+shouldSyncUserMetrics\s*=/);
-    assert.match(syncSrc, /const\s+cancelHasFinance\s*=\s*Boolean\(\(result as any\)\.hadFinancialImpact\)/);
-    assert.match(syncSrc, /affectsFinance:\s*cancelHasFinance/);
-    assert.match(syncSrc, /affectsFinance:\s*createdAffectsFinance/);
-    assert.match(syncSrc, /affectsFinance:\s*hadFinancialImpact/);
-    assert.match(syncSrc, /affectsFinance:\s*txMeta\.hasFinancialImpact/);
+    // Problema A+B contratos en bookingMutations.ts / firestoreSync.ts y useWeeklyBillingAndSync.ts
+    const syncCombinedSrc = [
+      fs.readFileSync(path.join(process.cwd(), 'src/lib/firestoreSync.ts'), 'utf8'),
+      fs.readFileSync(path.join(process.cwd(), 'src/lib/bookings/bookingMutations.ts'), 'utf8'),
+    ].join('\n');
+    assert.match(syncCombinedSrc, /const\s+shouldSyncUserMetrics\s*=/);
+    assert.match(syncCombinedSrc, /const\s+cancelHasFinance\s*=\s*Boolean\(\(result as any\)\.hadFinancialImpact\)/);
+    assert.match(syncCombinedSrc, /affectsFinance:\s*cancelHasFinance/);
+    assert.match(syncCombinedSrc, /affectsFinance:\s*createdAffectsFinance/);
+    assert.match(syncCombinedSrc, /affectsFinance:\s*hadFinancialImpact/);
+    assert.match(syncCombinedSrc, /affectsFinance:\s*txMeta\.hasFinancialImpact/);
 
     // Agenda hook preserva RANGE/PAGE ante updates no estructurales
     const agendaH = await mountHookHarness<UseAgendaBookingsParams, UseAgendaBookingsResult>(

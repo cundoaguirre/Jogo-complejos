@@ -355,3 +355,32 @@ export function formatBookingToMatch(b: any, users?: User[], complexDocData?: an
     players: b.players || [],
   };
 }
+
+/**
+ * Identifies all courts that physically share space with targetCourtId
+ * (e.g. 1 large court that can be split into 2 smaller courts).
+ */
+export function getOverlappingCourtIdsFromList(data: any, targetCourtId: string): string[] {
+  const targetStr = String(targetCourtId);
+  if (!data || typeof data !== 'object') return [targetStr];
+  const courtsList = Array.isArray(data.courts)
+    ? data.courts
+    : Array.isArray(data.canchas)
+      ? data.canchas
+      : [];
+  const overlapping = new Set<string>([targetStr]);
+
+  const targetCourt = courtsList.find((c: any) => String(c.id) === targetStr);
+  if (targetCourt && Array.isArray(targetCourt.blockedCourts)) {
+    targetCourt.blockedCourts.forEach((id: any) => overlapping.add(String(id)));
+  }
+
+  courtsList.forEach((c: any) => {
+    if (Array.isArray(c.blockedCourts) && c.blockedCourts.some((id: any) => String(id) === targetStr)) {
+      overlapping.add(String(c.id));
+    }
+  });
+
+  return Array.from(overlapping);
+}
+

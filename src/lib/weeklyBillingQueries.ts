@@ -23,6 +23,7 @@ import type { Match, User } from '../types';
 import {
   BookingQueryError,
   defaultBookingQueryAdapter,
+  fetchBookingsDocIdCursorPage,
   formatBookingToMatch,
   getCachedBillingJogoBookings,
   getCachedBookingsCoveringRange,
@@ -243,66 +244,6 @@ function assertValidFastLimit(
     return defaultLimit;
   }
   return assertValidPageSize(fastLimit, operation, complexId);
-}
-
-interface DocIdCursorPageResult {
-  rawRecords: BookingRawRecord[];
-  nextCursor: BookingPageCursor | null;
-  hasMore: boolean;
-  rawDocCount: number;
-}
-
-/**
- * Pagina de forma acotada y determinista las reservas de un complejo ordenadas por ID de documento (`documentId()`).
- * Utiliza únicamente el índice automático de campo único `complexId` (`(complexId ASC, __name__ ASC)`),
- * por lo que no requiere índices compuestos adicionales y recupera tanto reservas canónicas con `date`
- * como reservas legacy sin `date` (`startAt` Timestamp únicamente).
- */
-async function fetchComplexBookingsDocIdPage(params: {
-  adapter: BookingQueryAdapter;
-  complexId: string;
-  pageSize: number;
-  cursor: BookingPageCursor | null;
-}): Promise<DocIdCursorPageResult> {
-  const { adapter, complexId, pageSize, cursor } = params;
-  const colRef = adapter.collection(adapter.db, 'bookings');
-  const docIdField = (
-    typeof adapter.documentId === 'function' ? adapter.documentId() : '__name__'
-  ) as any;
-
-  const constraints = [
-    adapter.where('complexId', '==', complexId),
-    adapter.orderBy(docIdField, 'asc'),
-    ...(cursor ? [adapter.startAfter(cursor)] : []),
-    adapter.limit(pageSize + 1),
-  ];
-
-  const snap = await adapter.getDocs(adapter.query(colRef, ...constraints));
-  const hasMore = snap.docs.length > pageSize;
-  const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
-  const nextCursor =
-    hasMore && pageDocs.length > 0 ? (pageDocs[pageDocs.length - 1] as BookingPageCursor) : null;
-
-  const seenIds = new Set<string>();
-  const rawRecords: BookingRawRecord[] = [];
-
-  for (const d of pageDocs) {
-    const docId = String(d?.id || '');
-    if (!docId || seenIds.has(docId)) continue;
-    const data = typeof d.data === 'function' ? d.data() : undefined;
-    if (!data || typeof data !== 'object') continue;
-    const docComplexId = String(data.complexId ?? '').trim();
-    if (docComplexId !== complexId) continue;
-    seenIds.add(docId);
-    rawRecords.push({ id: docId, ...data });
-  }
-
-  return {
-    rawRecords,
-    nextCursor,
-    hasMore,
-    rawDocCount: snap.docs.length,
-  };
 }
 
 /**
@@ -581,7 +522,7 @@ export async function fetchClosedPeriodJogoBookings(
                 name: 'AbortError',
               });
             }
-            const page = await fetchComplexBookingsDocIdPage({
+            const page = await fetchBookingsDocIdCursorPage({
               adapter,
               complexId: cleanComplexId,
               pageSize,
@@ -847,7 +788,7 @@ export async function fetchCandidateBookingsForPlayedSync(
 
     do {
       throwIfAborted(params?.signal);
-      const page = await fetchComplexBookingsDocIdPage({
+      const page = await fetchBookingsDocIdCursorPage({
         adapter,
         complexId: cleanComplexId,
         pageSize,

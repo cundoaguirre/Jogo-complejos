@@ -6,9 +6,7 @@
  */
 
 import jsPDF from 'jspdf';
-import { doc as firestoreDoc, getDoc } from 'firebase/firestore';
-import { db } from './firebase';
-import { subscribeToComplejoDoc } from './firestoreSync';
+import { fetchComplexDoc, subscribeToComplejoDoc } from './firestoreSync';
 import type { BookingQueryAdapter } from './bookings';
 import { fetchFinanceWindowData, type FinanceQueryAdapter } from './financeQueries';
 import {
@@ -326,9 +324,9 @@ export async function downloadUnifiedWeeklyReportPdf(params: UnifiedReportOption
       if (cachedComp && cachedComp.exists) {
         venueProfile = cachedComp.data;
       } else {
-        const snap = await getDoc(firestoreDoc(db, 'complejos', targetId));
-        if (snap.exists()) {
-          venueProfile = snap.data();
+        const fetchedComp = await fetchComplexDoc({ complexId: targetId });
+        if (fetchedComp.exists && fetchedComp.data) {
+          venueProfile = fetchedComp.data;
         }
       }
     }

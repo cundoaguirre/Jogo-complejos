@@ -28,9 +28,11 @@ import { db } from '../firebase';
 import {
   DEFAULT_FINANCE_CACHE_TTL_MS,
   FINANCE_QUERY_NAMESPACES,
+  findCachedOperationById,
   getCachedFinanceWindowSlicesCoveringRange,
   getCachedPendingDebts,
   getFinanceCacheEpoch,
+  listCachedFinanceEntities,
   storeRetainedFinanceWindow,
   storeRetainedPendingDebts,
   type FinanceWindowSlicesCacheLookupResult,
@@ -1489,6 +1491,209 @@ export async function fetchMovementsByOperationId(
       docId: cleanOpId,
     });
   }
+}
+
+export async function fetchMovementById(
+  complexId: string,
+  movementId: string,
+  options?: FinancePointLookupOptions
+): Promise<FinanceRawRecord | null> {
+  const cleanComplexId = assertValidFinanceComplexId(complexId, 'fetch_by_id');
+  const cleanMovId = assertValidFinanceDocId(
+    movementId,
+    cleanComplexId,
+    FINANCIAL_MOVEMENTS_COLLECTION_NAME,
+    'fetch_by_id'
+  );
+  throwIfAborted(options?.signal);
+
+  if (!options?.forceRefresh && options?.useCache !== false) {
+    const cached = sharedEntityStore.getEntity<FinanceRawRecord>(
+      cleanComplexId,
+      FINANCIAL_MOVEMENTS_COLLECTION_NAME,
+      cleanMovId,
+      {
+        freshnessTtlMs: options?.freshnessTtlMs ?? DEFAULT_FINANCE_CACHE_TTL_MS,
+        minFidelity: 'raw',
+        allowStale: false,
+      }
+    );
+    if (cached) return cached;
+  }
+
+  const adapter = options?.adapter ?? defaultFinanceQueryAdapter;
+  const dedupeKey = `movement_by_id::${cleanComplexId}::${cleanMovId}`;
+
+  try {
+    const result = await sharedInFlightCoordinator.run<FinanceRawRecord | null>({
+      scope: adapter,
+      key: dedupeKey,
+      signal: options?.signal,
+      forceNew: options?.forceRefresh,
+      abortMessage: 'Consulta puntual de movimiento cancelada.',
+      task: async () => {
+        const requestStartedAtMs = Date.now();
+        const startWriteEpoch = getFinanceCacheEpoch(cleanComplexId);
+        const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          FINANCIAL_MOVEMENTS_COLLECTION_NAME
+        );
+
+        const docRef = adapter.doc(adapter.db, FINANCIAL_MOVEMENTS_COLLECTION_NAME, cleanMovId);
+        const snap = await adapter.getDoc(docRef);
+        if (!snap.exists()) {
+          if (getFinanceCacheEpoch(cleanComplexId) === startWriteEpoch) {
+            sharedEntityStore.deleteEntity(
+              cleanComplexId,
+              FINANCIAL_MOVEMENTS_COLLECTION_NAME,
+              cleanMovId,
+              'not_found_on_point_lookup'
+            );
+          }
+          return null;
+        }
+
+        const raw = snap.data() as Record<string, any> | undefined;
+        const docComplexId = String(raw?.complexId ?? '').trim();
+        if (!docComplexId || docComplexId !== cleanComplexId) {
+          throw new FinanceQueryError(
+            `El movimiento "${cleanMovId}" no pertenece al complejo "${cleanComplexId}".`,
+            {
+              code: 'complex-mismatch',
+              operation: 'fetch_by_id',
+              collection: FINANCIAL_MOVEMENTS_COLLECTION_NAME,
+              complexId: cleanComplexId,
+              docId: cleanMovId,
+            }
+          );
+        }
+
+        const record: FinanceRawRecord = { id: snap.id, ...raw };
+        if (getFinanceCacheEpoch(cleanComplexId) === startWriteEpoch) {
+          sharedEntityStore.upsertEntity({
+            complexId: cleanComplexId,
+            collection: FINANCIAL_MOVEMENTS_COLLECTION_NAME,
+            documentId: cleanMovId,
+            data: record,
+            provenance: 'point_lookup',
+            fidelity: 'raw',
+            representation: 'firestore_raw',
+            updatedAtMs: requestStartedAtMs,
+            expectedEpoch: startEntityEpoch,
+          });
+        }
+        return record;
+      },
+    });
+    throwIfAborted(options?.signal);
+    return result;
+  } catch (err) {
+    if ((err as any)?.name === 'AbortError') throw err;
+    throw toFinanceQueryError(err, {
+      operation: 'fetch_by_id',
+      collection: FINANCIAL_MOVEMENTS_COLLECTION_NAME,
+      complexId: cleanComplexId,
+      docId: cleanMovId,
+    });
+  }
+}
+
+/**
+ * Resuelve una operación puntual por ID reutilizando `EntityStore` cuando existe en caché
+ * (y delegando a `fetchOperationById` si se provee `complexId`).
+ */
+export async function resolveOperationById(
+  operationId: string,
+  options?: FinancePointLookupOptions & { complexId?: string }
+): Promise<FinanceRawRecord | null> {
+  const cleanOpId = String(operationId ?? '').trim();
+  if (!cleanOpId) return null;
+  const cleanComplexId = String(options?.complexId ?? '').trim();
+  if (cleanComplexId) {
+    return fetchOperationById(cleanComplexId, cleanOpId, options);
+  }
+  throwIfAborted(options?.signal);
+
+  if (!options?.forceRefresh && options?.useCache !== false) {
+    const cached = findCachedOperationById(cleanOpId, undefined, {
+      allowStale: false,
+      freshnessTtlMs: options?.freshnessTtlMs,
+    });
+    if (cached) return cached;
+  }
+
+  const adapter = options?.adapter ?? defaultFinanceQueryAdapter;
+  const dedupeKey = `resolve_op_by_id::${cleanOpId}`;
+  const result = await sharedInFlightCoordinator.run<FinanceRawRecord | null>({
+    scope: adapter,
+    key: dedupeKey,
+    signal: options?.signal,
+    forceNew: options?.forceRefresh,
+    abortMessage: 'Consulta puntual de operación cancelada.',
+    task: async () => {
+      const requestStartedAtMs = Date.now();
+      const docRef = adapter.doc(adapter.db, OPERATIONS_COLLECTION_NAME, cleanOpId);
+      const snap = await adapter.getDoc(docRef);
+      if (!snap.exists()) return null;
+      const raw = snap.data() as Record<string, any> | undefined;
+      if (!raw || typeof raw !== 'object') return null;
+      const record: FinanceRawRecord = { id: snap.id, ...raw };
+      const docComplexId = String(raw.complexId ?? '').trim();
+      if (docComplexId && !docComplexId.includes('/')) {
+        sharedEntityStore.upsertEntity({
+          complexId: docComplexId,
+          collection: OPERATIONS_COLLECTION_NAME,
+          documentId: cleanOpId,
+          data: record,
+          provenance: 'point_lookup',
+          fidelity: 'raw',
+          representation: 'firestore_raw',
+          updatedAtMs: requestStartedAtMs,
+        });
+      }
+      return record;
+    },
+  });
+  throwIfAborted(options?.signal);
+  return result;
+}
+
+/**
+ * Verifica si un producto posee ventas históricas usando primero `sharedEntityStore`
+ * (`transactions` y `operations` en memoria) y luego una consulta acotada a `/inventory_movements`.
+ */
+export async function checkProductHasHistoricalSalesWithCache(params: {
+  complexId: string;
+  productId: string;
+  queryInventoryMovementsFallback: () => Promise<boolean>;
+}): Promise<boolean> {
+  const cleanComplexId = assertValidFinanceComplexId(params.complexId, 'fetch_by_id');
+  const productId = String(params.productId ?? '').trim();
+  if (!productId) return false;
+
+  const cachedTxs = listCachedFinanceEntities(cleanComplexId, 'transactions');
+  if (
+    cachedTxs.some(
+      (tx: any) =>
+        Array.isArray(tx.items) &&
+        tx.items.some((it: any) => it.productId === productId || it.id === productId)
+    )
+  ) {
+    return true;
+  }
+
+  const cachedOps = listCachedFinanceEntities(cleanComplexId, 'operations');
+  if (
+    cachedOps.some(
+      (op: any) =>
+        Array.isArray(op.items) &&
+        op.items.some((it: any) => it.productId === productId || it.id === productId)
+    )
+  ) {
+    return true;
+  }
+
+  return params.queryInventoryMovementsFallback();
 }
 
 export { fetchBookingById };

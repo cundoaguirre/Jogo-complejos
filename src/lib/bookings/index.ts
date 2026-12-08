@@ -55,6 +55,7 @@ export {
 
 export {
   formatBookingToMatch,
+  getOverlappingCourtIdsFromList,
   isGenericClientPlaceholder,
   resolveClientName,
   resolveClientPhone,
@@ -118,3 +119,26 @@ export {
   type FullComplexProgressSnapshot,
 } from './complexBookingsQuery';
 
+export {
+  DEFAULT_PLAYER_METRICS_PAGE_SIZE,
+  collectScopedBookingDocs,
+  fetchBookingsDocIdCursorPage,
+  fetchBoundedLegacyBookingsForDatesWithCache,
+  fetchPlayerBookingsForMetricsSync,
+  type FetchBookingsDocIdCursorPageParams,
+  type FetchBookingsDocIdCursorPageResult,
+} from './fullComplexBookingQueries';
+
+export {
+  cancelBookingWithPolicyWithAdapter,
+  createBookingWithAdapter,
+  getOverlappingCourtIdsWithAdapter,
+  permanentlyDeleteBookingWithAdapter,
+  registerBookingPaymentWithAdapter,
+  syncUserMetricsWithBookingsWithAdapter,
+  updateBookingWithAdapter,
+  type BookingMutationAdapter,
+  type BookingMutationDocSnapshot,
+  type BookingMutationTransactionContext,
+  type CancelBookingWithPolicyParams,
+} from './bookingMutations';
