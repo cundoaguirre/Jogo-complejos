@@ -144,33 +144,15 @@ service cloud.firestore {
         : null;
     }
 
-    function getCollaboratorActiveComplexId() {
-      let colabPath = /databases/$(database)/documents/collaborators/$(request.auth.uid);
-      return exists(colabPath) && 'activeComplexId' in get(colabPath).data
-        ? get(colabPath).data.activeComplexId
-        : null;
-    }
-
-    function listHasComplexId(listVal, complexId) {
-      return listVal is list && complexId != null && complexId in listVal;
-    }
-
     function canAccessUserDoc(data) {
       let cId = getUserDocComplexId(data);
-      let activeCId = getCollaboratorActiveComplexId();
-      return (cId != null && hasComplexAccess(cId)) || (
-        activeCId != null &&
-        hasComplexAccess(activeCId) &&
-        (
-          ('associatedComplexIds' in data && listHasComplexId(data.associatedComplexIds, activeCId)) ||
-          ('hiddenForComplexIds' in data && listHasComplexId(data.hiddenForComplexIds, activeCId))
-        )
-      );
+      return cId != null && hasComplexAccess(cId);
     }
 
     function hasImmutableUserOrigin(newData, oldData) {
-      return getUserDocComplexId(newData) == getUserDocComplexId(oldData) &&
-        (!('complexId' in oldData) || ('complexId' in newData && newData.complexId == oldData.complexId));
+      let oldCId = getUserDocComplexId(oldData);
+      let newCId = getUserDocComplexId(newData);
+      return oldCId != null && newCId == oldCId;
     }
 
     // ------------------------------------------------------------------------

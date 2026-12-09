@@ -403,6 +403,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
 
+    const capturedSessionGen = getSessionGeneration();
+    let disposed = false;
+
     // In-memory live mirror of complex & member documents (stored in refs for instant complex switching)
     liveComplexMapRef.current = {};
     liveMemberMapRef.current = {};
@@ -410,6 +413,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const respondedMemberIds = new Set<string>();
 
     const recomputeAuthorization = () => {
+      if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+        return;
+      }
       if (expirationTimerRef.current) {
         clearTimeout(expirationTimerRef.current);
         expirationTimerRef.current = null;
@@ -458,6 +464,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               role: 'owner',
               joinedAt: serverTimestamp()
             }, { merge: true }).catch((err) => {
+              if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+                return;
+              }
               provisionedOwnerRefs.current.delete(provKey);
               console.warn('[Members] Auto-provision owner member error:', err);
             });
@@ -529,6 +538,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const delayMs = Math.min(2147483647, Math.max(100, nextExpMs - Date.now() + 500));
           console.log(`[Auth] Scheduled targeted trial expiration timer in ${Math.round(delayMs / 1000)}s.`);
           expirationTimerRef.current = setTimeout(() => {
+            if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+              return;
+            }
             console.log('[Auth] Trial expiration timer fired! Recomputing authorization...');
             recomputeAuthorization();
           }, delayMs);
@@ -567,6 +579,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     for (const cid of complexIds) {
       unsubs.push(
         subscribeToComplejoDoc(cid, ({ exists, data }) => {
+          if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+            return;
+          }
           respondedComplexIds.add(cid);
           if (exists && data) {
             liveComplexMapRef.current[cid] = data;
@@ -580,6 +595,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const memberRef = doc(db, 'complejos', cid, 'members', user.uid);
       unsubs.push(
         onSnapshot(memberRef, (snap) => {
+          if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+            return;
+          }
           respondedMemberIds.add(cid);
           if (snap.exists()) {
             liveMemberMapRef.current[cid] = {
@@ -591,6 +609,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }
           recomputeAuthorization();
         }, (err) => {
+          if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+            return;
+          }
           console.warn(`[Auth] Real-time member snapshot error for complejo ${cid}:`, err);
           respondedMemberIds.add(cid);
           liveMemberMapRef.current[cid] = { exists: false, role: null };
@@ -600,6 +621,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
 
     return () => {
+      disposed = true;
       if (expirationTimerRef.current) {
         clearTimeout(expirationTimerRef.current);
         expirationTimerRef.current = null;

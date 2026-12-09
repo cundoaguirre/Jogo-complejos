@@ -946,4 +946,65 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
     assert.equal(staffColab?.activeComplexId, 'comp_team');
     assert.equal(staffMember?.role, 'staff');
   });
+
+  await t.test('14. /users/{userId} exige complexId canónico y bloquea bypass vía associatedComplexIds/hiddenForComplexIds o sin complexId', async () => {
+    await seedDocs([
+      ['complejos/comp_a', { id: 'comp_a', name: 'Complejo A', clientStatus: 'active', ownerUid: 'uid_owner_a' }],
+      ['complejos/comp_b', { id: 'comp_b', name: 'Complejo B', clientStatus: 'active', ownerUid: 'uid_owner_b' }],
+      ['complejos/comp_a/members/uid_owner_a', { uid: 'uid_owner_a', role: 'owner' }],
+      ['complejos/comp_b/members/uid_owner_b', { uid: 'uid_owner_b', role: 'owner' }],
+      ['collaborators/uid_owner_b', {
+        uid: 'uid_owner_b',
+        activeComplexId: 'comp_b',
+        complexIds: ['comp_b'],
+        memberships: [{ complexId: 'comp_b', complexName: 'Complejo B', role: 'owner' }],
+      }],
+      ['users/cli_a_legacy_assoc', {
+        id: 'cli_a_legacy_assoc',
+        name: 'Cliente A con campo legacy',
+        phone: '1122334455',
+        complexId: 'comp_a',
+        associatedComplexIds: ['comp_b'],
+        hiddenForComplexIds: ['comp_b'],
+      }],
+      ['users/cli_orphan_no_complex', {
+        id: 'cli_orphan_no_complex',
+        name: 'Cliente huérfano sin complexId',
+        phone: '1199887766',
+        associatedComplexIds: ['comp_b'],
+      }],
+    ]);
+
+    const ownerADb = testEnv.authenticatedContext('uid_owner_a').firestore();
+    const ownerBDb = testEnv.authenticatedContext('uid_owner_b').firestore();
+
+    // Complejo B NO puede leer, actualizar ni eliminar documento de Complejo A aunque tenga associatedComplexIds/hiddenForComplexIds
+    await assertFails(getDoc(doc(ownerBDb, 'users', 'cli_a_legacy_assoc')));
+    await assertFails(updateDoc(doc(ownerBDb, 'users', 'cli_a_legacy_assoc'), { name: 'Secuestrado' }));
+    await assertFails(deleteDoc(doc(ownerBDb, 'users', 'cli_a_legacy_assoc')));
+
+    // Complejo B NO puede leer ni apropiarse de documento sin complexId aunque figure en associatedComplexIds
+    await assertFails(getDoc(doc(ownerBDb, 'users', 'cli_orphan_no_complex')));
+    await assertFails(updateDoc(doc(ownerBDb, 'users', 'cli_orphan_no_complex'), { complexId: 'comp_b' }));
+
+    // Complejo B NO puede crear documento spoofeando complexId de A ni sin complexId
+    await assertFails(setDoc(doc(ownerBDb, 'users', 'cli_spoof_a'), {
+      name: 'Spoof A',
+      complexId: 'comp_a',
+      associatedComplexIds: ['comp_b'],
+    }));
+    await assertFails(setDoc(doc(ownerBDb, 'users', 'cli_missing_cid'), {
+      name: 'Sin complejo',
+      associatedComplexIds: ['comp_b'],
+    }));
+
+    // Complejo A SÍ puede operar su propio cliente (incluyendo ocultarlo con hiddenForComplexIds), pero NO cambiarle complexId
+    await assertSucceeds(getDoc(doc(ownerADb, 'users', 'cli_a_legacy_assoc')));
+    await assertSucceeds(updateDoc(doc(ownerADb, 'users', 'cli_a_legacy_assoc'), {
+      hiddenForComplexIds: ['comp_a'],
+    }));
+    await assertFails(updateDoc(doc(ownerADb, 'users', 'cli_a_legacy_assoc'), {
+      complexId: 'comp_b',
+    }));
+  });
 });

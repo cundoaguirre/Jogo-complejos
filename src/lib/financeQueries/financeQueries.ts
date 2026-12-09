@@ -958,17 +958,15 @@ export async function fetchFinanceHistoryPage(
           if (exhausted) return;
 
           const constraints = [adapter.where('complexId', '==', cleanComplexId)];
-          if (!currentCursor) {
-            const boundVal = isTs
-              ? adapter.timestampFromMillis(beforeMs)
-              : new Date(beforeMs + PADDING_WINDOW_MS).toISOString();
-            constraints.push(adapter.where(dateField, '<', boundVal));
-            if (afterMs !== undefined) {
-              const lowerBoundVal = isTs
-                ? adapter.timestampFromMillis(afterMs - PADDING_WINDOW_MS)
-                : new Date(afterMs - PADDING_WINDOW_MS).toISOString();
-              constraints.push(adapter.where(dateField, '>=', lowerBoundVal));
-            }
+          const boundVal = isTs
+            ? adapter.timestampFromMillis(beforeMs)
+            : new Date(beforeMs + PADDING_WINDOW_MS).toISOString();
+          constraints.push(adapter.where(dateField, '<', boundVal));
+          if (afterMs !== undefined) {
+            const lowerBoundVal = isTs
+              ? adapter.timestampFromMillis(afterMs - PADDING_WINDOW_MS)
+              : new Date(afterMs - PADDING_WINDOW_MS).toISOString();
+            constraints.push(adapter.where(dateField, '>=', lowerBoundVal));
           }
           constraints.push(adapter.orderBy(dateField, 'desc'));
           if (currentCursor) {

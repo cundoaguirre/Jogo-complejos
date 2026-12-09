@@ -1014,25 +1014,7 @@ export async function saveVenueProfileInFirestore(
 // La suscripción global histórica a /bookings (`subscribeToBookings` / `getCachedBookingsForComplex`)
 // fue retirada en Etapa 8. Todo acceso a /bookings usa consultas acotadas/paginadas en `src/lib/bookings/`.
 
-/**
- * Helper to convert "HH:mm" time string into minutes since 00:00 (handling 24h wraps)
- */
-export function timeStringToMinutes(timeStr: string): number {
-  if (!timeStr) return 0;
-  const parts = String(timeStr).trim().split(':');
-  const h = parseInt(parts[0], 10) || 0;
-  const m = parseInt(parts[1] || '0', 10) || 0;
-  return h * 60 + m;
-}
-
-/**
- * Mathematically evaluates if two half-open time intervals [startA, endA) and [startB, endB) overlap
- */
-export function intervalsOverlap(startA: number, endA: number, startB: number, endB: number): boolean {
-  const normEndA = endA <= startA ? endA + 1440 : endA;
-  const normEndB = endB <= startB ? endB + 1440 : endB;
-  return Math.max(startA, startB) < Math.min(normEndA, normEndB);
-}
+export { timeStringToMinutes, intervalsOverlap } from './scheduleUtils';
 
 const firestoreSyncBookingQueryAdapter: BookingQueryAdapter = {
   db,

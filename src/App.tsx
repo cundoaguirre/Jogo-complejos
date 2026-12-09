@@ -228,7 +228,6 @@ const Sidebar = ({
     switch (active) {
       case 'schedule':
         return [
-          { id: 'exposure', label: 'Estadísticas', icon: TrendingUp, action: 'exposure' },
           { id: 'demand', label: 'Análisis de Demanda', icon: Clock, action: 'demand' }
         ];
       case 'users':
@@ -246,9 +245,7 @@ const Sidebar = ({
           { id: 'support', label: 'Mesa de Ayuda / Soporte', icon: MessageSquare, action: 'support' }
         ];
       default:
-        return [
-          { id: 'exposure', label: 'Estadísticas', icon: TrendingUp, action: 'exposure' }
-        ];
+        return [];
     }
   };
 
@@ -5193,7 +5190,6 @@ export default function App() {
   }
 
   // Analytics States
-  const [showExposureStats, setShowExposureStats] = useState(false);
   const [showRetentionStats, setShowRetentionStats] = useState(false);
   const [showFinanceChart, setShowFinanceChart] = useState(false);
 
@@ -5372,7 +5368,6 @@ export default function App() {
     setShowDemandStats(false);
     setShowGlobalSupportModal(false);
     setShowPersonalInfoModal(false);
-    setShowExposureStats(false);
     setShowRetentionStats(false);
     setShowFinanceChart(false);
     setDayBookingsCount(0);
@@ -5526,7 +5521,6 @@ export default function App() {
   }, [activeNoticeKey, dismissedNoticeKey]);
 
   const handleSidebarAction = (action: string) => {
-    if (action === 'exposure') setShowExposureStats(true);
     if (action === 'demand') setShowDemandStats(true);
     if (action === 'retention') setShowRetentionStats(true);
     if (action === 'chart') setShowFinanceChart(true);
@@ -6380,14 +6374,6 @@ export default function App() {
         )}
         
         {/* Analytics Overlays */}
-        {showExposureStats && (
-          <ExposureStatsModal 
-            key="modal-exposure-stats" 
-            isOpen={showExposureStats} 
-            onClose={() => setShowExposureStats(false)} 
-            isDarkMode={isDarkMode} 
-          />
-        )}
         {showDemandStats && <DemandHeatmapModal key="modal-demand-stats" onClose={() => setShowDemandStats(false)} complexId={activeComplexId} complexName={activeComplexName || activeComplex?.name || 'Complejo'} courts={courts} venueProfile={activeComplex ?? undefined} />}
         {showRetentionStats && <RetentionStats key="modal-retention-stats" onClose={() => setShowRetentionStats(false)} complexId={activeComplexId} complexDoc={activeComplex} />}
         {showFinanceChart && <FinanceChartModal key="modal-finance-chart" isOpen={showFinanceChart} onClose={() => setShowFinanceChart(false)} complexId={activeComplexId} />}
