@@ -20,6 +20,7 @@ import {
   buildStatsBucketDocId,
   buildStatsMemberDocId,
   getStatsGrainKeysForYmd,
+  getTotalStatsGrainKey,
   resolveCreatedAtMs,
   resolveRegistrationYmd,
 } from '../domain/userPeriods';
@@ -32,6 +33,7 @@ import {
   type ComplexUserStatsBucketDoc,
   type ComplexUserStatsMemberDoc,
   type UsersProjectionWriteAdapter,
+  type UsersStatsGrain,
 } from '../types/users.types';
 import { invalidateUsersModuleCache } from './usersSharedCache';
 
@@ -64,6 +66,14 @@ export interface BackfillComplexUsersResult {
   warnings: string[];
 }
 
+export interface BackfillProgressSnapshot {
+  phase: 'clients' | 'bookings' | 'reconciling' | 'writing';
+  clientsProcessed: number;
+  bookingsProcessed: number;
+  writesCommitted: number;
+  totalPlannedWrites: number;
+}
+
 export async function backfillComplexUsersDirectoryAndAggregates(params: {
   complexId: string;
   sourceAdapter: BackfillComplexUsersSourceAdapter;
@@ -72,6 +82,7 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
   batchSize?: number;
   now?: Date;
   skipInvalidation?: boolean;
+  onPhaseChange?: (progress: BackfillProgressSnapshot) => Promise<void> | void;
 }): Promise<BackfillComplexUsersResult> {
   const cleanComplexId = String(params.complexId || '').trim();
   if (!cleanComplexId) {
@@ -109,6 +120,14 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
     }
     return null;
   };
+
+  await params.onPhaseChange?.({
+    phase: 'clients',
+    clientsProcessed: 0,
+    bookingsProcessed: 0,
+    writesCommitted: 0,
+    totalPlannedWrites: 0,
+  });
 
   // 1. Procesar clientes registrados (/users) por lotes paginados
   await params.sourceAdapter.paginateClients({
@@ -215,7 +234,22 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
           warnings.push(`Cliente ${row.id} falló en backfill: ${err?.message || 'error'}`);
         }
       }
+      await params.onPhaseChange?.({
+        phase: 'clients',
+        clientsProcessed,
+        bookingsProcessed,
+        writesCommitted: 0,
+        totalPlannedWrites: 0,
+      });
     },
+  });
+
+  await params.onPhaseChange?.({
+    phase: 'bookings',
+    clientsProcessed,
+    bookingsProcessed,
+    writesCommitted: 0,
+    totalPlannedWrites: 0,
   });
 
   // 2. Procesar reservas (/bookings) por lotes paginados
@@ -282,14 +316,29 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
           warnings.push(`Reserva ${row.id} falló en backfill: ${err?.message || 'error'}`);
         }
       }
+      await params.onPhaseChange?.({
+        phase: 'bookings',
+        clientsProcessed,
+        bookingsProcessed,
+        writesCommitted: 0,
+        totalPlannedWrites: 0,
+      });
     },
+  });
+
+  await params.onPhaseChange?.({
+    phase: 'reconciling',
+    clientsProcessed,
+    bookingsProcessed,
+    writesCommitted: 0,
+    totalPlannedWrites: 0,
   });
 
   // 3. Recalcular métricas finales y buckets/members agregados de KPI
   const bucketsMap = new Map<string, ComplexUserStatsBucketDoc>();
   const membersMap = new Map<string, ComplexUserStatsMemberDoc>();
 
-  const ensureBucket = (grain: 'day' | 'week' | 'month', periodKey: string) => {
+  const ensureBucket = (grain: UsersStatsGrain, periodKey: string) => {
     const id = buildStatsBucketDocId(cleanComplexId, grain, periodKey);
     let b = bucketsMap.get(id);
     if (!b) {
@@ -299,7 +348,7 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
     return b;
   };
 
-  const ensureMember = (grain: 'day' | 'week' | 'month', periodKey: string, identityKey: string) => {
+  const ensureMember = (grain: UsersStatsGrain, periodKey: string, identityKey: string) => {
     const id = buildStatsMemberDocId(cleanComplexId, grain, periodKey, identityKey);
     let m = membersMap.get(id);
     if (!m) {
@@ -319,6 +368,8 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
     return m;
   };
 
+  const totalGrain = getTotalStatsGrainKey();
+
   for (const doc of directoryByIdentityKey.values()) {
     const metrics = recomputeDirectoryMetricsFromSummaries({
       bookingSummaries: doc.bookingSummaries,
@@ -333,8 +384,12 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
 
     if (doc.hidden) continue;
 
-    if (doc.kind === 'registered' && doc.acquisitionDate) {
-      for (const g of getStatsGrainKeysForYmd(doc.acquisitionDate)) {
+    if (doc.kind === 'registered') {
+      const regGrains: Array<{ grain: UsersStatsGrain; periodKey: string }> = [
+        ...(doc.acquisitionDate ? getStatsGrainKeysForYmd(doc.acquisitionDate) : []),
+        totalGrain,
+      ];
+      for (const g of regGrains) {
         const member = ensureMember(g.grain, g.periodKey, doc.identityKey);
         if (member.registeredRefCount === 0) {
           member.registeredRefCount = 1;
@@ -345,13 +400,18 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
     }
 
     for (const [bId, entry] of Object.entries(doc.bookingSummaries)) {
-      if (!entry || entry.c === 1 || !entry.d) continue;
+      if (!entry || entry.c === 1) continue;
       const isElapsed = entry.endMs !== null && entry.endMs <= nowMs;
       const isPlayed = entry.p === 1 || isElapsed;
       const isOrg = entry.o === 1;
       if (!isPlayed && !isOrg) continue;
 
-      for (const g of getStatsGrainKeysForYmd(entry.d)) {
+      const bookingGrains: Array<{ grain: UsersStatsGrain; periodKey: string }> = [
+        ...(entry.d ? getStatsGrainKeysForYmd(entry.d) : []),
+        totalGrain,
+      ];
+
+      for (const g of bookingGrains) {
         const member = ensureMember(g.grain, g.periodKey, doc.identityKey);
         const bucket = ensureBucket(g.grain, g.periodKey);
 
@@ -412,6 +472,12 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
       }
     }
     for (const ex of existingBuckets) {
+      if (
+        ex.data?.kind === 'backfill_marker' ||
+        String(ex.id).includes('__backfill_v')
+      ) {
+        continue;
+      }
       if (!bucketsMap.has(ex.id)) {
         writes.push({ kind: 'delete', collectionName: USERS_STATS_BUCKETS_COLLECTION, docId: ex.id });
       }
@@ -441,8 +507,32 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
     });
   }
 
+  const totalPlannedWrites = writes.length;
+  let writesCommitted = 0;
+
   if (params.writeAdapter.commitBatchWrites) {
-    await params.writeAdapter.commitBatchWrites(writes);
+    const chunkSize = 400;
+    for (let i = 0; i < writes.length; i += chunkSize) {
+      const chunk = writes.slice(i, i + chunkSize);
+      await params.writeAdapter.commitBatchWrites(chunk);
+      writesCommitted += chunk.length;
+      await params.onPhaseChange?.({
+        phase: 'writing',
+        clientsProcessed,
+        bookingsProcessed,
+        writesCommitted,
+        totalPlannedWrites,
+      });
+    }
+    if (writes.length === 0) {
+      await params.onPhaseChange?.({
+        phase: 'writing',
+        clientsProcessed,
+        bookingsProcessed,
+        writesCommitted: 0,
+        totalPlannedWrites: 0,
+      });
+    }
   } else {
     for (const w of writes) {
       if (w.kind === 'delete') {
@@ -450,7 +540,15 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
       } else {
         await params.writeAdapter.setDoc(w.collectionName, w.docId, w.data || {});
       }
+      writesCommitted += 1;
     }
+    await params.onPhaseChange?.({
+      phase: 'writing',
+      clientsProcessed,
+      bookingsProcessed,
+      writesCommitted,
+      totalPlannedWrites,
+    });
   }
 
   if (!params.skipInvalidation) {

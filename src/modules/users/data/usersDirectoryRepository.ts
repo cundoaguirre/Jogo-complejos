@@ -55,9 +55,6 @@ import {
 
 import {
   ensureComplexUsersProjectionReady,
-  getMemoryFallbackDirectoryDocs,
-  isComplexInMemoryFallbackMode,
-  isUsersMissingIndexError,
   isUsersPermissionDeniedError,
   type UsersBootstrapAdapter,
 } from './usersBootstrap';
@@ -81,24 +78,6 @@ export const defaultUsersDirectoryQueryAdapter: UsersDirectoryQueryAdapter = {
     return getDocs(q);
   },
 };
-
-function sortDirectoryDocs(
-  docs: ComplexUserDirectoryDoc[],
-  diasFilter: UsersDaysInactiveFilter
-): ComplexUserDirectoryDoc[] {
-  const sortByLastPlayed = diasFilter !== 'total';
-  return [...docs].sort((a, b) => {
-    if (sortByLastPlayed) {
-      const ay = a.lastPlayedYmd || '';
-      const by = b.lastPlayedYmd || '';
-      if (ay !== by) return by.localeCompare(ay);
-    } else {
-      const diff = Number(b.sortActivityMs || 0) - Number(a.sortActivityMs || 0);
-      if (diff !== 0) return diff;
-    }
-    return a.id.localeCompare(b.id);
-  });
-}
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -363,24 +342,8 @@ export async function fetchUsersDirectoryPage(params: {
       let scanIterations = 0;
       const shouldUseBootstrap = !params.adapter || Boolean(params.bootstrapAdapter);
 
-      const pushFromMemoryFallback = async () => {
-        await ensureComplexUsersProjectionReady({
-          complexId: cleanComplexId,
-          temporalContext: context,
-          bootstrapAdapter: params.bootstrapAdapter,
-          forceMemoryFallback: true,
-          now,
-          signal: ctx.signal,
-        });
-        const memDocs = getMemoryFallbackDirectoryDocs(cleanComplexId) || [];
-        for (const rawDoc of sortDirectoryDocs(memDocs, diasFilter)) {
-          tryPushDoc(rawDoc);
-        }
-        exhausted = true;
-      };
-
       if (!validCursor && shouldUseBootstrap) {
-        const bootRes = await ensureComplexUsersProjectionReady({
+        await ensureComplexUsersProjectionReady({
           complexId: cleanComplexId,
           temporalContext: context,
           bootstrapAdapter: params.bootstrapAdapter,
@@ -388,19 +351,6 @@ export async function fetchUsersDirectoryPage(params: {
           signal: ctx.signal,
         });
         throwIfAborted(ctx.signal);
-        if (bootRes.mode === 'memory_fallback') {
-          const memDocs = getMemoryFallbackDirectoryDocs(cleanComplexId) || [];
-          for (const rawDoc of sortDirectoryDocs(memDocs, diasFilter)) {
-            tryPushDoc(rawDoc);
-          }
-          exhausted = true;
-        }
-      } else if (!validCursor && isComplexInMemoryFallbackMode(cleanComplexId)) {
-        const memDocs = getMemoryFallbackDirectoryDocs(cleanComplexId) || [];
-        for (const rawDoc of sortDirectoryDocs(memDocs, diasFilter)) {
-          tryPushDoc(rawDoc);
-        }
-        exhausted = true;
       }
 
       while (collectedDocs.length < pageSize && !exhausted && scanIterations < MAX_SCAN_PAGES_PER_FETCH) {
@@ -437,26 +387,6 @@ export async function fetchUsersDirectoryPage(params: {
         try {
           snap = await adapter.getDocs(adapter.query(colRef, ...constraints));
         } catch (err: any) {
-          if (isUsersMissingIndexError(err)) {
-            const fallbackSnap = await adapter.getDocs(
-              adapter.query(colRef, adapter.where('complexId', '==', cleanComplexId))
-            );
-            throwIfAborted(ctx.signal);
-            const fallbackDocs: any[] = Array.isArray(fallbackSnap?.docs) ? fallbackSnap.docs : [];
-            docsRead += fallbackDocs.length;
-            const parsedDocs = fallbackDocs
-              .map((s) => normalizeDirectorySnapshotDoc(s))
-              .filter((d): d is ComplexUserDirectoryDoc => Boolean(d));
-            for (const rawDoc of sortDirectoryDocs(parsedDocs, diasFilter)) {
-              tryPushDoc(rawDoc);
-            }
-            exhausted = true;
-            break;
-          }
-          if (isUsersPermissionDeniedError(err) && shouldUseBootstrap) {
-            await pushFromMemoryFallback();
-            break;
-          }
           if (isUsersPermissionDeniedError(err)) {
             handleFirestoreError(err, OperationType.LIST, USERS_DIRECTORY_COLLECTION);
           }
@@ -572,38 +502,8 @@ export async function findDirectoryUserByPhone(params: {
     }
     return null;
   } catch (err: any) {
-    if (isUsersMissingIndexError(err)) {
-      const fallbackSnap = await adapter.getDocs(
-        adapter.query(colRef, adapter.where('complexId', '==', cleanComplexId))
-      );
-      for (const s of fallbackSnap?.docs || []) {
-        const parsed = normalizeDirectorySnapshotDoc(s);
-        if (
-          parsed &&
-          parsed.complexId === cleanComplexId &&
-          !parsed.hidden &&
-          parsed.kind === 'registered' &&
-          parsed.lookupKeys.some((k) => lookupKeys.includes(k))
-        ) {
-          return parsed;
-        }
-      }
-      return null;
-    }
     if (isUsersPermissionDeniedError(err)) {
-      const memDocs = getMemoryFallbackDirectoryDocs(cleanComplexId);
-      if (memDocs) {
-        return (
-          memDocs.find(
-            (d) =>
-              d.complexId === cleanComplexId &&
-              !d.hidden &&
-              d.kind === 'registered' &&
-              d.lookupKeys.some((k) => lookupKeys.includes(k))
-          ) ?? null
-        );
-      }
-      return null;
+      handleFirestoreError(err, OperationType.LIST, USERS_DIRECTORY_COLLECTION);
     }
     throw err;
   }

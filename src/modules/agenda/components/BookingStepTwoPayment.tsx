@@ -34,6 +34,9 @@ export interface BookingStepTwoPaymentProps {
   isLoadingClients?: boolean;
   clientsError?: { message?: string } | Error | null;
   onRetryClients?: () => void;
+  hasMoreClients?: boolean;
+  isLoadingMoreClients?: boolean;
+  onLoadMoreClients?: () => void;
   setData: React.Dispatch<React.SetStateAction<any>>;
   bookingPayments: BookingPaymentRow[];
   setBookingPayments: React.Dispatch<React.SetStateAction<BookingPaymentRow[]>>;
@@ -116,6 +119,9 @@ export const BookingStepTwoPayment: React.FC<BookingStepTwoPaymentProps> = ({
   isLoadingClients = false,
   clientsError = null,
   onRetryClients,
+  hasMoreClients = false,
+  isLoadingMoreClients = false,
+  onLoadMoreClients,
   setData,
   bookingPayments,
   setBookingPayments,
@@ -232,37 +238,54 @@ export const BookingStepTwoPayment: React.FC<BookingStepTwoPaymentProps> = ({
                         </p>
                       )
                     ) : (
-                      filteredUsers.map((u, uIdx) => (
-                        <div
-                          key={`booking-client-opt-${u.id || uIdx}-${uIdx}`}
-                          onClick={() => {
-                            setData((prev: any) => ({
-                              ...prev,
-                              host_id: u.id,
-                              userId: u.id,
-                              clientName: u.name,
-                              clientPhone: u.phone || '',
-                              clientEmail: u.email || '',
-                              canonicalId: u.canonicalId,
-                              canonicalName: u.canonicalName,
-                              historicalId: u.historicalId,
-                              historicalIds: u.historicalIds,
-                            }));
-                            setIsBookingClientSearchOpen(false);
-                            setUserSearch('');
-                          }}
-                          className="p-2 hover:bg-emerald-50 dark:hover:bg-slate-700/60 rounded-lg flex items-center justify-between cursor-pointer transition-colors"
-                        >
-                          <div>
-                            <p className="font-bold text-gray-900 dark:text-white">
-                              {u.name}
-                            </p>
-                            <p className="text-[11px] text-[#129D44] font-mono">
-                              {u.phone || '-'}
-                            </p>
+                      <>
+                        {filteredUsers.map((u, uIdx) => (
+                          <div
+                            key={`booking-client-opt-${u.id || uIdx}-${uIdx}`}
+                            onClick={() => {
+                              setData((prev: any) => ({
+                                ...prev,
+                                host_id: u.id,
+                                userId: u.id,
+                                clientName: u.name,
+                                clientPhone: u.phone || '',
+                                clientEmail: u.email || '',
+                                canonicalId: u.canonicalId,
+                                canonicalName: u.canonicalName,
+                                historicalId: u.historicalId,
+                                historicalIds: u.historicalIds,
+                              }));
+                              setIsBookingClientSearchOpen(false);
+                              setUserSearch('');
+                            }}
+                            className="p-2 hover:bg-emerald-50 dark:hover:bg-slate-700/60 rounded-lg flex items-center justify-between cursor-pointer transition-colors"
+                          >
+                            <div>
+                              <p className="font-bold text-gray-900 dark:text-white">
+                                {u.name}
+                              </p>
+                              <p className="text-[11px] text-[#129D44] font-mono">
+                                {u.phone || '-'}
+                              </p>
+                            </div>
                           </div>
-                        </div>
-                      ))
+                        ))}
+                        {hasMoreClients && onLoadMoreClients && (
+                          <div className="p-2 text-center">
+                            <button
+                              type="button"
+                              disabled={isLoadingMoreClients}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onLoadMoreClients();
+                              }}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-bold text-[#129D44] hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer disabled:opacity-50"
+                            >
+                              {isLoadingMoreClients ? 'Cargando más...' : 'Cargar más clientes'}
+                            </button>
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>

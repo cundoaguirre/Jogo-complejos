@@ -32,6 +32,9 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
   isLoadingClients = false,
   clientsError = null,
   onRetryClients,
+  hasMoreClients = false,
+  isLoadingMoreClients = false,
+  onLoadMoreClients,
   onOpenNewUser,
   allHalfHourSlots,
   displayHours,
@@ -153,6 +156,21 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
                     )}
                   </div>
                 ))}
+                {filteredUsers.length > 0 && hasMoreClients && onLoadMoreClients && (
+                  <div className="p-2 text-center bg-slate-50/70 dark:bg-slate-900/30">
+                    <button
+                      type="button"
+                      disabled={isLoadingMoreClients}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onLoadMoreClients();
+                      }}
+                      className="px-3 py-1 rounded-xl text-xs font-bold text-[#0f9d42] hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer disabled:opacity-50"
+                    >
+                      {isLoadingMoreClients ? 'Cargando más...' : 'Cargar más clientes'}
+                    </button>
+                  </div>
+                )}
                 {filteredUsers.length === 0 && (
                   isLoadingClients ? (
                     <div className="p-3 text-center text-xs text-slate-500 dark:text-slate-300 flex items-center justify-center gap-2">

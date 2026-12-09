@@ -415,7 +415,7 @@
       "properties": {
         "id": { "type": "string", "description": "ID determinístico del bucket" },
         "complexId": { "type": "string", "description": "ID canónico del complejo" },
-        "grain": { "type": "string", "enum": ["day", "week", "month"], "description": "Granularidad temporal" },
+        "grain": { "type": "string", "enum": ["day", "week", "month", "total"], "description": "Granularidad temporal" },
         "periodKey": { "type": "string", "maxLength": 20, "description": "Clave de período" },
         "newUsersCount": { "type": "number", "description": "Cantidad de altas en el período" },
         "activePlayersCount": { "type": "number", "description": "Jugadores activos únicos en el período" },
@@ -430,7 +430,7 @@
       "properties": {
         "id": { "type": "string", "description": "ID determinístico del miembro en el bucket" },
         "complexId": { "type": "string", "description": "ID canónico del complejo" },
-        "grain": { "type": "string", "enum": ["day", "week", "month"], "description": "Granularidad temporal" },
+        "grain": { "type": "string", "enum": ["day", "week", "month", "total"], "description": "Granularidad temporal" },
         "periodKey": { "type": "string", "maxLength": 20, "description": "Clave de período" },
         "identityKey": { "type": "string", "description": "Identidad deduplicada dentro del bucket" }
       },

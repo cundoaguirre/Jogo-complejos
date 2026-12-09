@@ -44,6 +44,44 @@ import type {
   BookingPaymentRow,
   CreateMatchModalProps,
 } from '../types/agenda.types';
+import {
+  fetchClientById,
+  subscribeToClientsCacheInvalidation,
+} from '../../../lib/clients';
+import { fetchUsersDirectoryPage } from '../../users/data/usersDirectoryRepository';
+import { validateUniquePhoneForClient } from '../../users/data/usersClientService';
+import { subscribeToUsersCacheInvalidation } from '../../users/data/usersSharedCache';
+import type { UsersBootstrapAdapter } from '../../users/data/usersBootstrap';
+import type {
+  UserDirectoryListItem,
+  UsersDirectoryPageCursor,
+} from '../../users/types/users.types';
+
+export function mapDirectoryItemToSelectorUser(item: UserDirectoryListItem): User {
+  const resolvedId = item.clientId
+    ? item.clientId
+    : item.normalizedPhone
+    ? `derived_phone_${item.normalizedPhone}`
+    : `derived_${item.identityKey || item.id}`;
+  const historicalIds = Array.isArray(item.rawDoc?.historicalIds)
+    ? item.rawDoc.historicalIds
+    : Array.isArray(item.userForModal?.historicalIds)
+    ? item.userForModal.historicalIds
+    : [];
+  const status = item.rawDoc?.status || item.userForModal?.status || 'activo';
+  return {
+    id: resolvedId,
+    name: item.name || 'Cliente',
+    phone: item.phone || '',
+    email: item.email || '',
+    status,
+    canonicalId: item.canonicalId || undefined,
+    canonicalName: item.name || undefined,
+    historicalId: historicalIds[0] || item.userForModal?.historicalId || undefined,
+    historicalIds,
+    isDerived: item.kind === 'derived',
+  };
+}
 
 export interface ResolveModalInitialTemporalInput {
   initialData?: any;
@@ -461,7 +499,15 @@ export function useCreateMatchModal({
   isOpen,
   onClose,
   courts,
-  users,
+  users = [],
+  clientSourceMode,
+  directoryQueryAdapter,
+  bootstrapAdapter,
+  onHydrateClientById,
+  onValidateUniquePhone,
+  isLoadingClients: propIsLoadingClients = false,
+  clientsError: propClientsError = null,
+  onRetryClients: propOnRetryClients,
   onCreate,
   onQuickAddUser,
   initialData,
@@ -469,6 +515,12 @@ export function useCreateMatchModal({
   bookingQueryAdapter,
 }: CreateMatchModalProps) {
   const { isStaff } = useFirebase();
+  const providedUsers = Array.isArray(users) ? users : [];
+  const cleanComplexId = String(complexId || '').trim();
+  const resolvedClientSourceMode: 'directory' | 'provided' =
+    clientSourceMode ??
+    (Boolean(cleanComplexId) && providedUsers.length === 0 ? 'directory' : 'provided');
+  const isDirectoryMode = resolvedClientSourceMode === 'directory' && Boolean(cleanComplexId);
 
   const [step, setStep] = useState<1 | 2>(1);
   const [bookingPayments, setBookingPayments] = useState<BookingPaymentRow[]>([
@@ -534,7 +586,17 @@ export function useCreateMatchModal({
 
   const userSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [userSearch, setUserSearch] = useState('');
+  const [debouncedUserSearch, setDebouncedUserSearch] = useState('');
   const [isSelectUserOpen, setIsSelectUserOpen] = useState(false);
+
+  const [directoryItems, setDirectoryItems] = useState<UserDirectoryListItem[]>([]);
+  const [directoryCursor, setDirectoryCursor] = useState<UsersDirectoryPageCursor | null>(null);
+  const [hasMoreDirectoryClients, setHasMoreDirectoryClients] = useState(false);
+  const [isLoadingDirectoryClients, setIsLoadingDirectoryClients] = useState(false);
+  const [isLoadingMoreDirectoryClients, setIsLoadingMoreDirectoryClients] = useState(false);
+  const [directoryClientsError, setDirectoryClientsError] = useState<Error | null>(null);
+  const [directoryReloadSeq, setDirectoryReloadSeq] = useState(0);
+  const [hydratedSelectedHost, setHydratedSelectedHost] = useState<User | null>(null);
 
   const [isAddingNewUser, setIsAddingNewUser] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -558,6 +620,206 @@ export function useCreateMatchModal({
   const [isBookingClientSearchOpen, setIsBookingClientSearchOpen] = useState(false);
   const bookingClientBoxRef = useRef<HTMLDivElement | null>(null);
   const bookingSheetDragControls = useDragControls();
+
+  const retryDirectoryClients = useCallback(() => {
+    setDirectoryReloadSeq((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    const trimmed = userSearch.trim();
+    if (!trimmed) {
+      setDebouncedUserSearch('');
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedUserSearch(userSearch);
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [userSearch]);
+
+  useEffect(() => {
+    if (!isOpen || !isDirectoryMode || !cleanComplexId) {
+      return;
+    }
+    const bump = () => setDirectoryReloadSeq((n) => n + 1);
+    const unsubUsers = subscribeToUsersCacheInvalidation(cleanComplexId, bump);
+    const unsubClients = subscribeToClientsCacheInvalidation(cleanComplexId, bump);
+    return () => {
+      unsubUsers();
+      unsubClients();
+    };
+  }, [isOpen, isDirectoryMode, cleanComplexId]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setDirectoryItems([]);
+      setDirectoryCursor(null);
+      setHasMoreDirectoryClients(false);
+      setDirectoryClientsError(null);
+      setIsLoadingDirectoryClients(false);
+      setIsLoadingMoreDirectoryClients(false);
+      setHydratedSelectedHost(null);
+      return;
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !isDirectoryMode || !cleanComplexId) return;
+    const shouldQueryDirectory =
+      isSelectUserOpen || isBookingClientSearchOpen || debouncedUserSearch.trim().length > 0;
+    if (!shouldQueryDirectory) return;
+
+    const controller = new AbortController();
+    setIsLoadingDirectoryClients(true);
+    setDirectoryClientsError(null);
+    setDirectoryCursor(null);
+    setHasMoreDirectoryClients(false);
+
+    fetchUsersDirectoryPage({
+      complexId: cleanComplexId,
+      search: debouncedUserSearch,
+      pageSize: 15,
+      forceRefresh: directoryReloadSeq > 0,
+      temporalContext: venue ?? undefined,
+      signal: controller.signal,
+      adapter: directoryQueryAdapter,
+      bootstrapAdapter,
+    })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setDirectoryItems(res.items);
+        setDirectoryCursor(res.nextCursor);
+        setHasMoreDirectoryClients(res.hasMore);
+        setIsLoadingDirectoryClients(false);
+      })
+      .catch((err: any) => {
+        if (controller.signal.aborted || err?.name === 'AbortError') return;
+        setDirectoryClientsError(
+          err instanceof Error ? err : new Error(String(err || 'Error al cargar clientes'))
+        );
+        setIsLoadingDirectoryClients(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    isOpen,
+    isDirectoryMode,
+    cleanComplexId,
+    isSelectUserOpen,
+    isBookingClientSearchOpen,
+    debouncedUserSearch,
+    directoryReloadSeq,
+    directoryQueryAdapter,
+    bootstrapAdapter,
+    venue,
+  ]);
+
+  const handleLoadMoreDirectoryClients = useCallback(async () => {
+    if (
+      !isDirectoryMode ||
+      !cleanComplexId ||
+      !directoryCursor ||
+      !hasMoreDirectoryClients ||
+      isLoadingDirectoryClients ||
+      isLoadingMoreDirectoryClients
+    ) {
+      return;
+    }
+    setIsLoadingMoreDirectoryClients(true);
+    try {
+      const res = await fetchUsersDirectoryPage({
+        complexId: cleanComplexId,
+        search: debouncedUserSearch,
+        pageSize: 15,
+        cursor: directoryCursor,
+        temporalContext: venue ?? undefined,
+        adapter: directoryQueryAdapter,
+        bootstrapAdapter,
+      });
+      setDirectoryItems((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        const next = [...prev];
+        for (const item of res.items) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            next.push(item);
+          }
+        }
+        return next;
+      });
+      setDirectoryCursor(res.nextCursor);
+      setHasMoreDirectoryClients(res.hasMore);
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        setDirectoryClientsError(
+          err instanceof Error ? err : new Error(String(err || 'Error al cargar más clientes'))
+        );
+      }
+    } finally {
+      setIsLoadingMoreDirectoryClients(false);
+    }
+  }, [
+    isDirectoryMode,
+    cleanComplexId,
+    directoryCursor,
+    hasMoreDirectoryClients,
+    isLoadingDirectoryClients,
+    isLoadingMoreDirectoryClients,
+    debouncedUserSearch,
+    venue,
+    directoryQueryAdapter,
+    bootstrapAdapter,
+  ]);
+
+  useEffect(() => {
+    const cleanHostId = data?.host_id !== undefined && data?.host_id !== null ? String(data.host_id).trim() : '';
+    if (!isOpen || !isDirectoryMode || !cleanComplexId || !isValidPersistedUserId(cleanHostId)) {
+      if (!cleanHostId || !isValidPersistedUserId(cleanHostId)) {
+        setHydratedSelectedHost(null);
+      }
+      return;
+    }
+    if (hydratedSelectedHost && String(hydratedSelectedHost.id) === cleanHostId) {
+      return;
+    }
+
+    let cancelled = false;
+    const hydratePromise = onHydrateClientById
+      ? onHydrateClientById({ complexId: cleanComplexId, clientId: cleanHostId })
+      : fetchClientById({ complexId: cleanComplexId, clientId: cleanHostId, allowHidden: true }).then(
+          (res) => (res.client as User | null) ?? null
+        );
+
+    hydratePromise
+      .then((client) => {
+        if (cancelled || !client) return;
+        setHydratedSelectedHost(client);
+        setData((prev: any) => {
+          if (!prev || String(prev.host_id || '').trim() !== cleanHostId) return prev;
+          return {
+            ...prev,
+            clientName: client.name || prev.clientName || '',
+            clientPhone: client.phone ?? prev.clientPhone ?? '',
+            clientEmail: client.email ?? prev.clientEmail ?? '',
+            canonicalId: client.canonicalId ?? prev.canonicalId,
+            canonicalName: client.canonicalName ?? prev.canonicalName,
+            historicalId: client.historicalId ?? prev.historicalId,
+            historicalIds: client.historicalIds ?? prev.historicalIds,
+          };
+        });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          console.warn('[useCreateMatchModal] Error hidratando cliente seleccionado:', err);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isDirectoryMode, cleanComplexId, data?.host_id, hydratedSelectedHost, onHydrateClientById]);
 
   // Escuchar cambios de orden de métodos emitidos globalmente
   useEffect(() => {
@@ -1228,7 +1490,14 @@ export function useCreateMatchModal({
       }
     }
 
-    const selectedHost = users.find((u) => String(u.id) === String(data.host_id));
+    const directorySelectorUsersList = directoryItems.map(mapDirectoryItemToSelectorUser);
+    const activeUsersPool = isDirectoryMode ? directorySelectorUsersList : providedUsers;
+    const selectedHost =
+      (hydratedSelectedHost && String(hydratedSelectedHost.id) === String(data.host_id)
+        ? hydratedSelectedHost
+        : undefined) ||
+      activeUsersPool.find((u) => String(u.id) === String(data.host_id)) ||
+      providedUsers.find((u) => String(u.id) === String(data.host_id));
     const hasPendingPayment = finalPayments.some(
       (p) => p.method === 'Pendiente' && (Number(p.amount) || 0) > 0
     );
@@ -1426,10 +1695,37 @@ export function useCreateMatchModal({
   };
 
   const handleSaveFromNewUserModal = async (userData: any) => {
+    if (isDirectoryMode && cleanComplexId) {
+      if (onValidateUniquePhone) {
+        await onValidateUniquePhone({
+          complexId: cleanComplexId,
+          phone: String(userData?.phone || ''),
+        });
+      } else {
+        await validateUniquePhoneForClient({
+          complexId: cleanComplexId,
+          phone: String(userData?.phone || ''),
+          directoryAdapter: directoryQueryAdapter,
+        });
+      }
+    }
+
     const { assignedId, userPayload } = await executeQuickAddUserFlow({
       userData,
       onQuickAddUser,
     });
+
+    const createdUser: User = {
+      id: assignedId,
+      name: userPayload.name,
+      phone: userPayload.phone,
+      email: userPayload.email,
+      status: userPayload.status || 'activo',
+    };
+    setHydratedSelectedHost(createdUser);
+    if (isDirectoryMode) {
+      setDirectoryReloadSeq((n) => n + 1);
+    }
 
     setData((prev: any) => ({
       ...prev,
@@ -1487,7 +1783,20 @@ export function useCreateMatchModal({
     }
   };
 
-  const selectedHost = users.find((u) => String(u.id) === String(data.host_id));
+  const directorySelectorUsers = useMemo(
+    () => directoryItems.map(mapDirectoryItemToSelectorUser),
+    [directoryItems]
+  );
+
+  const selectedHost =
+    (hydratedSelectedHost && String(hydratedSelectedHost.id) === String(data.host_id)
+      ? hydratedSelectedHost
+      : undefined) ||
+    (isDirectoryMode ? directorySelectorUsers : providedUsers).find(
+      (u) => String(u.id) === String(data.host_id)
+    ) ||
+    providedUsers.find((u) => String(u.id) === String(data.host_id));
+
   const hasClient = Boolean(
     (selectedHost && selectedHost.id) ||
       (data.clientName && String(data.clientName).trim())
@@ -1524,23 +1833,34 @@ export function useCreateMatchModal({
     return computeEndTime(data.time || '18:00', selectedDuration);
   }, [data.date, data.time, selectedDuration, complexSchedule]);
 
-  const filteredUsers = useMemo(
-    () =>
-      users.filter((u) => {
-        if (!u || isUserHiddenForComplex(u, complexId)) return false;
-        if (!userSearch) return true;
-        const term = userSearch.toLowerCase();
-        return (
-          u.name.toLowerCase().includes(term) ||
-          (u.canonicalName && u.canonicalName.toLowerCase().includes(term)) ||
-          (u.phone && u.phone.includes(term))
-        );
-      }),
-    [users, complexId, userSearch]
-  );
+  const filteredUsers = useMemo(() => {
+    if (isDirectoryMode) {
+      return directorySelectorUsers;
+    }
+    return providedUsers.filter((u) => {
+      if (!u || isUserHiddenForComplex(u, complexId)) return false;
+      if (!userSearch) return true;
+      const term = userSearch.toLowerCase();
+      return (
+        u.name.toLowerCase().includes(term) ||
+        (u.canonicalName && u.canonicalName.toLowerCase().includes(term)) ||
+        (u.phone && u.phone.includes(term))
+      );
+    });
+  }, [isDirectoryMode, directorySelectorUsers, providedUsers, complexId, userSearch]);
+
+  const effectiveIsLoadingClients = isDirectoryMode
+    ? isLoadingDirectoryClients
+    : Boolean(propIsLoadingClients);
+  const effectiveClientsError = isDirectoryMode ? directoryClientsError : propClientsError ?? null;
+  const effectiveRetryClients = isDirectoryMode ? retryDirectoryClients : propOnRetryClients;
+  const hasMoreClients = isDirectoryMode ? hasMoreDirectoryClients : false;
+  const isLoadingMoreClients = isDirectoryMode ? isLoadingMoreDirectoryClients : false;
+  const onLoadMoreClients = isDirectoryMode ? handleLoadMoreDirectoryClients : undefined;
 
   return {
     isStaff,
+    isDirectoryMode,
     step,
     setStep,
     data,
@@ -1566,6 +1886,12 @@ export function useCreateMatchModal({
     setUserSearch,
     userSearchInputRef,
     filteredUsers,
+    effectiveIsLoadingClients,
+    effectiveClientsError,
+    effectiveRetryClients,
+    hasMoreClients,
+    isLoadingMoreClients,
+    onLoadMoreClients,
     isAddingNewUser,
     setIsAddingNewUser,
     hasClient,

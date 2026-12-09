@@ -40,6 +40,7 @@ import {
   buildStatsBucketDocId,
   buildStatsMemberDocId,
   getStatsGrainKeysForYmd,
+  getTotalStatsGrainKey,
   resolveCreatedAtMs,
   resolveRegistrationYmd,
 } from '../domain/userPeriods';
@@ -124,32 +125,6 @@ export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWri
         }
         return Array.from(seen.entries()).map(([id, data]) => ({ id, data }));
       } catch (error: any) {
-        const code = String(error?.code ?? '').toLowerCase();
-        const msg = String(error?.message ?? '').toLowerCase();
-        if (
-          code === 'failed-precondition' ||
-          code.includes('failed-precondition') ||
-          msg.includes('requires an index')
-        ) {
-          try {
-            const wanted = new Set(lookupKeys);
-            const fallbackSnap = await getDocs(
-              query(collection(db, colName), where('complexId', '==', complexId))
-            );
-            const out: Array<{ id: string; data: Record<string, any> }> = [];
-            for (const s of fallbackSnap.docs) {
-              const data = s.data() as Record<string, any>;
-              const keys: string[] = Array.isArray(data?.lookupKeys) ? data.lookupKeys : [];
-              if (keys.some((k) => wanted.has(k))) {
-                out.push({ id: s.id, data });
-                if (out.length >= limitCount) break;
-              }
-            }
-            return out;
-          } catch (fallbackErr) {
-            rethrowIfPermissionDenied(fallbackErr, OperationType.LIST, colName);
-          }
-        }
         rethrowIfPermissionDenied(error, OperationType.LIST, colName);
       }
     },
@@ -285,6 +260,7 @@ async function resolveOrBuildDirectoryDoc(params: {
 }): Promise<{
   doc: ComplexUserDirectoryDoc;
   obsoleteDocIds: string[];
+  existed: boolean;
 }> {
   const { complexId, identity, adapter, nowMs, temporalContext } = params;
   const directDocId = buildDirectoryDocId(complexId, identity.identityKey);
@@ -297,7 +273,7 @@ async function resolveOrBuildDirectoryDoc(params: {
   );
 
   // Check exact deterministic doc if query returned nothing (safety net)
-  let allDocs: ComplexUserDirectoryDoc[] = matches
+  const allDocs: ComplexUserDirectoryDoc[] = matches
     .filter((m) => String(m.data?.complexId || '').trim() === complexId)
     .map((m) => ({ id: m.id, ...(m.data as any) }) as ComplexUserDirectoryDoc);
 
@@ -329,6 +305,7 @@ async function resolveOrBuildDirectoryDoc(params: {
         nowMs,
       }),
       obsoleteDocIds: [],
+      existed: false,
     };
   }
 
@@ -346,7 +323,242 @@ async function resolveOrBuildDirectoryDoc(params: {
     obsoleteDocIds.push(allDocs[i].id);
   }
 
-  return { doc: primary, obsoleteDocIds };
+  return { doc: primary, obsoleteDocIds, existed: true };
+}
+
+type ProjectionWriteItem = {
+  kind: 'set' | 'delete';
+  collectionName: string;
+  docId: string;
+  data?: Record<string, any>;
+  merge?: boolean;
+};
+
+function getLatestBufferedDocData(
+  writeBuffer: ReadonlyArray<ProjectionWriteItem>,
+  collectionName: string,
+  docId: string
+): { found: boolean; data?: Record<string, any> } {
+  for (let i = writeBuffer.length - 1; i >= 0; i -= 1) {
+    const item = writeBuffer[i];
+    if (item.collectionName === collectionName && item.docId === docId) {
+      return item.kind === 'set' ? { found: true, data: item.data } : { found: true, data: undefined };
+    }
+  }
+  return { found: false };
+}
+
+type BucketTransition = {
+  grain: UsersStatsGrain;
+  periodKey: string;
+  identityKey: string;
+  addPlayedBookingId?: string;
+  removePlayedBookingId?: string;
+  addOrganizedBookingId?: string;
+  removeOrganizedBookingId?: string;
+};
+
+async function applyMemberBookingTransitions(params: {
+  complexId: string;
+  transitions: BucketTransition[];
+  adapter: UsersProjectionWriteAdapter;
+  nowMs: number;
+  writeBuffer: ProjectionWriteItem[];
+}): Promise<boolean> {
+  const { complexId, transitions, adapter, nowMs, writeBuffer } = params;
+  if (transitions.length === 0) return false;
+
+  const groupedTransitions = new Map<
+    string,
+    {
+      grain: UsersStatsGrain;
+      periodKey: string;
+      identityKey: string;
+      addPlayed: Set<string>;
+      remPlayed: Set<string>;
+      addOrg: Set<string>;
+      remOrg: Set<string>;
+    }
+  >();
+
+  for (const t of transitions) {
+    const k = `${t.grain}::${t.periodKey}::${t.identityKey}`;
+    let g = groupedTransitions.get(k);
+    if (!g) {
+      g = {
+        grain: t.grain,
+        periodKey: t.periodKey,
+        identityKey: t.identityKey,
+        addPlayed: new Set(),
+        remPlayed: new Set(),
+        addOrg: new Set(),
+        remOrg: new Set(),
+      };
+      groupedTransitions.set(k, g);
+    }
+    if (t.addPlayedBookingId) g.addPlayed.add(t.addPlayedBookingId);
+    if (t.removePlayedBookingId) g.remPlayed.add(t.removePlayedBookingId);
+    if (t.addOrganizedBookingId) g.addOrg.add(t.addOrganizedBookingId);
+    if (t.removeOrganizedBookingId) g.remOrg.add(t.removeOrganizedBookingId);
+  }
+
+  const bucketCache = new Map<string, ComplexUserStatsBucketDoc>();
+  const changedBucketIds = new Set<string>();
+
+  for (const g of groupedTransitions.values()) {
+    const bucketDocId = buildStatsBucketDocId(complexId, g.grain, g.periodKey);
+    const memberDocId = buildStatsMemberDocId(complexId, g.grain, g.periodKey, g.identityKey);
+
+    let bucketDoc = bucketCache.get(bucketDocId);
+    if (!bucketDoc) {
+      const stagedBucket = getLatestBufferedDocData(
+        writeBuffer,
+        USERS_STATS_BUCKETS_COLLECTION,
+        bucketDocId
+      );
+      if (stagedBucket.found) {
+        bucketDoc = stagedBucket.data
+          ? {
+              id: bucketDocId,
+              complexId,
+              grain: g.grain,
+              periodKey: g.periodKey,
+              newUsersCount: Number(stagedBucket.data.newUsersCount || 0),
+              activePlayersCount: Number(stagedBucket.data.activePlayersCount || 0),
+              organizersCount: Number(stagedBucket.data.organizersCount || 0),
+              updatedAtMs: Number(stagedBucket.data.updatedAtMs || 0),
+            }
+          : buildEmptyStatsBucket(complexId, g.grain, g.periodKey, nowMs);
+      } else {
+        const bSnap = await adapter.getDoc(USERS_STATS_BUCKETS_COLLECTION, bucketDocId);
+        bucketDoc =
+          bSnap.exists && bSnap.data
+            ? {
+                id: bucketDocId,
+                complexId,
+                grain: g.grain,
+                periodKey: g.periodKey,
+                newUsersCount: Number(bSnap.data.newUsersCount || 0),
+                activePlayersCount: Number(bSnap.data.activePlayersCount || 0),
+                organizersCount: Number(bSnap.data.organizersCount || 0),
+                updatedAtMs: Number(bSnap.data.updatedAtMs || 0),
+              }
+            : buildEmptyStatsBucket(complexId, g.grain, g.periodKey, nowMs);
+      }
+      bucketCache.set(bucketDocId, bucketDoc);
+    }
+
+    const stagedMember = getLatestBufferedDocData(
+      writeBuffer,
+      USERS_STATS_MEMBERS_COLLECTION,
+      memberDocId
+    );
+    const existingMemberData = stagedMember.found
+      ? stagedMember.data
+      : (() => undefined)();
+    const mSnap = stagedMember.found
+      ? null
+      : await adapter.getDoc(USERS_STATS_MEMBERS_COLLECTION, memberDocId);
+    const resolvedMemberData = stagedMember.found
+      ? existingMemberData
+      : mSnap && mSnap.exists && mSnap.data
+      ? mSnap.data
+      : undefined;
+
+    const memberDoc: ComplexUserStatsMemberDoc = resolvedMemberData
+      ? {
+          id: memberDocId,
+          complexId,
+          grain: g.grain,
+          periodKey: g.periodKey,
+          identityKey: g.identityKey,
+          registeredRefCount: resolvedMemberData.registeredRefCount ? 1 : 0,
+          playedBookingIds: Array.isArray(resolvedMemberData.playedBookingIds)
+            ? resolvedMemberData.playedBookingIds.map(String)
+            : [],
+          organizedBookingIds: Array.isArray(resolvedMemberData.organizedBookingIds)
+            ? resolvedMemberData.organizedBookingIds.map(String)
+            : [],
+          updatedAtMs: Number(resolvedMemberData.updatedAtMs || 0),
+        }
+      : {
+          id: memberDocId,
+          complexId,
+          grain: g.grain,
+          periodKey: g.periodKey,
+          identityKey: g.identityKey,
+          registeredRefCount: 0,
+          playedBookingIds: [],
+          organizedBookingIds: [],
+          updatedAtMs: nowMs,
+        };
+
+    const wasActive = memberDoc.playedBookingIds.length > 0 ? 1 : 0;
+    const wasOrg = memberDoc.organizedBookingIds.length > 0 ? 1 : 0;
+
+    const nextPlayedSet = new Set(memberDoc.playedBookingIds);
+    g.remPlayed.forEach((id) => nextPlayedSet.delete(id));
+    g.addPlayed.forEach((id) => nextPlayedSet.add(id));
+
+    const nextOrgSet = new Set(memberDoc.organizedBookingIds);
+    g.remOrg.forEach((id) => nextOrgSet.delete(id));
+    g.addOrg.forEach((id) => nextOrgSet.add(id));
+
+    const nextPlayed = Array.from(nextPlayedSet);
+    const nextOrg = Array.from(nextOrgSet);
+    const isActive = nextPlayed.length > 0 ? 1 : 0;
+    const isOrg = nextOrg.length > 0 ? 1 : 0;
+
+    const activeDelta = isActive - wasActive;
+    const orgDelta = isOrg - wasOrg;
+
+    const changedMember =
+      nextPlayed.length !== memberDoc.playedBookingIds.length ||
+      nextOrg.length !== memberDoc.organizedBookingIds.length ||
+      activeDelta !== 0 ||
+      orgDelta !== 0 ||
+      nextPlayed.some((id, idx) => memberDoc.playedBookingIds[idx] !== id) ||
+      nextOrg.some((id, idx) => memberDoc.organizedBookingIds[idx] !== id);
+
+    if (changedMember) {
+      const nextMemberDoc: ComplexUserStatsMemberDoc = {
+        ...memberDoc,
+        playedBookingIds: nextPlayed,
+        organizedBookingIds: nextOrg,
+        updatedAtMs: nowMs,
+      };
+      writeBuffer.push({
+        kind: 'set',
+        collectionName: USERS_STATS_MEMBERS_COLLECTION,
+        docId: memberDocId,
+        data: nextMemberDoc,
+      });
+    }
+
+    if (activeDelta !== 0 || orgDelta !== 0) {
+      bucketDoc = {
+        ...bucketDoc,
+        activePlayersCount: Math.max(0, bucketDoc.activePlayersCount + activeDelta),
+        organizersCount: Math.max(0, bucketDoc.organizersCount + orgDelta),
+        updatedAtMs: nowMs,
+      };
+      bucketCache.set(bucketDocId, bucketDoc);
+      changedBucketIds.add(bucketDocId);
+    }
+  }
+
+  for (const bucketDocId of changedBucketIds) {
+    const bucketDoc = bucketCache.get(bucketDocId);
+    if (!bucketDoc) continue;
+    writeBuffer.push({
+      kind: 'set',
+      collectionName: USERS_STATS_BUCKETS_COLLECTION,
+      docId: bucketDocId,
+      data: bucketDoc,
+    });
+  }
+
+  return changedBucketIds.size > 0;
 }
 
 async function applyStatsMemberRegistrationDelta(params: {
@@ -369,39 +581,59 @@ async function applyStatsMemberRegistrationDelta(params: {
   const bucketDocId = buildStatsBucketDocId(complexId, grain, periodKey);
   const memberDocId = buildStatsMemberDocId(complexId, grain, periodKey, identityKey);
 
+  const stagedBucket = getLatestBufferedDocData(
+    writeBuffer,
+    USERS_STATS_BUCKETS_COLLECTION,
+    bucketDocId
+  );
+  const stagedMember = getLatestBufferedDocData(
+    writeBuffer,
+    USERS_STATS_MEMBERS_COLLECTION,
+    memberDocId
+  );
+
   const [bucketSnap, memberSnap] = await Promise.all([
-    adapter.getDoc(USERS_STATS_BUCKETS_COLLECTION, bucketDocId),
-    adapter.getDoc(USERS_STATS_MEMBERS_COLLECTION, memberDocId),
+    stagedBucket.found
+      ? Promise.resolve(null)
+      : adapter.getDoc(USERS_STATS_BUCKETS_COLLECTION, bucketDocId),
+    stagedMember.found
+      ? Promise.resolve(null)
+      : adapter.getDoc(USERS_STATS_MEMBERS_COLLECTION, memberDocId),
   ]);
 
-  const currentMember: ComplexUserStatsMemberDoc =
-    memberSnap.exists && memberSnap.data
-      ? {
-          id: memberDocId,
-          complexId,
-          grain,
-          periodKey,
-          identityKey,
-          registeredRefCount: memberSnap.data.registeredRefCount ? 1 : 0,
-          playedBookingIds: Array.isArray(memberSnap.data.playedBookingIds)
-            ? memberSnap.data.playedBookingIds.map(String)
-            : [],
-          organizedBookingIds: Array.isArray(memberSnap.data.organizedBookingIds)
-            ? memberSnap.data.organizedBookingIds.map(String)
-            : [],
-          updatedAtMs: Number(memberSnap.data.updatedAtMs || 0),
-        }
-      : {
-          id: memberDocId,
-          complexId,
-          grain,
-          periodKey,
-          identityKey,
-          registeredRefCount: 0,
-          playedBookingIds: [],
-          organizedBookingIds: [],
-          updatedAtMs: nowMs,
-        };
+  const resolvedMemberData = stagedMember.found
+    ? stagedMember.data
+    : memberSnap && memberSnap.exists && memberSnap.data
+    ? memberSnap.data
+    : undefined;
+
+  const currentMember: ComplexUserStatsMemberDoc = resolvedMemberData
+    ? {
+        id: memberDocId,
+        complexId,
+        grain,
+        periodKey,
+        identityKey,
+        registeredRefCount: resolvedMemberData.registeredRefCount ? 1 : 0,
+        playedBookingIds: Array.isArray(resolvedMemberData.playedBookingIds)
+          ? resolvedMemberData.playedBookingIds.map(String)
+          : [],
+        organizedBookingIds: Array.isArray(resolvedMemberData.organizedBookingIds)
+          ? resolvedMemberData.organizedBookingIds.map(String)
+          : [],
+        updatedAtMs: Number(resolvedMemberData.updatedAtMs || 0),
+      }
+    : {
+        id: memberDocId,
+        complexId,
+        grain,
+        periodKey,
+        identityKey,
+        registeredRefCount: 0,
+        playedBookingIds: [],
+        organizedBookingIds: [],
+        updatedAtMs: nowMs,
+      };
 
   const prevRef = currentMember.registeredRefCount ? 1 : 0;
   const delta = nextRegisteredRef - prevRef;
@@ -414,19 +646,24 @@ async function applyStatsMemberRegistrationDelta(params: {
     updatedAtMs: nowMs,
   };
 
-  const currentBucket: ComplexUserStatsBucketDoc =
-    bucketSnap.exists && bucketSnap.data
-      ? {
-          id: bucketDocId,
-          complexId,
-          grain,
-          periodKey,
-          newUsersCount: Number(bucketSnap.data.newUsersCount || 0),
-          activePlayersCount: Number(bucketSnap.data.activePlayersCount || 0),
-          organizersCount: Number(bucketSnap.data.organizersCount || 0),
-          updatedAtMs: Number(bucketSnap.data.updatedAtMs || 0),
-        }
-      : buildEmptyStatsBucket(complexId, grain, periodKey, nowMs);
+  const resolvedBucketData = stagedBucket.found
+    ? stagedBucket.data
+    : bucketSnap && bucketSnap.exists && bucketSnap.data
+    ? bucketSnap.data
+    : undefined;
+
+  const currentBucket: ComplexUserStatsBucketDoc = resolvedBucketData
+    ? {
+        id: bucketDocId,
+        complexId,
+        grain,
+        periodKey,
+        newUsersCount: Number(resolvedBucketData.newUsersCount || 0),
+        activePlayersCount: Number(resolvedBucketData.activePlayersCount || 0),
+        organizersCount: Number(resolvedBucketData.organizersCount || 0),
+        updatedAtMs: Number(resolvedBucketData.updatedAtMs || 0),
+      }
+    : buildEmptyStatsBucket(complexId, grain, periodKey, nowMs);
 
   const nextBucket: ComplexUserStatsBucketDoc = {
     ...currentBucket,
@@ -474,10 +711,6 @@ export async function syncClientProjectionAndStats(params: {
   if (!identity) return;
 
   const isHidden = isClientSoftHiddenInComplex(params.client, cleanComplexId);
-  const prevHidden = params.previousClient
-    ? isClientSoftHiddenInComplex(params.previousClient, cleanComplexId)
-    : false;
-
   const resolved = await resolveOrBuildDirectoryDoc({
     complexId: cleanComplexId,
     identity,
@@ -486,7 +719,19 @@ export async function syncClientProjectionAndStats(params: {
     temporalContext: context,
   });
 
+  const wasHidden = params.previousClient
+    ? isClientSoftHiddenInComplex(params.previousClient, cleanComplexId)
+    : resolved.existed
+      ? Boolean(resolved.doc.hidden)
+      : true;
+
   const regYmd = resolveRegistrationYmd(params.client, context);
+  const prevRegYmd = params.previousClient
+    ? resolveRegistrationYmd(params.previousClient, context)
+    : resolved.existed && resolved.doc.acquisitionDate
+      ? String(resolved.doc.acquisitionDate)
+      : null;
+
   const createdAtMs =
     resolveCreatedAtMs(params.client, context) || resolved.doc.createdAtMs || nowMs;
 
@@ -557,13 +802,7 @@ export async function syncClientProjectionAndStats(params: {
     projectionVersion: USERS_PROJECTION_VERSION,
   };
 
-  const writeBuffer: Array<{
-    kind: 'set' | 'delete';
-    collectionName: string;
-    docId: string;
-    data?: Record<string, any>;
-    merge?: boolean;
-  }> = [
+  const writeBuffer: ProjectionWriteItem[] = [
     {
       kind: 'set',
       collectionName: USERS_DIRECTORY_COLLECTION,
@@ -582,27 +821,99 @@ export async function syncClientProjectionAndStats(params: {
     }
   }
 
-  // Sync KPI 'Usuarios' registration buckets
-  if (regYmd) {
-    const grains = getStatsGrainKeysForYmd(regYmd);
-    const nextRegRef: 0 | 1 = isHidden ? 0 : 1;
-    for (const g of grains) {
-      await applyStatsMemberRegistrationDelta({
-        complexId: cleanComplexId,
-        grain: g.grain,
-        periodKey: g.periodKey,
-        identityKey: nextDirectoryDoc.identityKey,
-        nextRegisteredRef: nextRegRef,
-        adapter: params.adapter,
-        nowMs,
-        writeBuffer,
-      });
+  // Sync KPI 'Usuarios' registration buckets (period grains + all-time total bucket)
+  const totalGrain = getTotalStatsGrainKey();
+  const nextRegRef: 0 | 1 = isHidden ? 0 : 1;
+  const regGrainsTarget: Array<{ grain: UsersStatsGrain; periodKey: string }> = [
+    ...(regYmd ? getStatsGrainKeysForYmd(regYmd) : []),
+    totalGrain,
+  ];
+  const regTargetKeys = new Set(regGrainsTarget.map((g) => `${g.grain}::${g.periodKey}`));
+
+  if (prevRegYmd && prevRegYmd !== regYmd) {
+    for (const pg of getStatsGrainKeysForYmd(prevRegYmd)) {
+      if (!regTargetKeys.has(`${pg.grain}::${pg.periodKey}`)) {
+        await applyStatsMemberRegistrationDelta({
+          complexId: cleanComplexId,
+          grain: pg.grain,
+          periodKey: pg.periodKey,
+          identityKey: nextDirectoryDoc.identityKey,
+          nextRegisteredRef: 0,
+          adapter: params.adapter,
+          nowMs,
+          writeBuffer,
+        });
+      }
     }
   }
 
+  for (const g of regGrainsTarget) {
+    await applyStatsMemberRegistrationDelta({
+      complexId: cleanComplexId,
+      grain: g.grain,
+      periodKey: g.periodKey,
+      identityKey: nextDirectoryDoc.identityKey,
+      nextRegisteredRef: nextRegRef,
+      adapter: params.adapter,
+      nowMs,
+      writeBuffer,
+    });
+  }
+
+  // Sync KPI 'Activos' / 'Organizadores' when hiding or reactivating/merging summaries
+  const bookingTransitions: BucketTransition[] = [];
+  const shouldRemoveSummariesFromStats = isHidden && (resolved.existed || !wasHidden);
+  const shouldEnsureSummariesInStats = !isHidden && (wasHidden || resolved.obsoleteDocIds.length > 0);
+
+  if (shouldRemoveSummariesFromStats || shouldEnsureSummariesInStats) {
+    for (const [bId, entry] of Object.entries(nextDirectoryDoc.bookingSummaries || {})) {
+      if (!entry || entry.c === 1) continue;
+      const isElapsed = entry.endMs !== null && entry.endMs <= nowMs;
+      const isPlayed = entry.p === 1 || isElapsed;
+      const isOrg = entry.o === 1;
+      if (!isPlayed && !isOrg) continue;
+
+      const summaryGrains: Array<{ grain: UsersStatsGrain; periodKey: string }> = [
+        ...(entry.d ? getStatsGrainKeysForYmd(entry.d) : []),
+        totalGrain,
+      ];
+
+      for (const g of summaryGrains) {
+        bookingTransitions.push({
+          grain: g.grain,
+          periodKey: g.periodKey,
+          identityKey: nextDirectoryDoc.identityKey,
+          ...(shouldRemoveSummariesFromStats
+            ? {
+                ...(isPlayed ? { removePlayedBookingId: bId } : {}),
+                ...(isOrg ? { removeOrganizedBookingId: bId } : {}),
+              }
+            : {
+                ...(isPlayed ? { addPlayedBookingId: bId } : {}),
+                ...(isOrg ? { addOrganizedBookingId: bId } : {}),
+              }),
+        });
+      }
+    }
+  }
+
+  await applyMemberBookingTransitions({
+    complexId: cleanComplexId,
+    transitions: bookingTransitions,
+    adapter: params.adapter,
+    nowMs,
+    writeBuffer,
+  });
+
+  const wroteStats = writeBuffer.some(
+    (w) =>
+      w.collectionName === USERS_STATS_BUCKETS_COLLECTION ||
+      w.collectionName === USERS_STATS_MEMBERS_COLLECTION
+  );
+
   await commitWrites(params.adapter, writeBuffer);
   invalidateUsersModuleCache(cleanComplexId, {
-    affectsStats: Boolean(regYmd) && (!params.previousClient || isHidden !== prevHidden),
+    affectsStats: wroteStats || isHidden !== wasHidden || !resolved.existed,
     affectsDirectory: true,
     reason: isHidden ? 'client_hidden' : 'client_synced',
   });
@@ -654,24 +965,9 @@ export async function syncBookingProjectionAndStats(params: {
   const afterByIdentity = new Map(afterIdentities.map((i) => [i.identityKey, i]));
   const beforeByIdentity = new Map(beforeIdentities.map((i) => [i.identityKey, i]));
 
-  const writeBuffer: Array<{
-    kind: 'set' | 'delete';
-    collectionName: string;
-    docId: string;
-    data?: Record<string, any>;
-    merge?: boolean;
-  }> = [];
-
-  type BucketTransition = {
-    grain: UsersStatsGrain;
-    periodKey: string;
-    identityKey: string;
-    addPlayedBookingId?: string;
-    removePlayedBookingId?: string;
-    addOrganizedBookingId?: string;
-    removeOrganizedBookingId?: string;
-  };
+  const writeBuffer: ProjectionWriteItem[] = [];
   const memberTransitions: BucketTransition[] = [];
+  const totalGrain = getTotalStatsGrainKey();
 
   for (const [identityKey, identity] of allIdentitiesMap.entries()) {
     const resolved = await resolveOrBuildDirectoryDoc({
@@ -684,7 +980,9 @@ export async function syncBookingProjectionAndStats(params: {
 
     const dirDoc = resolved.doc;
     const prevSummaries = { ...(dirDoc.bookingSummaries || {}) };
-    const beforeEntry = prevSummaries[cleanBookingId] ||
+    const projectedBeforeEntry = prevSummaries[cleanBookingId] || null;
+    const beforeEntry =
+      projectedBeforeEntry ||
       (beforeByIdentity.has(identityKey) && params.beforeBooking
         ? buildBookingSummaryEntry({
             booking: params.beforeBooking,
@@ -778,10 +1076,18 @@ export async function syncBookingProjectionAndStats(params: {
     const beforeYmd = beforeEntry?.d || null;
     const afterYmd = afterEntry?.d || null;
 
-    const wasPlayed = Boolean(!isHiddenClient && beforeEntry && beforeEntry.c === 0 && beforeEntry.p === 1);
+    // When booking wasn't yet projected in dirDoc.bookingSummaries (and still has an active afterEntry),
+    // treat wasPlayed/wasOrg as false so idempotent addPlayed/addOrganized transitions still run.
+    const priorEntryForDelta = projectedBeforeEntry || (!afterEntry ? beforeEntry : null);
+
+    const wasPlayed = Boolean(
+      !isHiddenClient && priorEntryForDelta && priorEntryForDelta.c === 0 && priorEntryForDelta.p === 1
+    );
     const isPlayed = Boolean(!isHiddenClient && afterEntry && afterEntry.c === 0 && afterEntry.p === 1);
 
-    const wasOrg = Boolean(!isHiddenClient && beforeEntry && beforeEntry.c === 0 && beforeEntry.o === 1);
+    const wasOrg = Boolean(
+      !isHiddenClient && priorEntryForDelta && priorEntryForDelta.c === 0 && priorEntryForDelta.o === 1
+    );
     const isOrg = Boolean(!isHiddenClient && afterEntry && afterEntry.c === 0 && afterEntry.o === 1);
 
     if (beforeYmd && (wasPlayed || wasOrg)) {
@@ -827,162 +1133,31 @@ export async function syncBookingProjectionAndStats(params: {
         }
       }
     }
-  }
 
-  // Group member transitions by (grain, periodKey, identityKey)
-  const groupedTransitions = new Map<
-    string,
-    {
-      grain: UsersStatsGrain;
-      periodKey: string;
-      identityKey: string;
-      addPlayed: Set<string>;
-      remPlayed: Set<string>;
-      addOrg: Set<string>;
-      remOrg: Set<string>;
-    }
-  >();
-
-  for (const t of memberTransitions) {
-    const k = `${t.grain}::${t.periodKey}::${t.identityKey}`;
-    let g = groupedTransitions.get(k);
-    if (!g) {
-      g = {
-        grain: t.grain,
-        periodKey: t.periodKey,
-        identityKey: t.identityKey,
-        addPlayed: new Set(),
-        remPlayed: new Set(),
-        addOrg: new Set(),
-        remOrg: new Set(),
-      };
-      groupedTransitions.set(k, g);
-    }
-    if (t.addPlayedBookingId) g.addPlayed.add(t.addPlayedBookingId);
-    if (t.removePlayedBookingId) g.remPlayed.add(t.removePlayedBookingId);
-    if (t.addOrganizedBookingId) g.addOrg.add(t.addOrganizedBookingId);
-    if (t.removeOrganizedBookingId) g.remOrg.add(t.removeOrganizedBookingId);
-  }
-
-  // Aggregate bucket deltas across all touched members in each bucket
-  const bucketCache = new Map<string, ComplexUserStatsBucketDoc>();
-
-  for (const g of groupedTransitions.values()) {
-    const bucketDocId = buildStatsBucketDocId(cleanComplexId, g.grain, g.periodKey);
-    const memberDocId = buildStatsMemberDocId(cleanComplexId, g.grain, g.periodKey, g.identityKey);
-
-    let bucketDoc = bucketCache.get(bucketDocId);
-    if (!bucketDoc) {
-      const bSnap = await params.adapter.getDoc(USERS_STATS_BUCKETS_COLLECTION, bucketDocId);
-      bucketDoc =
-        bSnap.exists && bSnap.data
-          ? {
-              id: bucketDocId,
-              complexId: cleanComplexId,
-              grain: g.grain,
-              periodKey: g.periodKey,
-              newUsersCount: Number(bSnap.data.newUsersCount || 0),
-              activePlayersCount: Number(bSnap.data.activePlayersCount || 0),
-              organizersCount: Number(bSnap.data.organizersCount || 0),
-              updatedAtMs: Number(bSnap.data.updatedAtMs || 0),
-            }
-          : buildEmptyStatsBucket(cleanComplexId, g.grain, g.periodKey, nowMs);
-      bucketCache.set(bucketDocId, bucketDoc);
-    }
-
-    const mSnap = await params.adapter.getDoc(USERS_STATS_MEMBERS_COLLECTION, memberDocId);
-    const memberDoc: ComplexUserStatsMemberDoc =
-      mSnap.exists && mSnap.data
-        ? {
-            id: memberDocId,
-            complexId: cleanComplexId,
-            grain: g.grain,
-            periodKey: g.periodKey,
-            identityKey: g.identityKey,
-            registeredRefCount: mSnap.data.registeredRefCount ? 1 : 0,
-            playedBookingIds: Array.isArray(mSnap.data.playedBookingIds)
-              ? mSnap.data.playedBookingIds.map(String)
-              : [],
-            organizedBookingIds: Array.isArray(mSnap.data.organizedBookingIds)
-              ? mSnap.data.organizedBookingIds.map(String)
-              : [],
-            updatedAtMs: Number(mSnap.data.updatedAtMs || 0),
-          }
-        : {
-            id: memberDocId,
-            complexId: cleanComplexId,
-            grain: g.grain,
-            periodKey: g.periodKey,
-            identityKey: g.identityKey,
-            registeredRefCount: 0,
-            playedBookingIds: [],
-            organizedBookingIds: [],
-            updatedAtMs: nowMs,
-          };
-
-    const wasActive = memberDoc.playedBookingIds.length > 0 ? 1 : 0;
-    const wasOrg = memberDoc.organizedBookingIds.length > 0 ? 1 : 0;
-
-    const nextPlayedSet = new Set(memberDoc.playedBookingIds);
-    g.remPlayed.forEach((id) => nextPlayedSet.delete(id));
-    g.addPlayed.forEach((id) => nextPlayedSet.add(id));
-
-    const nextOrgSet = new Set(memberDoc.organizedBookingIds);
-    g.remOrg.forEach((id) => nextOrgSet.delete(id));
-    g.addOrg.forEach((id) => nextOrgSet.add(id));
-
-    const nextPlayed = Array.from(nextPlayedSet);
-    const nextOrg = Array.from(nextOrgSet);
-    const isActive = nextPlayed.length > 0 ? 1 : 0;
-    const isOrg = nextOrg.length > 0 ? 1 : 0;
-
-    const activeDelta = isActive - wasActive;
-    const orgDelta = isOrg - wasOrg;
-
-    const changedMember =
-      nextPlayed.length !== memberDoc.playedBookingIds.length ||
-      nextOrg.length !== memberDoc.organizedBookingIds.length ||
-      activeDelta !== 0 ||
-      orgDelta !== 0;
-
-    if (changedMember) {
-      const nextMemberDoc: ComplexUserStatsMemberDoc = {
-        ...memberDoc,
-        playedBookingIds: nextPlayed,
-        organizedBookingIds: nextOrg,
-        updatedAtMs: nowMs,
-      };
-      writeBuffer.push({
-        kind: 'set',
-        collectionName: USERS_STATS_MEMBERS_COLLECTION,
-        docId: memberDocId,
-        data: nextMemberDoc,
+    if (wasPlayed !== isPlayed || wasOrg !== isOrg) {
+      memberTransitions.push({
+        grain: totalGrain.grain,
+        periodKey: totalGrain.periodKey,
+        identityKey: canonicalIdentityKey,
+        ...(wasPlayed && !isPlayed ? { removePlayedBookingId: cleanBookingId } : {}),
+        ...(isPlayed && !wasPlayed ? { addPlayedBookingId: cleanBookingId } : {}),
+        ...(wasOrg && !isOrg ? { removeOrganizedBookingId: cleanBookingId } : {}),
+        ...(isOrg && !wasOrg ? { addOrganizedBookingId: cleanBookingId } : {}),
       });
     }
-
-    if (activeDelta !== 0 || orgDelta !== 0) {
-      bucketDoc = {
-        ...bucketDoc,
-        activePlayersCount: Math.max(0, bucketDoc.activePlayersCount + activeDelta),
-        organizersCount: Math.max(0, bucketDoc.organizersCount + orgDelta),
-        updatedAtMs: nowMs,
-      };
-      bucketCache.set(bucketDocId, bucketDoc);
-    }
   }
 
-  for (const [bucketDocId, bucketDoc] of bucketCache.entries()) {
-    writeBuffer.push({
-      kind: 'set',
-      collectionName: USERS_STATS_BUCKETS_COLLECTION,
-      docId: bucketDocId,
-      data: bucketDoc,
-    });
-  }
+  const affectsStats = await applyMemberBookingTransitions({
+    complexId: cleanComplexId,
+    transitions: memberTransitions,
+    adapter: params.adapter,
+    nowMs,
+    writeBuffer,
+  });
 
   await commitWrites(params.adapter, writeBuffer);
   invalidateUsersModuleCache(cleanComplexId, {
-    affectsStats: bucketCache.size > 0,
+    affectsStats,
     affectsDirectory: true,
     reason: 'booking_synced',
   });

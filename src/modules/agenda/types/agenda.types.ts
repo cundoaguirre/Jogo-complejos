@@ -16,6 +16,8 @@ import type {
 } from '../../../shared/temporal';
 import type { Court, Match, User } from '../../../types';
 import type { AvailableDurationOption } from '../domain/bookingAvailability';
+import type { UsersDirectoryQueryAdapter } from '../../users/types/users.types';
+import type { UsersBootstrapAdapter } from '../../users/data/usersBootstrap';
 
 // --- Vistas y estado visual de Agenda ---
 
@@ -199,7 +201,12 @@ export interface CreateMatchModalProps {
   isOpen: boolean;
   onClose: () => void;
   courts: Court[];
-  users: User[];
+  users?: User[];
+  clientSourceMode?: 'directory' | 'provided';
+  directoryQueryAdapter?: UsersDirectoryQueryAdapter;
+  bootstrapAdapter?: UsersBootstrapAdapter;
+  onHydrateClientById?: (params: { complexId: string; clientId: string }) => Promise<User | null>;
+  onValidateUniquePhone?: (params: { complexId: string; phone: string }) => Promise<void>;
   isLoadingClients?: boolean;
   clientsError?: { message?: string } | Error | null;
   onRetryClients?: () => void;
@@ -249,6 +256,9 @@ export interface BookingStepOneFormProps {
   isLoadingClients?: boolean;
   clientsError?: { message?: string } | Error | null;
   onRetryClients?: () => void;
+  hasMoreClients?: boolean;
+  isLoadingMoreClients?: boolean;
+  onLoadMoreClients?: () => void;
   onOpenNewUser: () => void;
   allHalfHourSlots: string[];
   displayHours: string[];

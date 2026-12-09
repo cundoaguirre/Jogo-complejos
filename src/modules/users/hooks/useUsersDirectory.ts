@@ -153,6 +153,8 @@ export function useUsersDirectory(params: UseUsersDirectoryParams): UseUsersDire
       const reqId = ++requestIdRef.current;
 
       loadingMoreRef.current = false;
+      nextCursorRef.current = null;
+      setHasMore(false);
       setLoadingMore(false);
       setLoading(true);
       setError(null);
@@ -200,6 +202,8 @@ export function useUsersDirectory(params: UseUsersDirectoryParams): UseUsersDire
       diasFilter,
     };
     latestFiltersRef.current = nextFilters;
+    nextCursorRef.current = null;
+    setHasMore(false);
     loadFirstPage(nextFilters, false);
 
     return () => {

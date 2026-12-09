@@ -2,11 +2,11 @@ import type { Booking, User } from '../../../types';
 import type { ComplexDateRange } from '../../../shared/temporal';
 import type { FinanceTrendBadgeState } from '../../finance/formatters/financeDisplayFormatters';
 
-export type UsersPeriod = 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
+export type UsersPeriod = 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'total';
 
-export type UsersStatsGrain = 'day' | 'week' | 'month';
+export type UsersStatsGrain = 'day' | 'week' | 'month' | 'total';
 
-export type UsersCountFilter = 'total' | '-5' | '-10' | '-20' | '-50';
+export type UsersCountFilter = 'total' | '0-5' | '6-10' | '11-20' | '21-50' | '50+';
 
 export type UsersDaysInactiveFilter = 'total' | '0-15' | '16-30' | '31-60' | '60+';
 
@@ -226,5 +226,5 @@ export interface UsersDirectoryQueryAdapter {
 export const USERS_DIRECTORY_COLLECTION = 'complex_user_directory';
 export const USERS_STATS_BUCKETS_COLLECTION = 'complex_user_stats_buckets';
 export const USERS_STATS_MEMBERS_COLLECTION = 'complex_user_stats_members';
-export const USERS_PROJECTION_VERSION = 1;
+export const USERS_PROJECTION_VERSION = 2;
 export const DEFAULT_USERS_PAGE_SIZE = 10;

@@ -14,8 +14,8 @@ export interface FinanceNavState {
   searchQuery: string;
 }
 
-export type UsersNavPeriod = 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
-export type UsersNavCountFilter = 'total' | '-5' | '-10' | '-20' | '-50';
+export type UsersNavPeriod = 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'total';
+export type UsersNavCountFilter = 'total' | '0-5' | '6-10' | '11-20' | '21-50' | '50+';
 export type UsersNavDaysFilter = 'total' | '0-15' | '16-30' | '31-60' | '60+';
 
 export interface UsersNavState {

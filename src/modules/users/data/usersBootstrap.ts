@@ -11,18 +11,13 @@ import {
   startAfter,
   where,
 } from 'firebase/firestore';
-import { db } from '../../../lib/firebase';
+import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
 import { sharedInFlightCoordinator } from '../../../shared/data';
 import { DEFAULT_COMPLEX_TIMEZONE, type TemporalContext } from '../../../shared/temporal';
 import { buildEmptyStatsBucket, encodeComplexScopeKey } from '../domain/userPeriods';
 import {
-  USERS_DIRECTORY_COLLECTION,
   USERS_PROJECTION_VERSION,
   USERS_STATS_BUCKETS_COLLECTION,
-  USERS_STATS_MEMBERS_COLLECTION,
-  type ComplexUserDirectoryDoc,
-  type ComplexUserStatsBucketDoc,
-  type ComplexUserStatsMemberDoc,
   type UsersProjectionWriteAdapter,
 } from '../types/users.types';
 import {
@@ -33,13 +28,21 @@ import {
 import { createFirestoreUsersProjectionWriteAdapter } from './usersProjectionSync';
 import {
   getUsersCacheEpoch,
+  invalidateUsersModuleCache,
   registerUsersBootstrapResetHandler,
-  registerUsersMemoryInvalidationHook,
 } from './usersSharedCache';
 
 export interface UsersBootstrapMarkerState {
   exists: boolean;
   projectionVersion: number;
+  status?: 'running' | 'completed' | 'failed';
+  phase?: string;
+  clientsProcessed?: number;
+  bookingsProcessed?: number;
+  writesCommitted?: number;
+  totalPlannedWrites?: number;
+  updatedAtMs?: number;
+  completedAtMs?: number;
 }
 
 export interface UsersBootstrapAdapter {
@@ -49,50 +52,15 @@ export interface UsersBootstrapAdapter {
   writeAdapter: UsersProjectionWriteAdapter;
 }
 
-interface MemoryFallbackComplexStore {
-  cacheEpoch: number;
-  directory: Map<string, ComplexUserDirectoryDoc>;
-  buckets: Map<string, ComplexUserStatsBucketDoc>;
-  members: Map<string, ComplexUserStatsMemberDoc>;
-  builtAtMs: number;
-}
-
-const bootstrapModeByComplex = new Map<string, 'firestore' | 'memory_fallback'>();
-const memoryStoreByComplex = new Map<string, MemoryFallbackComplexStore>();
+const readyEpochByComplex = new Map<string, number>();
 
 export function clearUsersBootstrapSession(): void {
-  bootstrapModeByComplex.clear();
-  memoryStoreByComplex.clear();
+  readyEpochByComplex.clear();
 }
 
 registerUsersBootstrapResetHandler(() => {
   clearUsersBootstrapSession();
 });
-
-registerUsersMemoryInvalidationHook((complexId, reason) => {
-  if (reason === 'backfill_completed') return;
-  invalidateUsersMemoryFallbackForComplex(complexId);
-});
-
-export function invalidateUsersMemoryFallbackForComplex(complexId: string): void {
-  const clean = String(complexId || '').trim();
-  if (!clean) return;
-  memoryStoreByComplex.delete(clean);
-  if (bootstrapModeByComplex.get(clean) === 'memory_fallback') {
-    bootstrapModeByComplex.delete(clean);
-  }
-}
-
-export function isUsersMissingIndexError(error: unknown): boolean {
-  const code = String((error as any)?.code ?? '').toLowerCase();
-  const msg = String((error as any)?.message ?? '').toLowerCase();
-  return (
-    code === 'failed-precondition' ||
-    code.includes('failed-precondition') ||
-    msg.includes('requires an index') ||
-    msg.includes('failed-precondition')
-  );
-}
 
 export function isUsersPermissionDeniedError(error: unknown): boolean {
   const code = String((error as any)?.code ?? '').toLowerCase();
@@ -109,126 +77,7 @@ export function buildBackfillMarkerDocId(complexId: string): string {
   return `${encodeComplexScopeKey(complexId)}__backfill_v${USERS_PROJECTION_VERSION}`;
 }
 
-export function isComplexInMemoryFallbackMode(complexId: string): boolean {
-  const clean = String(complexId || '').trim();
-  if (!clean) return false;
-  return bootstrapModeByComplex.get(clean) === 'memory_fallback' && memoryStoreByComplex.has(clean);
-}
-
-export function getMemoryFallbackDirectoryDocs(complexId: string): ComplexUserDirectoryDoc[] | null {
-  const clean = String(complexId || '').trim();
-  if (!clean) return null;
-  const store = memoryStoreByComplex.get(clean);
-  if (!store || store.cacheEpoch !== getUsersCacheEpoch(clean)) return null;
-  return Array.from(store.directory.values());
-}
-
-export function getMemoryFallbackBucket(
-  complexId: string,
-  bucketDocId: string
-): ComplexUserStatsBucketDoc | null {
-  const clean = String(complexId || '').trim();
-  if (!clean) return null;
-  const store = memoryStoreByComplex.get(clean);
-  if (!store || store.cacheEpoch !== getUsersCacheEpoch(clean)) return null;
-  const found = store.buckets.get(bucketDocId);
-  return found ? { ...found } : null;
-}
-
-function getOrCreateMemoryStore(complexId: string): MemoryFallbackComplexStore {
-  const clean = String(complexId || '').trim();
-  const epoch = getUsersCacheEpoch(clean);
-  const existing = memoryStoreByComplex.get(clean);
-  if (existing && existing.cacheEpoch === epoch) {
-    return existing;
-  }
-  const fresh: MemoryFallbackComplexStore = {
-    cacheEpoch: epoch,
-    directory: new Map(),
-    buckets: new Map(),
-    members: new Map(),
-    builtAtMs: Date.now(),
-  };
-  memoryStoreByComplex.set(clean, fresh);
-  return fresh;
-}
-
-export function createInMemoryUsersFallbackWriteAdapter(
-  complexId: string
-): UsersProjectionWriteAdapter {
-  const cleanComplexId = String(complexId || '').trim();
-
-  const getMap = (colName: string) => {
-    const store = getOrCreateMemoryStore(cleanComplexId);
-    if (colName === USERS_DIRECTORY_COLLECTION) return store.directory as Map<string, any>;
-    if (colName === USERS_STATS_BUCKETS_COLLECTION) return store.buckets as Map<string, any>;
-    return store.members as Map<string, any>;
-  };
-
-  return {
-    async getDoc(colName, docId) {
-      const found = getMap(colName).get(docId);
-      return {
-        exists: Boolean(found),
-        id: docId,
-        data: found ? structuredClone(found) : null,
-      };
-    },
-    async setDoc(colName, docId, data, options) {
-      const map = getMap(colName);
-      if (options?.merge) {
-        const prev = map.get(docId) || {};
-        map.set(docId, structuredClone({ ...prev, ...data, id: docId }));
-      } else {
-        map.set(docId, structuredClone({ ...data, id: docId }));
-      }
-    },
-    async deleteDoc(colName, docId) {
-      getMap(colName).delete(docId);
-    },
-    async queryByLookupKeys(colName, cid, lookupKeys, limitCount = 10) {
-      if (cid !== cleanComplexId || !lookupKeys.length) return [];
-      const wanted = new Set(lookupKeys);
-      const out: Array<{ id: string; data: Record<string, any> }> = [];
-      for (const [id, data] of getMap(colName).entries()) {
-        if (String(data?.complexId || '').trim() !== cid) continue;
-        const keys: string[] = Array.isArray(data?.lookupKeys) ? data.lookupKeys : [];
-        if (keys.some((k) => wanted.has(k))) {
-          out.push({ id, data: structuredClone(data) });
-          if (out.length >= limitCount) break;
-        }
-      }
-      return out;
-    },
-    async queryAllInComplex(colName, cid) {
-      if (cid !== cleanComplexId) return [];
-      const out: Array<{ id: string; data: Record<string, any> }> = [];
-      for (const [id, data] of getMap(colName).entries()) {
-        if (String(data?.complexId || '').trim() === cid) {
-          out.push({ id, data: structuredClone(data) });
-        }
-      }
-      return out;
-    },
-    async commitBatchWrites(writes) {
-      for (const w of writes) {
-        if (w.kind === 'delete') {
-          getMap(w.collectionName).delete(w.docId);
-        } else {
-          const map = getMap(w.collectionName);
-          if (w.merge) {
-            const prev = map.get(w.docId) || {};
-            map.set(w.docId, structuredClone({ ...prev, ...(w.data || {}), id: w.docId }));
-          } else {
-            map.set(w.docId, structuredClone({ ...(w.data || {}), id: w.docId }));
-          }
-        }
-      }
-    },
-  };
-}
-
-async function paginateFirestoreCollectionForComplex(params: {
+export async function paginateFirestoreCollectionForComplex(params: {
   collectionName: string;
   complexId: string;
   batchSize: number;
@@ -240,7 +89,7 @@ async function paginateFirestoreCollectionForComplex(params: {
   let cursor: any = null;
   let total = 0;
 
-  for (let page = 0; page < 250; page += 1) {
+  while (true) {
     const qRef = query(
       colRef,
       where('complexId', '==', complexId),
@@ -252,32 +101,28 @@ async function paginateFirestoreCollectionForComplex(params: {
     try {
       snap = await getDocs(qRef);
     } catch (error) {
-      if (!isUsersMissingIndexError(error)) {
-        throw error;
+      if (isUsersPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.LIST, collectionName);
       }
-      const fallbackSnap = await getDocs(query(colRef, where('complexId', '==', complexId)));
-      const sorted = fallbackSnap.docs
-        .map((d) => ({ id: d.id, data: d.data() as Record<string, any> }))
-        .sort((a, b) => a.id.localeCompare(b.id));
-      for (let i = 0; i < sorted.length; i += batchSize) {
-        const chunk = sorted.slice(i, i + batchSize);
-        if (chunk.length > 0) {
-          total += chunk.length;
-          await onBatch(chunk);
-        }
-      }
-      return total;
+      throw error;
     }
 
     const hasMore = snap.docs.length > batchSize;
     const pageDocs = hasMore ? snap.docs.slice(0, batchSize) : snap.docs;
     if (pageDocs.length === 0) break;
 
+    const lastSnap = pageDocs[pageDocs.length - 1];
+    if (cursor && String(lastSnap.id) === String(cursor.id)) {
+      throw new Error(
+        `Cursor estancado paginando ${collectionName} para complejo ${complexId} (id=${String(lastSnap.id)}).`
+      );
+    }
+
     total += pageDocs.length;
     await onBatch(pageDocs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> })));
 
     if (!hasMore) break;
-    cursor = pageDocs[pageDocs.length - 1];
+    cursor = lastSnap;
   }
 
   return total;
@@ -289,19 +134,48 @@ export function createFirestoreUsersBootstrapAdapter(): UsersBootstrapAdapter {
   return {
     async readMarker(complexId) {
       const markerId = buildBackfillMarkerDocId(complexId);
-      const snap = await getDoc(doc(db, USERS_STATS_BUCKETS_COLLECTION, markerId));
-      if (!snap.exists()) {
-        return { exists: false, projectionVersion: 0 };
+      try {
+        const snap = await getDoc(doc(db, USERS_STATS_BUCKETS_COLLECTION, markerId));
+        if (!snap.exists()) {
+          return { exists: false, projectionVersion: 0 };
+        }
+        const data = snap.data() as Record<string, any>;
+        return {
+          exists: true,
+          projectionVersion: Number(data?.projectionVersion || 0),
+          status:
+            data?.status === 'running' || data?.status === 'completed' || data?.status === 'failed'
+              ? data.status
+              : undefined,
+          phase: typeof data?.phase === 'string' ? data.phase : undefined,
+          clientsProcessed:
+            typeof data?.clientsProcessed === 'number' ? data.clientsProcessed : undefined,
+          bookingsProcessed:
+            typeof data?.bookingsProcessed === 'number' ? data.bookingsProcessed : undefined,
+          writesCommitted:
+            typeof data?.writesCommitted === 'number' ? data.writesCommitted : undefined,
+          totalPlannedWrites:
+            typeof data?.totalPlannedWrites === 'number' ? data.totalPlannedWrites : undefined,
+          updatedAtMs: typeof data?.updatedAtMs === 'number' ? data.updatedAtMs : undefined,
+          completedAtMs: typeof data?.completedAtMs === 'number' ? data.completedAtMs : undefined,
+        };
+      } catch (error) {
+        if (isUsersPermissionDeniedError(error)) {
+          handleFirestoreError(error, OperationType.GET, USERS_STATS_BUCKETS_COLLECTION);
+        }
+        throw error;
       }
-      const data = snap.data() as Record<string, any>;
-      return {
-        exists: true,
-        projectionVersion: Number(data?.projectionVersion || 0),
-      };
     },
     async writeMarker(complexId, payload) {
       const markerId = buildBackfillMarkerDocId(complexId);
-      await setDoc(doc(db, USERS_STATS_BUCKETS_COLLECTION, markerId), payload, { merge: true });
+      try {
+        await setDoc(doc(db, USERS_STATS_BUCKETS_COLLECTION, markerId), payload, { merge: true });
+      } catch (error) {
+        if (isUsersPermissionDeniedError(error)) {
+          handleFirestoreError(error, OperationType.WRITE, USERS_STATS_BUCKETS_COLLECTION);
+        }
+        throw error;
+      }
     },
     sourceAdapter: {
       paginateClients: ({ complexId, batchSize, onBatch }) =>
@@ -319,25 +193,122 @@ export function createFirestoreUsersBootstrapAdapter(): UsersBootstrapAdapter {
           onBatch,
         }),
       async listExistingProjectionDocs(collectionName, complexId) {
-        const snap = await getDocs(
-          query(collection(db, collectionName), where('complexId', '==', complexId))
-        );
-        return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
+        const docs: Array<{ id: string; data: Record<string, any> }> = [];
+        await paginateFirestoreCollectionForComplex({
+          collectionName,
+          complexId,
+          batchSize: 250,
+          onBatch: (batch) => {
+            docs.push(...batch);
+          },
+        });
+        return docs;
       },
     },
     writeAdapter: firestoreWriteAdapter,
   };
 }
 
+function isMarkerCompleteForCurrentVersion(marker: UsersBootstrapMarkerState): boolean {
+  if (!marker.exists) return false;
+  if (Number(marker.projectionVersion || 0) < USERS_PROJECTION_VERSION) return false;
+  if (marker.status === 'running' || marker.status === 'failed') return false;
+  return marker.status === 'completed' || marker.status === undefined;
+}
+
+async function runCheckpointedBackfill(params: {
+  complexId: string;
+  adapter: UsersBootstrapAdapter;
+  temporalContext?: TemporalContext;
+  now?: Date;
+  skipInvalidation?: boolean;
+}): Promise<BackfillComplexUsersResult> {
+  const { complexId, adapter, temporalContext, now, skipInvalidation = true } = params;
+  const markerId = buildBackfillMarkerDocId(complexId);
+  const startedAtMs = Date.now();
+
+  const buildBaseMarkerPayload = (
+    status: 'running' | 'completed' | 'failed',
+    extra: Record<string, any> = {}
+  ) => ({
+    ...buildEmptyStatsBucket(complexId, 'day', `backfill_v${USERS_PROJECTION_VERSION}`, Date.now()),
+    id: markerId,
+    kind: 'backfill_marker',
+    projectionVersion: USERS_PROJECTION_VERSION,
+    status,
+    startedAtMs,
+    updatedAtMs: Date.now(),
+    ...extra,
+  });
+
+  await adapter.writeMarker(
+    complexId,
+    buildBaseMarkerPayload('running', {
+      phase: 'starting',
+    })
+  );
+
+  try {
+    const result = await backfillComplexUsersDirectoryAndAggregates({
+      complexId,
+      sourceAdapter: adapter.sourceAdapter,
+      writeAdapter: adapter.writeAdapter,
+      temporalContext: temporalContext ?? DEFAULT_COMPLEX_TIMEZONE,
+      now,
+      skipInvalidation,
+      onPhaseChange: async (progress) => {
+        await adapter.writeMarker(
+          complexId,
+          buildBaseMarkerPayload('running', {
+            phase: progress.phase,
+            clientsProcessed: progress.clientsProcessed,
+            bookingsProcessed: progress.bookingsProcessed,
+            writesCommitted: progress.writesCommitted,
+            totalPlannedWrites: progress.totalPlannedWrites,
+          })
+        );
+      },
+    });
+
+    const totalPlannedWrites =
+      result.directoryDocsWritten + result.statsBucketsWritten + result.statsMembersWritten;
+    await adapter.writeMarker(
+      complexId,
+      buildBaseMarkerPayload('completed', {
+        phase: 'completed',
+        clientsProcessed: result.clientsProcessed,
+        bookingsProcessed: result.bookingsProcessed,
+        writesCommitted: totalPlannedWrites,
+        totalPlannedWrites,
+        completedAtMs: Date.now(),
+      })
+    );
+
+    return result;
+  } catch (error: any) {
+    try {
+      await adapter.writeMarker(
+        complexId,
+        buildBaseMarkerPayload('failed', {
+          phase: 'failed',
+          lastError: String(error?.message || error || 'unknown_error').slice(0, 300),
+        })
+      );
+    } catch {
+      // Preserve primary failure if marker update itself fails
+    }
+    throw error;
+  }
+}
+
 export async function ensureComplexUsersProjectionReady(params: {
   complexId: string;
   temporalContext?: TemporalContext;
   bootstrapAdapter?: UsersBootstrapAdapter;
-  forceMemoryFallback?: boolean;
   now?: Date;
   signal?: AbortSignal;
 }): Promise<{
-  mode: 'firestore' | 'memory_fallback';
+  mode: 'firestore';
   backfilled: boolean;
   result?: BackfillComplexUsersResult;
 }> {
@@ -352,21 +323,12 @@ export async function ensureComplexUsersProjectionReady(params: {
   }
 
   const epoch = getUsersCacheEpoch(cleanComplexId);
-  const currentMode = bootstrapModeByComplex.get(cleanComplexId);
-  if (!params.forceMemoryFallback && currentMode === 'firestore') {
+  if (readyEpochByComplex.get(cleanComplexId) === epoch) {
     return { mode: 'firestore', backfilled: false };
-  }
-  const existingMemStore = memoryStoreByComplex.get(cleanComplexId);
-  if (
-    currentMode === 'memory_fallback' &&
-    existingMemStore &&
-    existingMemStore.cacheEpoch === epoch
-  ) {
-    return { mode: 'memory_fallback', backfilled: false };
   }
 
   const adapter = params.bootstrapAdapter ?? createFirestoreUsersBootstrapAdapter();
-  const dedupeKey = `users_module::${cleanComplexId}::ep:${epoch}::bootstrap:${params.forceMemoryFallback ? 'mem' : 'auto'}`;
+  const dedupeKey = `users_module::${cleanComplexId}::ep:${epoch}::bootstrap`;
 
   return sharedInFlightCoordinator.run({
     scope: adapter,
@@ -374,71 +336,80 @@ export async function ensureComplexUsersProjectionReady(params: {
     signal: params.signal,
     abortMessage: 'Inicialización de Usuarios cancelada.',
     task: async () => {
-      const recheckMode = bootstrapModeByComplex.get(cleanComplexId);
-      if (!params.forceMemoryFallback && recheckMode === 'firestore') {
+      if (readyEpochByComplex.get(cleanComplexId) === epoch) {
         return { mode: 'firestore', backfilled: false };
       }
-      const recheckMem = memoryStoreByComplex.get(cleanComplexId);
-      if (recheckMode === 'memory_fallback' && recheckMem && recheckMem.cacheEpoch === epoch) {
-        return { mode: 'memory_fallback', backfilled: false };
+
+      const marker = await adapter.readMarker(cleanComplexId);
+      if (isMarkerCompleteForCurrentVersion(marker)) {
+        readyEpochByComplex.set(cleanComplexId, epoch);
+        return { mode: 'firestore', backfilled: false };
       }
 
-      const runMemoryBackfill = async () => {
-        memoryStoreByComplex.delete(cleanComplexId);
-        getOrCreateMemoryStore(cleanComplexId);
-        const memWriteAdapter = createInMemoryUsersFallbackWriteAdapter(cleanComplexId);
-        const memSourceAdapter: BackfillComplexUsersSourceAdapter = {
-          paginateClients: adapter.sourceAdapter.paginateClients,
-          paginateBookings: adapter.sourceAdapter.paginateBookings,
-          listExistingProjectionDocs: undefined,
-        };
-        const result = await backfillComplexUsersDirectoryAndAggregates({
-          complexId: cleanComplexId,
-          sourceAdapter: memSourceAdapter,
-          writeAdapter: memWriteAdapter,
-          temporalContext: params.temporalContext ?? DEFAULT_COMPLEX_TIMEZONE,
-          now: params.now,
-          skipInvalidation: true,
-        });
-        bootstrapModeByComplex.set(cleanComplexId, 'memory_fallback');
-        return { mode: 'memory_fallback' as const, backfilled: true, result };
+      const result = await runCheckpointedBackfill({
+        complexId: cleanComplexId,
+        adapter,
+        temporalContext: params.temporalContext,
+        now: params.now,
+        skipInvalidation: true,
+      });
+
+      readyEpochByComplex.set(cleanComplexId, epoch);
+      return { mode: 'firestore', backfilled: true, result };
+    },
+  });
+}
+
+export async function reconcileComplexUsersProjection(params: {
+  complexId: string;
+  temporalContext?: TemporalContext;
+  bootstrapAdapter?: UsersBootstrapAdapter;
+  now?: Date;
+  signal?: AbortSignal;
+}): Promise<{
+  mode: 'firestore';
+  reconciled: true;
+  result: BackfillComplexUsersResult;
+}> {
+  const cleanComplexId = String(params.complexId || '').trim();
+  if (!cleanComplexId) {
+    throw new Error('complexId requerido para reconciliar proyecciones de Usuarios.');
+  }
+  if (params.signal?.aborted) {
+    const err = new Error('Reconciliación de Usuarios cancelada.');
+    err.name = 'AbortError';
+    throw err;
+  }
+
+  readyEpochByComplex.delete(cleanComplexId);
+  const adapter = params.bootstrapAdapter ?? createFirestoreUsersBootstrapAdapter();
+  const dedupeKey = `users_module::${cleanComplexId}::reconcile`;
+
+  return sharedInFlightCoordinator.run({
+    scope: adapter,
+    key: dedupeKey,
+    signal: params.signal,
+    abortMessage: 'Reconciliación de Usuarios cancelada.',
+    task: async () => {
+      const result = await runCheckpointedBackfill({
+        complexId: cleanComplexId,
+        adapter,
+        temporalContext: params.temporalContext,
+        now: params.now,
+        skipInvalidation: true,
+      });
+
+      invalidateUsersModuleCache(cleanComplexId, {
+        affectsStats: true,
+        affectsDirectory: true,
+        reason: 'reconciliation_completed',
+      });
+      readyEpochByComplex.set(cleanComplexId, getUsersCacheEpoch(cleanComplexId));
+      return {
+        mode: 'firestore',
+        reconciled: true,
+        result,
       };
-
-      if (params.forceMemoryFallback) {
-        return runMemoryBackfill();
-      }
-
-      try {
-        const marker = await adapter.readMarker(cleanComplexId);
-        if (marker.exists && marker.projectionVersion >= USERS_PROJECTION_VERSION) {
-          bootstrapModeByComplex.set(cleanComplexId, 'firestore');
-          return { mode: 'firestore', backfilled: false };
-        }
-
-        const result = await backfillComplexUsersDirectoryAndAggregates({
-          complexId: cleanComplexId,
-          sourceAdapter: adapter.sourceAdapter,
-          writeAdapter: adapter.writeAdapter,
-          temporalContext: params.temporalContext ?? DEFAULT_COMPLEX_TIMEZONE,
-          now: params.now,
-          skipInvalidation: true,
-        });
-
-        await adapter.writeMarker(cleanComplexId, {
-          ...buildEmptyStatsBucket(cleanComplexId, 'day', 'backfill_v1', Date.now()),
-          id: buildBackfillMarkerDocId(cleanComplexId),
-          kind: 'backfill_marker',
-          projectionVersion: USERS_PROJECTION_VERSION,
-        });
-
-        bootstrapModeByComplex.set(cleanComplexId, 'firestore');
-        return { mode: 'firestore', backfilled: true, result };
-      } catch (err) {
-        if (isUsersPermissionDeniedError(err)) {
-          return runMemoryBackfill();
-        }
-        throw err;
-      }
     },
   });
 }

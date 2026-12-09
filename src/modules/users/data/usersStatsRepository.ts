@@ -26,7 +26,6 @@ import {
 } from './usersSharedCache';
 import {
   ensureComplexUsersProjectionReady,
-  getMemoryFallbackBucket,
   isUsersPermissionDeniedError,
   type UsersBootstrapAdapter,
 } from './usersBootstrap';
@@ -120,10 +119,11 @@ export async function fetchUsersPeriodKpis(params: {
 
   const curDocId = buildStatsBucketDocId(cleanComplexId, resolution.grain, resolution.currentPeriodKey);
   const prevDocId = buildStatsBucketDocId(cleanComplexId, resolution.grain, resolution.previousPeriodKey);
+  const isSameBucket = curDocId === prevDocId;
 
   if (!params.forceRefresh) {
     const cachedCur = getFreshCachedBucket(cleanComplexId, curDocId, ttlMs);
-    const cachedPrev = getFreshCachedBucket(cleanComplexId, prevDocId, ttlMs);
+    const cachedPrev = isSameBucket ? cachedCur : getFreshCachedBucket(cleanComplexId, prevDocId, ttlMs);
     if (cachedCur && cachedPrev) {
       return {
         snapshot: buildUsersKpiSnapshot({
@@ -155,50 +155,35 @@ export async function fetchUsersPeriodKpis(params: {
       const requestStartedAtMs = Date.now();
 
       const shouldUseBootstrap = !params.adapter || Boolean(params.bootstrapAdapter);
-      let rawCur: ComplexUserStatsBucketDoc | null = null;
-      let rawPrev: ComplexUserStatsBucketDoc | null = null;
-      let docsRead = 2;
-
       if (shouldUseBootstrap) {
-        const bootRes = await ensureComplexUsersProjectionReady({
+        await ensureComplexUsersProjectionReady({
           complexId: cleanComplexId,
           temporalContext: context,
           bootstrapAdapter: params.bootstrapAdapter,
           now,
           signal: ctx.signal,
         });
-        if (bootRes.mode === 'memory_fallback') {
-          rawCur = getMemoryFallbackBucket(cleanComplexId, curDocId);
-          rawPrev = getMemoryFallbackBucket(cleanComplexId, prevDocId);
-          docsRead = 0;
-        }
       }
 
-      if (docsRead > 0) {
-        try {
+      let rawCur: ComplexUserStatsBucketDoc | null = null;
+      let rawPrev: ComplexUserStatsBucketDoc | null = null;
+      const docsRead = isSameBucket ? 1 : 2;
+
+      try {
+        if (isSameBucket) {
+          rawCur = await adapter.getBucketDoc(curDocId);
+          rawPrev = rawCur;
+        } else {
           [rawCur, rawPrev] = await Promise.all([
             adapter.getBucketDoc(curDocId),
             adapter.getBucketDoc(prevDocId),
           ]);
-        } catch (err: any) {
-          if (isUsersPermissionDeniedError(err) && shouldUseBootstrap) {
-            await ensureComplexUsersProjectionReady({
-              complexId: cleanComplexId,
-              temporalContext: context,
-              bootstrapAdapter: params.bootstrapAdapter,
-              forceMemoryFallback: true,
-              now,
-              signal: ctx.signal,
-            });
-            rawCur = getMemoryFallbackBucket(cleanComplexId, curDocId);
-            rawPrev = getMemoryFallbackBucket(cleanComplexId, prevDocId);
-            docsRead = 0;
-          } else if (isUsersPermissionDeniedError(err)) {
-            handleFirestoreError(err, OperationType.GET, `${USERS_STATS_BUCKETS_COLLECTION}/${curDocId}`);
-          } else {
-            throw err;
-          }
         }
+      } catch (err: any) {
+        if (isUsersPermissionDeniedError(err)) {
+          handleFirestoreError(err, OperationType.GET, `${USERS_STATS_BUCKETS_COLLECTION}/${curDocId}`);
+        }
+        throw err;
       }
 
       if (ctx.signal.aborted) {
@@ -212,8 +197,9 @@ export async function fetchUsersPeriodKpis(params: {
           ? rawCur
           : buildEmptyStatsBucket(cleanComplexId, resolution.grain, resolution.currentPeriodKey);
 
-      const previousBucket =
-        rawPrev && (!rawPrev.complexId || rawPrev.complexId === cleanComplexId)
+      const previousBucket = isSameBucket
+        ? currentBucket
+        : rawPrev && (!rawPrev.complexId || rawPrev.complexId === cleanComplexId)
           ? rawPrev
           : buildEmptyStatsBucket(cleanComplexId, resolution.grain, resolution.previousPeriodKey);
 
@@ -232,17 +218,19 @@ export async function fetchUsersPeriodKpis(params: {
           updatedAtMs: requestStartedAtMs,
           expectedEpoch: startEntityEpoch,
         });
-        sharedEntityStore.upsertEntity({
-          complexId: cleanComplexId,
-          collection: USERS_STATS_BUCKETS_COLLECTION,
-          documentId: prevDocId,
-          data: previousBucket,
-          provenance: 'point_lookup',
-          fidelity: 'raw',
-          representation: 'bucket_summary',
-          updatedAtMs: requestStartedAtMs,
-          expectedEpoch: startEntityEpoch,
-        });
+        if (!isSameBucket) {
+          sharedEntityStore.upsertEntity({
+            complexId: cleanComplexId,
+            collection: USERS_STATS_BUCKETS_COLLECTION,
+            documentId: prevDocId,
+            data: previousBucket,
+            provenance: 'point_lookup',
+            fidelity: 'raw',
+            representation: 'bucket_summary',
+            updatedAtMs: requestStartedAtMs,
+            expectedEpoch: startEntityEpoch,
+          });
+        }
       }
 
       return {

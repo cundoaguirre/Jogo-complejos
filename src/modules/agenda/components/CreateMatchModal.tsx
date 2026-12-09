@@ -13,10 +13,7 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
     isOpen,
     onClose,
     courts,
-    users,
-    isLoadingClients = false,
-    clientsError = null,
-    onRetryClients,
+    users = [],
     initialData,
     onCancelBooking,
     onDeleteBooking,
@@ -28,6 +25,7 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
 
   const {
     isStaff,
+    isDirectoryMode,
     step,
     setStep,
     data,
@@ -53,6 +51,12 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
     setUserSearch,
     userSearchInputRef,
     filteredUsers,
+    effectiveIsLoadingClients,
+    effectiveClientsError,
+    effectiveRetryClients,
+    hasMoreClients,
+    isLoadingMoreClients,
+    onLoadMoreClients,
     isAddingNewUser,
     setIsAddingNewUser,
     hasClient,
@@ -222,9 +226,12 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
                 setUserSearch={setUserSearch}
                 userSearchInputRef={userSearchInputRef}
                 filteredUsers={filteredUsers}
-                isLoadingClients={isLoadingClients}
-                clientsError={clientsError}
-                onRetryClients={onRetryClients}
+                isLoadingClients={effectiveIsLoadingClients}
+                clientsError={effectiveClientsError}
+                onRetryClients={effectiveRetryClients}
+                hasMoreClients={hasMoreClients}
+                isLoadingMoreClients={isLoadingMoreClients}
+                onLoadMoreClients={onLoadMoreClients}
                 onOpenNewUser={() => setIsAddingNewUser(true)}
                 allHalfHourSlots={allHalfHourSlots}
                 displayHours={displayHours}
@@ -288,9 +295,12 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
               userSearch={userSearch}
               setUserSearch={setUserSearch}
               filteredUsers={filteredUsers}
-              isLoadingClients={isLoadingClients}
-              clientsError={clientsError}
-              onRetryClients={onRetryClients}
+              isLoadingClients={effectiveIsLoadingClients}
+              clientsError={effectiveClientsError}
+              onRetryClients={effectiveRetryClients}
+              hasMoreClients={hasMoreClients}
+              isLoadingMoreClients={isLoadingMoreClients}
+              onLoadMoreClients={onLoadMoreClients}
               setData={setData}
               bookingPayments={bookingPayments}
               setBookingPayments={setBookingPayments}
@@ -322,7 +332,7 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
       {isAddingNewUser && (
         <NewUserModal
           isOpen={isAddingNewUser}
-          existingUsers={users}
+          existingUsers={isDirectoryMode ? [] : users}
           onClose={() => setIsAddingNewUser(false)}
           onSave={handleSaveFromNewUserModal}
         />

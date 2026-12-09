@@ -65,32 +65,30 @@ export function buildBookingSummaryEntry(params: {
   };
 }
 
+export function getCountFilterBucket(count: number): Exclude<UsersCountFilter, 'total'> {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (n <= 5) return '0-5';
+  if (n <= 10) return '6-10';
+  if (n <= 20) return '11-20';
+  if (n <= 50) return '21-50';
+  return '50+';
+}
+
+export function matchesCountFilterRange(count: number, filter: UsersCountFilter): boolean {
+  if (filter === 'total') return true;
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (filter === '0-5') return n >= 0 && n <= 5;
+  if (filter === '6-10') return n >= 6 && n <= 10;
+  if (filter === '11-20') return n >= 11 && n <= 20;
+  if (filter === '21-50') return n >= 21 && n <= 50;
+  if (filter === '50+') return n >= 51;
+  return true;
+}
+
 export function buildFilterBuckets(reservasCount: number, playedCount: number): string[] {
-  const buckets: string[] = [];
-  const rTiers: Array<{ label: '5' | '10' | '20' | '50'; max: number }> = [
-    { label: '5', max: 5 },
-    { label: '10', max: 10 },
-    { label: '20', max: 20 },
-    { label: '50', max: 50 },
-  ];
-  const jTiers: Array<{ label: '5' | '10' | '20' | '50'; max: number }> = [
-    { label: '5', max: 5 },
-    { label: '10', max: 10 },
-    { label: '20', max: 20 },
-    { label: '50', max: 50 },
-  ];
-
-  const matchedR = rTiers.filter((t) => reservasCount <= t.max).map((t) => t.label);
-  const matchedJ = jTiers.filter((t) => playedCount <= t.max).map((t) => t.label);
-
-  for (const r of matchedR) buckets.push(`r_-` + r);
-  for (const j of matchedJ) buckets.push(`j_-` + j);
-  for (const r of matchedR) {
-    for (const j of matchedJ) {
-      buckets.push(`rj_-${r}_-${j}`);
-    }
-  }
-  return buckets;
+  const rBucket = getCountFilterBucket(reservasCount);
+  const jBucket = getCountFilterBucket(playedCount);
+  return [`r_${rBucket}`, `j_${jBucket}`, `rj_${rBucket}_${jBucket}`];
 }
 
 export function selectPrimaryFilterBucketToken(
@@ -343,13 +341,11 @@ export function matchesDirectoryItemFilters(
   }
 
   if (reservasFilter !== 'total') {
-    const maxR = Number(reservasFilter.replace('-', ''));
-    if (item.reservas > maxR) return false;
+    if (!matchesCountFilterRange(item.reservas, reservasFilter)) return false;
   }
 
   if (juegosFilter !== 'total') {
-    const maxJ = Number(juegosFilter.replace('-', ''));
-    if (item.jugados > maxJ) return false;
+    if (!matchesCountFilterRange(item.jugados, juegosFilter)) return false;
   }
 
   if (diasFilter !== 'total') {
@@ -431,6 +427,6 @@ export function buildEmptyDirectoryDoc(params: {
     sortActivityMs: params.createdAtMs ?? nowMs,
     bookingSummaries: {},
     updatedAtMs: nowMs,
-    projectionVersion: 1,
+    projectionVersion: 2,
   };
 }

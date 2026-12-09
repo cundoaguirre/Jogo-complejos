@@ -29,7 +29,14 @@ export const USERS_PERIOD_OPTIONS: UsersPeriodOption[] = [
   { id: 'last_week', label: 'Semana anterior' },
   { id: 'this_month', label: 'Este mes' },
   { id: 'last_month', label: 'Mes anterior' },
+  { id: 'total', label: 'Total' },
 ];
+
+export const USERS_TOTAL_PERIOD_KEY = 'all';
+
+export function getTotalStatsGrainKey(): { grain: 'total'; periodKey: string } {
+  return { grain: 'total', periodKey: USERS_TOTAL_PERIOD_KEY };
+}
 
 export function resolveUsersPeriodToBuckets(
   period: UsersPeriod,
@@ -38,6 +45,21 @@ export function resolveUsersPeriodToBuckets(
 ): UsersPeriodResolution {
   const timeZone = resolveTemporalTimeZone(context);
   const nowMs = now instanceof Date && Number.isFinite(now.getTime()) ? now.getTime() : Date.now();
+
+  if (period === 'total') {
+    const todayRange = resolveComplexPeriodRange('today', timeZone, nowMs, 1);
+    return {
+      period: 'total',
+      grain: 'total',
+      currentPeriodKey: USERS_TOTAL_PERIOD_KEY,
+      previousPeriodKey: USERS_TOTAL_PERIOD_KEY,
+      current: todayRange.current,
+      previous: todayRange.current,
+      compareLabel: '',
+      timeZone,
+    };
+  }
+
   const resolved = resolveComplexPeriodRange(period, timeZone, nowMs, 1);
 
   if (period === 'today') {
@@ -214,7 +236,8 @@ export function buildUsersKpiSnapshot(params: {
   previousBucket: ComplexUserStatsBucketDoc;
 }): UsersKpiSnapshot {
   const { resolution, currentBucket, previousBucket } = params;
-  const compareLabel = resolution.compareLabel;
+  const isTotalPeriod = resolution.period === 'total' || resolution.grain === 'total';
+  const compareLabel = isTotalPeriod ? '' : resolution.compareLabel;
 
   const makeCard = (
     key: 'usuarios' | 'activos' | 'organizadores',
@@ -223,7 +246,16 @@ export function buildUsersKpiSnapshot(params: {
     previousVal: number
   ) => {
     const val = Math.max(0, Math.round(Number(currentVal) || 0));
-    const prev = Math.max(0, Math.round(Number(previousVal) || 0));
+    const prev = isTotalPeriod ? 0 : Math.max(0, Math.round(Number(previousVal) || 0));
+    if (isTotalPeriod) {
+      return {
+        key,
+        label,
+        value: val,
+        previousValue: 0,
+        badge: null,
+      };
+    }
     const trend = computeTrend(val, prev);
     const badge = resolveTrendBadgeState({
       indicator: 'income',

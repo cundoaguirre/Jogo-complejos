@@ -5049,16 +5049,11 @@ export default function App() {
 
   // Clientes compartidos bajo demanda y sin suscripción global de arranque a /users
   const shouldLoadFullClientsInApp = Boolean(
-    user &&
-      activeComplexId &&
-      (isCreateMatchOpen || Boolean(agendaSettleModalTarget))
+    user && activeComplexId && Boolean(agendaSettleModalTarget)
   );
   const {
     clients: users,
     hiddenClients,
-    isLoading: isCrmClientsLoading,
-    error: crmClientsError,
-    retry: retryCrmClients,
   } = useComplexClients({
     complexId: user ? activeComplexId : '',
     enabled: Boolean(user && activeComplexId),
@@ -5955,10 +5950,7 @@ export default function App() {
             isOpen={isCreateMatchOpen} 
             onClose={() => { setCreateMatchOpen(false); }} 
             courts={courts}
-            users={unifiedCrmUsers}
-            isLoadingClients={isCrmClientsLoading}
-            clientsError={crmClientsError}
-            onRetryClients={retryCrmClients}
+            clientSourceMode="directory"
             complexId={activeComplexId}
             initialData={selectedMatch}
             onNavigate={handleNavigate}

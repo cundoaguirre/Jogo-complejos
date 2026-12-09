@@ -602,15 +602,11 @@ export async function saveClientWithAdapter(
   }
 
   if (adapter.onClientSynced) {
-    try {
-      await adapter.onClientSynced({
-        complexId: targetId,
-        client: payload,
-        previousClient: existingData,
-      });
-    } catch (projErr) {
-      console.warn('[Firestore] Error sincronizando proyección de usuario tras guardar cliente:', projErr);
-    }
+    await adapter.onClientSynced({
+      complexId: targetId,
+      client: payload,
+      previousClient: existingData,
+    });
   }
 
   return finalClientId;
@@ -996,28 +992,24 @@ export async function deleteClientNonDestructiveWithAdapter(
       reason: 'client_hidden',
     });
     if (adapter.onClientSynced && targetClient) {
-      try {
-        const nextHiddenArr = Array.from(
-          new Set([
-            ...(Array.isArray(targetClient.hiddenForComplexIds)
-              ? targetClient.hiddenForComplexIds.map(String)
-              : []),
-            ...aliases,
-          ])
-        );
-        await adapter.onClientSynced({
-          complexId: targetId,
-          client: {
-            ...targetClient,
-            id: strId,
-            hiddenForComplexIds: nextHiddenArr,
-            updatedAt: updatedIso,
-          },
-          previousClient: targetClient,
-        });
-      } catch (projErr) {
-        console.warn('[Firestore] Error sincronizando proyección tras ocultar cliente:', projErr);
-      }
+      const nextHiddenArr = Array.from(
+        new Set([
+          ...(Array.isArray(targetClient.hiddenForComplexIds)
+            ? targetClient.hiddenForComplexIds.map(String)
+            : []),
+          ...aliases,
+        ])
+      );
+      await adapter.onClientSynced({
+        complexId: targetId,
+        client: {
+          ...targetClient,
+          id: strId,
+          hiddenForComplexIds: nextHiddenArr,
+          updatedAt: updatedIso,
+        },
+        previousClient: targetClient,
+      });
     }
     console.log(
       `[Firestore] Cliente ${strId} ocultado para sede ${targetId} de forma no destructiva`

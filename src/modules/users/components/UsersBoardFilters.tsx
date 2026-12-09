@@ -19,11 +19,12 @@ export interface UsersBoardFiltersProps {
 }
 
 const COUNT_FILTER_OPTIONS: Array<{ value: UsersCountFilter; label: string }> = [
-  { value: 'total', label: 'Total' },
-  { value: '-5', label: '-5' },
-  { value: '-10', label: '-10' },
-  { value: '-20', label: '-20' },
-  { value: '-50', label: '-50' },
+  { value: 'total', label: 'Todos' },
+  { value: '0-5', label: '0 a 5' },
+  { value: '6-10', label: '6 a 10' },
+  { value: '11-20', label: '11 a 20' },
+  { value: '21-50', label: '21 a 50' },
+  { value: '50+', label: '+50' },
 ];
 
 const DAYS_FILTER_OPTIONS: Array<{ value: UsersDaysInactiveFilter; label: string; short: string }> = [
@@ -154,6 +155,14 @@ export const UsersBoardFilters: React.FC<UsersBoardFiltersProps> = ({
   }, [openMenu]);
 
   const diasShort = DAYS_FILTER_OPTIONS.find((o) => o.value === diasFilter)?.short || '';
+  const reservasLabel =
+    reservasFilter !== 'total'
+      ? COUNT_FILTER_OPTIONS.find((o) => o.value === reservasFilter)?.label || reservasFilter
+      : undefined;
+  const juegosLabel =
+    juegosFilter !== 'total'
+      ? COUNT_FILTER_OPTIONS.find((o) => o.value === juegosFilter)?.label || juegosFilter
+      : undefined;
 
   return (
     <div className="px-3 sm:px-5 pt-4 pb-3 flex flex-row items-center justify-between gap-1.5 sm:gap-2.5 flex-nowrap">
@@ -190,7 +199,7 @@ export const UsersBoardFilters: React.FC<UsersBoardFiltersProps> = ({
       >
         <FilterMenu
           label="Reservas"
-          activeBadge={reservasFilter !== 'total' ? reservasFilter : undefined}
+          activeBadge={reservasLabel}
           value={reservasFilter}
           options={COUNT_FILTER_OPTIONS}
           isOpen={openMenu === 'reservas'}
@@ -202,7 +211,7 @@ export const UsersBoardFilters: React.FC<UsersBoardFiltersProps> = ({
         />
         <FilterMenu
           label="Jugados"
-          activeBadge={juegosFilter !== 'total' ? juegosFilter : undefined}
+          activeBadge={juegosLabel}
           value={juegosFilter}
           options={COUNT_FILTER_OPTIONS}
           isOpen={openMenu === 'jugados'}

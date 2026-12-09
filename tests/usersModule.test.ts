@@ -38,7 +38,6 @@ import {
   hydrateDirectoryDocDynamicFields,
   invalidateUsersModuleCache,
   isClientSoftHiddenInComplex,
-  isComplexInMemoryFallbackMode,
   matchesDirectoryItemFilters,
   recomputeDirectoryMetricsFromSummaries,
   resetUsersModuleStateForTests,
@@ -320,8 +319,8 @@ test('1. Guardas arquitectónicos y límites: cero imports Firebase en UI, App d
   setUsersNavState('comp_a', {
     period: 'this_week',
     search: 'lucia',
-    reservasFilter: '-10',
-    juegosFilter: '-5',
+    reservasFilter: '6-10',
+    juegosFilter: '0-5',
     diasFilter: '0-15',
   });
   setUsersNavState('comp_b', {
@@ -889,17 +888,17 @@ test('6. Paginación infinita 10 + 10, filtros (búsqueda, Reservas, Jugados, D�
   assert.equal(byPhone.items.length, 1);
   assert.equal(byPhone.items[0].clientId, 'cli_12');
 
-  // Filtros combinados Reservas -10, Jugados -5, Días sin jugar 0-15
+  // Filtros combinados Reservas 0 a 5, Jugados 0 a 5, Días sin jugar 0-15
   const filtered = await fetchUsersDirectoryPage({
     complexId: 'comp_page',
-    reservasFilter: '-10',
-    juegosFilter: '-5',
+    reservasFilter: '0-5',
+    juegosFilter: '0-5',
     diasFilter: '0-15',
     now,
     adapter: h.queryAdapter,
   });
   assert.equal(filtered.items.length, 5);
-  assert.ok(filtered.items.every((i) => i.reservas <= 10 && i.jugados <= 5 && i.sinJugarDays !== null && i.sinJugarDays <= 15));
+  assert.ok(filtered.items.every((i) => i.reservas <= 5 && i.jugados <= 5 && i.sinJugarDays !== null && i.sinJugarDays <= 15));
 
   // Filtro 60+ días sin jugar (Jugador 23 -> 2026-08-01 = 111d)
   const inactive60Plus = await fetchUsersDirectoryPage({
@@ -1256,7 +1255,7 @@ test('9. Escenarios 1, 4 y 5: Usuarios preexistentes en /users, jugadores deriva
   assert.equal(kpis.snapshot.cards.find((c) => c.key === 'activos')?.value, 2); // Lucia + Invitado Sin Ficha
   assert.equal(kpis.snapshot.cards.find((c) => c.key === 'organizadores')?.value, 1);
 
-  // Escenario 1B: cuando Firestore responde permission-denied sobre complex_user_directory/stats, cae en memory_fallback
+  // Escenario 1B: cuando Firestore responde permission-denied sobre complex_user_directory/stats, propaga error explícito sin memory_fallback
   resetSharedDataStoresForTests();
   resetUsersModuleStateForTests();
   const permDeniedBootstrap: UsersBootstrapAdapter = {
@@ -1271,14 +1270,16 @@ test('9. Escenarios 1, 4 y 5: Usuarios preexistentes en /users, jugadores deriva
     sourceAdapter: bootstrapAdapter.sourceAdapter,
     writeAdapter: h.writeAdapter,
   };
-  const fallbackReady = await ensureComplexUsersProjectionReady({
-    complexId: 'comp_perm_denied',
-    now,
-    temporalContext: tz,
-    bootstrapAdapter: permDeniedBootstrap,
-  });
-  assert.equal(fallbackReady.mode, 'memory_fallback');
-  assert.equal(isComplexInMemoryFallbackMode('comp_perm_denied'), true);
+  await assert.rejects(
+    () =>
+      ensureComplexUsersProjectionReady({
+        complexId: 'comp_perm_denied',
+        now,
+        temporalContext: tz,
+        bootstrapAdapter: permDeniedBootstrap,
+      }),
+    /permission-denied|insufficient permissions/i
+  );
 
   const permDeniedQueryAdapter: UsersDirectoryQueryAdapter = {
     ...h.queryAdapter,
@@ -1288,20 +1289,22 @@ test('9. Escenarios 1, 4 y 5: Usuarios preexistentes en /users, jugadores deriva
       throw err;
     },
   };
-  const fallbackPage = await fetchUsersDirectoryPage({
-    complexId: 'comp_perm_denied',
-    now,
-    temporalContext: tz,
-    adapter: permDeniedQueryAdapter,
-    bootstrapAdapter: permDeniedBootstrap,
-  });
-  // rawClients pertenecen a comp_live, así que comp_perm_denied ve 0 y no filtra datos ajenos
-  assert.equal(fallbackPage.items.length, 0);
+  await assert.rejects(
+    () =>
+      fetchUsersDirectoryPage({
+        complexId: 'comp_perm_denied',
+        now,
+        temporalContext: tz,
+        adapter: permDeniedQueryAdapter,
+      }),
+    /permission|permisos|PERMISSION_DENIED/i
+  );
 
-  // Escenario 1C: query compuesto falla con failed-precondition (índice faltante) -> fallback single-field
+  // Escenario 1C: query compuesto falla con failed-precondition (índice faltante) -> propaga error sin scan completo
   resetSharedDataStoresForTests();
   resetUsersModuleStateForTests();
   let compositeAttempts = 0;
+  let singleFieldFallbackAttempts = 0;
   const missingIndexQueryAdapter: UsersDirectoryQueryAdapter = {
     ...h.queryAdapter,
     async getDocs(q: any) {
@@ -1313,18 +1316,23 @@ test('9. Escenarios 1, 4 y 5: Usuarios preexistentes en /users, jugadores deriva
         err.code = 'failed-precondition';
         throw err;
       }
+      singleFieldFallbackAttempts += 1;
       return h.queryAdapter.getDocs(q);
     },
   };
-  const indexFallbackPage = await fetchUsersDirectoryPage({
-    complexId,
-    now,
-    temporalContext: tz,
-    adapter: missingIndexQueryAdapter,
-    bootstrapAdapter,
-  });
-  assert.ok(compositeAttempts >= 1);
-  assert.equal(indexFallbackPage.items.length, 3);
+  await assert.rejects(
+    () =>
+      fetchUsersDirectoryPage({
+        complexId,
+        now,
+        temporalContext: tz,
+        adapter: missingIndexQueryAdapter,
+        bootstrapAdapter,
+      }),
+    /requires an index|failed-precondition/i
+  );
+  assert.equal(compositeAttempts, 1);
+  assert.equal(singleFieldFallbackAttempts, 0);
 });
 
 test('10. Escenarios 2, 3 y 6: Agenda (/users) funciona sin backfill previo, tolera índices faltantes y mantiene aislamiento estricto por complejo', async () => {
@@ -1383,17 +1391,18 @@ test('10. Escenarios 2, 3 y 6: Agenda (/users) funciona sin backfill previo, tol
   assert.equal(fullB.clients.length, 1);
   assert.equal(fullB.clients[0].id, 'c_b1');
 
-  // Verificar que Agenda expone estados de carga y error/reintento en modal de reserva y fallback single-field en clientQueries
+  // Verificar que Agenda expone carga/error/reintento/paginación, clientQueries no hace scan full sin índice, y CreateMatchModal usa clientSourceMode="directory"
   const clientQueriesSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/lib/clients/clientQueries.ts'), 'utf8');
   const stepOneSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/agenda/components/BookingStepOneForm.tsx'), 'utf8');
   const stepTwoSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/agenda/components/BookingStepTwoPayment.tsx'), 'utf8');
   const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/App.tsx'), 'utf8');
-  assert.match(clientQueriesSrc, /isMissingIndexError/);
+  assert.doesNotMatch(clientQueriesSrc, /isMissingIndexError/);
   assert.match(stepOneSrc, /Cargando clientes registrados/);
   assert.match(stepOneSrc, /onRetryClients/);
+  assert.match(stepOneSrc, /Cargar más clientes/);
   assert.match(stepTwoSrc, /onRetryClients/);
-  assert.match(appSrc, /isLoadingClients=\{isCrmClientsLoading\}/);
-  assert.match(appSrc, /onRetryClients=\{retryCrmClients\}/);
+  assert.match(stepTwoSrc, /Cargar más clientes/);
+  assert.match(appSrc, /clientSourceMode="directory"/);
 });
 
 test('11. Escenario 7: Paginación 10+10, filtros independientes y opción Total manteniendo clientes en 0', async () => {
@@ -1436,10 +1445,10 @@ test('11. Escenario 7: Paginación 10+10, filtros independientes y opción Total
   assert.equal(p2.items.length, 5);
   assert.equal(p2.hasMore, false);
 
-  // Filtro Reservas -5 incluye clientes con 0 reservas
+  // Filtro Reservas '0-5' (0 a 5) incluye clientes con 0 reservas
   const resUnder5 = await fetchUsersDirectoryPage({
     complexId: 'comp_filt',
-    reservasFilter: '-5',
+    reservasFilter: '0-5',
     juegosFilter: 'total',
     diasFilter: 'total',
     pageSize: 20,
@@ -1475,10 +1484,11 @@ test('11. Escenario 7: Paginación 10+10, filtros independientes y opción Total
   assert.equal(allReset.items.filter((i) => i.reservas === 0).length, 2);
 });
 
-test('12. Escenario 8: Validación visual de KPIs, selector de período, fila única buscador+filtros y opción Total', () => {
+test('12. Escenario 8: Validación visual de KPIs, selector de período, fila única buscador+filtros y opciones de filtros', () => {
   const kpiCardsSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/users/components/UsersKpiCards.tsx'), 'utf8');
   const moduleViewSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/users/components/UsersModuleView.tsx'), 'utf8');
   const filtersSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/users/components/UsersBoardFilters.tsx'), 'utf8');
+  const periodsSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/users/domain/userPeriods.ts'), 'utf8');
 
   // A: Paridad de padding y altura uniforme con FinanceSummaryCard (sin "(Por periodo)")
   assert.match(kpiCardsSrc, /px-2\.5 py-3 sm:px-3 sm:py-3\.5/);
@@ -1486,17 +1496,23 @@ test('12. Escenario 8: Validación visual de KPIs, selector de período, fila ú
   assert.match(kpiCardsSrc, /min-h-\[16px\]/);
   assert.doesNotMatch(kpiCardsSrc, /\(Por periodo\)/i);
 
-  // B: Selector de período alineado como FinanceView (pb-1.5 sm:pb-2 pr-4 sm:pr-5, sin -mb-1 ni space-y-3)
+  // B: Selector de período alineado como FinanceView (pb-1.5 sm:pb-2 pr-4 sm:pr-5, sin -mb-1 ni space-y-3) + período Total
   assert.doesNotMatch(moduleViewSrc, /-mb-1/);
   assert.doesNotMatch(moduleViewSrc, /pb-0 space-y-3/);
   assert.match(moduleViewSrc, /pb-1\.5 sm:pb-2 pr-4 sm:pr-5/);
+  assert.match(periodsSrc, /id:\s*'total',\s*label:\s*'Total'/);
 
   // C: Buscador y filtros en la misma fila horizontal en mobile y desktop
   assert.match(filtersSrc, /flex flex-row items-center justify-between/);
   assert.doesNotMatch(filtersSrc, /flex-col sm:flex-row/);
 
-  // D: Etiqueta 'Total' en lugar de 'Todos' en ambos tipos de filtro
-  assert.match(filtersSrc, /label:\s*'Total'/);
-  assert.doesNotMatch(filtersSrc, /label:\s*'Todos'/);
+  // D: Etiquetas exactas en filtros (Todos, 0 a 5, 6 a 10, 11 a 20, 21 a 50, +50) y literal 'Jugados'
+  assert.match(filtersSrc, /label:\s*'Todos'/);
+  assert.match(filtersSrc, /label:\s*'0 a 5'/);
+  assert.match(filtersSrc, /label:\s*'6 a 10'/);
+  assert.match(filtersSrc, /label:\s*'11 a 20'/);
+  assert.match(filtersSrc, /label:\s*'21 a 50'/);
+  assert.match(filtersSrc, /label:\s*'\+50'/);
+  assert.match(filtersSrc, /label="Jugados"/);
 });
 

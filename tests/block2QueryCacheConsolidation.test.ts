@@ -654,6 +654,14 @@ function createInMemoryFirestoreSyncEnv(initialDocs: Array<{ collection: string;
     if (specifier === './bookings') return bookingsNs;
     if (specifier === './financeQueries') return financeQueriesNs;
     if (specifier === './clients') return clientsNs;
+    if (specifier === '../modules/users/data/usersProjectionSync') {
+      return {
+        createFirestoreUsersProjectionWriteAdapter: () => ({}),
+        syncBookingProjectionAndStats: async () => {},
+        syncClientProjectionAndStats: async () => {},
+        syncPlayedBookingsProjectionBatch: async () => {},
+      };
+    }
     return nodeRequire(specifier);
   };
 

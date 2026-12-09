@@ -28,16 +28,9 @@ type BootstrapResetHandler = () => void;
 const cacheEpochByComplex = new Map<string, number>();
 const listenersByComplex = new Map<string, Set<InvalidationListener>>();
 const bootstrapResetHandlers = new Set<BootstrapResetHandler>();
-const complexMemoryInvalidationHooks = new Set<(complexId: string, reason: string) => void>();
 
 export function registerUsersBootstrapResetHandler(handler: BootstrapResetHandler): void {
   bootstrapResetHandlers.add(handler);
-}
-
-export function registerUsersMemoryInvalidationHook(
-  hook: (complexId: string, reason: string) => void
-): void {
-  complexMemoryInvalidationHooks.add(hook);
 }
 
 function normalizeComplexId(complexId: string): string {
@@ -87,14 +80,6 @@ export function invalidateUsersModuleCache(
   const affectsDirectory = options.affectsDirectory ?? true;
   const nextEpoch = (cacheEpochByComplex.get(cleanComplexId) ?? 0) + 1;
   cacheEpochByComplex.set(cleanComplexId, nextEpoch);
-
-  for (const hook of complexMemoryInvalidationHooks) {
-    try {
-      hook(cleanComplexId, reason);
-    } catch {
-      // Ignore hook errors
-    }
-  }
 
   if (affectsDirectory) {
     sharedQueryPageStore.invalidateQueries({

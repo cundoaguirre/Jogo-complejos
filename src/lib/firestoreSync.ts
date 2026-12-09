@@ -233,23 +233,6 @@ import {
   syncClientProjectionAndStats,
   syncPlayedBookingsProjectionBatch,
 } from '../modules/users/data/usersProjectionSync';
-import {
-  invalidateUsersModuleCache,
-  isUsersPermissionDeniedError,
-} from '../modules/users';
-
-const MAX_SAFE_DOC_ID_PAGES = 250;
-
-function isFirestoreMissingIndexError(err: unknown): boolean {
-  const code = String((err as any)?.code ?? '').toLowerCase();
-  const msg = String((err as any)?.message ?? '').toLowerCase();
-  return (
-    code === 'failed-precondition' ||
-    code.includes('failed-precondition') ||
-    msg.includes('requires an index') ||
-    msg.includes('failed-precondition')
-  );
-}
 
 async function paginateComplexCollectionByDocId(params: {
   collectionName: string;
@@ -263,35 +246,15 @@ async function paginateComplexCollectionByDocId(params: {
   const colRef = collection(db, collectionName);
   const docIdField = documentId();
   let cursor: any = null;
-  let pageCount = 0;
 
-  while (pageCount < MAX_SAFE_DOC_ID_PAGES) {
+  while (true) {
     const constraints: any[] = [
       where('complexId', '==', complexId),
       orderBy(docIdField, 'asc'),
       ...(cursor ? [startAfter(cursor)] : []),
       limit(pageSize + 1),
     ];
-    let snap;
-    try {
-      snap = await getDocs(query(colRef, ...constraints));
-    } catch (err) {
-      if (!isFirestoreMissingIndexError(err)) {
-        throw err;
-      }
-      const fallbackSnap = await getDocs(query(colRef, where('complexId', '==', complexId)));
-      const sortedDocs = [...fallbackSnap.docs].sort((a, b) => a.id.localeCompare(b.id));
-      for (const d of sortedDocs) {
-        if (seenIds.has(d.id)) continue;
-        seenIds.add(d.id);
-        const data = d.data() || {};
-        entries.push({ id: d.id, data });
-        if (earlyStopMatch && earlyStopMatch(d.id, data)) {
-          return { entries, matchedEarly: true };
-        }
-      }
-      return { entries, matchedEarly: false };
-    }
+    const snap = await getDocs(query(colRef, ...constraints));
     const hasMore = snap.docs.length > pageSize;
     const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
 
@@ -314,7 +277,6 @@ async function paginateComplexCollectionByDocId(params: {
       throw new Error(`El cursor de paginación en ${collectionName} no avanzó (complexId=${complexId}).`);
     }
     cursor = nextCursor;
-    pageCount++;
   }
 
   return { entries, matchedEarly: false };
@@ -1251,25 +1213,21 @@ function getFirestoreSyncBookingMutationAdapter(): BookingMutationAdapter {
     cleanDocument: (obj) => cleanFirestoreDocument(obj),
     handlePermissionDeniedWrite: (err, path) => handleFirestoreError(err, FirestoreOpType.WRITE, path),
     onBookingProjectionSync: async ({ complexId, bookingId, beforeBooking, afterBooking }) => {
-      try {
-        await syncBookingProjectionAndStats({
-          complexId,
-          bookingId,
-          beforeBooking,
-          afterBooking,
-          adapter: createFirestoreUsersProjectionWriteAdapter(),
-        });
-      } catch (err) {
-        if (isUsersPermissionDeniedError(err)) {
-          invalidateUsersModuleCache(complexId, {
-            affectsStats: true,
-            affectsDirectory: true,
-            reason: 'booking_synced',
-          });
-          return;
-        }
-        throw err;
-      }
+      await syncBookingProjectionAndStats({
+        complexId,
+        bookingId,
+        beforeBooking,
+        afterBooking,
+        adapter: createFirestoreUsersProjectionWriteAdapter(),
+      });
+    },
+    onClientProjectionSync: async ({ complexId, client, previousClient }) => {
+      await syncClientProjectionAndStats({
+        complexId,
+        client,
+        previousClient,
+        adapter: createFirestoreUsersProjectionWriteAdapter(),
+      });
     },
   };
 }
@@ -1278,23 +1236,11 @@ export async function syncPlayedBookingsProjectionForComplex(
   complexId: string,
   bookings: Array<{ id: string; afterBooking: Record<string, any> }>
 ): Promise<void> {
-  try {
-    await syncPlayedBookingsProjectionBatch({
-      complexId,
-      bookings,
-      adapter: createFirestoreUsersProjectionWriteAdapter(),
-    });
-  } catch (err) {
-    if (isUsersPermissionDeniedError(err)) {
-      invalidateUsersModuleCache(complexId, {
-        affectsStats: true,
-        affectsDirectory: true,
-        reason: 'booking_synced',
-      });
-      return;
-    }
-    throw err;
-  }
+  await syncPlayedBookingsProjectionBatch({
+    complexId,
+    bookings,
+    adapter: createFirestoreUsersProjectionWriteAdapter(),
+  });
 }
 
 /**
@@ -1523,20 +1469,8 @@ const firestoreSyncClientQueryAdapter: ClientQueryAdapter = {
       ...(afterDocId ? [startAfter(doc(colRef, afterDocId))] : []),
       limit(limitCount)
     );
-    try {
-      const snap = await getDocs(qRef);
-      return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
-    } catch (err) {
-      if (!isFirestoreMissingIndexError(err)) {
-        throw err;
-      }
-      const fallbackSnap = await getDocs(query(colRef, where('complexId', '==', complexId)));
-      return fallbackSnap.docs
-        .map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord)
-        .sort((a, b) => String(a.id).localeCompare(String(b.id)))
-        .filter((r) => !afterDocId || String(r.id).localeCompare(afterDocId) > 0)
-        .slice(0, limitCount);
-    }
+    const snap = await getDocs(qRef);
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
   },
 
   async fetchById(clientId) {
@@ -1682,24 +1616,12 @@ function getFirestoreSyncClientMutationAdapter(): ClientMutationAdapter {
       await batch.commit();
     },
     onClientSynced: async ({ complexId, client, previousClient }) => {
-      try {
-        await syncClientProjectionAndStats({
-          complexId,
-          client,
-          previousClient,
-          adapter: createFirestoreUsersProjectionWriteAdapter(),
-        });
-      } catch (err) {
-        if (isUsersPermissionDeniedError(err)) {
-          invalidateUsersModuleCache(complexId, {
-            affectsStats: true,
-            affectsDirectory: true,
-            reason: 'client_synced',
-          });
-          return;
-        }
-        throw err;
-      }
+      await syncClientProjectionAndStats({
+        complexId,
+        client,
+        previousClient,
+        adapter: createFirestoreUsersProjectionWriteAdapter(),
+      });
     },
   };
 }
@@ -1836,24 +1758,12 @@ export async function deleteClientInFirestore(clientId: string | number, complex
     arrayUnion: (...els) => arrayUnion(...els),
     arrayRemove: (...els) => arrayRemove(...els),
     onClientSynced: async ({ complexId, client, previousClient }) => {
-      try {
-        await syncClientProjectionAndStats({
-          complexId,
-          client,
-          previousClient,
-          adapter: createFirestoreUsersProjectionWriteAdapter(),
-        });
-      } catch (err) {
-        if (isUsersPermissionDeniedError(err)) {
-          invalidateUsersModuleCache(complexId, {
-            affectsStats: true,
-            affectsDirectory: true,
-            reason: 'client_deleted',
-          });
-          return;
-        }
-        throw err;
-      }
+      await syncClientProjectionAndStats({
+        complexId,
+        client,
+        previousClient,
+        adapter: createFirestoreUsersProjectionWriteAdapter(),
+      });
     },
   });
 }

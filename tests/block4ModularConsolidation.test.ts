@@ -395,6 +395,14 @@ function loadTsModuleWithMocks(filePath: string, firestoreMocks: Record<string, 
     if (specifier === './financeQueries' || specifier === '../lib/financeQueries') return financeQueriesNs;
     if (specifier === './clients' || specifier === '../lib/clients') return clientsNs;
     if (specifier === './catalogs' || specifier === '../lib/catalogs') return catalogsNs;
+    if (specifier === '../modules/users/data/usersProjectionSync') {
+      return {
+        createFirestoreUsersProjectionWriteAdapter: () => ({}),
+        syncBookingProjectionAndStats: async () => {},
+        syncClientProjectionAndStats: async () => {},
+        syncPlayedBookingsProjectionBatch: async () => {},
+      };
+    }
     return nodeRequire(specifier);
   };
 

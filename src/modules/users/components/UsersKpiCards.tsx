@@ -42,21 +42,25 @@ export const UsersKpiCards: React.FC<UsersKpiCardsProps> = ({
               </div>
 
               <div className="mt-1.5 flex items-center gap-1 flex-wrap leading-tight min-h-[16px]">
-                <span className="text-[8px] md:text-[9px] font-normal text-[#999494] dark:text-slate-400">
-                  {snapshot.compareLabel}
-                </span>
-                <span className="text-[8px] md:text-[9px] font-bold text-[#999494] dark:text-slate-300 tabular-nums">
-                  {formatCountDisplay(card.previousValue)}
-                </span>
-                {card.badge && (
-                  <span
-                    className={cn(
-                      'inline-flex items-center px-1.5 py-[2px] rounded-full text-white text-[8px] md:text-[9px] font-normal leading-none tabular-nums shadow-none',
-                      card.badge.isFavorable ? 'bg-[#062EFC]' : 'bg-red-600'
+                {snapshot.period !== 'total' && snapshot.compareLabel && (
+                  <>
+                    <span className="text-[8px] md:text-[9px] font-normal text-[#999494] dark:text-slate-400">
+                      {snapshot.compareLabel}
+                    </span>
+                    <span className="text-[8px] md:text-[9px] font-bold text-[#999494] dark:text-slate-300 tabular-nums">
+                      {formatCountDisplay(card.previousValue)}
+                    </span>
+                    {card.badge && (
+                      <span
+                        className={cn(
+                          'inline-flex items-center px-1.5 py-[2px] rounded-full text-white text-[8px] md:text-[9px] font-normal leading-none tabular-nums shadow-none',
+                          card.badge.isFavorable ? 'bg-[#062EFC]' : 'bg-red-600'
+                        )}
+                      >
+                        {card.badge.text}
+                      </span>
                     )}
-                  >
-                    {card.badge.text}
-                  </span>
+                  </>
                 )}
               </div>
             </div>

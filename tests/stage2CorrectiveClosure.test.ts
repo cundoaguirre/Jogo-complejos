@@ -387,6 +387,14 @@ function loadFirestoreSyncWithMocks(firestoreMocks: Record<string, any>): typeof
     if (specifier === './clients') {
       return clientsNs;
     }
+    if (specifier === '../modules/users/data/usersProjectionSync') {
+      return {
+        createFirestoreUsersProjectionWriteAdapter: () => ({}),
+        syncBookingProjectionAndStats: async () => {},
+        syncClientProjectionAndStats: async () => {},
+        syncPlayedBookingsProjectionBatch: async () => {},
+      };
+    }
     return nodeRequire(specifier);
   };
 
