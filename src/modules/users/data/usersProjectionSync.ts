@@ -10,7 +10,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db } from '../../../lib/firebase';
+import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
 import { isGenericPlaceholderName, isSameComplex } from '../../../lib/crmActivityIndex';
 import {
   DEFAULT_COMPLEX_TIMEZONE,
@@ -57,26 +57,48 @@ import {
 } from '../types/users.types';
 import { invalidateUsersModuleCache } from './usersSharedCache';
 
+function rethrowIfPermissionDenied(error: any, op: OperationType, path: string): never {
+  if (
+    error?.code === 'permission-denied' ||
+    String(error?.message || '').toLowerCase().includes('missing or insufficient permissions')
+  ) {
+    handleFirestoreError(error, op, path);
+  }
+  throw error;
+}
+
 export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWriteAdapter {
   return {
     db,
     async getDoc(colName, docId) {
-      const snap = await getDoc(doc(db, colName, docId));
-      return {
-        exists: snap.exists(),
-        id: snap.id,
-        data: snap.exists() ? (snap.data() as Record<string, any>) : null,
-      };
+      try {
+        const snap = await getDoc(doc(db, colName, docId));
+        return {
+          exists: snap.exists(),
+          id: snap.id,
+          data: snap.exists() ? (snap.data() as Record<string, any>) : null,
+        };
+      } catch (error) {
+        rethrowIfPermissionDenied(error, OperationType.GET, `${colName}/${docId}`);
+      }
     },
     async setDoc(colName, docId, data, options) {
-      if (options?.merge !== undefined) {
-        await setDoc(doc(db, colName, docId), data, options);
-      } else {
-        await setDoc(doc(db, colName, docId), data);
+      try {
+        if (options?.merge !== undefined) {
+          await setDoc(doc(db, colName, docId), data, options);
+        } else {
+          await setDoc(doc(db, colName, docId), data);
+        }
+      } catch (error) {
+        rethrowIfPermissionDenied(error, OperationType.WRITE, `${colName}/${docId}`);
       }
     },
     async deleteDoc(colName, docId) {
-      await deleteDoc(doc(db, colName, docId));
+      try {
+        await deleteDoc(doc(db, colName, docId));
+      } catch (error) {
+        rethrowIfPermissionDenied(error, OperationType.DELETE, `${colName}/${docId}`);
+      }
     },
     async queryByLookupKeys(colName, complexId, lookupKeys, limitCount = 10) {
       if (!lookupKeys || lookupKeys.length === 0) return [];
@@ -85,42 +107,81 @@ export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWri
         chunks.push(lookupKeys.slice(i, i + 10));
       }
       const seen = new Map<string, Record<string, any>>();
-      for (const ch of chunks) {
-        const q = query(
-          collection(db, colName),
-          where('complexId', '==', complexId),
-          where('lookupKeys', 'array-contains-any', ch),
-          limit(limitCount)
-        );
-        const snap = await getDocs(q);
-        for (const s of snap.docs) {
-          if (!seen.has(s.id)) {
-            seen.set(s.id, s.data() as Record<string, any>);
+      try {
+        for (const ch of chunks) {
+          const q = query(
+            collection(db, colName),
+            where('complexId', '==', complexId),
+            where('lookupKeys', 'array-contains-any', ch),
+            limit(limitCount)
+          );
+          const snap = await getDocs(q);
+          for (const s of snap.docs) {
+            if (!seen.has(s.id)) {
+              seen.set(s.id, s.data() as Record<string, any>);
+            }
           }
         }
+        return Array.from(seen.entries()).map(([id, data]) => ({ id, data }));
+      } catch (error: any) {
+        const code = String(error?.code ?? '').toLowerCase();
+        const msg = String(error?.message ?? '').toLowerCase();
+        if (
+          code === 'failed-precondition' ||
+          code.includes('failed-precondition') ||
+          msg.includes('requires an index')
+        ) {
+          try {
+            const wanted = new Set(lookupKeys);
+            const fallbackSnap = await getDocs(
+              query(collection(db, colName), where('complexId', '==', complexId))
+            );
+            const out: Array<{ id: string; data: Record<string, any> }> = [];
+            for (const s of fallbackSnap.docs) {
+              const data = s.data() as Record<string, any>;
+              const keys: string[] = Array.isArray(data?.lookupKeys) ? data.lookupKeys : [];
+              if (keys.some((k) => wanted.has(k))) {
+                out.push({ id: s.id, data });
+                if (out.length >= limitCount) break;
+              }
+            }
+            return out;
+          } catch (fallbackErr) {
+            rethrowIfPermissionDenied(fallbackErr, OperationType.LIST, colName);
+          }
+        }
+        rethrowIfPermissionDenied(error, OperationType.LIST, colName);
       }
-      return Array.from(seen.entries()).map(([id, data]) => ({ id, data }));
     },
     async commitBatchWrites(writes) {
-      for (let i = 0; i < writes.length; i += 400) {
-        const chunk = writes.slice(i, i + 400);
-        const batch = writeBatch(db);
-        for (const w of chunk) {
-          const ref = doc(db, w.collectionName, w.docId);
-          if (w.kind === 'delete') {
-            batch.delete(ref);
-          } else if (w.merge) {
-            batch.set(ref, w.data || {}, { merge: true });
-          } else {
-            batch.set(ref, w.data || {});
+      try {
+        for (let i = 0; i < writes.length; i += 400) {
+          const chunk = writes.slice(i, i + 400);
+          const batch = writeBatch(db);
+          for (const w of chunk) {
+            const ref = doc(db, w.collectionName, w.docId);
+            if (w.kind === 'delete') {
+              batch.delete(ref);
+            } else if (w.merge) {
+              batch.set(ref, w.data || {}, { merge: true });
+            } else {
+              batch.set(ref, w.data || {});
+            }
           }
+          await batch.commit();
         }
-        await batch.commit();
+      } catch (error) {
+        const firstPath = writes[0] ? `${writes[0].collectionName}/${writes[0].docId}` : USERS_DIRECTORY_COLLECTION;
+        rethrowIfPermissionDenied(error, OperationType.WRITE, firstPath);
       }
     },
     async getComplexData(complexId) {
-      const snap = await getDoc(doc(db, 'complejos', complexId));
-      return snap.exists() ? (snap.data() as Record<string, any>) : null;
+      try {
+        const snap = await getDoc(doc(db, 'complejos', complexId));
+        return snap.exists() ? (snap.data() as Record<string, any>) : null;
+      } catch (error) {
+        rethrowIfPermissionDenied(error, OperationType.GET, `complejos/${complexId}`);
+      }
     },
   };
 }

@@ -19,7 +19,7 @@ export interface UsersBoardFiltersProps {
 }
 
 const COUNT_FILTER_OPTIONS: Array<{ value: UsersCountFilter; label: string }> = [
-  { value: 'total', label: 'Todos' },
+  { value: 'total', label: 'Total' },
   { value: '-5', label: '-5' },
   { value: '-10', label: '-10' },
   { value: '-20', label: '-20' },
@@ -27,7 +27,7 @@ const COUNT_FILTER_OPTIONS: Array<{ value: UsersCountFilter; label: string }> = 
 ];
 
 const DAYS_FILTER_OPTIONS: Array<{ value: UsersDaysInactiveFilter; label: string; short: string }> = [
-  { value: 'total', label: 'Todos', short: '' },
+  { value: 'total', label: 'Total', short: '' },
   { value: '0-15', label: '0 - 15 días', short: '0-15d' },
   { value: '16-30', label: '16 - 30 días', short: '16-30d' },
   { value: '31-60', label: '31 - 60 días', short: '31-60d' },
@@ -65,7 +65,7 @@ function FilterMenu<T extends string>({
         aria-haspopup="listbox"
         aria-expanded={isOpen}
         className={cn(
-          'inline-flex items-center gap-1 text-[9.5px] md:text-xs transition-colors cursor-pointer py-1 px-1 rounded-md whitespace-nowrap',
+          'inline-flex items-center gap-0.5 sm:gap-1 text-[9.5px] md:text-xs transition-colors cursor-pointer py-1 px-0.5 sm:px-1 rounded-md whitespace-nowrap',
           isFiltered
             ? 'font-bold text-[#535353] dark:text-slate-100'
             : 'font-normal text-[#999494] hover:text-[#535353] dark:text-slate-400 dark:hover:text-slate-200'
@@ -85,7 +85,7 @@ function FilterMenu<T extends string>({
           aria-label={`Filtrar por ${label}`}
           className={cn(
             'absolute top-full mt-1 w-36 rounded-2xl bg-white dark:bg-slate-900 border-0 shadow-[0_4px_16px_rgba(0,0,0,0.08)] py-1.5 z-40',
-            alignRight ? 'right-0' : 'left-0 sm:right-0 sm:left-auto'
+            alignRight ? 'right-0' : 'right-0 sm:right-0 sm:left-auto'
           )}
         >
           {options.map((opt) => {
@@ -156,12 +156,12 @@ export const UsersBoardFilters: React.FC<UsersBoardFiltersProps> = ({
   const diasShort = DAYS_FILTER_OPTIONS.find((o) => o.value === diasFilter)?.short || '';
 
   return (
-    <div className="px-4 sm:px-5 pt-4 pb-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+    <div className="px-3 sm:px-5 pt-4 pb-3 flex flex-row items-center justify-between gap-1.5 sm:gap-2.5 flex-nowrap">
       {/* Buscador compacto con bordes redondeados */}
-      <div className="relative flex-1 sm:max-w-[240px] md:max-w-[280px]">
+      <div className="relative flex-1 min-w-0 max-w-[148px] xs:max-w-[170px] sm:max-w-[240px] md:max-w-[280px]">
         <Search
           size={13}
-          className="absolute left-3 top-1/2 -translate-y-1/2 text-[#999494] dark:text-slate-400 pointer-events-none"
+          className="absolute left-2.5 sm:left-3 top-1/2 -translate-y-1/2 text-[#999494] dark:text-slate-400 pointer-events-none"
         />
         <input
           type="text"
@@ -169,14 +169,14 @@ export const UsersBoardFilters: React.FC<UsersBoardFiltersProps> = ({
           onChange={(e) => onChangeSearch(e.target.value)}
           placeholder="Buscar por nombre o teléfono"
           aria-label="Buscar por nombre o teléfono"
-          className="w-full h-8 sm:h-9 pl-8 pr-7 rounded-full bg-white dark:bg-slate-800/80 border border-black/[0.04] dark:border-slate-700/60 shadow-[0_1px_6px_rgba(0,0,0,0.04)] text-[10px] md:text-xs text-[#535353] dark:text-slate-200 placeholder:text-[#999494]/80 focus:outline-none focus:ring-1 focus:ring-[#129D44]/40 transition-shadow"
+          className="w-full h-8 sm:h-9 pl-7 sm:pl-8 pr-6 sm:pr-7 rounded-full bg-white dark:bg-slate-800/80 border border-black/[0.04] dark:border-slate-700/60 shadow-[0_1px_6px_rgba(0,0,0,0.04)] text-[10px] sm:text-xs text-[#535353] dark:text-slate-200 placeholder:text-[#999494]/80 focus:outline-none focus:ring-1 focus:ring-[#129D44]/40 transition-shadow"
         />
         {search.trim() !== '' && (
           <button
             type="button"
             onClick={() => onChangeSearch('')}
             aria-label="Limpiar búsqueda"
-            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#999494] hover:text-[#535353] dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer p-0.5"
+            className="absolute right-2 sm:right-2.5 top-1/2 -translate-y-1/2 text-[#999494] hover:text-[#535353] dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer p-0.5"
           >
             <X size={12} />
           </button>
@@ -186,7 +186,7 @@ export const UsersBoardFilters: React.FC<UsersBoardFiltersProps> = ({
       {/* Filtros independientes alineados a la derecha */}
       <div
         ref={filtersContainerRef}
-        className="flex items-center justify-end gap-2.5 sm:gap-4 flex-wrap"
+        className="flex items-center justify-end gap-1 sm:gap-4 shrink-0 flex-nowrap"
       >
         <FilterMenu
           label="Reservas"

@@ -12,7 +12,13 @@ import {
 } from '../src/shared/data';
 import { buildCrmActivityIndex } from '../src/lib/crmActivityIndex';
 import {
+  fetchFullComplexClients,
+  resetClientsQueryStateForTests,
+  type ClientQueryAdapter,
+} from '../src/lib/clients';
+import {
   backfillComplexUsersDirectoryAndAggregates,
+  buildBackfillMarkerDocId,
   buildBookingSummaryEntry,
   buildDirectoryDocId,
   buildFilterBuckets,
@@ -22,6 +28,7 @@ import {
   buildUsersKpiSnapshot,
   createStatsReadAdapterFromQueryAdapter,
   DEFAULT_USERS_PAGE_SIZE,
+  ensureComplexUsersProjectionReady,
   extractResolvedBookingParticipantIdentities,
   fetchUsersDirectoryPage,
   fetchUsersPeriodKpis,
@@ -31,6 +38,7 @@ import {
   hydrateDirectoryDocDynamicFields,
   invalidateUsersModuleCache,
   isClientSoftHiddenInComplex,
+  isComplexInMemoryFallbackMode,
   matchesDirectoryItemFilters,
   recomputeDirectoryMetricsFromSummaries,
   resetUsersModuleStateForTests,
@@ -45,6 +53,7 @@ import {
   USERS_STATS_BUCKETS_COLLECTION,
   USERS_STATS_MEMBERS_COLLECTION,
   type BackfillComplexUsersSourceAdapter,
+  type UsersBootstrapAdapter,
   type UsersDirectoryQueryAdapter,
   type UsersProjectionWriteAdapter,
   type UsersStatsReadAdapter,
@@ -273,6 +282,7 @@ function createInMemoryUsersHarness(complexConfigs: Record<string, { timeZone?: 
 beforeEach(() => {
   resetSharedDataStoresForTests();
   resetUsersModuleStateForTests();
+  resetClientsQueryStateForTests();
 });
 
 test('1. Guardas arquitectónicos y límites: cero imports Firebase en UI, App desacoplado, reglas e índices exactos y navState por complejo', () => {
@@ -1141,3 +1151,352 @@ test('8. Backfill controlado: paridad 100% con buildCrmActivityIndex, aislamient
   assert.equal(novKpis.snapshot.cards.find((c) => c.key === 'activos')?.value, 3); // c_1, c_2, Invitado Carlos
   assert.equal(novKpis.snapshot.cards.find((c) => c.key === 'organizadores')?.value, 1); // solo c_1
 });
+
+test('9. Escenarios 1, 4 y 5: Usuarios preexistentes en /users, jugadores derivados sin duplicados y fallback sin índices/reglas', async () => {
+  const h = createInMemoryUsersHarness();
+  const now = new Date('2026-11-20T15:00:00Z');
+  const tz = { timeZone: 'America/Argentina/Buenos_Aires' };
+  const complexId = 'comp_live';
+
+  const rawClients = [
+    {
+      id: 'usr_1',
+      data: {
+        complexId,
+        name: 'Lucia Fernandez',
+        phone: '+54 9 11 4000-1111',
+        acquisitionDate: '2026-11-05',
+      },
+    },
+    {
+      id: 'usr_2',
+      data: {
+        complexId,
+        name: 'Mateo Gomez',
+        phone: '1140002222',
+        acquisitionDate: '2026-10-12',
+      },
+    },
+  ];
+
+  const rawBookings = [
+    {
+      id: 'bk_1',
+      data: {
+        complexId,
+        date: '2026-11-18',
+        startTime: '19:00',
+        duration: 60,
+        status: 'jugado',
+        userId: 'usr_1',
+        userName: 'Lucia Fernandez',
+        userPhone: '1140001111',
+        players: [
+          { userId: 'usr_1', name: 'Lucia Fernandez', phone: '1140001111' },
+          { name: 'Invitado Sin Ficha', phone: '1140009999' },
+        ],
+      },
+    },
+  ];
+
+  let markerState = { exists: false, projectionVersion: 0 };
+  let backfillCalls = 0;
+
+  const bootstrapAdapter: UsersBootstrapAdapter = {
+    async readMarker() {
+      return markerState;
+    },
+    async writeMarker(_cId, payload) {
+      markerState = { exists: true, projectionVersion: Number(payload.projectionVersion || 1) };
+    },
+    sourceAdapter: {
+      async paginateClients({ onBatch }) {
+        backfillCalls += 1;
+        await onBatch(rawClients);
+        return rawClients.length;
+      },
+      async paginateBookings({ onBatch }) {
+        await onBatch(rawBookings);
+        return rawBookings.length;
+      },
+    },
+    writeAdapter: h.writeAdapter,
+  };
+
+  // Escenario 1 + 4 + 5: al entrar a Usuarios en complejo sin backfill previo, auto-inicializa sin duplicados
+  const dirPage = await fetchUsersDirectoryPage({
+    complexId,
+    now,
+    temporalContext: tz,
+    adapter: h.queryAdapter,
+    bootstrapAdapter,
+  });
+
+  assert.equal(backfillCalls, 1);
+  assert.equal(dirPage.items.length, 3); // Lucia, Mateo (0 reservas), Invitado Sin Ficha
+  assert.equal(dirPage.items.filter((i) => i.normalizedPhone === '5491140001111' || i.normalizedPhone === '1140001111').length, 1);
+  const mateo = dirPage.items.find((i) => i.clientId === 'usr_2');
+  const lucia = dirPage.items.find((i) => i.clientId === 'usr_1');
+  const guest = dirPage.items.find((i) => i.kind === 'derived');
+  assert.ok(mateo && mateo.reservas === 0 && mateo.jugados === 0);
+  assert.ok(lucia && lucia.reservas === 1 && lucia.jugados === 1);
+  assert.ok(guest && guest.name === 'Invitado Sin Ficha' && guest.reservas === 0 && guest.jugados === 1);
+
+  // Segunda carga en misma sesión: marker ya existe, no repite backfill
+  const kpis = await fetchUsersPeriodKpis({
+    complexId,
+    period: 'this_month',
+    now,
+    temporalContext: tz,
+    adapter: h.statsAdapter,
+    bootstrapAdapter,
+  });
+  assert.equal(backfillCalls, 1);
+  assert.equal(kpis.snapshot.cards.find((c) => c.key === 'usuarios')?.value, 1); // Lucia en Nov
+  assert.equal(kpis.snapshot.cards.find((c) => c.key === 'activos')?.value, 2); // Lucia + Invitado Sin Ficha
+  assert.equal(kpis.snapshot.cards.find((c) => c.key === 'organizadores')?.value, 1);
+
+  // Escenario 1B: cuando Firestore responde permission-denied sobre complex_user_directory/stats, cae en memory_fallback
+  resetSharedDataStoresForTests();
+  resetUsersModuleStateForTests();
+  const permDeniedBootstrap: UsersBootstrapAdapter = {
+    async readMarker() {
+      const err: any = new Error('Missing or insufficient permissions.');
+      err.code = 'permission-denied';
+      throw err;
+    },
+    async writeMarker() {
+      throw new Error('should not write marker on permission-denied');
+    },
+    sourceAdapter: bootstrapAdapter.sourceAdapter,
+    writeAdapter: h.writeAdapter,
+  };
+  const fallbackReady = await ensureComplexUsersProjectionReady({
+    complexId: 'comp_perm_denied',
+    now,
+    temporalContext: tz,
+    bootstrapAdapter: permDeniedBootstrap,
+  });
+  assert.equal(fallbackReady.mode, 'memory_fallback');
+  assert.equal(isComplexInMemoryFallbackMode('comp_perm_denied'), true);
+
+  const permDeniedQueryAdapter: UsersDirectoryQueryAdapter = {
+    ...h.queryAdapter,
+    async getDocs() {
+      const err: any = new Error('Missing or insufficient permissions.');
+      err.code = 'permission-denied';
+      throw err;
+    },
+  };
+  const fallbackPage = await fetchUsersDirectoryPage({
+    complexId: 'comp_perm_denied',
+    now,
+    temporalContext: tz,
+    adapter: permDeniedQueryAdapter,
+    bootstrapAdapter: permDeniedBootstrap,
+  });
+  // rawClients pertenecen a comp_live, así que comp_perm_denied ve 0 y no filtra datos ajenos
+  assert.equal(fallbackPage.items.length, 0);
+
+  // Escenario 1C: query compuesto falla con failed-precondition (índice faltante) -> fallback single-field
+  resetSharedDataStoresForTests();
+  resetUsersModuleStateForTests();
+  let compositeAttempts = 0;
+  const missingIndexQueryAdapter: UsersDirectoryQueryAdapter = {
+    ...h.queryAdapter,
+    async getDocs(q: any) {
+      const orders = (q.constraints || []).filter((c: any) => c.kind === 'orderBy');
+      const wheres = (q.constraints || []).filter((c: any) => c.kind === 'where');
+      if (orders.length > 0 && wheres.length > 0) {
+        compositeAttempts += 1;
+        const err: any = new Error('The query requires an index.');
+        err.code = 'failed-precondition';
+        throw err;
+      }
+      return h.queryAdapter.getDocs(q);
+    },
+  };
+  const indexFallbackPage = await fetchUsersDirectoryPage({
+    complexId,
+    now,
+    temporalContext: tz,
+    adapter: missingIndexQueryAdapter,
+    bootstrapAdapter,
+  });
+  assert.ok(compositeAttempts >= 1);
+  assert.equal(indexFallbackPage.items.length, 3);
+});
+
+test('10. Escenarios 2, 3 y 6: Agenda (/users) funciona sin backfill previo, tolera índices faltantes y mantiene aislamiento estricto por complejo', async () => {
+  const registeredUsers = [
+    { id: 'c_a1', complexId: 'comp_a', name: 'Carlos A', phone: '1133330001', email: '' },
+    { id: 'c_a2', complexId: 'comp_a', name: 'Valeria A', phone: '1133330002', email: '' },
+    { id: 'c_b1', complexId: 'comp_b', name: 'Belen B', phone: '1133339999', email: '' },
+    { id: 'c_orphan', name: 'Sin Complejo', phone: '1133337777', email: '' },
+  ];
+
+  // Adapter que simula el caso donde queryPage sin filtro orderBy compuesto funciona (fallback single-field)
+  const agendaClientAdapter: ClientQueryAdapter = {
+    async queryPage({ complexId, afterDocId, limitCount }) {
+      return registeredUsers
+        .filter((u) => u.complexId === complexId)
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .filter((u) => !afterDocId || u.id.localeCompare(afterDocId) > 0)
+        .slice(0, limitCount);
+    },
+    async fetchById(clientId) {
+      return registeredUsers.find((u) => u.id === clientId) || null;
+    },
+    async queryByPhoneField({ complexId, field, value, limitCount }) {
+      return registeredUsers
+        .filter((u: any) => u.complexId === complexId && u[field] === value)
+        .slice(0, limitCount);
+    },
+    async queryByCanonicalIdField({ complexId, field, value, limitCount }) {
+      return registeredUsers
+        .filter((u: any) => u.complexId === complexId && u[field] === value)
+        .slice(0, limitCount);
+    },
+  };
+
+  // Escenario 3: Entrar a Agenda ANTES que Usuarios (sin haber corrido backfill) recupera clientes de comp_a únicamente
+  const fullA = await fetchFullComplexClients({
+    complexId: 'comp_a',
+    adapter: agendaClientAdapter,
+  });
+  assert.equal(fullA.clients.length, 2);
+  assert.deepEqual(
+    fullA.clients.map((c) => c.id).sort(),
+    ['c_a1', 'c_a2']
+  );
+
+  // Escenario 2: Indexación para selector de CreateMatchModal mantiene los registrados incluso sin reservas
+  const agendaIndex = buildCrmActivityIndex(fullA.clients as any, [], 'comp_a');
+  assert.equal(agendaIndex.crmUsers.length, 2);
+  assert.ok(agendaIndex.crmUsers.some((u) => u.name === 'Carlos A'));
+
+  // Escenario 6: Aislamiento comp_b no recibe datos de comp_a ni documentos sin complexId
+  const fullB = await fetchFullComplexClients({
+    complexId: 'comp_b',
+    adapter: agendaClientAdapter,
+  });
+  assert.equal(fullB.clients.length, 1);
+  assert.equal(fullB.clients[0].id, 'c_b1');
+
+  // Verificar que Agenda expone estados de carga y error/reintento en modal de reserva y fallback single-field en clientQueries
+  const clientQueriesSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/lib/clients/clientQueries.ts'), 'utf8');
+  const stepOneSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/agenda/components/BookingStepOneForm.tsx'), 'utf8');
+  const stepTwoSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/agenda/components/BookingStepTwoPayment.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/App.tsx'), 'utf8');
+  assert.match(clientQueriesSrc, /isMissingIndexError/);
+  assert.match(stepOneSrc, /Cargando clientes registrados/);
+  assert.match(stepOneSrc, /onRetryClients/);
+  assert.match(stepTwoSrc, /onRetryClients/);
+  assert.match(appSrc, /isLoadingClients=\{isCrmClientsLoading\}/);
+  assert.match(appSrc, /onRetryClients=\{retryCrmClients\}/);
+});
+
+test('11. Escenario 7: Paginación 10+10, filtros independientes y opción Total manteniendo clientes en 0', async () => {
+  const h = createInMemoryUsersHarness();
+  const now = new Date('2026-11-20T15:00:00Z');
+
+  // Sembrar 15 usuarios incluyendo 2 clientes en 0 reservas / 0 jugados
+  for (let idx = 1; idx <= 15; idx++) {
+    const isZero = idx <= 2;
+    const reservas = isZero ? 0 : idx;
+    const played = isZero ? 0 : Math.min(idx, 6);
+    const lastPlayedYmd = isZero ? null : idx <= 8 ? '2026-11-15' : '2026-09-01';
+    h.seed(USERS_DIRECTORY_COLLECTION, buildDirectoryDocId('comp_filt', `id_${idx}`), {
+      complexId: 'comp_filt',
+      identityKey: `id_${idx}`,
+      kind: 'registered',
+      clientId: `cli_${idx}`,
+      lookupKeys: [`id:cli_${idx}`],
+      name: `Cliente ${String(idx).padStart(2, '0')}`,
+      nameLower: `cliente ${String(idx).padStart(2, '0')}`,
+      phone: `1177000${String(idx).padStart(3, '0')}`,
+      normalizedPhone: `1177000${String(idx).padStart(3, '0')}`,
+      email: '',
+      searchTerms: [`cliente`, String(idx).padStart(2, '0'), `1177000${String(idx).padStart(3, '0')}`],
+      filterBuckets: buildFilterBuckets(reservas, played),
+      hidden: false,
+      reservasCount: reservas,
+      playedCount: played,
+      lastPlayedYmd,
+      firstPlayedYmd: lastPlayedYmd,
+      sortActivityMs: 2_000_000 - idx * 1000,
+    });
+  }
+
+  // Paginación de 10 + 5
+  const p1 = await fetchUsersDirectoryPage({ complexId: 'comp_filt', pageSize: 10, now, adapter: h.queryAdapter });
+  const p2 = await fetchUsersDirectoryPage({ complexId: 'comp_filt', pageSize: 10, cursor: p1.nextCursor, now, adapter: h.queryAdapter });
+  assert.equal(p1.items.length, 10);
+  assert.equal(p1.hasMore, true);
+  assert.equal(p2.items.length, 5);
+  assert.equal(p2.hasMore, false);
+
+  // Filtro Reservas -5 incluye clientes con 0 reservas
+  const resUnder5 = await fetchUsersDirectoryPage({
+    complexId: 'comp_filt',
+    reservasFilter: '-5',
+    juegosFilter: 'total',
+    diasFilter: 'total',
+    pageSize: 20,
+    now,
+    adapter: h.queryAdapter,
+  });
+  assert.equal(resUnder5.items.length, 5); // idx 1..5
+  assert.ok(resUnder5.items.some((i) => i.reservas === 0));
+
+  // Volver Reservas a "total" manteniendo otro filtro activo (ej. diasFilter: '60+') no pierde independencia
+  const onlyDays60Plus = await fetchUsersDirectoryPage({
+    complexId: 'comp_filt',
+    reservasFilter: 'total',
+    juegosFilter: 'total',
+    diasFilter: '60+',
+    pageSize: 20,
+    now,
+    adapter: h.queryAdapter,
+  });
+  assert.equal(onlyDays60Plus.items.length, 7); // idx 9..15 (2026-09-01 => 80d)
+
+  // Todos en "total" muestra los 15 completos incluyendo los 2 clientes en 0
+  const allReset = await fetchUsersDirectoryPage({
+    complexId: 'comp_filt',
+    reservasFilter: 'total',
+    juegosFilter: 'total',
+    diasFilter: 'total',
+    pageSize: 20,
+    now,
+    adapter: h.queryAdapter,
+  });
+  assert.equal(allReset.items.length, 15);
+  assert.equal(allReset.items.filter((i) => i.reservas === 0).length, 2);
+});
+
+test('12. Escenario 8: Validación visual de KPIs, selector de período, fila única buscador+filtros y opción Total', () => {
+  const kpiCardsSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/users/components/UsersKpiCards.tsx'), 'utf8');
+  const moduleViewSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/users/components/UsersModuleView.tsx'), 'utf8');
+  const filtersSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/users/components/UsersBoardFilters.tsx'), 'utf8');
+
+  // A: Paridad de padding y altura uniforme con FinanceSummaryCard (sin "(Por periodo)")
+  assert.match(kpiCardsSrc, /px-2\.5 py-3 sm:px-3 sm:py-3\.5/);
+  assert.match(kpiCardsSrc, /mt-3\.5 sm:mt-4 min-w-0/);
+  assert.match(kpiCardsSrc, /min-h-\[16px\]/);
+  assert.doesNotMatch(kpiCardsSrc, /\(Por periodo\)/i);
+
+  // B: Selector de período alineado como FinanceView (pb-1.5 sm:pb-2 pr-4 sm:pr-5, sin -mb-1 ni space-y-3)
+  assert.doesNotMatch(moduleViewSrc, /-mb-1/);
+  assert.doesNotMatch(moduleViewSrc, /pb-0 space-y-3/);
+  assert.match(moduleViewSrc, /pb-1\.5 sm:pb-2 pr-4 sm:pr-5/);
+
+  // C: Buscador y filtros en la misma fila horizontal en mobile y desktop
+  assert.match(filtersSrc, /flex flex-row items-center justify-between/);
+  assert.doesNotMatch(filtersSrc, /flex-col sm:flex-row/);
+
+  // D: Etiqueta 'Total' en lugar de 'Todos' en ambos tipos de filtro
+  assert.match(filtersSrc, /label:\s*'Total'/);
+  assert.doesNotMatch(filtersSrc, /label:\s*'Todos'/);
+});
+

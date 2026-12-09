@@ -23,9 +23,22 @@ export interface UsersCacheInvalidationEvent {
 }
 
 type InvalidationListener = (event: UsersCacheInvalidationEvent) => void;
+type BootstrapResetHandler = () => void;
 
 const cacheEpochByComplex = new Map<string, number>();
 const listenersByComplex = new Map<string, Set<InvalidationListener>>();
+const bootstrapResetHandlers = new Set<BootstrapResetHandler>();
+const complexMemoryInvalidationHooks = new Set<(complexId: string, reason: string) => void>();
+
+export function registerUsersBootstrapResetHandler(handler: BootstrapResetHandler): void {
+  bootstrapResetHandlers.add(handler);
+}
+
+export function registerUsersMemoryInvalidationHook(
+  hook: (complexId: string, reason: string) => void
+): void {
+  complexMemoryInvalidationHooks.add(hook);
+}
 
 function normalizeComplexId(complexId: string): string {
   return String(complexId || '').trim();
@@ -69,17 +82,26 @@ export function invalidateUsersModuleCache(
   const cleanComplexId = normalizeComplexId(complexId);
   if (!cleanComplexId) return;
 
+  const reason = options.reason || 'mutation';
   const affectsStats = options.affectsStats ?? true;
   const affectsDirectory = options.affectsDirectory ?? true;
   const nextEpoch = (cacheEpochByComplex.get(cleanComplexId) ?? 0) + 1;
   cacheEpochByComplex.set(cleanComplexId, nextEpoch);
+
+  for (const hook of complexMemoryInvalidationHooks) {
+    try {
+      hook(cleanComplexId, reason);
+    } catch {
+      // Ignore hook errors
+    }
+  }
 
   if (affectsDirectory) {
     sharedQueryPageStore.invalidateQueries({
       complexId: cleanComplexId,
       collection: USERS_DIRECTORY_COLLECTION,
       namespace: USERS_MODULE_NAMESPACE,
-      reason: options.reason || 'mutation',
+      reason,
       mode: 'stale',
       bumpEpoch: false,
     });
@@ -96,7 +118,7 @@ export function invalidateUsersModuleCache(
       complexId: cleanComplexId,
       affectsStats,
       affectsDirectory,
-      reason: options.reason || 'mutation',
+      reason,
       epoch: nextEpoch,
       emittedAtMs: Date.now(),
     };
@@ -113,6 +135,13 @@ export function invalidateUsersModuleCache(
 export function clearUsersModuleCacheSession(): void {
   cacheEpochByComplex.clear();
   listenersByComplex.clear();
+  for (const handler of bootstrapResetHandlers) {
+    try {
+      handler();
+    } catch {
+      // Ignore reset handler error
+    }
+  }
 }
 
 registerSessionResetHandler(() => {

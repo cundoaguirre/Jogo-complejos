@@ -7,6 +7,7 @@ import {
   FileText,
   AlertCircle,
   AlertTriangle,
+  Loader2,
 } from 'lucide-react';
 import { StartTimeStaggeredPicker } from './StartTimeStaggeredPicker';
 import { DurationSelector } from './DurationSelector';
@@ -28,6 +29,9 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
   setUserSearch,
   userSearchInputRef,
   filteredUsers,
+  isLoadingClients = false,
+  clientsError = null,
+  onRetryClients,
   onOpenNewUser,
   allHalfHourSlots,
   displayHours,
@@ -150,9 +154,32 @@ export const BookingStepOneForm: React.FC<BookingStepOneFormProps> = ({
                   </div>
                 ))}
                 {filteredUsers.length === 0 && (
-                  <div className="p-3 text-center text-xs text-slate-400">
-                    No se encontraron usuarios. Usa "+ Nuevo cliente".
-                  </div>
+                  isLoadingClients ? (
+                    <div className="p-3 text-center text-xs text-slate-500 dark:text-slate-300 flex items-center justify-center gap-2">
+                      <Loader2 size={14} className="animate-spin text-[#0f9d42]" />
+                      <span>Cargando clientes registrados...</span>
+                    </div>
+                  ) : clientsError ? (
+                    <div className="p-3 text-center text-xs text-red-600 dark:text-red-400 space-y-2">
+                      <p className="font-medium">No se pudieron cargar los clientes.</p>
+                      {onRetryClients && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRetryClients();
+                          }}
+                          className="px-3 py-1 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] cursor-pointer"
+                        >
+                          Reintentar
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-3 text-center text-xs text-slate-400">
+                      No se encontraron usuarios. Usa "+ Nuevo cliente".
+                    </div>
+                  )
                 )}
               </div>
             </div>

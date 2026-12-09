@@ -75,9 +75,9 @@ export const UsersModuleView: React.FC<UsersModuleViewProps> = ({
   };
 
   return (
-    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col relative pb-0 space-y-3">
+    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col relative pb-0">
       {/* 1. Selector de período independiente arriba a la derecha */}
-      <div className="flex items-center justify-end pr-1 sm:pr-2 -mb-1">
+      <div className="flex items-center justify-end pb-1.5 sm:pb-2 pr-4 sm:pr-5">
         <UsersPeriodSelector value={period} onChange={setPeriod} />
       </div>
 
@@ -90,7 +90,7 @@ export const UsersModuleView: React.FC<UsersModuleViewProps> = ({
       />
 
       {/* 3. Tablero unificado de usuarios con filtros y paginación infinita */}
-      <div className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none flex-1 flex flex-col min-h-[380px]">
+      <div className="mt-3 bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none flex-1 flex flex-col min-h-[380px]">
         <UsersBoardFilters
           search={search}
           onChangeSearch={setSearch}

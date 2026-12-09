@@ -14,6 +14,9 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
     onClose,
     courts,
     users,
+    isLoadingClients = false,
+    clientsError = null,
+    onRetryClients,
     initialData,
     onCancelBooking,
     onDeleteBooking,
@@ -219,6 +222,9 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
                 setUserSearch={setUserSearch}
                 userSearchInputRef={userSearchInputRef}
                 filteredUsers={filteredUsers}
+                isLoadingClients={isLoadingClients}
+                clientsError={clientsError}
+                onRetryClients={onRetryClients}
                 onOpenNewUser={() => setIsAddingNewUser(true)}
                 allHalfHourSlots={allHalfHourSlots}
                 displayHours={displayHours}
@@ -282,6 +288,9 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
               userSearch={userSearch}
               setUserSearch={setUserSearch}
               filteredUsers={filteredUsers}
+              isLoadingClients={isLoadingClients}
+              clientsError={clientsError}
+              onRetryClients={onRetryClients}
               setData={setData}
               bookingPayments={bookingPayments}
               setBookingPayments={setBookingPayments}

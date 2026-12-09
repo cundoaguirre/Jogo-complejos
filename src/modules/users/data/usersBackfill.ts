@@ -71,6 +71,7 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
   temporalContext?: TemporalContext;
   batchSize?: number;
   now?: Date;
+  skipInvalidation?: boolean;
 }): Promise<BackfillComplexUsersResult> {
   const cleanComplexId = String(params.complexId || '').trim();
   if (!cleanComplexId) {
@@ -452,11 +453,13 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
     }
   }
 
-  invalidateUsersModuleCache(cleanComplexId, {
-    affectsStats: true,
-    affectsDirectory: true,
-    reason: 'backfill_completed',
-  });
+  if (!params.skipInvalidation) {
+    invalidateUsersModuleCache(cleanComplexId, {
+      affectsStats: true,
+      affectsDirectory: true,
+      reason: 'backfill_completed',
+    });
+  }
 
   return {
     complexId: cleanComplexId,

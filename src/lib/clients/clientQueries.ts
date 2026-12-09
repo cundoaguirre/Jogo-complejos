@@ -79,6 +79,17 @@ function rememberDocAnchors(docs: ReadonlyArray<DocumentSnapshot<DocumentData>>)
   }
 }
 
+function isMissingIndexError(err: unknown): boolean {
+  const code = String((err as any)?.code ?? '').toLowerCase();
+  const msg = String((err as any)?.message ?? '').toLowerCase();
+  return (
+    code === 'failed-precondition' ||
+    code.includes('failed-precondition') ||
+    msg.includes('requires an index') ||
+    msg.includes('failed-precondition')
+  );
+}
+
 export const defaultClientQueryAdapter: ClientQueryAdapter = {
   async queryPage({ complexId, afterDocId, limitCount, signal }) {
     throwIfClientQueryAborted(signal, 'fetch_page', complexId);
@@ -93,9 +104,23 @@ export const defaultClientQueryAdapter: ClientQueryAdapter = {
       ...(afterAnchor ? [startAfter(afterAnchor)] : []),
       limit(limitCount)
     );
-    const snap = await getDocs(qRef);
-    rememberDocAnchors(snap.docs);
-    return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
+    try {
+      const snap = await getDocs(qRef);
+      rememberDocAnchors(snap.docs);
+      return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
+    } catch (err) {
+      if (!isMissingIndexError(err)) {
+        throw err;
+      }
+      throwIfClientQueryAborted(signal, 'fetch_page', complexId);
+      const fallbackSnap = await getDocs(query(colRef, where('complexId', '==', complexId)));
+      rememberDocAnchors(fallbackSnap.docs);
+      const sorted = fallbackSnap.docs
+        .map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord)
+        .sort((a, b) => compareDocIdsAsc(String(a.id), String(b.id)))
+        .filter((r) => !afterDocId || compareDocIdsAsc(String(r.id), afterDocId) > 0);
+      return sorted.slice(0, limitCount);
+    }
   },
 
   async fetchById(clientId, signal) {

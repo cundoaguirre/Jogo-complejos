@@ -392,6 +392,49 @@
         }
       },
       "required": ["complexId"]
+    },
+    "ComplexUserDirectory": {
+      "title": "ComplexUserDirectory",
+      "description": "Proyección unificada y paginable de usuarios y jugadores por complejo en /complex_user_directory/{docId}",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "ID determinístico de la proyección" },
+        "complexId": { "type": "string", "description": "ID canónico del complejo" },
+        "identityKey": { "type": "string", "description": "Clave unificada de identidad" },
+        "kind": { "type": "string", "enum": ["registered", "derived"], "description": "Tipo de ficha" },
+        "name": { "type": "string", "maxLength": 150, "description": "Nombre visible del jugador" },
+        "phone": { "type": "string", "maxLength": 40, "description": "Teléfono visible" },
+        "hidden": { "type": "boolean", "description": "Bandera de ocultamiento lógico" }
+      },
+      "required": ["id", "complexId", "identityKey", "kind", "name", "hidden"]
+    },
+    "ComplexUserStatsBucket": {
+      "title": "ComplexUserStatsBucket",
+      "description": "Agregados precalculados de KPIs de Usuarios (day, week, month) por complejo",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "ID determinístico del bucket" },
+        "complexId": { "type": "string", "description": "ID canónico del complejo" },
+        "grain": { "type": "string", "enum": ["day", "week", "month"], "description": "Granularidad temporal" },
+        "periodKey": { "type": "string", "maxLength": 20, "description": "Clave de período" },
+        "newUsersCount": { "type": "number", "description": "Cantidad de altas en el período" },
+        "activePlayersCount": { "type": "number", "description": "Jugadores activos únicos en el período" },
+        "organizersCount": { "type": "number", "description": "Organizadores únicos en el período" }
+      },
+      "required": ["id", "complexId", "grain", "periodKey"]
+    },
+    "ComplexUserStatsMember": {
+      "title": "ComplexUserStatsMember",
+      "description": "Miembros de deduplicación exacta por bucket y complejo para métricas de Usuarios",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "ID determinístico del miembro en el bucket" },
+        "complexId": { "type": "string", "description": "ID canónico del complejo" },
+        "grain": { "type": "string", "enum": ["day", "week", "month"], "description": "Granularidad temporal" },
+        "periodKey": { "type": "string", "maxLength": 20, "description": "Clave de período" },
+        "identityKey": { "type": "string", "description": "Identidad deduplicada dentro del bucket" }
+      },
+      "required": ["id", "complexId", "grain", "periodKey", "identityKey"]
     }
   },
   "firestore": {
@@ -478,6 +521,18 @@
     "/settings/{docId}": {
       "schema": "ScopedOperationalRecord",
       "description": "Configuración global de facturación del ERP"
+    },
+    "/complex_user_directory/{docId}": {
+      "schema": "ComplexUserDirectory",
+      "description": "Directorio paginado de clientes y jugadores unificados por complejo"
+    },
+    "/complex_user_stats_buckets/{docId}": {
+      "schema": "ComplexUserStatsBucket",
+      "description": "Buckets de métricas preagregadas de Usuarios por día, semana y mes"
+    },
+    "/complex_user_stats_members/{docId}": {
+      "schema": "ComplexUserStatsMember",
+      "description": "Estado idempotente por identidad dentro de cada bucket estadístico de Usuarios"
     }
   }
 }

@@ -7,6 +7,7 @@ export * from './data/usersStatsRepository';
 export * from './data/usersDirectoryRepository';
 export * from './data/usersProjectionSync';
 export * from './data/usersBackfill';
+export * from './data/usersBootstrap';
 export * from './data/usersClientService';
 export * from './hooks/useUsersStats';
 export * from './hooks/useUsersDirectory';

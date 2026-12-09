@@ -5795,7 +5795,7 @@ export default function App() {
               {activeTab === 'users' && (
                 <UsersView 
                   key="view-users"
-                  complexId={activeComplexId}
+                  complexId={user ? activeComplexId : ''}
                   complexDoc={activeComplex}
                   onUserClick={handleUserClick} 
                 />
@@ -5956,6 +5956,9 @@ export default function App() {
             onClose={() => { setCreateMatchOpen(false); }} 
             courts={courts}
             users={unifiedCrmUsers}
+            isLoadingClients={isCrmClientsLoading}
+            clientsError={crmClientsError}
+            onRetryClients={retryCrmClients}
             complexId={activeComplexId}
             initialData={selectedMatch}
             onNavigate={handleNavigate}

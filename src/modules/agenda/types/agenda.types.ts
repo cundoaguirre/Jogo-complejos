@@ -200,6 +200,9 @@ export interface CreateMatchModalProps {
   onClose: () => void;
   courts: Court[];
   users: User[];
+  isLoadingClients?: boolean;
+  clientsError?: { message?: string } | Error | null;
+  onRetryClients?: () => void;
   onCreate: (data: any) => void;
   onQuickAddUser?: (user: any) => Promise<string | undefined> | any;
   initialData?: any;
@@ -243,6 +246,9 @@ export interface BookingStepOneFormProps {
   setUserSearch: (val: string) => void;
   userSearchInputRef: React.RefObject<HTMLInputElement | null>;
   filteredUsers: any[];
+  isLoadingClients?: boolean;
+  clientsError?: { message?: string } | Error | null;
+  onRetryClients?: () => void;
   onOpenNewUser: () => void;
   allHalfHourSlots: string[];
   displayHours: string[];

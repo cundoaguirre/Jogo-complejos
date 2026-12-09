@@ -1,5 +1,5 @@
 import { doc, getDoc } from 'firebase/firestore';
-import { db } from '../../../lib/firebase';
+import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
 import {
   isSessionGenerationCurrent,
   sharedEntityStore,
@@ -24,6 +24,12 @@ import {
   getUsersCacheEpoch,
   getUsersCurrentSessionGen,
 } from './usersSharedCache';
+import {
+  ensureComplexUsersProjectionReady,
+  getMemoryFallbackBucket,
+  isUsersPermissionDeniedError,
+  type UsersBootstrapAdapter,
+} from './usersBootstrap';
 
 export interface UsersStatsReadAdapter {
   getBucketDoc: (bucketDocId: string) => Promise<ComplexUserStatsBucketDoc | null>;
@@ -94,6 +100,7 @@ export async function fetchUsersPeriodKpis(params: {
   freshnessTtlMs?: number;
   signal?: AbortSignal;
   adapter?: UsersStatsReadAdapter;
+  bootstrapAdapter?: UsersBootstrapAdapter;
 }): Promise<{ snapshot: UsersKpiSnapshot; docsRead: number; fromCache: boolean }> {
   const cleanComplexId = String(params.complexId || '').trim();
   if (!cleanComplexId) {
@@ -147,10 +154,52 @@ export async function fetchUsersPeriodKpis(params: {
       );
       const requestStartedAtMs = Date.now();
 
-      const [rawCur, rawPrev] = await Promise.all([
-        adapter.getBucketDoc(curDocId),
-        adapter.getBucketDoc(prevDocId),
-      ]);
+      const shouldUseBootstrap = !params.adapter || Boolean(params.bootstrapAdapter);
+      let rawCur: ComplexUserStatsBucketDoc | null = null;
+      let rawPrev: ComplexUserStatsBucketDoc | null = null;
+      let docsRead = 2;
+
+      if (shouldUseBootstrap) {
+        const bootRes = await ensureComplexUsersProjectionReady({
+          complexId: cleanComplexId,
+          temporalContext: context,
+          bootstrapAdapter: params.bootstrapAdapter,
+          now,
+          signal: ctx.signal,
+        });
+        if (bootRes.mode === 'memory_fallback') {
+          rawCur = getMemoryFallbackBucket(cleanComplexId, curDocId);
+          rawPrev = getMemoryFallbackBucket(cleanComplexId, prevDocId);
+          docsRead = 0;
+        }
+      }
+
+      if (docsRead > 0) {
+        try {
+          [rawCur, rawPrev] = await Promise.all([
+            adapter.getBucketDoc(curDocId),
+            adapter.getBucketDoc(prevDocId),
+          ]);
+        } catch (err: any) {
+          if (isUsersPermissionDeniedError(err) && shouldUseBootstrap) {
+            await ensureComplexUsersProjectionReady({
+              complexId: cleanComplexId,
+              temporalContext: context,
+              bootstrapAdapter: params.bootstrapAdapter,
+              forceMemoryFallback: true,
+              now,
+              signal: ctx.signal,
+            });
+            rawCur = getMemoryFallbackBucket(cleanComplexId, curDocId);
+            rawPrev = getMemoryFallbackBucket(cleanComplexId, prevDocId);
+            docsRead = 0;
+          } else if (isUsersPermissionDeniedError(err)) {
+            handleFirestoreError(err, OperationType.GET, `${USERS_STATS_BUCKETS_COLLECTION}/${curDocId}`);
+          } else {
+            throw err;
+          }
+        }
+      }
 
       if (ctx.signal.aborted) {
         const err = new Error('Consulta de KPIs cancelada.');
@@ -202,7 +251,7 @@ export async function fetchUsersPeriodKpis(params: {
           currentBucket,
           previousBucket,
         }),
-        docsRead: 2,
+        docsRead,
         fromCache: false,
       };
     },

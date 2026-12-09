@@ -8,6 +8,7 @@ import {
   GripVertical,
   History,
   Landmark,
+  Loader2,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -30,6 +31,9 @@ export interface BookingStepTwoPaymentProps {
   userSearch: string;
   setUserSearch: (val: string) => void;
   filteredUsers: any[];
+  isLoadingClients?: boolean;
+  clientsError?: { message?: string } | Error | null;
+  onRetryClients?: () => void;
   setData: React.Dispatch<React.SetStateAction<any>>;
   bookingPayments: BookingPaymentRow[];
   setBookingPayments: React.Dispatch<React.SetStateAction<BookingPaymentRow[]>>;
@@ -109,6 +113,9 @@ export const BookingStepTwoPayment: React.FC<BookingStepTwoPaymentProps> = ({
   userSearch,
   setUserSearch,
   filteredUsers,
+  isLoadingClients = false,
+  clientsError = null,
+  onRetryClients,
   setData,
   bookingPayments,
   setBookingPayments,
@@ -201,9 +208,29 @@ export const BookingStepTwoPayment: React.FC<BookingStepTwoPaymentProps> = ({
 
                   <div className="max-h-28 overflow-y-auto divide-y divide-gray-100 dark:divide-slate-700 text-xs">
                     {filteredUsers.length === 0 ? (
-                      <p className="p-2 text-gray-400 text-center">
-                        No hay clientes disponibles
-                      </p>
+                      isLoadingClients ? (
+                        <div className="p-2.5 text-center text-gray-500 flex items-center justify-center gap-1.5">
+                          <Loader2 size={13} className="animate-spin text-[#129D44]" />
+                          <span>Cargando clientes...</span>
+                        </div>
+                      ) : clientsError ? (
+                        <div className="p-2.5 text-center text-red-600 space-y-1.5">
+                          <p>Error cargando clientes.</p>
+                          {onRetryClients && (
+                            <button
+                              type="button"
+                              onClick={onRetryClients}
+                              className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-bold text-[11px] cursor-pointer"
+                            >
+                              Reintentar
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="p-2 text-gray-400 text-center">
+                          No hay clientes disponibles
+                        </p>
+                      )
                     ) : (
                       filteredUsers.map((u, uIdx) => (
                         <div
