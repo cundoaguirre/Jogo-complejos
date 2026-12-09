@@ -84,6 +84,11 @@ export interface ClientMutationAdapter {
     financialMovements: Array<{ id: string; data: Record<string, any> }>;
   }>;
   commitCascadeBatchChunk: (writes: ReadonlyArray<ClientCascadeWriteItem>) => Promise<void>;
+  onClientSynced?: (params: {
+    complexId: string;
+    client: Record<string, any>;
+    previousClient?: Record<string, any> | null;
+  }) => Promise<void> | void;
 }
 
 function isJogoBillingRecord(data: Record<string, any> | null | undefined): boolean {
@@ -596,6 +601,18 @@ export async function saveClientWithAdapter(
     });
   }
 
+  if (adapter.onClientSynced) {
+    try {
+      await adapter.onClientSynced({
+        complexId: targetId,
+        client: payload,
+        previousClient: existingData,
+      });
+    } catch (projErr) {
+      console.warn('[Firestore] Error sincronizando proyección de usuario tras guardar cliente:', projErr);
+    }
+  }
+
   return finalClientId;
 }
 
@@ -919,7 +936,7 @@ export async function deleteClientNonDestructiveWithAdapter(
   complexId: string | undefined,
   adapter: Pick<
     ClientMutationAdapter,
-    'updateClientFields' | 'arrayUnion' | 'arrayRemove'
+    'updateClientFields' | 'arrayUnion' | 'arrayRemove' | 'onClientSynced'
   > & { queryAdapter?: ClientQueryAdapter }
 ): Promise<void> {
   const strId = String(clientId || '').trim();
@@ -929,8 +946,11 @@ export async function deleteClientNonDestructiveWithAdapter(
   if (!targetId) return;
   const aliases = getComplexAliasIds(targetId);
 
+  let targetClient: Record<string, any> | null = null;
   const cachedOwn = getCachedClientById(targetId, strId, { allowStale: true });
-  if (!cachedOwn || !isClientAccessibleToComplex(cachedOwn, targetId)) {
+  if (cachedOwn && isClientAccessibleToComplex(cachedOwn, targetId)) {
+    targetClient = cachedOwn;
+  } else {
     const pointResult = await fetchClientById({
       complexId: targetId,
       clientId: strId,
@@ -958,12 +978,14 @@ export async function deleteClientNonDestructiveWithAdapter(
       });
       return;
     }
+    targetClient = pointResult.client;
   }
 
   try {
+    const updatedIso = new Date().toISOString();
     await adapter.updateClientFields(strId, {
       hiddenForComplexIds: adapter.arrayUnion(...aliases),
-      updatedAt: new Date().toISOString(),
+      updatedAt: updatedIso,
     });
     markClientHiddenInCache(targetId, strId);
     invalidateClientsCache(targetId, {
@@ -973,6 +995,30 @@ export async function deleteClientNonDestructiveWithAdapter(
       invalidatePhoneLookups: true,
       reason: 'client_hidden',
     });
+    if (adapter.onClientSynced && targetClient) {
+      try {
+        const nextHiddenArr = Array.from(
+          new Set([
+            ...(Array.isArray(targetClient.hiddenForComplexIds)
+              ? targetClient.hiddenForComplexIds.map(String)
+              : []),
+            ...aliases,
+          ])
+        );
+        await adapter.onClientSynced({
+          complexId: targetId,
+          client: {
+            ...targetClient,
+            id: strId,
+            hiddenForComplexIds: nextHiddenArr,
+            updatedAt: updatedIso,
+          },
+          previousClient: targetClient,
+        });
+      } catch (projErr) {
+        console.warn('[Firestore] Error sincronizando proyección tras ocultar cliente:', projErr);
+      }
+    }
     console.log(
       `[Firestore] Cliente ${strId} ocultado para sede ${targetId} de forma no destructiva`
     );

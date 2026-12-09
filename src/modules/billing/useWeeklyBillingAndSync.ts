@@ -29,6 +29,7 @@ import {
   type SyncPlayedBookingsFromFirestoreResult,
   type WeeklyBillingQueryMetrics,
 } from '../../lib/weeklyBillingQueries';
+import { syncPlayedBookingsProjectionForComplex } from '../../lib/firestoreSync';
 
 export const DEFAULT_PLAYED_SYNC_COOLDOWN_MS = 15_000;
 const MAX_PENDING_TIMER_DELAY_MS = 24 * 60 * 60 * 1000;
@@ -395,6 +396,13 @@ export function usePlayedBookingsSync({
           signal: controller.signal,
           adapter,
           batchAdapter,
+          ...(!adapter && !batchAdapter
+            ? {
+                onBookingsMarkedPlayed: async ({ complexId: cid, bookings: updatedList }) => {
+                  await syncPlayedBookingsProjectionForComplex(cid, updatedList);
+                },
+              }
+            : {}),
         });
 
         if (!isMountedRef.current || controller.signal.aborted || requestIdRef.current !== requestId) {

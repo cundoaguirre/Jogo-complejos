@@ -51,12 +51,16 @@ import {
   CreateMatchModal,
 } from './modules/agenda';
 import {
+  UsersModuleView,
+  validateUniquePhoneForClient,
+} from './modules/users';
+import {
   fetchBookingById,
   subscribeToBookingsCacheInvalidation,
 } from './lib/bookings';
 import { auth } from './lib/firebase';
 import { getSessionGeneration, isSessionGenerationCurrent } from './shared/data';
-import { patchClientInCache, useComplexClients } from './lib/clients';
+import { getCachedClientById, patchClientInCache, useComplexClients } from './lib/clients';
 import { 
   getActiveComplexId,
   formatBookingToMatch,
@@ -1608,6 +1612,19 @@ const UserDetailModal = ({
               onClose();
             }}
             onSave={async (updatedFields) => {
+              const needsBoundedPhoneValidation =
+                !Array.isArray(existingUsers) ||
+                existingUsers.length === 0 ||
+                Boolean(currentUser.isDerived) ||
+                normalizePhoneNumber(updatedFields.phone) !== normalizePhoneNumber(currentUser.phone);
+              if (needsBoundedPhoneValidation) {
+                await validateUniquePhoneForClient({
+                  complexId,
+                  phone: updatedFields.phone,
+                  excludeClientId: currentUser.isDerived ? null : String(currentUser.id),
+                  excludeCanonicalId: currentUser.canonicalId || null,
+                });
+              }
               const clientToSave: any = {
                 ...currentUser,
                 ...updatedFields,
@@ -3461,423 +3478,29 @@ const RetentionStats = ({
   );
 };
 
-const UsersView = ({ 
-  onUserClick, 
+const UsersView = ({
+  onUserClick,
   complexId = '',
-  unifiedUsers,
-  userMetrics,
-  isLoadingCrm,
-  crmError,
-  onRetryCrm
-}: { 
-  onUserClick: (id: number | string, user?: User) => void, 
-  complexId?: string,
-  unifiedUsers?: User[],
-  userMetrics?: Map<string, UserLifecycleMetrics>,
-  isLoadingCrm?: boolean,
-  crmError?: { message?: string } | null,
-  onRetryCrm?: () => void
+  complexDoc,
+}: {
+  onUserClick: (id: number | string, user?: User) => void;
+  complexId?: string;
+  complexDoc?: any;
+  unifiedUsers?: User[];
+  userMetrics?: Map<string, UserLifecycleMetrics>;
+  isLoadingCrm?: boolean;
+  crmError?: { message?: string } | null;
+  onRetryCrm?: () => void;
 }) => {
-  const [search, setSearch] = useState('');
-  const [showNewUserModal, setShowNewUserModal] = useState(false);
-
-  // Filtros desplegables: Reservas, Juegos (Jugados), Días sin jugar
-  const [reservasFilter, setReservasFilter] = useState<'total' | '-5' | '-10' | '-20' | '-50'>('total');
-  const [juegosFilter, setJuegosFilter] = useState<'total' | '-5' | '-10' | '-20' | '-50'>('total');
-  const [diasFilter, setDiasFilter] = useState<'total' | '0-15' | '16-30' | '31-60' | '60+'>('total');
-
-  const isStandalone = unifiedUsers === undefined;
-  const standaloneVenueCtx = useMemo(
-    () => (isStandalone && complexId ? getCachedVenueProfile(complexId) : undefined),
-    [isStandalone, complexId]
-  );
-
-  const {
-    bookings: standaloneBookings,
-    isLoading: standaloneLoading,
-    error: standaloneError,
-    retry: standaloneRetry,
-  } = useCrmBookings({
-    complexId: isStandalone ? complexId : '',
-    complexDoc: standaloneVenueCtx,
-    enabled: Boolean(isStandalone && complexId),
-  });
-
-  const {
-    clients: standaloneUsers,
-    hiddenClients: standaloneHiddenClients,
-    isLoading: standaloneClientsLoading,
-    error: standaloneClientsError,
-    retry: standaloneClientsRetry,
-  } = useComplexClients({
-    complexId: isStandalone ? complexId : '',
-    enabled: Boolean(isStandalone && complexId),
-  });
-
-  const handleStandaloneRetry = useCallback(() => {
-    standaloneRetry();
-    standaloneClientsRetry();
-  }, [standaloneRetry, standaloneClientsRetry]);
-
-  // Construir el índice de actividad unificado del CRM con organizadores, participantes y clientes registrados
-  const computedIndex = useMemo(() => {
-    if (unifiedUsers && userMetrics) {
-      return { crmUsers: unifiedUsers, userMetricsMap: userMetrics };
-    }
-    const venueCtx = complexId ? getCachedVenueProfile(complexId) : undefined;
-    const effectiveHidden = standaloneHiddenClients.length > 0 ? standaloneHiddenClients : getHiddenClientsForComplex(complexId);
-    return buildCrmActivityIndex(standaloneUsers, standaloneBookings, complexId, new Date(), [], effectiveHidden, venueCtx);
-  }, [standaloneUsers, standaloneHiddenClients, standaloneBookings, complexId, unifiedUsers, userMetrics]);
-
-  const { crmUsers, userMetricsMap } = computedIndex;
-  const effectiveLoading = isStandalone ? (standaloneLoading || standaloneClientsLoading) : Boolean(isLoadingCrm);
-  const effectiveError = isStandalone ? (standaloneError || standaloneClientsError) : crmError;
-  const effectiveRetry = isStandalone ? handleStandaloneRetry : onRetryCrm;
-
-  const handleCreateUser = async (userData: any): Promise<string> => {
-    const createdId = await persistClientRegistration(complexId, userData);
-    setShowNewUserModal(false);
-    return createdId;
-  };
-
-  const filteredUsers = useMemo(() => {
-    return (Array.isArray(crmUsers) ? crmUsers : []).filter(user => {
-      if (!user || isUserHiddenForComplex(user, complexId)) return false;
-      const metrics = userMetricsMap.get(String(user.id));
-      if (!metrics) return false;
-
-      // 1. Buscador por nombre o teléfono
-      const searchClean = (search || '').trim().toLowerCase();
-      if (searchClean) {
-        const userName = (user.name || '').toLowerCase();
-        const userCanonical = (user.canonicalName || '').toLowerCase();
-        const userPhone = String(user.phone || '');
-        const phoneClean = userPhone.replace(/\D/g, '');
-        const searchPhoneClean = searchClean.replace(/\D/g, '');
-
-        const matchesName = userName.includes(searchClean) || userCanonical.includes(searchClean);
-        const matchesPhone = userPhone.includes(searchClean) || (searchPhoneClean.length >= 3 && phoneClean.includes(searchPhoneClean));
-
-        if (!matchesName && !matchesPhone) {
-          return false;
-        }
-      }
-
-      // 2. Filtro Reservas (-5, -10, -20, -50, total)
-      if (reservasFilter !== 'total') {
-        const r = metrics.reservas;
-        if (reservasFilter === '-5' && r > 5) return false;
-        if (reservasFilter === '-10' && r > 10) return false;
-        if (reservasFilter === '-20' && r > 20) return false;
-        if (reservasFilter === '-50' && r > 50) return false;
-      }
-
-      // 3. Filtro Juegos / Jugados (-5, -10, -20, -50, total)
-      if (juegosFilter !== 'total') {
-        const j = metrics.juegos;
-        if (juegosFilter === '-5' && j > 5) return false;
-        if (juegosFilter === '-10' && j > 10) return false;
-        if (juegosFilter === '-20' && j > 20) return false;
-        if (juegosFilter === '-50' && j > 50) return false;
-      }
-
-      // 4. Filtro Días sin jugar (0 a 15 días, 16 a 30 días, 31 a 60 días, + 60 días, total)
-      if (diasFilter !== 'total') {
-        const days = metrics.sinJugarDays;
-        if (days === null) return false;
-        if (diasFilter === '0-15' && (days < 0 || days > 15)) return false;
-        if (diasFilter === '16-30' && (days < 16 || days > 30)) return false;
-        if (diasFilter === '31-60' && (days < 31 || days > 60)) return false;
-        if (diasFilter === '60+' && days < 61) return false;
-      }
-
-      return true;
-    });
-  }, [crmUsers, userMetricsMap, search, reservasFilter, juegosFilter, diasFilter]);
-
-  const getWhatsAppUrl = (rawPhone?: string | null): string | null => {
-    if (!rawPhone || typeof rawPhone !== 'string') return null;
-    const trimmed = rawPhone.trim();
-    if (!trimmed || trimmed === '-' || trimmed.toLowerCase().includes('sin') || trimmed.includes('@')) {
-      return null;
-    }
-    let digits = trimmed.replace(/\D/g, '');
-    if (!digits || digits.length < 6) return null;
-
-    // Quitar ceros a la izquierda
-    while (digits.startsWith('0') && digits.length > 8) {
-      digits = digits.slice(1);
-    }
-
-    // Si tiene el prefijo '15' de móvil local en Argentina
-    if (digits.length === 11 && digits.startsWith('1115')) {
-      digits = '11' + digits.slice(4);
-    } else if (digits.length === 11 && digits.startsWith('15')) {
-      digits = digits.slice(2);
-    }
-
-    // Si ya comienza con 549 (código móvil internacional de Argentina)
-    if (digits.startsWith('549')) {
-      return `https://wa.me/${digits}`;
-    }
-
-    // Si comienza con 54
-    if (digits.startsWith('54')) {
-      // Si tiene 12 dígitos (54 + 10 dígitos sin el 9 de móvil), insertar el 9
-      if (digits.length === 12 && !digits.startsWith('549')) {
-        digits = '549' + digits.slice(2);
-      }
-      return `https://wa.me/${digits}`;
-    }
-
-    // Si tiene 10 dígitos (número estándar móvil en Argentina ej: 1138032662)
-    if (digits.length === 10) {
-      return `https://wa.me/549${digits}`;
-    }
-
-    // Cualquier otro número válido sin 54
-    return `https://wa.me/549${digits}`;
-  };
-
-  const getSinJugarBadge = (days: number | null) => {
-    if (days === null) return null;
-    // Verde Jogo si <= 15 días
-    let bgClass = 'bg-[#129D44] text-white';
-    if (days >= 16 && days <= 30) {
-      // Amarillo si 16 a 30 días
-      bgClass = 'bg-[#F2B90F] text-slate-900 font-bold';
-    } else if (days >= 31 && days <= 60) {
-      // Naranja si 31 a 60 días
-      bgClass = 'bg-[#F2780F] text-white font-semibold';
-    } else if (days >= 61) {
-      // Rojo si 61 o más días
-      bgClass = 'bg-[#E53E3E] text-white font-semibold';
-    }
-    return {
-      label: `Hace ${days}d`,
-      className: cn('px-1.5 sm:px-2.5 py-0.5 rounded-full text-[9.5px] sm:text-[11px] font-semibold inline-block tracking-tight whitespace-nowrap shadow-xs', bgClass)
-    };
-  };
+  const effectiveVenueCtx =
+    complexDoc ?? (complexId ? getCachedVenueProfile(complexId) : undefined);
 
   return (
-    <div className="w-full h-full flex-1 flex flex-col min-h-0 relative">
-      {/* Modal para crear usuario existente */}
-      <NewUserModal 
-        isOpen={showNewUserModal} 
-        onClose={() => setShowNewUserModal(false)} 
-        onSave={handleCreateUser}
-        existingUsers={crmUsers || standaloneUsers}
-      />
-
-      {/* Gran tarjeta blanca, con bordes superiores redondeados y borde gris fino */}
-      <div className="w-full flex-1 flex flex-col min-h-0 bg-white dark:bg-slate-800 rounded-t-[28px] sm:rounded-t-[32px] border-t border-x border-gray-200/90 dark:border-slate-700/80 shadow-xs overflow-hidden">
-        {/* Buscador y Filtros en una misma fila horizontal */}
-        <div className="flex flex-row items-center justify-between gap-1.5 sm:gap-3 shrink-0 p-3 sm:p-5 pb-2.5 sm:pb-3 border-b border-gray-100 dark:border-slate-700/60">
-          {/* Buscador alineado a la izquierda */}
-          <div className="relative flex-1 min-w-[95px] max-w-[170px] sm:max-w-xs md:max-w-sm">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" size={13} strokeWidth={2.2} />
-            <input 
-              type="text" 
-              placeholder="Buscar por nombre o teléfono" 
-              className="w-full pl-7 pr-2 py-1.5 bg-transparent rounded-full text-[10.5px] sm:text-xs outline-none text-gray-800 dark:text-slate-100 placeholder:text-gray-400 placeholder:text-[9.5px] sm:placeholder:text-xs border border-gray-200 dark:border-slate-700 focus:border-gray-400 dark:focus:border-slate-500 transition-colors"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
-
-          {/* Filtros alineados a la derecha */}
-          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
-            {/* Filtro Reservas */}
-            <div className="relative inline-flex items-center gap-0.5 text-gray-600 hover:text-gray-900 dark:text-slate-300 dark:hover:text-white text-[10px] sm:text-xs font-normal cursor-pointer select-none">
-              <span>{reservasFilter === 'total' ? 'Reservas' : `- ${reservasFilter.replace('-', '')}`}</span>
-              <ChevronRight size={11} className="text-gray-400 shrink-0" />
-              <select 
-                value={reservasFilter}
-                onChange={(e) => setReservasFilter(e.target.value as any)}
-                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                aria-label="Filtro Reservas"
-              >
-                <option value="total">Reservas: Total</option>
-                <option value="-5">-5 reservas</option>
-                <option value="-10">-10 reservas</option>
-                <option value="-20">-20 reservas</option>
-                <option value="-50">-50 reservas</option>
-              </select>
-            </div>
-
-            {/* Filtro Jugados */}
-            <div className="relative inline-flex items-center gap-0.5 text-gray-600 hover:text-gray-900 dark:text-slate-300 dark:hover:text-white text-[10px] sm:text-xs font-normal cursor-pointer select-none">
-              <span>{juegosFilter === 'total' ? 'Jugados' : `- ${juegosFilter.replace('-', '')}`}</span>
-              <ChevronRight size={11} className="text-gray-400 shrink-0" />
-              <select 
-                value={juegosFilter}
-                onChange={(e) => setJuegosFilter(e.target.value as any)}
-                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                aria-label="Filtro Jugados"
-              >
-                <option value="total">Jugados: Total</option>
-                <option value="-5">-5 juegos</option>
-                <option value="-10">-10 juegos</option>
-                <option value="-20">-20 juegos</option>
-                <option value="-50">-50 juegos</option>
-              </select>
-            </div>
-
-            {/* Filtro Días sin jugar */}
-            <div className="relative inline-flex items-center gap-0.5 text-gray-600 hover:text-gray-900 dark:text-slate-300 dark:hover:text-white text-[10px] sm:text-xs font-normal cursor-pointer select-none">
-              <span>{diasFilter === 'total' ? 'Días sin jugar' : `${diasFilter}d`}</span>
-              <ChevronRight size={11} className="text-gray-400 shrink-0" />
-              <select 
-                value={diasFilter}
-                onChange={(e) => setDiasFilter(e.target.value as any)}
-                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                aria-label="Filtro Días sin jugar"
-              >
-                <option value="total">Días sin jugar: Total</option>
-                <option value="0-15">0 a 15 días</option>
-                <option value="16-30">16 a 30 días</option>
-                <option value="31-60">31 a 60 días</option>
-                <option value="60+">+ 60 días</option>
-              </select>
-            </div>
-          </div>
-        </div>
-
-        {/* Contenedor de Tabla con encabezado fijo y scroll independiente para las filas */}
-        <div className="w-full flex-1 min-h-0 flex flex-col overflow-hidden">
-          <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-1.5 sm:px-4">
-            <table className="w-full table-fixed border-collapse">
-              <thead className="sticky top-0 z-10 bg-white dark:bg-slate-800 border-b border-gray-100 dark:border-slate-700/80 shadow-2xs">
-                <tr className="text-gray-500 dark:text-slate-400 text-[10px] sm:text-xs font-normal">
-                  <th className="py-2.5 px-1 sm:px-2 text-left font-normal w-[36%] sm:w-[34%]">Usuario</th>
-                  <th className="py-2.5 px-0.5 sm:px-1 text-center font-normal w-[13%] sm:w-[14%]">Reservas</th>
-                  <th className="py-2.5 px-0.5 sm:px-1 text-center font-normal w-[13%] sm:w-[14%]">Jugados</th>
-                  <th className="py-2.5 px-0.5 sm:px-1 text-center font-normal w-[24%] sm:w-[23%]">Días sin jugar</th>
-                  <th className="py-2.5 px-1 sm:px-2 text-center sm:text-right font-normal w-[14%] sm:w-[15%]">Actividad</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100 dark:divide-slate-700/60">
-                {filteredUsers.map((user, idx) => {
-                  if (!user) return null;
-                  const venueCtx = complexId ? getCachedVenueProfile(complexId) : undefined;
-                  const metrics = userMetricsMap.get(String(user.id)) || calculateUserLifecycleMetrics(user, [], new Date(), undefined, venueCtx);
-                  const badge = getSinJugarBadge(metrics.sinJugarDays);
-                  const waUrl = getWhatsAppUrl(user.phone);
-                  const hasPhone = Boolean(waUrl && user.phone && user.phone.trim() && user.phone.trim() !== '-' && !user.phone.toLowerCase().includes('sin') && !user.phone.includes('@'));
-
-                  return (
-                    <tr 
-                      key={`user-row-${user.id || idx}-${idx}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        onUserClick(user.id, user);
-                      }}
-                      className="hover:bg-gray-50/70 dark:hover:bg-slate-700/30 transition-colors cursor-pointer group"
-                    >
-                      {/* Usuario */}
-                      <td className="py-2.5 px-1 sm:px-2 text-left align-middle overflow-hidden">
-                        <div className="flex flex-col min-w-0 pr-1">
-                          <span className="font-bold text-gray-900 dark:text-slate-100 text-[11.5px] sm:text-sm truncate block leading-tight">
-                            {user.name}
-                          </span>
-                          {hasPhone ? (
-                            <a
-                              href={waUrl!}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={(e) => e.stopPropagation()}
-                              className="text-[#129D44] dark:text-[#129D44] text-[10.5px] sm:text-xs font-normal hover:underline truncate block mt-0.5 cursor-pointer leading-tight"
-                              title={`Abrir WhatsApp con ${user.name}`}
-                            >
-                              {user.phone}
-                            </a>
-                          ) : (
-                            <span className="text-gray-400 dark:text-slate-500 text-[10.5px] sm:text-xs font-normal block mt-0.5 leading-tight">
-                              -
-                            </span>
-                          )}
-                        </div>
-                      </td>
-
-                      {/* Reservas */}
-                      <td className="py-2.5 px-0.5 sm:px-1 text-center align-middle">
-                        <span className="text-gray-700 dark:text-slate-300 text-[11.5px] sm:text-sm font-normal">
-                          {metrics.reservas}
-                        </span>
-                      </td>
-
-                      {/* Jugados */}
-                      <td className="py-2.5 px-0.5 sm:px-1 text-center align-middle">
-                        <span className="text-gray-700 dark:text-slate-300 text-[11.5px] sm:text-sm font-normal">
-                          {metrics.juegos}
-                        </span>
-                      </td>
-
-                      {/* Días sin jugar */}
-                      <td className="py-2.5 px-0.5 sm:px-1 text-center align-middle">
-                        {badge ? (
-                          <span className={badge.className}>
-                            {badge.label}
-                          </span>
-                        ) : (
-                          <span className="text-gray-400 font-normal text-xs">-</span>
-                        )}
-                      </td>
-
-                      {/* Actividad */}
-                      <td className="py-2.5 px-1 sm:px-2 text-center sm:text-right align-middle">
-                        <span className="text-gray-700 dark:text-slate-300 text-[11.5px] sm:text-sm font-normal">
-                          {metrics.cicloFormatted !== '-' ? metrics.cicloFormatted : '-'}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })}
-                {/* Espaciador inferior para garantizar visibilidad total sobre la barra inferior y FAB */}
-                <tr aria-hidden="true">
-                  <td colSpan={5} className="h-16 border-none" />
-                </tr>
-              </tbody>
-            </table>
-
-            {effectiveError && (
-              <div className="mx-2 my-3 p-3 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 flex items-center justify-between gap-3 text-xs text-red-700 dark:text-red-300">
-                <span>No se pudo cargar el historial de actividad de reservas.</span>
-                {effectiveRetry && (
-                  <button
-                    type="button"
-                    onClick={effectiveRetry}
-                    className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold cursor-pointer shrink-0"
-                  >
-                    Reintentar
-                  </button>
-                )}
-              </div>
-            )}
-
-            {filteredUsers.length === 0 && (
-              <div className="p-12 text-center text-gray-400 dark:text-slate-500 text-xs sm:text-sm">
-                {effectiveLoading
-                  ? 'Cargando actividad de clientes...'
-                  : 'No se encontraron usuarios con los filtros seleccionados.'}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* FAB Botón de alta: fijo abajo a la derecha, fondo verde Jogo, cuadrado con esquinas redondeadas y sombra sutil */}
-      <button 
-        type="button" 
-        onClick={() => setShowNewUserModal(true)} 
-        aria-label="Registrar nuevo usuario"
-        title="Registrar nuevo usuario"
-        className="fixed bottom-20 right-4 sm:right-6 lg:bottom-8 lg:right-8 z-30 w-13 h-13 sm:w-14 sm:h-14 bg-[#129D44] hover:bg-[#099309] active:scale-95 text-white rounded-2xl shadow-lg shadow-emerald-950/20 flex items-center justify-center transition-all cursor-pointer"
-      >
-        <UserPlus size={26} strokeWidth={2.4} />
-      </button>
-    </div>
+    <UsersModuleView
+      complexId={complexId}
+      complexDoc={effectiveVenueCtx}
+      onUserClick={onUserClick}
+    />
   );
 };
 
@@ -5428,7 +5051,7 @@ export default function App() {
   const shouldLoadFullClientsInApp = Boolean(
     user &&
       activeComplexId &&
-      (activeTab === 'users' || isCreateMatchOpen || Boolean(agendaSettleModalTarget))
+      (isCreateMatchOpen || Boolean(agendaSettleModalTarget))
   );
   const {
     clients: users,
@@ -5442,7 +5065,7 @@ export default function App() {
     mode: shouldLoadFullClientsInApp ? 'full' : 'cached_only',
   });
 
-  // Reservas acotadas y paginadas para CRM (desacoplado de activeBookings global)
+  // Reservas acotadas y paginadas para CRM (el nuevo módulo Usuarios usa proyecciones agregadas)
   const {
     bookings: crmBookings,
     isLoading: isCrmBookingsLoading,
@@ -5451,7 +5074,7 @@ export default function App() {
   } = useCrmBookings({
     complexId: user ? activeComplexId : '',
     complexDoc: activeComplex,
-    enabled: Boolean(user && activeComplexId && activeTab === 'users'),
+    enabled: false,
   });
 
   // Índice de actividad unificado de jugadores del complejo activo (registrados + organizadores y participantes de reservas)
@@ -5532,11 +5155,50 @@ export default function App() {
   const handleUserClick = (idOrIdentifier?: number | string | null, candidateObj?: Partial<User> | any) => {
     const strId = idOrIdentifier !== undefined && idOrIdentifier !== null ? String(idOrIdentifier).trim() : '';
 
-    // 1. Si candidateObj ya pertenece explícitamente a la lista unificada local de la sede activa
+    // 1. Si candidateObj ya pertenece explícitamente a la sede activa (o caché/listado unificado)
     if (candidateObj && candidateObj.id && candidateObj.complexId === activeComplexId) {
-      const exactInList = unifiedCrmUsers.find(u => String(u.id) === String(candidateObj.id));
+      const candidateId = String(candidateObj.id);
+      const exactInList = unifiedCrmUsers.find(u => String(u.id) === candidateId);
       if (exactInList) {
         setSelectedUser(exactInList);
+        return;
+      }
+
+      if (!candidateObj.isDerived && !candidateId.startsWith('derived_')) {
+        const cachedClient = getCachedClientById(activeComplexId, candidateId);
+        const initialUser: User = {
+          ...(cachedClient || {}),
+          ...candidateObj,
+          id: candidateId,
+          complexId: activeComplexId,
+          isDerived: false,
+        } as User;
+        setSelectedUser(initialUser);
+
+        if (!cachedClient && activeComplexId) {
+          const startGen = getSessionGeneration();
+          fetchClientById({
+            complexId: activeComplexId,
+            clientId: candidateId,
+            allowHidden: true,
+          })
+            .then((res) => {
+              if (!isSessionGenerationCurrent(startGen) || !res.client) return;
+              const docData = res.client as Record<string, any>;
+              setSelectedUser((prev) => {
+                if (!prev || String(prev.id) !== candidateId) return prev;
+                return {
+                  ...prev,
+                  ...docData,
+                  id: candidateId,
+                  complexId: activeComplexId,
+                  isDerived: false,
+                  gender: toCanonicalGender(docData.gender || docData.sexo || prev.gender),
+                } as User;
+              });
+            })
+            .catch((err) => console.warn('[handleUserClick] Registered user point hydration error:', err));
+        }
         return;
       }
     }
@@ -5879,7 +5541,7 @@ export default function App() {
     <POSCartProvider complexId={activeComplexId}>
       <div className={cn(
         "flex w-full h-[100dvh] overflow-hidden font-sans text-slate-900 dark:text-slate-100 transition-colors",
-        (activeTab === 'finance' || activeTab === 'schedule')
+        (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users')
           ? "bg-[#F4F5F7] dark:bg-slate-950"
           : "bg-white dark:bg-slate-950"
       )}>
@@ -5909,13 +5571,13 @@ export default function App() {
         {/* Header */}
         <header className={cn(
           "h-16 md:h-20 flex items-center justify-between px-4 md:px-6 transition-colors",
-          (activeTab === 'finance' || activeTab === 'schedule')
+          (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users')
             ? "absolute top-0 inset-x-0 z-30 pointer-events-none text-[#535353] dark:text-slate-100"
-            : (activeTab === 'users' || activeTab === 'profile')
+            : activeTab === 'profile'
               ? "relative z-20 bg-[#f4f5f7] dark:bg-slate-900 text-slate-700 dark:text-slate-100 border-b border-transparent"
               : "relative z-20 bg-[#129D44] dark:bg-[#129D44] text-white"
         )}>
-          {(activeTab === 'finance' || activeTab === 'schedule') && (
+          {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') && (
             <div
               aria-hidden="true"
               className={cn(
@@ -5924,25 +5586,25 @@ export default function App() {
               )}
             />
           )}
-          <div className={cn("flex items-center gap-3 sm:gap-3.5 min-w-0", (activeTab === 'finance' || activeTab === 'schedule') && "pointer-events-auto")}>
+          <div className={cn("flex items-center gap-3 sm:gap-3.5 min-w-0", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') && "pointer-events-auto")}>
             {isOwner && (
               <button 
                 type="button" 
                 onClick={() => setSidebarOpen(true)} 
                 className={cn(
                   "lg:hidden p-1 -ml-1 cursor-pointer transition-colors shrink-0",
-                  (activeTab === 'finance' || activeTab === 'schedule')
+                  (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users')
                     ? "text-[#111827] dark:text-slate-100 hover:text-black"
-                    : (activeTab === 'users' || activeTab === 'profile')
+                    : activeTab === 'profile'
                       ? "text-slate-600 dark:text-slate-100 hover:text-slate-800"
                       : "text-white hover:text-white/80"
                 )} 
                 aria-label="Abrir menú lateral"
               >
-                <Menu size={(activeTab === 'finance' || activeTab === 'schedule') ? 24 : (activeTab === 'users' || activeTab === 'profile') ? 30 : 32} strokeWidth={2.5} />
+                <Menu size={(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') ? 24 : activeTab === 'profile' ? 30 : 32} strokeWidth={2.5} />
               </button>
             )}
-            {(activeTab === 'finance' || activeTab === 'schedule') && (
+            {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') && (
               <div className="w-8 h-8 md:w-9 md:h-9 rounded-[6px] bg-[#129D44] flex items-center justify-center px-1.5 shrink-0 select-none">
                 <img
                   src="/assets/jogo-logo-white.png"
@@ -5960,17 +5622,14 @@ export default function App() {
             <div className="flex flex-col min-w-0">
               {activeTab !== 'schedule' && (
                 <h2 className={cn(
-                  activeTab === 'finance'
+                  (activeTab === 'finance' || activeTab === 'users')
                     ? "text-[14px] md:text-base font-bold text-[#535353] dark:text-slate-100 tracking-tight leading-tight truncate"
                     : activeTab === 'profile'
                       ? "text-2xl sm:text-3xl font-bold text-slate-600 dark:text-slate-100 tracking-tight leading-tight"
-                      : activeTab === 'users'
-                        ? "text-[22px] md:text-[26px] font-bold tracking-tight leading-tight text-slate-800 dark:text-slate-100"
-                        : "text-[22px] md:text-[26px] font-bold tracking-tight leading-tight text-white"
+                      : "text-[22px] md:text-[26px] font-bold tracking-tight leading-tight text-white"
                 )}>
                   {
-                    activeTab === 'finance' ? capitalizedTodayDate :
-                    activeTab === 'users' ? 'Usuarios' :
+                    (activeTab === 'finance' || activeTab === 'users') ? capitalizedTodayDate :
                     activeTab === 'profile' ? 'Mí perfil' :
                     activeTab === 'analytics' ? 'Analíticas' : activeTab}
                 </h2>
@@ -5999,13 +5658,8 @@ export default function App() {
               ) : null}
             </div>
           </div>
-          <div className={cn("flex items-center gap-2 sm:gap-4 shrink-0", (activeTab === 'finance' || activeTab === 'schedule') && "pointer-events-auto")}>
-            {activeTab === 'users' ? (
-              <div className="flex items-center gap-1.5 text-slate-800 dark:text-slate-100 font-bold text-2xl md:text-3xl mr-1">
-                <UserIcon size={26} strokeWidth={2.4} />
-                <span>{unifiedCrmUsers.length}</span>
-              </div>
-            ) : activeTab === 'schedule' ? (
+          <div className={cn("flex items-center gap-2 sm:gap-4 shrink-0", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') && "pointer-events-auto")}>
+            {(activeTab === 'users' || activeTab === 'schedule') ? (
               null
             ) : activeTab === 'finance' ? (
               <button
@@ -6083,11 +5737,9 @@ export default function App() {
           id="main-scroll" 
           className={cn(
             "flex-1 relative", 
-            activeTab === 'users' 
-              ? "bg-[#f4f5f7] dark:bg-slate-900 pt-0 px-2 sm:px-4 md:px-6 pb-16 lg:pb-3 flex flex-col min-h-0 overflow-hidden" 
-              : (activeTab === 'finance' || activeTab === 'schedule')
-                ? "bg-[#F4F5F7] dark:bg-slate-950 pt-16 md:pt-20 px-3 md:px-6 pb-0 overflow-y-auto flex flex-col"
-                : "bg-[#f0f2f5] dark:bg-slate-900 pt-0 px-3 md:px-6 pb-24 lg:pb-6 overflow-y-auto" 
+            (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users')
+              ? "bg-[#F4F5F7] dark:bg-slate-950 pt-16 md:pt-20 px-3 md:px-6 pb-0 overflow-y-auto flex flex-col"
+              : "bg-[#f0f2f5] dark:bg-slate-900 pt-0 px-3 md:px-6 pb-24 lg:pb-6 overflow-y-auto" 
           )}
         >
           {activationSuccessBanner && (
@@ -6113,7 +5765,7 @@ export default function App() {
           )}
 
           <ErrorBoundary key={`section-boundary-${activeTab}`} sectionName={activeTab}>
-            <div className={cn("w-full", activeTab === 'users' ? "flex-1 flex flex-col min-h-0 pt-1.5 sm:pt-3" : (activeTab === 'finance' || activeTab === 'schedule') ? "flex-1 flex flex-col pt-1 md:pt-2" : "pt-3 md:pt-5")}>
+            <div className={cn("w-full", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') ? "flex-1 flex flex-col pt-1 md:pt-2" : "pt-3 md:pt-5")}>
               {activeTab === 'schedule' && (
                 <ScheduleView 
                   key="view-schedule"
@@ -6144,14 +5796,7 @@ export default function App() {
                 <UsersView 
                   key="view-users"
                   complexId={activeComplexId}
-                  unifiedUsers={unifiedCrmUsers}
-                  userMetrics={unifiedUserMetricsMap}
-                  isLoadingCrm={isCrmBookingsLoading || isCrmClientsLoading}
-                  crmError={crmBookingsError || crmClientsError}
-                  onRetryCrm={() => {
-                    retryCrmBookings();
-                    retryCrmClients();
-                  }}
+                  complexDoc={activeComplex}
                   onUserClick={handleUserClick} 
                 />
               )}

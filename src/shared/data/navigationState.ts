@@ -14,6 +14,18 @@ export interface FinanceNavState {
   searchQuery: string;
 }
 
+export type UsersNavPeriod = 'today' | 'this_week' | 'last_week' | 'this_month' | 'last_month';
+export type UsersNavCountFilter = 'total' | '-5' | '-10' | '-20' | '-50';
+export type UsersNavDaysFilter = 'total' | '0-15' | '16-30' | '31-60' | '60+';
+
+export interface UsersNavState {
+  period: UsersNavPeriod;
+  search: string;
+  reservasFilter: UsersNavCountFilter;
+  juegosFilter: UsersNavCountFilter;
+  diasFilter: UsersNavDaysFilter;
+}
+
 export const DEFAULT_AGENDA_COLLAPSED_SECTIONS: Record<string, boolean> = {
   en_juego: true,
   proximos: true,
@@ -33,8 +45,17 @@ const DEFAULT_FINANCE_NAV_STATE: FinanceNavState = {
   searchQuery: '',
 };
 
+const DEFAULT_USERS_NAV_STATE: UsersNavState = {
+  period: 'today',
+  search: '',
+  reservasFilter: 'total',
+  juegosFilter: 'total',
+  diasFilter: 'total',
+};
+
 const agendaNavByComplex = new Map<string, AgendaNavState>();
 const financeNavByComplex = new Map<string, FinanceNavState>();
+const usersNavByComplex = new Map<string, UsersNavState>();
 
 function normalizeComplexScope(complexId: string): string {
   return String(complexId || '').trim();
@@ -110,16 +131,46 @@ export function setFinanceNavState(
   return { ...next };
 }
 
+export function getUsersNavState(complexId: string): UsersNavState {
+  const scope = normalizeComplexScope(complexId);
+  const existing = scope ? usersNavByComplex.get(scope) : undefined;
+  if (!existing) {
+    return { ...DEFAULT_USERS_NAV_STATE };
+  }
+  return { ...existing };
+}
+
+export function setUsersNavState(
+  complexId: string,
+  patch: Partial<UsersNavState>
+): UsersNavState {
+  const scope = normalizeComplexScope(complexId);
+  const current = getUsersNavState(scope);
+  const next: UsersNavState = {
+    period: patch.period ?? current.period,
+    search: patch.search ?? current.search,
+    reservasFilter: patch.reservasFilter ?? current.reservasFilter,
+    juegosFilter: patch.juegosFilter ?? current.juegosFilter,
+    diasFilter: patch.diasFilter ?? current.diasFilter,
+  };
+  if (scope) {
+    usersNavByComplex.set(scope, next);
+  }
+  return { ...next };
+}
+
 export function clearSessionNavigationState(complexId?: string): void {
   if (!complexId) {
     agendaNavByComplex.clear();
     financeNavByComplex.clear();
+    usersNavByComplex.clear();
     return;
   }
   const scope = normalizeComplexScope(complexId);
   if (!scope) return;
   agendaNavByComplex.delete(scope);
   financeNavByComplex.delete(scope);
+  usersNavByComplex.delete(scope);
 }
 
 export function clearNavigationStateForTests(complexId?: string): void {

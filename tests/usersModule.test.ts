@@ -1,0 +1,1143 @@
+import { beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  clearSessionNavigationState,
+  getSessionGeneration,
+  getUsersNavState,
+  resetClientSessionState,
+  resetSharedDataStoresForTests,
+  setUsersNavState,
+} from '../src/shared/data';
+import { buildCrmActivityIndex } from '../src/lib/crmActivityIndex';
+import {
+  backfillComplexUsersDirectoryAndAggregates,
+  buildBookingSummaryEntry,
+  buildDirectoryDocId,
+  buildFilterBuckets,
+  buildSearchTermsForDirectory,
+  buildStatsBucketDocId,
+  buildStatsMemberDocId,
+  buildUsersKpiSnapshot,
+  createStatsReadAdapterFromQueryAdapter,
+  DEFAULT_USERS_PAGE_SIZE,
+  extractResolvedBookingParticipantIdentities,
+  fetchUsersDirectoryPage,
+  fetchUsersPeriodKpis,
+  findDirectoryUserByPhone,
+  getStatsGrainKeysForYmd,
+  getUsersCacheEpoch,
+  hydrateDirectoryDocDynamicFields,
+  invalidateUsersModuleCache,
+  isClientSoftHiddenInComplex,
+  matchesDirectoryItemFilters,
+  recomputeDirectoryMetricsFromSummaries,
+  resetUsersModuleStateForTests,
+  resolveDaysInactiveLastPlayedRange,
+  resolveRegisteredClientIdentity,
+  resolveSearchQueryToken,
+  resolveUsersPeriodToBuckets,
+  syncBookingProjectionAndStats,
+  syncClientProjectionAndStats,
+  syncPlayedBookingsProjectionBatch,
+  USERS_DIRECTORY_COLLECTION,
+  USERS_STATS_BUCKETS_COLLECTION,
+  USERS_STATS_MEMBERS_COLLECTION,
+  type BackfillComplexUsersSourceAdapter,
+  type UsersDirectoryQueryAdapter,
+  type UsersProjectionWriteAdapter,
+  type UsersStatsReadAdapter,
+} from '../src/modules/users';
+
+const ROOT_DIR = path.resolve(import.meta.dirname, '..');
+
+function createInMemoryUsersHarness(complexConfigs: Record<string, { timeZone?: string }> = {}) {
+  const store = new Map<string, Map<string, Record<string, any>>>();
+  const counters = {
+    getDocCalls: 0,
+    getDocsCalls: 0,
+    docsReturned: 0,
+    writesCount: 0,
+  };
+
+  const getCol = (colName: string) => {
+    let col = store.get(colName);
+    if (!col) {
+      col = new Map<string, Record<string, any>>();
+      store.set(colName, col);
+    }
+    return col;
+  };
+
+  const resetCounters = () => {
+    counters.getDocCalls = 0;
+    counters.getDocsCalls = 0;
+    counters.docsReturned = 0;
+    counters.writesCount = 0;
+  };
+
+  const seed = (colName: string, docId: string, data: Record<string, any>) => {
+    getCol(colName).set(docId, structuredClone({ id: docId, ...data }));
+  };
+
+  const readDoc = (colName: string, docId: string) => {
+    const val = getCol(colName).get(docId);
+    return val ? structuredClone(val) : null;
+  };
+
+  const writeAdapter: UsersProjectionWriteAdapter = {
+    async getDoc(colName, docId) {
+      counters.getDocCalls += 1;
+      const found = getCol(colName).get(docId);
+      if (found) counters.docsReturned += 1;
+      return {
+        exists: Boolean(found),
+        id: docId,
+        data: found ? structuredClone(found) : null,
+      };
+    },
+    async setDoc(colName, docId, data, options) {
+      counters.writesCount += 1;
+      const col = getCol(colName);
+      if (options?.merge) {
+        const prev = col.get(docId) || {};
+        col.set(docId, structuredClone({ ...prev, ...data, id: docId }));
+      } else {
+        col.set(docId, structuredClone({ ...data, id: docId }));
+      }
+    },
+    async deleteDoc(colName, docId) {
+      counters.writesCount += 1;
+      getCol(colName).delete(docId);
+    },
+    async queryByLookupKeys(colName, complexId, lookupKeys, limitCount = 10) {
+      counters.getDocsCalls += 1;
+      const wanted = new Set(lookupKeys);
+      const out: Array<{ id: string; data: Record<string, any> }> = [];
+      for (const [id, data] of getCol(colName).entries()) {
+        if (String(data.complexId || '').trim() !== complexId) continue;
+        const keys: string[] = Array.isArray(data.lookupKeys) ? data.lookupKeys : [];
+        if (keys.some((k) => wanted.has(k))) {
+          out.push({ id, data: structuredClone(data) });
+          if (out.length >= limitCount) break;
+        }
+      }
+      counters.docsReturned += out.length;
+      return out;
+    },
+    async queryAllInComplex(colName, complexId) {
+      const out: Array<{ id: string; data: Record<string, any> }> = [];
+      for (const [id, data] of getCol(colName).entries()) {
+        if (String(data.complexId || '').trim() === complexId) {
+          out.push({ id, data: structuredClone(data) });
+        }
+      }
+      return out;
+    },
+    async commitBatchWrites(writes) {
+      for (const w of writes) {
+        if (w.kind === 'delete') {
+          await writeAdapter.deleteDoc!(w.collectionName, w.docId);
+        } else {
+          await writeAdapter.setDoc(w.collectionName, w.docId, w.data || {}, { merge: w.merge });
+        }
+      }
+    },
+    async getComplexData(complexId) {
+      return complexConfigs[complexId] || { timeZone: 'America/Argentina/Buenos_Aires' };
+    },
+  };
+
+  type Constraint =
+    | { kind: 'where'; field: string; op: string; value: any }
+    | { kind: 'orderBy'; field: string; direction: 'asc' | 'desc' }
+    | { kind: 'limit'; value: number }
+    | { kind: 'startAfter'; cursor: any };
+
+  const queryAdapter: UsersDirectoryQueryAdapter = {
+    db: { kind: 'memory' },
+    collection: (_db, colName: string) => ({ colName }),
+    doc: (_db, colName: string, docId: string) => ({ colName, docId }),
+    query: (colRef: { colName: string }, ...constraints: Constraint[]) => ({
+      colName: colRef.colName,
+      constraints,
+    }),
+    where: (field: string, op: string, value: any): Constraint => ({ kind: 'where', field, op, value }),
+    orderBy: (field: any, direction: 'asc' | 'desc' = 'asc'): Constraint => ({
+      kind: 'orderBy',
+      field: String(field),
+      direction,
+    }),
+    limit: (value: number): Constraint => ({ kind: 'limit', value }),
+    startAfter: (cursor: any): Constraint => ({ kind: 'startAfter', cursor }),
+    documentId: () => '__name__',
+    async getDoc(docRef: { colName: string; docId: string }) {
+      counters.getDocCalls += 1;
+      const found = getCol(docRef.colName).get(docRef.docId);
+      if (found) counters.docsReturned += 1;
+      return {
+        id: docRef.docId,
+        exists: () => Boolean(found),
+        data: () => (found ? structuredClone(found) : undefined),
+      };
+    },
+    async getDocs(q: { colName: string; constraints: Constraint[] }) {
+      counters.getDocsCalls += 1;
+      const wheres = q.constraints.filter((c): c is Extract<Constraint, { kind: 'where' }> => c.kind === 'where');
+      const orders = q.constraints.filter((c): c is Extract<Constraint, { kind: 'orderBy' }> => c.kind === 'orderBy');
+      const startAfterC = q.constraints.find((c): c is Extract<Constraint, { kind: 'startAfter' }> => c.kind === 'startAfter');
+      const limitC = q.constraints.find((c): c is Extract<Constraint, { kind: 'limit' }> => c.kind === 'limit');
+
+      let rows = Array.from(getCol(q.colName).entries()).map(([id, data]) => ({ id, data }));
+
+      rows = rows.filter(({ id, data }) => {
+        for (const w of wheres) {
+          const val = w.field === '__name__' ? id : data[w.field];
+          if (w.op === '==') {
+            if (val !== w.value) return false;
+          } else if (w.op === '>=') {
+            if (val == null || String(val) < String(w.value)) return false;
+          } else if (w.op === '<=') {
+            if (val == null || String(val) > String(w.value)) return false;
+          } else if (w.op === 'array-contains') {
+            if (!Array.isArray(val) || !val.includes(w.value)) return false;
+          } else if (w.op === 'array-contains-any') {
+            if (!Array.isArray(val) || !Array.isArray(w.value)) return false;
+            if (!w.value.some((target: any) => val.includes(target))) return false;
+          }
+        }
+        return true;
+      });
+
+      const compareValues = (aVal: any, bVal: any, dir: 'asc' | 'desc') => {
+        const sign = dir === 'desc' ? -1 : 1;
+        if (aVal === bVal) return 0;
+        if (aVal == null) return -1 * sign;
+        if (bVal == null) return 1 * sign;
+        if (typeof aVal === 'number' && typeof bVal === 'number') {
+          return (aVal - bVal) * sign;
+        }
+        return String(aVal).localeCompare(String(bVal)) * sign;
+      };
+
+      if (orders.length > 0) {
+        rows.sort((a, b) => {
+          for (const o of orders) {
+            const av = o.field === '__name__' ? a.id : a.data[o.field];
+            const bv = o.field === '__name__' ? b.id : b.data[o.field];
+            const cmp = compareValues(av, bv, o.direction);
+            if (cmp !== 0) return cmp;
+          }
+          return 0;
+        });
+      }
+
+      if (startAfterC?.cursor) {
+        const curId = String(startAfterC.cursor.id);
+        const idx = rows.findIndex((r) => r.id === curId);
+        if (idx >= 0) {
+          rows = rows.slice(idx + 1);
+        }
+      }
+
+      if (limitC) {
+        rows = rows.slice(0, limitC.value);
+      }
+
+      counters.docsReturned += rows.length;
+      return {
+        docs: rows.map((r) => ({
+          id: r.id,
+          data: () => structuredClone(r.data),
+        })),
+      };
+    },
+  };
+
+  const statsAdapter: UsersStatsReadAdapter = createStatsReadAdapterFromQueryAdapter(queryAdapter);
+
+  return {
+    store,
+    counters,
+    resetCounters,
+    seed,
+    readDoc,
+    getCol,
+    writeAdapter,
+    queryAdapter,
+    statsAdapter,
+  };
+}
+
+beforeEach(() => {
+  resetSharedDataStoresForTests();
+  resetUsersModuleStateForTests();
+});
+
+test('1. Guardas arquitectónicos y límites: cero imports Firebase en UI, App desacoplado, reglas e índices exactos y navState por complejo', () => {
+  const componentsDir = path.join(ROOT_DIR, 'src/modules/users/components');
+  const componentFiles = fs.readdirSync(componentsDir).filter((f) => f.endsWith('.tsx'));
+  assert.ok(componentFiles.length >= 7);
+
+  for (const file of componentFiles) {
+    const src = fs.readFileSync(path.join(componentsDir, file), 'utf8');
+    assert.doesNotMatch(src, /from\s+['"]firebase\//, `${file} no debe importar SDK de Firebase`);
+    assert.doesNotMatch(src, /\b(getDocs|onSnapshot|collection|query)\s*\(/, `${file} no debe ejecutar queries Firebase`);
+  }
+
+  const kpiCardsSrc = fs.readFileSync(path.join(componentsDir, 'UsersKpiCards.tsx'), 'utf8');
+  assert.doesNotMatch(kpiCardsSrc, /\(Por periodo\)/i);
+
+  const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /<UsersModuleView\b/);
+  assert.doesNotMatch(appSrc, /shouldLoadFullClientsInApp\s*=[^;]*activeTab\s*===\s*'users'/);
+  assert.match(appSrc, /useCrmBookings\s*\([^)]*enabled:\s*false/);
+  assert.match(appSrc, /export const ClientsView = UsersView;/);
+
+  const rulesSrc = fs.readFileSync(path.join(ROOT_DIR, 'firestore.rules'), 'utf8');
+  assert.match(rulesSrc, /match \/complex_user_directory\/\{docId\}/);
+  assert.match(rulesSrc, /match \/complex_user_stats_buckets\/\{docId\}/);
+  assert.match(rulesSrc, /match \/complex_user_stats_members\/\{docId\}/);
+
+  const indexesJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'firestore.indexes.json'), 'utf8'));
+  const dirIndexes = (indexesJson.indexes || []).filter((i: any) => i.collectionGroup === 'complex_user_directory');
+  const bookingIndexes = (indexesJson.indexes || []).filter((i: any) => i.collectionGroup === 'bookings');
+  assert.equal(dirIndexes.length, 7);
+  assert.equal(bookingIndexes.length, 3);
+
+  // Persistencia de estado de navegación de Usuarios aislada por complejo y limpia al cambiar sesión
+  setUsersNavState('comp_a', {
+    period: 'this_week',
+    search: 'lucia',
+    reservasFilter: '-10',
+    juegosFilter: '-5',
+    diasFilter: '0-15',
+  });
+  setUsersNavState('comp_b', {
+    period: 'last_month',
+    search: '',
+    reservasFilter: 'total',
+    juegosFilter: 'total',
+    diasFilter: 'total',
+  });
+  assert.equal(getUsersNavState('comp_a').period, 'this_week');
+  assert.equal(getUsersNavState('comp_a').search, 'lucia');
+  assert.equal(getUsersNavState('comp_b').period, 'last_month');
+
+  clearSessionNavigationState();
+  assert.equal(getUsersNavState('comp_a').period, 'today');
+  assert.equal(getUsersNavState('comp_a').search, '');
+});
+
+test('2. Resolución de identidades: jerarquía fuerte, cero fusiones por nombre, promoción derivado -> registrado y ocultos sin fantasma', () => {
+  // Mismo nombre "Juan Perez" pero teléfonos fuertes distintos => identidades separadas (no fusión por nombre)
+  const bookingTwoJuans = {
+    id: 'bk_1',
+    complexId: 'comp_a',
+    date: '2026-11-15',
+    startTime: '20:00',
+    userName: 'Juan Perez',
+    userPhone: '1155001111',
+    players: [
+      { name: 'Juan Perez', phone: '1155002222' },
+    ],
+  };
+  const participants = extractResolvedBookingParticipantIdentities(bookingTwoJuans);
+  assert.equal(participants.length, 2);
+  assert.notEqual(participants[0].identityKey, participants[1].identityKey);
+
+  // Ficha registrada solo pertenece a su complexId canónico (no bypasseable por associatedComplexIds)
+  const crossComplexClient = {
+    id: 'cli_other',
+    name: 'Ajeno',
+    phone: '1144445555',
+    complexId: 'comp_b',
+    associatedComplexIds: ['comp_a'],
+  };
+  assert.equal(resolveRegisteredClientIdentity(crossComplexClient, 'comp_a'), null);
+
+  // Ficha oculta (hiddenForComplexIds o status inactivo) detectada correctamente
+  assert.equal(
+    isClientSoftHiddenInComplex({ id: 'u1', complexId: 'comp_a', hiddenForComplexIds: ['comp_a'] }, 'comp_a'),
+    true
+  );
+  assert.equal(
+    isClientSoftHiddenInComplex({ id: 'u2', complexId: 'comp_a', status: 'inactivo' }, 'comp_a'),
+    true
+  );
+  assert.equal(
+    isClientSoftHiddenInComplex({ id: 'u3', complexId: 'comp_a', hiddenForComplexIds: ['comp_b'] }, 'comp_a'),
+    false
+  );
+
+  // Tokens de búsqueda normalizan tildes y prefijos de teléfono
+  const searchNameParsed = resolveSearchQueryToken('Martín');
+  assert.equal(searchNameParsed.queryToken, 'martin');
+  const searchPhoneParsed = resolveSearchQueryToken('+54 9 11 5500-1122');
+  assert.equal(searchPhoneParsed.queryToken, '1155001122');
+
+  const docTerms = buildSearchTermsForDirectory({
+    name: 'Martín Gómez',
+    phone: '+54 9 11 5500-1122',
+    normalizedPhone: '1155001122',
+  });
+  assert.ok(docTerms.includes('martin'));
+  assert.ok(docTerms.includes('gomez'));
+  assert.ok(docTerms.includes('1155'));
+  assert.ok(docTerms.includes('1122'));
+});
+
+test('3. Promoción derivado -> registrado y ocultamiento preserva historial sin duplicar ni crear filas fantasma', async () => {
+  const h = createInMemoryUsersHarness();
+  const now = new Date('2026-11-17T15:00:00Z');
+
+  // 1) Reserva crea jugador derivado con teléfono 1138032662
+  await syncBookingProjectionAndStats({
+    complexId: 'comp_a',
+    bookingId: 'bk_100',
+    afterBooking: {
+      complexId: 'comp_a',
+      date: '2026-11-10',
+      startTime: '19:00',
+      duration: 60,
+      status: 'jugado',
+      userName: 'Cundoaguirre',
+      userPhone: '+5491138032662',
+    },
+    adapter: h.writeAdapter,
+    now,
+  });
+
+  const derivedDirId = buildDirectoryDocId('comp_a', 'phone:1138032662');
+  const afterDerived = h.readDoc(USERS_DIRECTORY_COLLECTION, derivedDirId);
+  assert.ok(afterDerived);
+  assert.equal(afterDerived.kind, 'derived');
+  assert.equal(afterDerived.reservasCount, 1);
+  assert.equal(afterDerived.playedCount, 1);
+
+  // 2) Se registra ficha oficial en /users con el mismo teléfono y nombre local distinto
+  await syncClientProjectionAndStats({
+    complexId: 'comp_a',
+    client: {
+      id: 'cli_cundo',
+      complexId: 'comp_a',
+      name: 'Facundo Aguirre',
+      phone: '1138032662',
+      acquisitionDate: '2026-11-17',
+    },
+    adapter: h.writeAdapter,
+    now,
+  });
+
+  const upgraded = h.readDoc(USERS_DIRECTORY_COLLECTION, derivedDirId);
+  assert.ok(upgraded);
+  assert.equal(upgraded.kind, 'registered');
+  assert.equal(upgraded.clientId, 'cli_cundo');
+  assert.equal(upgraded.name, 'Facundo Aguirre');
+  assert.equal(upgraded.reservasCount, 1);
+  assert.equal(upgraded.playedCount, 1);
+  assert.equal(h.getCol(USERS_DIRECTORY_COLLECTION).size, 1);
+
+  // 3) Ocultamiento lógico mantiene hidden: true sin resucitar derivado al editar otra reserva o reabrir
+  await syncClientProjectionAndStats({
+    complexId: 'comp_a',
+    previousClient: {
+      id: 'cli_cundo',
+      complexId: 'comp_a',
+      name: 'Facundo Aguirre',
+      phone: '1138032662',
+      acquisitionDate: '2026-11-17',
+    },
+    client: {
+      id: 'cli_cundo',
+      complexId: 'comp_a',
+      name: 'Facundo Aguirre',
+      phone: '1138032662',
+      acquisitionDate: '2026-11-17',
+      hiddenForComplexIds: ['comp_a'],
+    },
+    adapter: h.writeAdapter,
+    now,
+  });
+
+  const hiddenDoc = h.readDoc(USERS_DIRECTORY_COLLECTION, derivedDirId);
+  assert.ok(hiddenDoc);
+  assert.equal(hiddenDoc.hidden, true);
+  assert.equal(h.getCol(USERS_DIRECTORY_COLLECTION).size, 1);
+
+  const page = await fetchUsersDirectoryPage({
+    complexId: 'comp_a',
+    adapter: h.queryAdapter,
+    now,
+  });
+  assert.equal(page.items.length, 0);
+});
+
+test('4. KPIs por período: 5 períodos, <= 2 lecturas getDoc, deduplicación Activos/Organizadores, exclusión canceladas, límites TZ y caché tibio', async () => {
+  const h = createInMemoryUsersHarness();
+  const tz = { timeZone: 'America/Argentina/Buenos_Aires' };
+  // 2026-11-17 15:00 ART (18:00Z) - Martes
+  const now = new Date('2026-11-17T18:00:00Z');
+
+  // Validar resolución de los 5 períodos
+  assert.equal(resolveUsersPeriodToBuckets('today', now, tz).currentPeriodKey, '2026-11-17');
+  assert.equal(resolveUsersPeriodToBuckets('today', now, tz).previousPeriodKey, '2026-11-16');
+  assert.equal(resolveUsersPeriodToBuckets('this_week', now, tz).currentPeriodKey, '2026-11-16');
+  assert.equal(resolveUsersPeriodToBuckets('last_week', now, tz).currentPeriodKey, '2026-11-09');
+  assert.equal(resolveUsersPeriodToBuckets('this_month', now, tz).currentPeriodKey, '2026-11');
+  assert.equal(resolveUsersPeriodToBuckets('last_month', now, tz).currentPeriodKey, '2026-10');
+
+  // Límite de fin de mes AR: 2026-12-01T02:00:00Z es 2026-11-30 23:00 en ART -> pertenece a noviembre 2026
+  await syncClientProjectionAndStats({
+    complexId: 'comp_kpi',
+    client: {
+      id: 'cli_border',
+      complexId: 'comp_kpi',
+      name: 'Borde Mes',
+      phone: '1155110001',
+      created_at: '2026-12-01T02:00:00Z',
+    },
+    adapter: h.writeAdapter,
+    temporalContext: tz,
+    now,
+  });
+
+  // Un mismo jugador juega 2 partidos en noviembre y organiza ambos -> Activos = 1, Organizadores = 1
+  await syncBookingProjectionAndStats({
+    complexId: 'comp_kpi',
+    bookingId: 'bk_m1',
+    afterBooking: {
+      complexId: 'comp_kpi',
+      date: '2026-11-05',
+      startTime: '18:00',
+      duration: 60,
+      status: 'jugado',
+      userId: 'cli_border',
+      userName: 'Borde Mes',
+      userPhone: '1155110001',
+      players: [{ name: 'Invitado Activo', phone: '1155110002' }],
+    },
+    adapter: h.writeAdapter,
+    temporalContext: tz,
+    now,
+  });
+
+  await syncBookingProjectionAndStats({
+    complexId: 'comp_kpi',
+    bookingId: 'bk_m2',
+    afterBooking: {
+      complexId: 'comp_kpi',
+      date: '2026-11-12',
+      startTime: '20:00',
+      duration: 60,
+      status: 'jugado',
+      userId: 'cli_border',
+      userName: 'Borde Mes',
+      userPhone: '1155110001',
+    },
+    adapter: h.writeAdapter,
+    temporalContext: tz,
+    now,
+  });
+
+  // Reserva cancelada NO cuenta como activo ni organizador
+  await syncBookingProjectionAndStats({
+    complexId: 'comp_kpi',
+    bookingId: 'bk_cancelled',
+    afterBooking: {
+      complexId: 'comp_kpi',
+      date: '2026-11-15',
+      startTime: '21:00',
+      duration: 60,
+      status: 'cancelado',
+      userName: 'Solo Cancelado',
+      userPhone: '1155110099',
+    },
+    adapter: h.writeAdapter,
+    temporalContext: tz,
+    now,
+  });
+
+  // Oct bucket anterior para comparar tendencias
+  const octBucketId = buildStatsBucketDocId('comp_kpi', 'month', '2026-10');
+  h.seed(USERS_STATS_BUCKETS_COLLECTION, octBucketId, {
+    complexId: 'comp_kpi',
+    grain: 'month',
+    periodKey: '2026-10',
+    newUsersCount: 1,
+    activePlayersCount: 1,
+    organizersCount: 2,
+    updatedAtMs: now.getTime(),
+  });
+
+  h.resetCounters();
+  const res1 = await fetchUsersPeriodKpis({
+    complexId: 'comp_kpi',
+    period: 'this_month',
+    now,
+    temporalContext: tz,
+    adapter: h.statsAdapter,
+  });
+
+  assert.equal(res1.fromCache, false);
+  assert.equal(res1.docsRead, 2);
+  assert.equal(h.counters.getDocCalls, 2);
+  assert.equal(h.counters.getDocsCalls, 0);
+
+  const uCard = res1.snapshot.cards.find((c) => c.key === 'usuarios')!;
+  const aCard = res1.snapshot.cards.find((c) => c.key === 'activos')!;
+  const oCard = res1.snapshot.cards.find((c) => c.key === 'organizadores')!;
+
+  assert.equal(uCard.label, 'Usuarios');
+  assert.equal(aCard.label, 'Activos');
+  assert.equal(oCard.label, 'Organizadores');
+  assert.equal(uCard.value, 1);
+  assert.equal(aCard.value, 2); // cli_border + Invitado Activo
+  assert.equal(oCard.value, 1); // cli_border único organizador
+  assert.equal(oCard.badge?.isFavorable, false); // bajó de 2 a 1
+
+  // Hit tibio en memoria = 0 lecturas Firestore
+  h.resetCounters();
+  const resWarm = await fetchUsersPeriodKpis({
+    complexId: 'comp_kpi',
+    period: 'this_month',
+    now,
+    temporalContext: tz,
+    adapter: h.statsAdapter,
+  });
+  assert.equal(resWarm.fromCache, true);
+  assert.equal(resWarm.docsRead, 0);
+  assert.equal(h.counters.getDocCalls, 0);
+});
+
+test('5. Ciclo reactivo e idempotencia: editar fecha/jugadores, cancelar, eliminar y rollback exacto de lastPlayedYmd', async () => {
+  const h = createInMemoryUsersHarness();
+  const now = new Date('2026-11-20T15:00:00Z');
+
+  const bookingNov10 = {
+    complexId: 'comp_sync',
+    date: '2026-11-10',
+    startTime: '19:00',
+    duration: 60,
+    status: 'jugado',
+    userId: 'u_main',
+    userName: 'Lucas',
+    userPhone: '1155331100',
+  };
+  const bookingNov18 = {
+    complexId: 'comp_sync',
+    date: '2026-11-18',
+    startTime: '20:00',
+    duration: 60,
+    status: 'confirmado',
+    userId: 'u_main',
+    userName: 'Lucas',
+    userPhone: '1155331100',
+  };
+
+  await syncBookingProjectionAndStats({
+    complexId: 'comp_sync',
+    bookingId: 'bk_a',
+    afterBooking: bookingNov10,
+    adapter: h.writeAdapter,
+    now,
+  });
+
+  // Ejecutar la misma sincronización dos veces (idempotencia)
+  await syncBookingProjectionAndStats({
+    complexId: 'comp_sync',
+    bookingId: 'bk_a',
+    beforeBooking: bookingNov10,
+    afterBooking: bookingNov10,
+    adapter: h.writeAdapter,
+    now,
+  });
+
+  // Lote automático confirmado -> jugado
+  await syncPlayedBookingsProjectionBatch({
+    complexId: 'comp_sync',
+    bookings: [{ id: 'bk_b', beforeBooking: bookingNov18, afterBooking: bookingNov18 }],
+    adapter: h.writeAdapter,
+    now,
+  });
+
+  const dirId = buildDirectoryDocId('comp_sync', 'phone:1155331100');
+  let doc = h.readDoc(USERS_DIRECTORY_COLLECTION, dirId)!;
+  assert.equal(doc.reservasCount, 2);
+  assert.equal(doc.playedCount, 2);
+  assert.equal(doc.lastPlayedYmd, '2026-11-18');
+  assert.equal(doc.firstPlayedYmd, '2026-11-10');
+
+  // Reprograma bk_b de 2026-11-18 a 2026-11-25 (todavía futuro vs now=20)
+  const bookingNov25 = { ...bookingNov18, date: '2026-11-25', status: 'confirmado' };
+  await syncBookingProjectionAndStats({
+    complexId: 'comp_sync',
+    bookingId: 'bk_b',
+    beforeBooking: { ...bookingNov18, status: 'jugado' },
+    afterBooking: bookingNov25,
+    adapter: h.writeAdapter,
+    now,
+  });
+
+  // Bucket del 2026-11-18 debe volver a 0 activos/organizadores
+  const nov18Bucket = h.readDoc(USERS_STATS_BUCKETS_COLLECTION, buildStatsBucketDocId('comp_sync', 'day', '2026-11-18'));
+  assert.equal(nov18Bucket?.activePlayersCount, 0);
+  assert.equal(nov18Bucket?.organizersCount, 0);
+
+  // Al cancelar bk_b, lastPlayedYmd hace rollback exacto a 2026-11-10
+  await syncBookingProjectionAndStats({
+    complexId: 'comp_sync',
+    bookingId: 'bk_b',
+    beforeBooking: bookingNov25,
+    afterBooking: { ...bookingNov25, status: 'cancelado' },
+    adapter: h.writeAdapter,
+    now,
+  });
+
+  doc = h.readDoc(USERS_DIRECTORY_COLLECTION, dirId)!;
+  assert.equal(doc.playedCount, 1);
+  assert.equal(doc.lastPlayedYmd, '2026-11-10');
+
+  const item = hydrateDirectoryDocDynamicFields(doc as any, now, 'America/Argentina/Buenos_Aires');
+  assert.equal(item.sinJugarDays, 10);
+  assert.equal(item.actividadFormatted, '10d');
+
+  // Si un jugador solo derivado queda sin reservas (ej. se elimina su única reserva), su doc se borra limpiamente
+  await syncBookingProjectionAndStats({
+    complexId: 'comp_sync',
+    bookingId: 'bk_only_guest',
+    afterBooking: {
+      complexId: 'comp_sync',
+      date: '2026-11-19',
+      startTime: '18:00',
+      duration: 60,
+      status: 'jugado',
+      userName: 'Temporal',
+      userPhone: '1199990000',
+    },
+    adapter: h.writeAdapter,
+    now,
+  });
+  const guestDocId = buildDirectoryDocId('comp_sync', 'phone:1199990000');
+  assert.ok(h.readDoc(USERS_DIRECTORY_COLLECTION, guestDocId));
+
+  await syncBookingProjectionAndStats({
+    complexId: 'comp_sync',
+    bookingId: 'bk_only_guest',
+    beforeBooking: {
+      complexId: 'comp_sync',
+      date: '2026-11-19',
+      startTime: '18:00',
+      duration: 60,
+      status: 'jugado',
+      userName: 'Temporal',
+      userPhone: '1199990000',
+    },
+    afterBooking: null,
+    adapter: h.writeAdapter,
+    now,
+  });
+  assert.equal(h.readDoc(USERS_DIRECTORY_COLLECTION, guestDocId), null);
+});
+
+test('6. Paginación infinita 10 + 10, filtros (búsqueda, Reservas, Jugados, Días sin jugar), aislamiento multi-tenant y zero descargas completas', async () => {
+  const h = createInMemoryUsersHarness();
+  const now = new Date('2026-11-20T15:00:00Z');
+
+  // Poblar 23 jugadores en comp_page y 5 en comp_other (total 28 docs en la colección)
+  for (let i = 1; i <= 23; i += 1) {
+    const phone = `115500${String(1000 + i)}`;
+    const day = String(Math.max(1, 20 - (i % 18))).padStart(2, '0');
+    const reservasCount = i <= 5 ? 3 : i <= 15 ? 8 : 25;
+    const playedCount = i <= 5 ? 2 : i <= 15 ? 7 : 22;
+    const identityKey = `phone:${phone}`;
+    const docId = buildDirectoryDocId('comp_page', identityKey);
+    const name = i === 12 ? 'Facundo Aguirre' : `Jugador ${String(i).padStart(2, '0')}`;
+
+    h.seed(USERS_DIRECTORY_COLLECTION, docId, {
+      complexId: 'comp_page',
+      identityKey,
+      kind: 'registered',
+      clientId: `cli_${i}`,
+      lookupKeys: [`id:cli_${i}`, `phone:${phone}`],
+      name,
+      nameLower: name.toLowerCase(),
+      phone,
+      normalizedPhone: phone,
+      email: '',
+      searchTerms: buildSearchTermsForDirectory({ name, phone, normalizedPhone: phone }),
+      filterBuckets: buildFilterBuckets(reservasCount, playedCount),
+      hidden: false,
+      status: 'activo',
+      reservasCount,
+      playedCount,
+      associatedCount: reservasCount,
+      organizedCount: reservasCount,
+      lastPlayedYmd: i === 23 ? '2026-08-01' : `2026-11-${day}`,
+      lastPlayedAtMs: now.getTime() - i * 86_400_000,
+      firstPlayedYmd: '2026-09-01',
+      firstPlayedAtMs: now.getTime() - 80 * 86_400_000,
+      sortActivityMs: 2_000_000_000_000 - i * 1000,
+      bookingSummaries: {
+        [`bk_${i}`]: {
+          d: i === 23 ? '2026-08-01' : `2026-11-${day}`,
+          endMs: now.getTime() - i * 86_400_000,
+          st: 'jugado',
+          o: 1,
+          p: 1,
+          c: 0,
+          a: 1,
+        },
+      },
+      createdAtMs: now.getTime() - 90 * 86_400_000,
+      updatedAtMs: now.getTime(),
+      projectionVersion: 1,
+    });
+  }
+
+  for (let j = 1; j <= 5; j += 1) {
+    const phone = `116600${String(1000 + j)}`;
+    h.seed(USERS_DIRECTORY_COLLECTION, buildDirectoryDocId('comp_other', `phone:${phone}`), {
+      complexId: 'comp_other',
+      identityKey: `phone:${phone}`,
+      kind: 'registered',
+      clientId: `other_${j}`,
+      lookupKeys: [`id:other_${j}`, `phone:${phone}`],
+      name: `Ajeno ${j}`,
+      nameLower: `ajeno ${j}`,
+      phone,
+      normalizedPhone: phone,
+      searchTerms: buildSearchTermsForDirectory({ name: `Ajeno ${j}`, phone, normalizedPhone: phone }),
+      filterBuckets: buildFilterBuckets(2, 2),
+      hidden: false,
+      status: 'activo',
+      reservasCount: 2,
+      playedCount: 2,
+      lastPlayedYmd: '2026-11-18',
+      sortActivityMs: 2_000_000_000_000,
+      bookingSummaries: {},
+      createdAtMs: now.getTime(),
+      updatedAtMs: now.getTime(),
+      projectionVersion: 1,
+    });
+  }
+
+  h.resetCounters();
+  const page1 = await fetchUsersDirectoryPage({
+    complexId: 'comp_page',
+    pageSize: DEFAULT_USERS_PAGE_SIZE,
+    now,
+    adapter: h.queryAdapter,
+  });
+  assert.equal(page1.items.length, 10);
+  assert.equal(page1.hasMore, true);
+  assert.ok(page1.docsRead <= 11); // limit(10+1)
+
+  const page2 = await fetchUsersDirectoryPage({
+    complexId: 'comp_page',
+    pageSize: DEFAULT_USERS_PAGE_SIZE,
+    cursor: page1.nextCursor,
+    now,
+    adapter: h.queryAdapter,
+  });
+  assert.equal(page2.items.length, 10);
+  assert.equal(page2.hasMore, true);
+
+  const page3 = await fetchUsersDirectoryPage({
+    complexId: 'comp_page',
+    pageSize: DEFAULT_USERS_PAGE_SIZE,
+    cursor: page2.nextCursor,
+    now,
+    adapter: h.queryAdapter,
+  });
+  assert.equal(page3.items.length, 3);
+  assert.equal(page3.hasMore, false);
+  assert.equal(page3.nextCursor, null);
+
+  // Sin duplicados, sin faltantes, sin filtración de comp_other
+  const allIds = [...page1.items, ...page2.items, ...page3.items].map((i) => i.id);
+  assert.equal(new Set(allIds).size, 23);
+  assert.ok([...page1.items, ...page2.items, ...page3.items].every((i) => i.complexId === 'comp_page'));
+
+  // Búsqueda por nombre y teléfono
+  const byName = await fetchUsersDirectoryPage({
+    complexId: 'comp_page',
+    search: 'Aguirre',
+    now,
+    adapter: h.queryAdapter,
+  });
+  assert.equal(byName.items.length, 1);
+  assert.equal(byName.items[0].name, 'Facundo Aguirre');
+
+  const byPhone = await fetchUsersDirectoryPage({
+    complexId: 'comp_page',
+    search: '1012',
+    now,
+    adapter: h.queryAdapter,
+  });
+  assert.equal(byPhone.items.length, 1);
+  assert.equal(byPhone.items[0].clientId, 'cli_12');
+
+  // Filtros combinados Reservas -10, Jugados -5, Días sin jugar 0-15
+  const filtered = await fetchUsersDirectoryPage({
+    complexId: 'comp_page',
+    reservasFilter: '-10',
+    juegosFilter: '-5',
+    diasFilter: '0-15',
+    now,
+    adapter: h.queryAdapter,
+  });
+  assert.equal(filtered.items.length, 5);
+  assert.ok(filtered.items.every((i) => i.reservas <= 10 && i.jugados <= 5 && i.sinJugarDays !== null && i.sinJugarDays <= 15));
+
+  // Filtro 60+ días sin jugar (Jugador 23 -> 2026-08-01 = 111d)
+  const inactive60Plus = await fetchUsersDirectoryPage({
+    complexId: 'comp_page',
+    diasFilter: '60+',
+    now,
+    adapter: h.queryAdapter,
+  });
+  assert.equal(inactive60Plus.items.length, 1);
+  assert.equal(inactive60Plus.items[0].clientId, 'cli_23');
+
+  // Lookup acotado de teléfono único
+  const phoneLookup = await findDirectoryUserByPhone({
+    complexId: 'comp_page',
+    phone: '+54 9 11 5500-1012',
+    adapter: h.queryAdapter,
+  });
+  assert.ok(phoneLookup);
+  assert.equal(phoneLookup.clientId, 'cli_12');
+});
+
+test('7. AbortSignal e invalidación en cambio de sesión no contaminan caché entre complejos', async () => {
+  const h = createInMemoryUsersHarness();
+  const now = new Date('2026-11-17T15:00:00Z');
+  h.seed(USERS_STATS_BUCKETS_COLLECTION, buildStatsBucketDocId('comp_a', 'month', '2026-11'), {
+    complexId: 'comp_a',
+    grain: 'month',
+    periodKey: '2026-11',
+    newUsersCount: 9,
+    activePlayersCount: 4,
+    organizersCount: 2,
+  });
+
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    () =>
+      fetchUsersPeriodKpis({
+        complexId: 'comp_a',
+        period: 'this_month',
+        now,
+        signal: controller.signal,
+        adapter: h.statsAdapter,
+      }),
+    (err: any) => err?.name === 'AbortError'
+  );
+
+  // Simular escritura durante ejecución + invalidación de sesión
+  const genBefore = getSessionGeneration();
+  const epochBefore = getUsersCacheEpoch('comp_a');
+  invalidateUsersModuleCache('comp_a', { reason: 'test_mutation' });
+  assert.equal(getUsersCacheEpoch('comp_a'), epochBefore + 1);
+
+  resetClientSessionState('logout');
+  assert.notEqual(getSessionGeneration(), genBefore);
+  assert.equal(getUsersCacheEpoch('comp_a'), 0);
+});
+
+test('8. Backfill controlado: paridad 100% con buildCrmActivityIndex, aislamiento estricto e idempotencia', async () => {
+  const h = createInMemoryUsersHarness();
+  const now = new Date('2026-11-20T15:00:00Z');
+  const tz = { timeZone: 'America/Argentina/Buenos_Aires' };
+
+  const rawClients = [
+    {
+      id: 'c_1',
+      data: {
+        complexId: 'comp_bf',
+        name: 'Ana Lopez',
+        phone: '1155000001',
+        acquisitionDate: '2026-11-01',
+      },
+    },
+    {
+      id: 'c_2',
+      data: {
+        complexId: 'comp_bf',
+        name: 'Bruno Diaz',
+        phone: '1155000002',
+        acquisitionDate: '2026-11-05',
+      },
+    },
+    {
+      id: 'c_hidden',
+      data: {
+        complexId: 'comp_bf',
+        name: 'Oculto',
+        phone: '1155000003',
+        hiddenForComplexIds: ['comp_bf'],
+      },
+    },
+    {
+      id: 'c_foreign',
+      data: {
+        complexId: 'comp_other',
+        name: 'Ajeno',
+        phone: '1155000009',
+      },
+    },
+    {
+      id: 'c_orphan',
+      data: {
+        name: 'Huerfano sin complexId',
+        phone: '1155000010',
+      },
+    },
+  ];
+
+  const rawBookings = [
+    {
+      id: 'b_1',
+      data: {
+        complexId: 'comp_bf',
+        date: '2026-11-10',
+        startTime: '18:00',
+        duration: 60,
+        status: 'jugado',
+        userId: 'c_1',
+        userName: 'Ana Lopez',
+        userPhone: '1155000001',
+        players: [
+          { userId: 'c_2', name: 'Bruno Diaz', phone: '1155000002' },
+          { name: 'Invitado Carlos', phone: '1155000004' },
+        ],
+      },
+    },
+    {
+      id: 'b_2',
+      data: {
+        complexId: 'comp_bf',
+        date: '2026-11-18',
+        startTime: '21:00',
+        duration: 60,
+        status: 'confirmado',
+        userId: 'c_1',
+        userName: 'Ana Lopez',
+        userPhone: '1155000001',
+      },
+    },
+    {
+      id: 'b_3_hidden_guest',
+      data: {
+        complexId: 'comp_bf',
+        date: '2026-11-12',
+        startTime: '20:00',
+        duration: 60,
+        status: 'jugado',
+        userId: 'c_hidden',
+        userName: 'Oculto',
+        userPhone: '1155000003',
+      },
+    },
+    {
+      id: 'b_foreign',
+      data: {
+        complexId: 'comp_other',
+        date: '2026-11-14',
+        startTime: '19:00',
+        status: 'jugado',
+        userName: 'Ajeno',
+        userPhone: '1155000009',
+      },
+    },
+  ];
+
+  const sourceAdapter: BackfillComplexUsersSourceAdapter = {
+    async paginateClients({ batchSize, onBatch }) {
+      for (let i = 0; i < rawClients.length; i += batchSize) {
+        await onBatch(rawClients.slice(i, i + batchSize));
+      }
+      return rawClients.length;
+    },
+    async paginateBookings({ batchSize, onBatch }) {
+      for (let i = 0; i < rawBookings.length; i += batchSize) {
+        await onBatch(rawBookings.slice(i, i + batchSize));
+      }
+      return rawBookings.length;
+    },
+  };
+
+  // Primera ejecución del backfill
+  const bf1 = await backfillComplexUsersDirectoryAndAggregates({
+    complexId: 'comp_bf',
+    sourceAdapter,
+    writeAdapter: h.writeAdapter,
+    temporalContext: tz,
+    batchSize: 2,
+    now,
+  });
+
+  assert.equal(bf1.unmigratedCount, 3); // c_foreign, c_orphan, b_foreign
+
+  // Segunda ejecución idempotente con limpieza de huérfanos previa
+  h.seed(USERS_DIRECTORY_COLLECTION, 'stale_old_doc', {
+    complexId: 'comp_bf',
+    name: 'Obsoleto',
+    hidden: false,
+  });
+
+  const bf2 = await backfillComplexUsersDirectoryAndAggregates({
+    complexId: 'comp_bf',
+    sourceAdapter,
+    writeAdapter: h.writeAdapter,
+    temporalContext: tz,
+    now,
+  });
+  assert.equal(bf2.directoryDocsRemoved, 1);
+  assert.equal(h.readDoc(USERS_DIRECTORY_COLLECTION, 'stale_old_doc'), null);
+
+  // Paridad contra buildCrmActivityIndex del núcleo CRM
+  const crmIndex = buildCrmActivityIndex(
+    rawClients.filter((c) => c.data.complexId === 'comp_bf').map((c) => ({ id: c.id, ...c.data } as any)),
+    rawBookings.filter((b) => b.data.complexId === 'comp_bf').map((b) => ({ id: b.id, ...b.data } as any)),
+    'comp_bf',
+    now,
+    [],
+    rawClients
+      .filter((c) => c.data.complexId === 'comp_bf' && Array.isArray(c.data.hiddenForComplexIds))
+      .map((c) => ({ id: c.id, ...c.data } as any)),
+    tz
+  );
+
+  const bfPage = await fetchUsersDirectoryPage({
+    complexId: 'comp_bf',
+    pageSize: 20,
+    now,
+    temporalContext: tz,
+    adapter: h.queryAdapter,
+  });
+
+  assert.equal(bfPage.items.length, crmIndex.crmUsers.length);
+  for (const crmUser of crmIndex.crmUsers) {
+    const crmMetrics = crmIndex.userMetricsMap.get(String(crmUser.id))!;
+    const bfItem = bfPage.items.find((i) => i.normalizedPhone === crmUser.phone.replace(/\D/g, ''));
+    assert.ok(bfItem, `Falta usuario ${crmUser.name} en directorio backfill`);
+    assert.equal(bfItem.reservas, crmMetrics.reservas);
+    assert.equal(bfItem.jugados, crmMetrics.juegos);
+  }
+
+  // Verificar bucket KPI del mes noviembre
+  const novKpis = await fetchUsersPeriodKpis({
+    complexId: 'comp_bf',
+    period: 'this_month',
+    now,
+    temporalContext: tz,
+    adapter: h.statsAdapter,
+  });
+  assert.equal(novKpis.snapshot.cards.find((c) => c.key === 'usuarios')?.value, 2); // c_1, c_2 (excluye c_hidden)
+  assert.equal(novKpis.snapshot.cards.find((c) => c.key === 'activos')?.value, 3); // c_1, c_2, Invitado Carlos
+  assert.equal(novKpis.snapshot.cards.find((c) => c.key === 'organizadores')?.value, 1); // solo c_1
+});

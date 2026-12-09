@@ -1007,4 +1007,87 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
       complexId: 'comp_b',
     }));
   });
+
+  await t.test('15. Proyecciones del módulo Usuarios (directory, stats_buckets, stats_members) exigen aislamiento multi-tenant estricto e inmutabilidad de complexId', async () => {
+    await seedDocs([
+      ['complejos/comp_a', { id: 'comp_a', name: 'Complejo A', clientStatus: 'active', ownerUid: 'uid_owner_a' }],
+      ['complejos/comp_b', { id: 'comp_b', name: 'Complejo B', clientStatus: 'active', ownerUid: 'uid_owner_b' }],
+      ['complejos/comp_paused', { id: 'comp_paused', name: 'Complejo Pausado', clientStatus: 'paused', ownerUid: 'uid_owner_p' }],
+      ['complejos/comp_a/members/uid_owner_a', { uid: 'uid_owner_a', role: 'owner' }],
+      ['complejos/comp_b/members/uid_owner_b', { uid: 'uid_owner_b', role: 'owner' }],
+      ['complejos/comp_paused/members/uid_owner_p', { uid: 'uid_owner_p', role: 'owner' }],
+      ['complex_user_directory/dir_a_1', { id: 'dir_a_1', complexId: 'comp_a', name: 'Jugador A', hidden: false }],
+      ['complex_user_stats_buckets/bkt_a_1', { id: 'bkt_a_1', complexId: 'comp_a', grain: 'month', periodKey: '2026-11', newUsersCount: 2 }],
+      ['complex_user_stats_members/mem_a_1', { id: 'mem_a_1', complexId: 'comp_a', grain: 'month', periodKey: '2026-11', identityKey: 'phone:1155001100' }],
+      ['complex_user_directory/dir_orphan', { id: 'dir_orphan', name: 'Huérfano sin complexId', hidden: false }],
+      ['complex_user_stats_buckets/bkt_orphan', { id: 'bkt_orphan', grain: 'month', periodKey: '2026-11', newUsersCount: 1 }],
+      ['complex_user_directory/dir_paused', { id: 'dir_paused', complexId: 'comp_paused', name: 'Jugador Pausado', hidden: false }],
+      ['complex_user_stats_buckets/bkt_paused', { id: 'bkt_paused', complexId: 'comp_paused', grain: 'month', periodKey: '2026-11', newUsersCount: 1 }],
+    ]);
+
+    const ownerADb = testEnv.authenticatedContext('uid_owner_a').firestore();
+    const ownerBDb = testEnv.authenticatedContext('uid_owner_b').firestore();
+    const pausedDb = testEnv.authenticatedContext('uid_owner_p').firestore();
+
+    // 1. Miembro activo de comp_a puede leer, crear, actualizar y eliminar sus propios docs en las 3 colecciones
+    await assertSucceeds(getDoc(doc(ownerADb, 'complex_user_directory', 'dir_a_1')));
+    await assertSucceeds(getDoc(doc(ownerADb, 'complex_user_stats_buckets', 'bkt_a_1')));
+    await assertSucceeds(getDoc(doc(ownerADb, 'complex_user_stats_members', 'mem_a_1')));
+
+    await assertSucceeds(setDoc(doc(ownerADb, 'complex_user_directory', 'dir_a_2'), {
+      id: 'dir_a_2',
+      complexId: 'comp_a',
+      name: 'Nuevo A',
+      hidden: false,
+    }));
+    await assertSucceeds(setDoc(doc(ownerADb, 'complex_user_stats_buckets', 'bkt_a_2'), {
+      id: 'bkt_a_2',
+      complexId: 'comp_a',
+      grain: 'day',
+      periodKey: '2026-11-17',
+      newUsersCount: 1,
+    }));
+    await assertSucceeds(setDoc(doc(ownerADb, 'complex_user_stats_members', 'mem_a_2'), {
+      id: 'mem_a_2',
+      complexId: 'comp_a',
+      grain: 'day',
+      periodKey: '2026-11-17',
+      identityKey: 'client:u2',
+    }));
+    await assertSucceeds(updateDoc(doc(ownerADb, 'complex_user_directory', 'dir_a_1'), { name: 'Jugador A Editado' }));
+    await assertSucceeds(deleteDoc(doc(ownerADb, 'complex_user_directory', 'dir_a_2')));
+
+    // 2. Miembro activo de comp_b NO puede leer, modificar ni eliminar proyecciones/KPIs de comp_a
+    await assertFails(getDoc(doc(ownerBDb, 'complex_user_directory', 'dir_a_1')));
+    await assertFails(getDoc(doc(ownerBDb, 'complex_user_stats_buckets', 'bkt_a_1')));
+    await assertFails(getDoc(doc(ownerBDb, 'complex_user_stats_members', 'mem_a_1')));
+
+    await assertFails(updateDoc(doc(ownerBDb, 'complex_user_directory', 'dir_a_1'), { name: 'Secuestrado' }));
+    await assertFails(updateDoc(doc(ownerBDb, 'complex_user_stats_buckets', 'bkt_a_1'), { newUsersCount: 999 }));
+    await assertFails(updateDoc(doc(ownerBDb, 'complex_user_stats_members', 'mem_a_1'), { registeredRefCount: 0 }));
+
+    await assertFails(deleteDoc(doc(ownerBDb, 'complex_user_directory', 'dir_a_1')));
+    await assertFails(deleteDoc(doc(ownerBDb, 'complex_user_stats_buckets', 'bkt_a_1')));
+    await assertFails(deleteDoc(doc(ownerBDb, 'complex_user_stats_members', 'mem_a_1')));
+
+    // 3. Bloquea spoofing de complexId y documentos huérfanos sin complexId
+    await assertFails(setDoc(doc(ownerBDb, 'complex_user_directory', 'dir_spoof'), { complexId: 'comp_a', name: 'Spoof' }));
+    await assertFails(setDoc(doc(ownerBDb, 'complex_user_stats_buckets', 'bkt_spoof'), { complexId: 'comp_a', newUsersCount: 5 }));
+    await assertFails(setDoc(doc(ownerBDb, 'complex_user_stats_members', 'mem_spoof'), { complexId: 'comp_a', identityKey: 'x' }));
+
+    await assertFails(setDoc(doc(ownerBDb, 'complex_user_directory', 'dir_no_cid'), { name: 'Sin complejo' }));
+    await assertFails(getDoc(doc(ownerBDb, 'complex_user_directory', 'dir_orphan')));
+    await assertFails(getDoc(doc(ownerBDb, 'complex_user_stats_buckets', 'bkt_orphan')));
+
+    // 4. Inmutabilidad de complexId en update incluso para el dueño legítimo
+    await assertFails(updateDoc(doc(ownerADb, 'complex_user_directory', 'dir_a_1'), { complexId: 'comp_b' }));
+    await assertFails(updateDoc(doc(ownerADb, 'complex_user_stats_buckets', 'bkt_a_1'), { complexId: 'comp_b' }));
+    await assertFails(updateDoc(doc(ownerADb, 'complex_user_stats_members', 'mem_a_1'), { complexId: 'comp_b' }));
+
+    // 5. Complejo pausado bloquea lectura/escritura operativa de sus proyecciones
+    await assertFails(getDoc(doc(pausedDb, 'complex_user_directory', 'dir_paused')));
+    await assertFails(getDoc(doc(pausedDb, 'complex_user_stats_buckets', 'bkt_paused')));
+    await assertFails(setDoc(doc(pausedDb, 'complex_user_directory', 'dir_paused_new'), { complexId: 'comp_paused', name: 'X' }));
+  });
 });
+

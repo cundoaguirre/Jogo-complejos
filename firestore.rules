@@ -708,6 +708,54 @@ service cloud.firestore {
     }
 
     // ------------------------------------------------------------------------
+    // Users Module Projections & KPI Buckets (Isolated per Canonical complexId)
+    // ------------------------------------------------------------------------
+    match /complex_user_directory/{docId} {
+      allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());
+      allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());
+      allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());
+      allow update: if isSignedIn() && (
+        isSuperAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());
+    }
+
+    match /complex_user_stats_buckets/{docId} {
+      allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());
+      allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());
+      allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());
+      allow update: if isSignedIn() && (
+        isSuperAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());
+    }
+
+    match /complex_user_stats_members/{docId} {
+      allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());
+      allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());
+      allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());
+      allow update: if isSignedIn() && (
+        isSuperAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());
+    }
+
+    // ------------------------------------------------------------------------
     // Products Collection (Catalog & Inventory Isolated per Complex)
     // ------------------------------------------------------------------------
     match /products/{productId} {

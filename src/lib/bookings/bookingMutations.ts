@@ -148,6 +148,12 @@ export interface BookingMutationAdapter {
   arrayRemove: (...els: unknown[]) => any;
   cleanDocument: <T extends Record<string, any>>(obj: T) => T;
   handlePermissionDeniedWrite: (err: unknown, path: string) => never;
+  onBookingProjectionSync?: (params: {
+    complexId: string;
+    bookingId: string;
+    beforeBooking?: Record<string, any> | null;
+    afterBooking?: Record<string, any> | null;
+  }) => Promise<void> | void;
 }
 
 export interface CancelBookingWithPolicyParams {
@@ -997,6 +1003,19 @@ export async function createBookingWithAdapter(
     syncUserMetricsWithBookingsWithAdapter('', bookingPhone, targetComplexId, undefined, adapter);
   }
 
+  if (adapter.onBookingProjectionSync && createdCachePayload) {
+    try {
+      await adapter.onBookingProjectionSync({
+        complexId: targetComplexId,
+        bookingId: newBookingId,
+        beforeBooking: null,
+        afterBooking: createdCachePayload,
+      });
+    } catch (projErr) {
+      console.warn('[Firestore] Error sincronizando proyección de usuario tras crear reserva:', projErr);
+    }
+  }
+
   return newBookingId;
 }
 
@@ -1028,6 +1047,7 @@ export async function updateBookingWithAdapter(
   const invalidationDates: string[] = [];
   let previousUserIdForSync = '';
   let previousUserPhoneForSync = '';
+  let beforeBookingSnapshot: Record<string, any> | null = null;
   let txMeta = {
     hasFinancialImpact: false,
     hasDeltaPayment: false,
@@ -1054,6 +1074,7 @@ export async function updateBookingWithAdapter(
         }
 
         const curr = bSnap.data;
+        beforeBookingSnapshot = { id: strBookingId, ...curr };
         previousUserIdForSync = String(curr.userId || curr.host_id || '').trim();
         previousUserPhoneForSync = String(
           curr.userPhone || curr.clientPhone || curr.host_phone || ''
@@ -1902,6 +1923,24 @@ export async function updateBookingWithAdapter(
       );
     }
   }
+
+  if (adapter.onBookingProjectionSync && affectedComplexId && beforeBookingSnapshot) {
+    try {
+      const mergedAfterSnapshot: Record<string, any> = {
+        ...beforeBookingSnapshot,
+        ...(txMeta.bookingCachePatch || {}),
+        ...(patch.players !== undefined ? { players: patch.players } : {}),
+      };
+      await adapter.onBookingProjectionSync({
+        complexId: affectedComplexId,
+        bookingId: strBookingId,
+        beforeBooking: beforeBookingSnapshot,
+        afterBooking: mergedAfterSnapshot,
+      });
+    } catch (projErr) {
+      console.warn('[Firestore] Error sincronizando proyección de usuario tras editar reserva:', projErr);
+    }
+  }
 }
 
 export async function permanentlyDeleteBookingWithAdapter(
@@ -2245,6 +2284,18 @@ export async function permanentlyDeleteBookingWithAdapter(
               reason: 'booking_deleted',
             });
           }
+          if (adapter.onBookingProjectionSync) {
+            try {
+              await adapter.onBookingProjectionSync({
+                complexId: targetComplexId,
+                bookingId: strId,
+                beforeBooking: { id: strId, ...bData },
+                afterBooking: null,
+              });
+            } catch (projErr) {
+              console.warn('[Firestore] Error sincronizando proyección tras eliminar reserva:', projErr);
+            }
+          }
         }
         return { success: true, deletedUserId: null };
       }
@@ -2382,6 +2433,18 @@ export async function permanentlyDeleteBookingWithAdapter(
         userIds: userId && String(userId) !== '0' ? [String(userId)] : [],
         reason: 'booking_deleted',
       });
+    }
+    if (adapter.onBookingProjectionSync) {
+      try {
+        await adapter.onBookingProjectionSync({
+          complexId: targetComplexId,
+          bookingId: strId,
+          beforeBooking: { id: strId, ...bData },
+          afterBooking: null,
+        });
+      } catch (projErr) {
+        console.warn('[Firestore] Error sincronizando proyección tras eliminar reserva:', projErr);
+      }
     }
   }
 
@@ -2697,6 +2760,7 @@ export async function registerBookingPaymentWithAdapter(
       return {
         success: true,
         movementId: movId,
+        beforeBooking: { id: strBookingId, ...bData },
         bookingPatch: bookingUpdatePayload,
         nextUserDebt: bookingPayNextUserDebt,
         opPatch: {
@@ -2757,6 +2821,22 @@ export async function registerBookingPaymentWithAdapter(
         userIds: resolvedClientIdForCache ? [resolvedClientIdForCache] : [],
         reason: 'booking_payment',
       });
+      if (adapter.onBookingProjectionSync && params.playerUpdate && (txRes as any).beforeBooking) {
+        try {
+          const beforeB = (txRes as any).beforeBooking as Record<string, any>;
+          const patchB = { ...((txRes as any).bookingPatch || {}) };
+          delete patchB.updatedAt;
+          delete patchB.idempotencyKeys;
+          await adapter.onBookingProjectionSync({
+            complexId: targetComplexId,
+            bookingId: strBookingId,
+            beforeBooking: beforeB,
+            afterBooking: { ...beforeB, ...patchB },
+          });
+        } catch (projErr) {
+          console.warn('[Firestore] Error sincronizando proyección tras pago de jugador:', projErr);
+        }
+      }
     }
     return {
       success: txRes.success,
@@ -3010,6 +3090,7 @@ export async function cancelBookingWithPolicyWithAdapter(
       finalPaymentStatus: plan.finalPaymentStatus,
       refundMovementId,
       hadFinancialImpact: contractualAmount > 0 || totalCollected > 0 || hasOp,
+      beforeBooking: { id: params.bookingId, ...bData },
     };
   });
 
@@ -3078,6 +3159,33 @@ export async function cancelBookingWithPolicyWithAdapter(
         adapter
       );
     } catch {}
+  }
+
+  if (
+    adapter.onBookingProjectionSync &&
+    complexToInvalidate &&
+    !result.alreadyProcessed &&
+    (result as any).beforeBooking
+  ) {
+    try {
+      const beforeB = (result as any).beforeBooking as Record<string, any>;
+      await adapter.onBookingProjectionSync({
+        complexId: complexToInvalidate,
+        bookingId: params.bookingId,
+        beforeBooking: beforeB,
+        afterBooking: {
+          ...beforeB,
+          status: 'cancelado',
+          cancelledSource: 'complejo',
+          paymentStatus: result.finalPaymentStatus,
+          payment_status: result.finalPaymentStatus,
+          amountPending: 0,
+          retainedAmount: result.retainedAmount,
+        },
+      });
+    } catch (projErr) {
+      console.warn('[Firestore] Error sincronizando proyección tras cancelar reserva:', projErr);
+    }
   }
 
   return result;

@@ -227,6 +227,12 @@ import {
   type SaveExpenseEntityInput,
   type VenueProfileRecord,
 } from './catalogs';
+import {
+  createFirestoreUsersProjectionWriteAdapter,
+  syncBookingProjectionAndStats,
+  syncClientProjectionAndStats,
+  syncPlayedBookingsProjectionBatch,
+} from '../modules/users/data/usersProjectionSync';
 
 const MAX_SAFE_DOC_ID_PAGES = 250;
 
@@ -1210,7 +1216,27 @@ function getFirestoreSyncBookingMutationAdapter(): BookingMutationAdapter {
     arrayRemove: (...els) => arrayRemove(...els),
     cleanDocument: (obj) => cleanFirestoreDocument(obj),
     handlePermissionDeniedWrite: (err, path) => handleFirestoreError(err, FirestoreOpType.WRITE, path),
+    onBookingProjectionSync: async ({ complexId, bookingId, beforeBooking, afterBooking }) => {
+      await syncBookingProjectionAndStats({
+        complexId,
+        bookingId,
+        beforeBooking,
+        afterBooking,
+        adapter: createFirestoreUsersProjectionWriteAdapter(),
+      });
+    },
   };
+}
+
+export async function syncPlayedBookingsProjectionForComplex(
+  complexId: string,
+  bookings: Array<{ id: string; afterBooking: Record<string, any> }>
+): Promise<void> {
+  await syncPlayedBookingsProjectionBatch({
+    complexId,
+    bookings,
+    adapter: createFirestoreUsersProjectionWriteAdapter(),
+  });
 }
 
 /**
@@ -1585,6 +1611,14 @@ function getFirestoreSyncClientMutationAdapter(): ClientMutationAdapter {
       }
       await batch.commit();
     },
+    onClientSynced: async ({ complexId, client, previousClient }) => {
+      await syncClientProjectionAndStats({
+        complexId,
+        client,
+        previousClient,
+        adapter: createFirestoreUsersProjectionWriteAdapter(),
+      });
+    },
   };
 }
 
@@ -1719,6 +1753,14 @@ export async function deleteClientInFirestore(clientId: string | number, complex
     },
     arrayUnion: (...els) => arrayUnion(...els),
     arrayRemove: (...els) => arrayRemove(...els),
+    onClientSynced: async ({ complexId, client, previousClient }) => {
+      await syncClientProjectionAndStats({
+        complexId,
+        client,
+        previousClient,
+        adapter: createFirestoreUsersProjectionWriteAdapter(),
+      });
+    },
   });
 }
 

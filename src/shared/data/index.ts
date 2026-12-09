@@ -69,13 +69,19 @@ export {
   clearSessionNavigationState,
   getAgendaNavState,
   getFinanceNavState,
+  getUsersNavState,
   hasSavedAgendaNavState,
   setAgendaNavState,
   setFinanceNavState,
+  setUsersNavState,
   type AgendaNavState,
   type AgendaNavViewMode,
   type FinanceNavSection,
   type FinanceNavState,
+  type UsersNavCountFilter,
+  type UsersNavDaysFilter,
+  type UsersNavPeriod,
+  type UsersNavState,
 } from './navigationState';
 
 export {

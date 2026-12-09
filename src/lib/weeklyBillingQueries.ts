@@ -193,6 +193,10 @@ export interface SyncPlayedBookingsFromFirestoreParams {
   syncedIds?: Set<string>;
   markCacheStaleOnWrite?: boolean;
   throwOnWriteError?: boolean;
+  onBookingsMarkedPlayed?: (params: {
+    complexId: string;
+    bookings: Array<{ id: string; afterBooking: Record<string, any> }>;
+  }) => Promise<void> | void;
 }
 
 export interface SyncPlayedBookingsFromFirestoreResult {
@@ -1003,6 +1007,25 @@ export async function syncPlayedBookingsFromFirestore(
             }
           } else {
             markBookingsCacheStale(cleanComplexId, undefined, { preserveEntityStore: true });
+          }
+        }
+        if (params?.onBookingsMarkedPlayed) {
+          const updatedIdSetForHook = new Set(updatedIds);
+          const updatedBookings = fetchRes.candidates
+            .filter((b) => b && b.id && updatedIdSetForHook.has(String(b.id)))
+            .map((b) => ({
+              id: String(b.id),
+              afterBooking: { ...(b as any), status: 'jugado' },
+            }));
+          if (updatedBookings.length > 0) {
+            try {
+              await params.onBookingsMarkedPlayed({
+                complexId: cleanComplexId,
+                bookings: updatedBookings,
+              });
+            } catch (projErr) {
+              console.warn('[WeeklyBilling] Error sincronizando proyección tras marcar jugado:', projErr);
+            }
           }
         }
       }

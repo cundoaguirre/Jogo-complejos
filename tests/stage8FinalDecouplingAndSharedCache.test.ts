@@ -364,10 +364,11 @@ test('Stage 8 A: Retiro definitivo de suscripción global subscribeToBookings/ac
   assert.doesNotMatch(firestoreSyncSrc, /export function getCachedBookingsForComplex\b/);
   assert.match(firestoreSyncSrc, /getCachedFullComplexBookings\(/);
 
-  // 4. firestore.indexes.json contiene únicamente los 6 índices base + 1 índice compuesto requerido para cancelados paginados
+  // 4. firestore.indexes.json contiene únicamente los 7 índices base (bookings/operations/financial_movements/transactions) más los índices de complex_user_directory
   const bookingIndexes = (indexesJson.indexes || []).filter((i: any) => i.collectionGroup === 'bookings');
+  const coreIndexes = (indexesJson.indexes || []).filter((i: any) => i.collectionGroup !== 'complex_user_directory');
   assert.equal(bookingIndexes.length, 3);
-  assert.equal((indexesJson.indexes || []).length, 7);
+  assert.equal(coreIndexes.length, 7);
   assert.ok(
     bookingIndexes.some(
       (i: any) =>
