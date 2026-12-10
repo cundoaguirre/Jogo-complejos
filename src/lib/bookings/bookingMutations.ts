@@ -313,7 +313,8 @@ export async function syncUserMetricsWithBookingsWithAdapter(
   userPhone: string | undefined,
   complexId: string | undefined,
   preloadedUserData: any | undefined,
-  adapter: BookingMutationAdapter
+  adapter: BookingMutationAdapter,
+  options?: { rethrowOnError?: boolean }
 ): Promise<void> {
   const uId = String(userId || '');
   if ((!uId || uId === '0') && !userPhone) return;
@@ -462,6 +463,9 @@ export async function syncUserMetricsWithBookingsWithAdapter(
     );
   } catch (err) {
     console.warn('[Firestore] Error sincronizando métricas de usuario:', err);
+    if (options?.rethrowOnError) {
+      throw err;
+    }
   }
 }
 

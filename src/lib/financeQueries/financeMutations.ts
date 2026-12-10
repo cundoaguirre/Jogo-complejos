@@ -23,6 +23,7 @@ import {
 } from '../../shared/temporal';
 import {
   buildLockDescriptors,
+  isBookingCancelledStatus,
   resolveLockCalendarDatesForBooking,
 } from '../bookingLockProtocol';
 import {
@@ -142,6 +143,18 @@ export interface FinanceMutationAdapter {
   checkUserDocAccessible: (complexId: string, userId: string) => Promise<boolean>;
   permanentlyDeleteBooking: (bookingId: string) => Promise<unknown>;
   handlePermissionDeniedWrite: (err: unknown, path: string) => never;
+  onBookingProjectionSync?: (params: {
+    complexId: string;
+    bookingId: string;
+    beforeBooking?: Record<string, any> | null;
+    afterBooking?: Record<string, any> | null;
+  }) => Promise<void> | void;
+  syncUserMetricsWithBookings?: (params: {
+    userId?: string | null;
+    userPhone?: string;
+    complexId: string;
+    preloadedUserData?: any;
+  }) => Promise<void> | void;
 }
 
 function resolveBookingCanonicalDateForCache(
@@ -2238,16 +2251,60 @@ export async function executeManualFinanceTransactionWithAdapter(
 export async function cancelOperationWithSettlementWithAdapter(
   params: CancelOperationParams,
   adapter: FinanceMutationAdapter
-): Promise<{ success: boolean; paymentStatus: OperationPaymentStatus; refundMovementId?: string }> {
-  let updatedBooking = false;
+): Promise<{
+  success: boolean;
+  paymentStatus: OperationPaymentStatus;
+  refundMovementId?: string;
+  alreadyProcessed?: boolean;
+  projectionSyncWarning?: string;
+}> {
+  const targetComplexId = String(params.complexId || '').trim();
+  if (!targetComplexId || !params.operationId) {
+    throw new Error('complexId y operationId son obligatorios para cancelar la operación.');
+  }
+
+  // Precheck liviano sin contaminar caches entre complejos antes de abrir la transacción
+  let preOpData: Record<string, any> | null = findCachedOperationById(
+    String(params.operationId),
+    targetComplexId,
+    { allowStale: true }
+  ) as Record<string, any> | null;
+
+  if (!preOpData) {
+    try {
+      const preOpSnap = await adapter.fetchDoc(OPERATIONS_COLLECTION, String(params.operationId));
+      if (preOpSnap.exists && preOpSnap.data) {
+        preOpData = preOpSnap.data;
+      }
+    } catch (err) {
+      if (!isPermissionDeniedError(err)) {
+        throw err;
+      }
+      preOpData = null;
+    }
+  }
+
+  if (preOpData) {
+    const preOpComplex = String(preOpData.complexId || '').trim();
+    if (preOpComplex && !isSameComplex(preOpComplex, targetComplexId)) {
+      throw new Error('La operación no pertenece al complejo activo.');
+    }
+  }
+
   let opBookingId: string | null = null;
   let opUserId: string | null = null;
+  let metricUserId: string | null = null;
+  let metricUserPhone: string | undefined = undefined;
   let bookingDateForCache: string | null = null;
-  const preResolvedTz = params.complexId
-    ? await resolveTimeZoneForOp(String(params.complexId).trim(), null, adapter)
-    : resolveTemporalTimeZone(null);
+  const preResolvedTz = await resolveTimeZoneForOp(targetComplexId, null, adapter);
 
   const result = await adapter.runTransaction(async (t) => {
+    opBookingId = null;
+    opUserId = null;
+    metricUserId = null;
+    metricUserPhone = undefined;
+    bookingDateForCache = null;
+
     const [opSnap, idemSnap] = await Promise.all([
       t.getDoc(OPERATIONS_COLLECTION, params.operationId),
       params.idempotencyKey
@@ -2260,30 +2317,155 @@ export async function cancelOperationWithSettlementWithAdapter(
     }
 
     const opData = opSnap.data as OperationDocument;
+    const opComplex = String(opData.complexId || '').trim();
+    if (opComplex && !isSameComplex(opComplex, targetComplexId)) {
+      throw new Error('La operación no pertenece al complejo activo.');
+    }
+    if ((opData as any)?.createdSource === 'jogo') {
+      throw new Error(
+        'Las reservas generadas por Jogo no pueden cancelarse ni eliminarse desde el complejo.'
+      );
+    }
+
     opBookingId = opData.bookingId ? String(opData.bookingId).trim() : null;
     opUserId = !isSyntheticClientId(opData.userId || opData.clientId)
       ? String(opData.userId || opData.clientId).trim()
       : null;
-    if (idemSnap && idemSnap.exists && idemSnap.data?.status === 'completed') {
-      return {
-        success: true,
-        paymentStatus: opData.paymentStatus,
-        refundMovementId: idemSnap.data?.movementId,
-        alreadyProcessed: true as const,
-      };
+
+    let refundAmount = 0;
+    let retainDepositOnCancel = true;
+
+    if (params.policy === 'retain_deposit') {
+      refundAmount = 0;
+      retainDepositOnCancel = true;
+    } else if (params.policy === 'refund_deposit') {
+      refundAmount = opData.totalCollected;
+      retainDepositOnCancel = false;
+    } else if (params.policy === 'partial_refund') {
+      refundAmount = Math.max(0, Number(params.refundAmount) || 0);
+      retainDepositOnCancel = opData.totalCollected > refundAmount;
     }
 
+    const refundMethod =
+      refundAmount > 0
+        ? normalizeMonetaryPaymentMethod(params.refundPaymentMethod || 'cash') || 'cash'
+        : 'cash';
+    const effectiveIdemMethod: FinancialPaymentMethod =
+      refundAmount > 0 ? refundMethod : 'other';
+
+    if (params.idempotencyKey) {
+      const idemRecord =
+        idemSnap && idemSnap.exists && idemSnap.data
+          ? (idemSnap.data as IdempotencyRecord)
+          : null;
+      const idemVal = validateIdempotencyRequest(idemRecord, {
+        complexId: targetComplexId,
+        operationId: params.operationId,
+        amount: refundAmount,
+        paymentMethod: effectiveIdemMethod,
+        flow: 'expense',
+      });
+      if (idemVal.type === 'MATCH_COMPLETED') {
+        return {
+          success: true,
+          paymentStatus: opData.paymentStatus,
+          refundMovementId: idemVal.movementId || undefined,
+          retainedAmount: Number(opData.retainedAmount || 0),
+          totalRefunded: Number(opData.totalRefunded || 0),
+          nextUserDebt: null as number | null,
+          updatedDebtUserId: null as string | null,
+          updatedBooking: false,
+          beforeBooking: null as Record<string, any> | null,
+          afterBooking: null as Record<string, any> | null,
+          shouldSyncUserProjection: false,
+          updatedProducts: [] as Array<{ productId: string; stock: number; batches: ProductBatch[] }>,
+          cancelledOpForCache: null as Record<string, any> | null,
+          alreadyProcessed: true as const,
+        };
+      }
+      if (idemVal.type === 'MISMATCH_ERROR') {
+        throw new Error(idemVal.reason);
+      }
+      if (idemVal.type === 'IN_PROGRESS') {
+        throw new Error('Cancelación en proceso por otra solicitud concurrente.');
+      }
+    }
+
+    const normalizedOpStatus = String((opData as any).status || '')
+      .trim()
+      .toLowerCase();
+    const isOpAlreadyCancelled =
+      ['cancelled_unpaid', 'cancelled_retained', 'partial_refunded', 'fully_refunded'].includes(
+        opData.paymentStatus
+      ) ||
+      normalizedOpStatus === 'cancelado' ||
+      normalizedOpStatus === 'cancelled';
+
+    if (isOpAlreadyCancelled) {
+      throw new Error(
+        `La operación ya está cancelada (${opData.paymentStatus || (opData as any).status}).`
+      );
+    }
+
+    const priorRefunded = Math.max(0, Number(opData.totalRefunded || 0));
+    if (params.policy === 'refund_deposit') {
+      refundAmount = Math.max(0, opData.totalCollected - priorRefunded);
+    }
+
+    if (params.policy === 'partial_refund' && priorRefunded + refundAmount > opData.totalCollected) {
+      throw new Error(
+        `El importe a devolver ($${refundAmount}) supera el saldo cobrado disponible ($${Math.max(0, opData.totalCollected - priorRefunded)}).`
+      );
+    }
+
+    const resolvedDebtUserId =
+      opUserId && Number(opData.currentAccountDebtAmount || 0) > 0 ? opUserId : null;
+
     const [userSnap, bookingSnap] = await Promise.all([
-      opData.userId ? t.getDoc(USERS_COLLECTION, opData.userId) : Promise.resolve(null),
+      resolvedDebtUserId ? t.getDoc(USERS_COLLECTION, resolvedDebtUserId) : Promise.resolve(null),
       opData.bookingId ? t.getDoc(BOOKINGS_COLLECTION, opData.bookingId) : Promise.resolve(null),
     ]);
+
+    if (
+      Number(opData.currentAccountDebtAmount || 0) > 0 &&
+      userSnap &&
+      userSnap.exists &&
+      userSnap.data &&
+      !isClientAccessibleToComplex(userSnap.data, targetComplexId)
+    ) {
+      throw new Error(
+        'El cliente asociado a la deuda en cuenta corriente no pertenece al complejo activo.'
+      );
+    }
+
+    if (bookingSnap && bookingSnap.exists && bookingSnap.data?.createdSource === 'jogo') {
+      throw new Error(
+        'Las reservas generadas por Jogo no pueden cancelarse ni eliminarse desde el complejo.'
+      );
+    }
+    if (
+      bookingSnap &&
+      bookingSnap.exists &&
+      bookingSnap.data?.complexId &&
+      !isSameComplex(bookingSnap.data.complexId, targetComplexId)
+    ) {
+      throw new Error('La reserva asociada no pertenece al complejo activo.');
+    }
 
     const lockEntries: Array<{ lockKey: string; snap: FinanceDocSnapshot }> = [];
     let resolvedCompData: Record<string, any> | null = null;
     if (opData.bookingId && bookingSnap && bookingSnap.exists && bookingSnap.data) {
       const bData = bookingSnap.data;
       bookingDateForCache = resolveBookingCanonicalDateForCache(bData);
-      const normalizedComplexId = String(bData.complexId || params.complexId || '').trim();
+      const rawBookingUid = bData.userId || bData.host_id || opUserId;
+      metricUserId = !isSyntheticClientId(rawBookingUid)
+        ? String(rawBookingUid).trim()
+        : opUserId;
+      metricUserPhone =
+        String(
+          bData.userPhone || bData.phone || opData.userPhone || opData.clientPhone || ''
+        ).trim() || undefined;
+      const normalizedComplexId = String(bData.complexId || targetComplexId).trim();
       const courtId = String(bData.courtId || bData.court_id || 'c_1');
       if (normalizedComplexId && courtId) {
         const compSnap = await t.getDoc(COMPLEJOS_COLLECTION, normalizedComplexId);
@@ -2300,6 +2482,10 @@ export async function cancelOperationWithSettlementWithAdapter(
           lockEntries.push({ lockKey: desc.lockKey, snap: lockSnaps[idx] });
         });
       }
+    } else {
+      metricUserId = opUserId;
+      metricUserPhone =
+        String(opData.userPhone || opData.clientPhone || '').trim() || undefined;
     }
 
     const isPosSale =
@@ -2327,56 +2513,29 @@ export async function cancelOperationWithSettlementWithAdapter(
         return { pId, qty, snap: pSnap };
       })
     );
-    if (!resolvedCompData && productEntries.length > 0 && params.complexId) {
-      const compSnap = await t.getDoc(COMPLEJOS_COLLECTION, params.complexId);
+    if (!resolvedCompData && productEntries.length > 0 && targetComplexId) {
+      const compSnap = await t.getDoc(COMPLEJOS_COLLECTION, targetComplexId);
       resolvedCompData = compSnap.exists ? compSnap.data : null;
     }
 
-    if (
-      (opData as any)?.createdSource === 'jogo' ||
-      (bookingSnap && bookingSnap.exists && bookingSnap.data?.createdSource === 'jogo')
-    ) {
-      throw new Error(
-        'Las reservas generadas por Jogo no pueden cancelarse ni eliminarse desde el complejo.'
-      );
-    }
-    if (opData.complexId !== params.complexId) {
-      throw new Error('La operación no pertenece al complejo activo.');
-    }
-    if (
-      ['cancelled_unpaid', 'cancelled_retained', 'fully_refunded'].includes(opData.paymentStatus)
-    ) {
-      throw new Error(`La operación ya está cancelada (${opData.paymentStatus}).`);
-    }
-
-    let refundAmount = 0;
-    let retainDepositOnCancel = true;
-
-    if (params.policy === 'retain_deposit') {
-      refundAmount = 0;
-      retainDepositOnCancel = true;
-    } else if (params.policy === 'refund_deposit') {
-      refundAmount = opData.totalCollected;
-      retainDepositOnCancel = false;
-    } else if (params.policy === 'partial_refund') {
-      refundAmount = Math.max(0, Number(params.refundAmount) || 0);
-      if (refundAmount > opData.totalCollected) {
-        throw new Error(
-          `El importe a devolver ($${refundAmount}) no puede superar lo cobrado ($${opData.totalCollected}).`
+    for (const pEntry of productEntries) {
+      if (!pEntry.snap.exists || !pEntry.snap.data) continue;
+      if (!isCatalogDocOwnedByComplex(pEntry.snap.data, targetComplexId)) {
+        throw new CatalogQueryError(
+          `Acceso bloqueado: el producto '${pEntry.pId}' no pertenece al complejo '${targetComplexId}'.`,
+          {
+            code: 'cross-complex-blocked',
+            operation: 'mutate_catalog',
+            complexId: targetComplexId,
+          }
         );
       }
-      retainDepositOnCancel = opData.totalCollected > refundAmount;
     }
-
-    const refundMethod =
-      refundAmount > 0
-        ? normalizeMonetaryPaymentMethod(params.refundPaymentMethod || 'cash') || 'cash'
-        : 'cash';
 
     const balances = calculateFinancialBalances({
       contractualAmount: opData.contractualAmount,
       totalCollected: opData.totalCollected,
-      totalRefunded: refundAmount,
+      totalRefunded: priorRefunded + refundAmount,
       isCancelled: true,
       retainDepositOnCancel,
     });
@@ -2388,12 +2547,14 @@ export async function cancelOperationWithSettlementWithAdapter(
 
     const debtToExtinguish = opData.currentAccountDebtAmount > 0 ? opData.currentAccountDebtAmount : 0;
 
+    // --- FASE DE ESCRITURA (todas las lecturas ya finalizaron) ---
     t.updateDoc(OPERATIONS_COLLECTION, params.operationId, {
       totalRefunded: balances.totalRefunded,
       netCollected: balances.netCollected,
       retainedAmount: balances.retainedAmount,
       amountPending: 0,
       paymentStatus: balances.paymentStatus,
+      status: 'cancelado',
       currentAccountDebtAmount: 0,
       ...(params.idempotencyKey
         ? { idempotencyKeys: adapter.arrayUnion(params.idempotencyKey) }
@@ -2409,7 +2570,7 @@ export async function cancelOperationWithSettlementWithAdapter(
       refundMovementId = generateFinanceUUID();
       const refundMovData: FinancialMovementDocument = {
         id: refundMovementId,
-        complexId: params.complexId,
+        complexId: targetComplexId,
         operationId: params.operationId,
         ...(opData.bookingId ? { bookingId: opData.bookingId } : {}),
         ticketCode: opData.ticketCode,
@@ -2419,8 +2580,8 @@ export async function cancelOperationWithSettlementWithAdapter(
         amount: refundAmount,
         paymentMethod: refundMethod,
         effectiveDate: adapter.serverTimestamp(),
-        userId: opData.userId || null,
-        responsibleName: opData.userName,
+        userId: opData.userId || opData.clientId || null,
+        responsibleName: opData.userName || opData.clientName,
         clearedCurrentAccountDebt: 0,
         notes: `Reintegro por cancelación: ${params.notes || ''}`,
         operatorId: params.operatorId,
@@ -2431,10 +2592,10 @@ export async function cancelOperationWithSettlementWithAdapter(
       if (params.idempotencyKey) {
         t.setDoc(IDEMPOTENCY_COLLECTION, params.idempotencyKey, {
           idempotencyKey: params.idempotencyKey,
-          complexId: params.complexId,
+          complexId: targetComplexId,
           operationId: params.operationId,
           amount: refundAmount,
-          paymentMethod: refundMethod,
+          paymentMethod: effectiveIdemMethod,
           flow: 'expense',
           status: 'completed',
           movementId: refundMovementId,
@@ -2445,10 +2606,10 @@ export async function cancelOperationWithSettlementWithAdapter(
     } else if (params.idempotencyKey) {
       t.setDoc(IDEMPOTENCY_COLLECTION, params.idempotencyKey, {
         idempotencyKey: params.idempotencyKey,
-        complexId: params.complexId,
+        complexId: targetComplexId,
         operationId: params.operationId,
         amount: 0,
-        paymentMethod: 'other',
+        paymentMethod: effectiveIdemMethod,
         flow: 'expense',
         status: 'completed',
         createdAt: adapter.serverTimestamp(),
@@ -2456,29 +2617,46 @@ export async function cancelOperationWithSettlementWithAdapter(
       });
     }
 
-    if (debtToExtinguish > 0 && opData.userId && userSnap && userSnap.exists && userSnap.data) {
+    let nextUserDebt: number | null = null;
+    let updatedDebtUserId: string | null = null;
+    if (
+      debtToExtinguish > 0 &&
+      resolvedDebtUserId &&
+      userSnap &&
+      userSnap.exists &&
+      userSnap.data
+    ) {
       const uData = userSnap.data;
-      if (isClientAccessibleToComplex(uData, params.complexId)) {
+      if (isClientAccessibleToComplex(uData, targetComplexId)) {
         const currentUserDebt = Math.max(0, Number(uData?.debt || 0));
         const nextDebtVal = Math.max(0, currentUserDebt - debtToExtinguish);
-        t.updateDoc(USERS_COLLECTION, opData.userId, {
+        t.updateDoc(USERS_COLLECTION, resolvedDebtUserId, {
           debt: nextDebtVal,
           updatedAt: adapter.serverTimestamp(),
         });
-        if (opUserId) {
-          patchClientDebtInCache(params.complexId, opUserId, nextDebtVal);
-        }
+        nextUserDebt = nextDebtVal;
+        updatedDebtUserId = resolvedDebtUserId;
       }
     }
 
-    if (opData.bookingId && bookingSnap && bookingSnap.exists) {
-      t.updateDoc(BOOKINGS_COLLECTION, opData.bookingId, {
+    let updatedBooking = false;
+    let beforeBookingSnapshot: Record<string, any> | null = null;
+    let afterBookingSnapshot: Record<string, any> | null = null;
+    let shouldSyncUserProjection = false;
+
+    if (opData.bookingId && bookingSnap && bookingSnap.exists && bookingSnap.data) {
+      const wasBookingCancelled = isBookingCancelledStatus(bookingSnap.data.status);
+      beforeBookingSnapshot = { id: opData.bookingId, ...bookingSnap.data };
+      const bookingCancelPatch = {
         status: 'cancelado',
         cancelledSource: 'complejo',
         paymentStatus: balances.paymentStatus,
         payment_status: balances.paymentStatus,
         retainedAmount: balances.retainedAmount,
         totalRefunded: balances.totalRefunded,
+      };
+      t.updateDoc(BOOKINGS_COLLECTION, opData.bookingId, {
+        ...bookingCancelPatch,
         ...(params.idempotencyKey
           ? { idempotencyKeys: adapter.arrayUnion(params.idempotencyKey) }
           : {}),
@@ -2486,6 +2664,11 @@ export async function cancelOperationWithSettlementWithAdapter(
         updatedAt: adapter.serverTimestamp(),
       });
       updatedBooking = true;
+      afterBookingSnapshot = {
+        ...beforeBookingSnapshot,
+        ...bookingCancelPatch,
+      };
+      shouldSyncUserProjection = !wasBookingCancelled;
 
       for (const entry of lockEntries) {
         if (entry.snap.exists && entry.snap.data) {
@@ -2529,7 +2712,7 @@ export async function cancelOperationWithSettlementWithAdapter(
         });
         t.setNewDoc(INVENTORY_MOVEMENTS_COLLECTION, {
           productId: pEntry.pId,
-          complexId: params.complexId,
+          complexId: targetComplexId,
           type: 'restock',
           typeLabel: 'Ajuste por cancelación',
           quantity: pEntry.qty,
@@ -2558,7 +2741,7 @@ export async function cancelOperationWithSettlementWithAdapter(
         });
         t.setNewDoc(INVENTORY_MOVEMENTS_COLLECTION, {
           productId: pEntry.pId,
-          complexId: params.complexId,
+          complexId: targetComplexId,
           type: 'adjustment',
           typeLabel: 'Anulación compra',
           quantity: -pEntry.qty,
@@ -2579,34 +2762,58 @@ export async function cancelOperationWithSettlementWithAdapter(
       refundMovementId,
       retainedAmount: balances.retainedAmount,
       totalRefunded: balances.totalRefunded,
+      nextUserDebt,
+      updatedDebtUserId,
+      updatedBooking,
+      beforeBooking: beforeBookingSnapshot,
+      afterBooking: afterBookingSnapshot,
+      shouldSyncUserProjection,
       updatedProducts,
+      cancelledOpForCache: {
+        ...opData,
+        id: params.operationId,
+        complexId: targetComplexId,
+        totalRefunded: balances.totalRefunded,
+        netCollected: balances.netCollected,
+        retainedAmount: balances.retainedAmount,
+        amountPending: 0,
+        paymentStatus: balances.paymentStatus,
+        status: 'cancelado',
+        currentAccountDebtAmount: 0,
+      } as Record<string, any>,
+      alreadyProcessed: false as const,
     };
   });
 
-  if (params.complexId && !(result as any)?.alreadyProcessed) {
-    const cleanCancelComplexId = String(params.complexId).trim();
-    const updatedProducts = Array.isArray((result as any).updatedProducts)
-      ? ((result as any).updatedProducts as Array<{
-          productId: string;
-          stock: number;
-          batches: ProductBatch[];
-        }>)
-      : [];
-    for (const updProd of updatedProducts) {
-      patchProductStockInCache(cleanCancelComplexId, updProd.productId, {
+  let projectionSyncWarning: string | undefined = undefined;
+
+  if (!result.alreadyProcessed) {
+    if (result.nextUserDebt !== null && result.nextUserDebt !== undefined && result.updatedDebtUserId) {
+      patchClientDebtInCache(targetComplexId, result.updatedDebtUserId, result.nextUserDebt);
+    }
+
+    for (const updProd of result.updatedProducts) {
+      patchProductStockInCache(targetComplexId, updProd.productId, {
         stock: updProd.stock,
         batches: updProd.batches,
       });
     }
-    patchFinanceEntityInCache(cleanCancelComplexId, 'operations', params.operationId, {
-      totalRefunded: (result as any).totalRefunded,
-      retainedAmount: (result as any).retainedAmount,
-      amountPending: 0,
-      paymentStatus: result.paymentStatus,
-      currentAccountDebtAmount: 0,
-    });
-    if (updatedBooking && opBookingId) {
-      patchBookingsInCache(cleanCancelComplexId, [
+
+    if (findCachedOperationById(params.operationId, targetComplexId, { allowStale: true })) {
+      patchFinanceEntityInCache(targetComplexId, 'operations', params.operationId, {
+        totalRefunded: result.totalRefunded,
+        retainedAmount: result.retainedAmount,
+        amountPending: 0,
+        paymentStatus: result.paymentStatus,
+        status: 'cancelado',
+        currentAccountDebtAmount: 0,
+      });
+    } else if (result.cancelledOpForCache) {
+      upsertFinanceEntityInCache(targetComplexId, 'operations', result.cancelledOpForCache as any);
+    }
+
+    if (result.updatedBooking && opBookingId) {
+      patchBookingsInCache(targetComplexId, [
         {
           id: opBookingId,
           patch: {
@@ -2614,12 +2821,12 @@ export async function cancelOperationWithSettlementWithAdapter(
             cancelledSource: 'complejo',
             paymentStatus: result.paymentStatus,
             payment_status: result.paymentStatus,
-            retainedAmount: (result as any).retainedAmount,
-            totalRefunded: (result as any).totalRefunded,
+            retainedAmount: result.retainedAmount,
+            totalRefunded: result.totalRefunded,
           },
         },
       ]);
-      invalidateBookingsCache(cleanCancelComplexId, {
+      invalidateBookingsCache(targetComplexId, {
         ...(bookingDateForCache
           ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
           : {}),
@@ -2636,8 +2843,9 @@ export async function cancelOperationWithSettlementWithAdapter(
         reason: 'cancel_operation',
       });
     }
+
     const nowMs = Date.now();
-    invalidateFinanceCache(cleanCancelComplexId, {
+    invalidateFinanceCache(targetComplexId, {
       collections: ['operations', 'financial_movements'],
       operationIds: [params.operationId],
       ...(opBookingId ? { bookingIds: [opBookingId] } : {}),
@@ -2646,12 +2854,57 @@ export async function cancelOperationWithSettlementWithAdapter(
       userIds: opUserId ? [opUserId] : [],
       reason: 'cancel_operation',
     });
+
+    if (result.updatedBooking && opBookingId && result.shouldSyncUserProjection) {
+      const projectionErrors: string[] = [];
+
+      if (adapter.onBookingProjectionSync && result.beforeBooking && result.afterBooking) {
+        try {
+          await adapter.onBookingProjectionSync({
+            complexId: targetComplexId,
+            bookingId: opBookingId,
+            beforeBooking: result.beforeBooking,
+            afterBooking: result.afterBooking,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          projectionErrors.push(`projection: ${msg}`);
+          console.error(
+            '[Finance] La cancelación financiera se confirmó, pero falló la sincronización de proyección de Usuarios:',
+            { complexId: targetComplexId, operationId: params.operationId, bookingId: opBookingId, error: err }
+          );
+        }
+      }
+
+      if (adapter.syncUserMetricsWithBookings && (metricUserId || metricUserPhone)) {
+        try {
+          await adapter.syncUserMetricsWithBookings({
+            userId: metricUserId,
+            userPhone: metricUserPhone,
+            complexId: targetComplexId,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          projectionErrors.push(`metrics: ${msg}`);
+          console.error(
+            '[Finance] La cancelación financiera se confirmó, pero falló la actualización de métricas de Usuarios:',
+            { complexId: targetComplexId, operationId: params.operationId, bookingId: opBookingId, error: err }
+          );
+        }
+      }
+
+      if (projectionErrors.length > 0) {
+        projectionSyncWarning = projectionErrors.join(' | ');
+      }
+    }
   }
 
   return {
     success: result.success,
     paymentStatus: result.paymentStatus,
     refundMovementId: result.refundMovementId,
+    ...(result.alreadyProcessed ? { alreadyProcessed: true } : {}),
+    ...(projectionSyncWarning ? { projectionSyncWarning } : {}),
   };
 }
 

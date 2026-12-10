@@ -2195,6 +2195,25 @@ function getFirestoreSyncFinanceMutationAdapter(): FinanceMutationAdapter {
     },
     permanentlyDeleteBooking: (bookingId) => permanentlyDeleteBookingInFirestore(bookingId),
     handlePermissionDeniedWrite: (err, path) => handleFirestoreError(err, FirestoreOpType.WRITE, path),
+    onBookingProjectionSync: async ({ complexId, bookingId, beforeBooking, afterBooking }) => {
+      await syncBookingProjectionAndStats({
+        complexId,
+        bookingId,
+        beforeBooking,
+        afterBooking,
+        adapter: createFirestoreUsersProjectionWriteAdapter(),
+      });
+    },
+    syncUserMetricsWithBookings: async ({ userId, userPhone, complexId, preloadedUserData }) => {
+      await syncUserMetricsWithBookingsWithAdapter(
+        userId || '',
+        userPhone,
+        complexId,
+        preloadedUserData,
+        getFirestoreSyncBookingMutationAdapter(),
+        { rethrowOnError: true }
+      );
+    },
   };
 }
 
@@ -2337,7 +2356,13 @@ export async function executeManualFinanceTransaction(params: {
 
 export async function cancelOperationWithSettlement(
   params: CancelOperationParams
-): Promise<{ success: boolean; paymentStatus: OperationPaymentStatus; refundMovementId?: string }> {
+): Promise<{
+  success: boolean;
+  paymentStatus: OperationPaymentStatus;
+  refundMovementId?: string;
+  alreadyProcessed?: boolean;
+  projectionSyncWarning?: string;
+}> {
   return cancelOperationWithSettlementWithAdapter(
     params,
     getFirestoreSyncFinanceMutationAdapter()
