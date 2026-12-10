@@ -2332,6 +2332,38 @@ export async function cancelOperationWithSettlementWithAdapter(
       ? String(opData.userId || opData.clientId).trim()
       : null;
 
+    const totalCollected = Math.max(0, Number(opData.totalCollected || 0));
+    const priorRefunded = Math.max(0, Number(opData.totalRefunded || 0));
+
+    const normalizedOpStatus = String((opData as any).status || '')
+      .trim()
+      .toLowerCase();
+    const isOpAlreadyCancelled =
+      ['cancelled_unpaid', 'cancelled_retained', 'partial_refunded', 'fully_refunded'].includes(
+        opData.paymentStatus
+      ) ||
+      normalizedOpStatus === 'cancelado' ||
+      normalizedOpStatus === 'cancelled';
+
+    const idemRecord =
+      params.idempotencyKey && idemSnap && idemSnap.exists && idemSnap.data
+        ? (idemSnap.data as IdempotencyRecord)
+        : null;
+    const isSameCompletedOpIdem = Boolean(
+      params.idempotencyKey &&
+        idemRecord &&
+        idemRecord.status === 'completed' &&
+        idemRecord.complexId === targetComplexId &&
+        (idemRecord.operationId ?? null) === params.operationId &&
+        idemRecord.flow === 'expense' &&
+        (isOpAlreadyCancelled ||
+          (Array.isArray(opData.idempotencyKeys) &&
+            opData.idempotencyKeys.includes(params.idempotencyKey)))
+    );
+    const effectivePriorRefunded = isSameCompletedOpIdem
+      ? Math.max(0, priorRefunded - Math.max(0, Number(idemRecord?.amount || 0)))
+      : priorRefunded;
+
     let refundAmount = 0;
     let retainDepositOnCancel = true;
 
@@ -2339,11 +2371,11 @@ export async function cancelOperationWithSettlementWithAdapter(
       refundAmount = 0;
       retainDepositOnCancel = true;
     } else if (params.policy === 'refund_deposit') {
-      refundAmount = opData.totalCollected;
+      refundAmount = Math.max(0, totalCollected - effectivePriorRefunded);
       retainDepositOnCancel = false;
     } else if (params.policy === 'partial_refund') {
       refundAmount = Math.max(0, Number(params.refundAmount) || 0);
-      retainDepositOnCancel = opData.totalCollected > refundAmount;
+      retainDepositOnCancel = totalCollected > refundAmount;
     }
 
     const refundMethod =
@@ -2354,10 +2386,6 @@ export async function cancelOperationWithSettlementWithAdapter(
       refundAmount > 0 ? refundMethod : 'other';
 
     if (params.idempotencyKey) {
-      const idemRecord =
-        idemSnap && idemSnap.exists && idemSnap.data
-          ? (idemSnap.data as IdempotencyRecord)
-          : null;
       const idemVal = validateIdempotencyRequest(idemRecord, {
         complexId: targetComplexId,
         operationId: params.operationId,
@@ -2391,30 +2419,15 @@ export async function cancelOperationWithSettlementWithAdapter(
       }
     }
 
-    const normalizedOpStatus = String((opData as any).status || '')
-      .trim()
-      .toLowerCase();
-    const isOpAlreadyCancelled =
-      ['cancelled_unpaid', 'cancelled_retained', 'partial_refunded', 'fully_refunded'].includes(
-        opData.paymentStatus
-      ) ||
-      normalizedOpStatus === 'cancelado' ||
-      normalizedOpStatus === 'cancelled';
-
     if (isOpAlreadyCancelled) {
       throw new Error(
         `La operación ya está cancelada (${opData.paymentStatus || (opData as any).status}).`
       );
     }
 
-    const priorRefunded = Math.max(0, Number(opData.totalRefunded || 0));
-    if (params.policy === 'refund_deposit') {
-      refundAmount = Math.max(0, opData.totalCollected - priorRefunded);
-    }
-
-    if (params.policy === 'partial_refund' && priorRefunded + refundAmount > opData.totalCollected) {
+    if (params.policy === 'partial_refund' && priorRefunded + refundAmount > totalCollected) {
       throw new Error(
-        `El importe a devolver ($${refundAmount}) supera el saldo cobrado disponible ($${Math.max(0, opData.totalCollected - priorRefunded)}).`
+        `El importe a devolver ($${refundAmount}) supera el saldo cobrado disponible ($${Math.max(0, totalCollected - priorRefunded)}).`
       );
     }
 
@@ -2548,70 +2561,79 @@ export async function cancelOperationWithSettlementWithAdapter(
     const debtToExtinguish = opData.currentAccountDebtAmount > 0 ? opData.currentAccountDebtAmount : 0;
 
     // --- FASE DE ESCRITURA (todas las lecturas ya finalizaron) ---
-    t.updateDoc(OPERATIONS_COLLECTION, params.operationId, {
-      totalRefunded: balances.totalRefunded,
-      netCollected: balances.netCollected,
-      retainedAmount: balances.retainedAmount,
-      amountPending: 0,
-      paymentStatus: balances.paymentStatus,
-      status: 'cancelado',
-      currentAccountDebtAmount: 0,
+    const opUpdatePayload = {
+      ...adapter.cleanDocument({
+        totalRefunded: balances.totalRefunded,
+        netCollected: balances.netCollected,
+        retainedAmount: balances.retainedAmount,
+        amountPending: 0,
+        paymentStatus: balances.paymentStatus,
+        status: 'cancelado',
+        currentAccountDebtAmount: 0,
+        notes: params.notes
+          ? `${opData.notes ? opData.notes + ' | ' : ''}Cancelación: ${params.notes}`
+          : opData.notes,
+      }),
       ...(params.idempotencyKey
         ? { idempotencyKeys: adapter.arrayUnion(params.idempotencyKey) }
         : {}),
-      notes: params.notes
-        ? `${opData.notes ? opData.notes + ' | ' : ''}Cancelación: ${params.notes}`
-        : opData.notes,
       updatedAt: adapter.serverTimestamp(),
-    });
+    };
+    t.updateDoc(OPERATIONS_COLLECTION, params.operationId, opUpdatePayload);
 
     let refundMovementId: string | undefined = undefined;
     if (refundAmount > 0) {
       refundMovementId = generateFinanceUUID();
-      const refundMovData: FinancialMovementDocument = {
-        id: refundMovementId,
-        complexId: targetComplexId,
-        operationId: params.operationId,
-        ...(opData.bookingId ? { bookingId: opData.bookingId } : {}),
-        ticketCode: opData.ticketCode,
-        idempotencyKey: params.idempotencyKey || generateFinanceUUID(),
-        flow: 'expense',
-        category: 'refund',
-        amount: refundAmount,
-        paymentMethod: refundMethod,
+      const refundMovData = {
+        ...adapter.cleanDocument({
+          id: refundMovementId,
+          complexId: targetComplexId,
+          operationId: params.operationId,
+          ...(opData.bookingId ? { bookingId: opData.bookingId } : {}),
+          ticketCode: opData.ticketCode,
+          idempotencyKey: params.idempotencyKey || generateFinanceUUID(),
+          flow: 'expense' as const,
+          category: 'refund' as const,
+          amount: refundAmount,
+          paymentMethod: refundMethod,
+          userId: opData.userId || opData.clientId || null,
+          responsibleName: opData.userName || opData.clientName,
+          clearedCurrentAccountDebt: 0,
+          notes: `Reintegro por cancelación: ${params.notes || ''}`,
+          operatorId: params.operatorId,
+        }),
         effectiveDate: adapter.serverTimestamp(),
-        userId: opData.userId || opData.clientId || null,
-        responsibleName: opData.userName || opData.clientName,
-        clearedCurrentAccountDebt: 0,
-        notes: `Reintegro por cancelación: ${params.notes || ''}`,
-        operatorId: params.operatorId,
         createdAt: adapter.serverTimestamp(),
-      };
+      } as FinancialMovementDocument;
       t.setDoc(FINANCIAL_MOVEMENTS_COLLECTION, refundMovementId, refundMovData);
 
       if (params.idempotencyKey) {
         t.setDoc(IDEMPOTENCY_COLLECTION, params.idempotencyKey, {
-          idempotencyKey: params.idempotencyKey,
-          complexId: targetComplexId,
-          operationId: params.operationId,
-          amount: refundAmount,
-          paymentMethod: effectiveIdemMethod,
-          flow: 'expense',
-          status: 'completed',
-          movementId: refundMovementId,
+          ...adapter.cleanDocument({
+            idempotencyKey: params.idempotencyKey,
+            complexId: targetComplexId,
+            operationId: params.operationId,
+            amount: refundAmount,
+            paymentMethod: effectiveIdemMethod,
+            flow: 'expense',
+            status: 'completed',
+            movementId: refundMovementId,
+          }),
           createdAt: adapter.serverTimestamp(),
           completedAt: adapter.serverTimestamp(),
         });
       }
     } else if (params.idempotencyKey) {
       t.setDoc(IDEMPOTENCY_COLLECTION, params.idempotencyKey, {
-        idempotencyKey: params.idempotencyKey,
-        complexId: targetComplexId,
-        operationId: params.operationId,
-        amount: 0,
-        paymentMethod: effectiveIdemMethod,
-        flow: 'expense',
-        status: 'completed',
+        ...adapter.cleanDocument({
+          idempotencyKey: params.idempotencyKey,
+          complexId: targetComplexId,
+          operationId: params.operationId,
+          amount: 0,
+          paymentMethod: effectiveIdemMethod,
+          flow: 'expense',
+          status: 'completed',
+        }),
         createdAt: adapter.serverTimestamp(),
         completedAt: adapter.serverTimestamp(),
       });
@@ -2701,8 +2723,10 @@ export async function cancelOperationWithSettlementWithAdapter(
           generateFinanceUUID()
         );
         t.updateDoc(PRODUCTS_COLLECTION, pEntry.pId, {
-          stock: restored.newStock,
-          batches: restored.updatedBatches,
+          ...adapter.cleanDocument({
+            stock: restored.newStock,
+            batches: restored.updatedBatches,
+          }),
           updatedAt: adapter.serverTimestamp(),
         });
         updatedProducts.push({
@@ -2711,17 +2735,19 @@ export async function cancelOperationWithSettlementWithAdapter(
           batches: restored.updatedBatches,
         });
         t.setNewDoc(INVENTORY_MOVEMENTS_COLLECTION, {
-          productId: pEntry.pId,
-          complexId: targetComplexId,
-          type: 'restock',
-          typeLabel: 'Ajuste por cancelación',
-          quantity: pEntry.qty,
-          resultingStock: restored.newStock,
-          date: dateStr,
-          time: hoursStr,
-          actorName: params.operatorId || 'Administrador',
-          notes: `Cancelación venta · Ticket ${opData.ticketCode}`,
-          operationId: params.operationId,
+          ...adapter.cleanDocument({
+            productId: pEntry.pId,
+            complexId: targetComplexId,
+            type: 'restock',
+            typeLabel: 'Ajuste por cancelación',
+            quantity: pEntry.qty,
+            resultingStock: restored.newStock,
+            date: dateStr,
+            time: hoursStr,
+            actorName: params.operatorId || 'Administrador',
+            notes: `Cancelación venta · Ticket ${opData.ticketCode}`,
+            operationId: params.operationId,
+          }),
           createdAt: adapter.serverTimestamp(),
         });
       } else if (isPurchase) {
@@ -2730,8 +2756,10 @@ export async function cancelOperationWithSettlementWithAdapter(
         const existingBatches: ProductBatch[] = Array.isArray(pData.batches) ? pData.batches : [];
         const filteredBatches = existingBatches.filter((b) => b.operationId !== params.operationId);
         t.updateDoc(PRODUCTS_COLLECTION, pEntry.pId, {
-          stock: newStock,
-          batches: filteredBatches,
+          ...adapter.cleanDocument({
+            stock: newStock,
+            batches: filteredBatches,
+          }),
           updatedAt: adapter.serverTimestamp(),
         });
         updatedProducts.push({
@@ -2740,17 +2768,19 @@ export async function cancelOperationWithSettlementWithAdapter(
           batches: filteredBatches,
         });
         t.setNewDoc(INVENTORY_MOVEMENTS_COLLECTION, {
-          productId: pEntry.pId,
-          complexId: targetComplexId,
-          type: 'adjustment',
-          typeLabel: 'Anulación compra',
-          quantity: -pEntry.qty,
-          resultingStock: newStock,
-          date: dateStr,
-          time: hoursStr,
-          actorName: params.operatorId || 'Administrador',
-          notes: `Cancelación compra · Ticket ${opData.ticketCode}`,
-          operationId: params.operationId,
+          ...adapter.cleanDocument({
+            productId: pEntry.pId,
+            complexId: targetComplexId,
+            type: 'adjustment',
+            typeLabel: 'Anulación compra',
+            quantity: -pEntry.qty,
+            resultingStock: newStock,
+            date: dateStr,
+            time: hoursStr,
+            actorName: params.operatorId || 'Administrador',
+            notes: `Cancelación compra · Ticket ${opData.ticketCode}`,
+            operationId: params.operationId,
+          }),
           createdAt: adapter.serverTimestamp(),
         });
       }

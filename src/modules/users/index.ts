@@ -5,6 +5,7 @@ export * from './domain/userDirectoryMetrics';
 export * from './data/usersSharedCache';
 export * from './data/usersStatsRepository';
 export * from './data/usersDirectoryRepository';
+export * from './data/usersStatsSync';
 export * from './data/usersProjectionSync';
 export * from './data/usersBackfill';
 export * from './data/usersBootstrap';

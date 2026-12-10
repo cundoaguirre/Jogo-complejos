@@ -86,11 +86,38 @@ function cloneVal<T>(v: T): T {
   return out as T;
 }
 
+function assertNoUndefinedInFirestorePayload(val: unknown, fieldPath = ''): void {
+  if (val === undefined) {
+    throw new Error(
+      `FirestoreError: Unsupported field value: undefined (found in field ${fieldPath || '<root>'})`
+    );
+  }
+  if (val === null || typeof val !== 'object') return;
+  if (val instanceof FakeTimestamp || val instanceof Date) return;
+  if (Array.isArray(val)) {
+    val.forEach((el, idx) => assertNoUndefinedInFirestorePayload(el, `${fieldPath}[${idx}]`));
+    return;
+  }
+  if ((val as any).__op === 'deleteField') return;
+  if ((val as any).__op === 'arrayUnion' || (val as any).__op === 'arrayRemove') {
+    const els = Array.isArray((val as any).values) ? (val as any).values : [];
+    els.forEach((el: unknown, idx: number) =>
+      assertNoUndefinedInFirestorePayload(el, `${fieldPath}.${(val as any).__op}[${idx}]`)
+    );
+    return;
+  }
+  if ((val as any).__op) return;
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    assertNoUndefinedInFirestorePayload(v, fieldPath ? `${fieldPath}.${k}` : k);
+  }
+}
+
 function applyMutationPatch(
   target: Record<string, any>,
   patch: Record<string, any>,
   serverNowMs: number
 ): Record<string, any> {
+  assertNoUndefinedInFirestorePayload(patch);
   const next = cloneVal(target);
 
   const resolveSpecial = (val: any, existingVal: any) => {
@@ -121,7 +148,7 @@ function applyMutationPatch(
     if (val && typeof val === 'object') {
       const out: Record<string, any> = {};
       for (const [k, v] of Object.entries(val)) {
-        if (v !== undefined) out[k] = resolveSpecial(v, existingVal?.[k]);
+        out[k] = resolveSpecial(v, existingVal?.[k]);
       }
       return out;
     }
@@ -129,7 +156,6 @@ function applyMutationPatch(
   };
 
   for (const [key, val] of Object.entries(patch)) {
-    if (val === undefined) continue;
     if (val && typeof val === 'object' && val.__op === 'deleteField') {
       if (key.includes('.')) {
         const parts = key.split('.');
@@ -183,6 +209,12 @@ function createTransactionalCancelTestEnv(initialNowMs = Date.UTC(2026, 10, 20, 
     metricsSyncCalls: 0,
     foreignComplexReads: [] as string[],
     foreignComplexWrites: [] as string[],
+    txWrites: [] as Array<{
+      op: 'set' | 'update' | 'delete';
+      col: string;
+      id: string;
+      data?: Record<string, any>;
+    }>,
   };
 
   let activeProtectedComplexId: string | null = null;
@@ -453,6 +485,7 @@ function createTransactionalCancelTestEnv(initialNowMs = Date.UTC(2026, 10, 20, 
           options?: { merge?: boolean }
         ) => {
           hasStartedWriting = true;
+          assertNoUndefinedInFirestorePayload(payload);
           if (isForeignDoc(colName, docId, payload)) {
             metrics.foreignComplexWrites.push(`${colName}/${docId}`);
           }
@@ -466,6 +499,7 @@ function createTransactionalCancelTestEnv(initialNowMs = Date.UTC(2026, 10, 20, 
         },
         setNewDoc: (colName: string, payload: Record<string, any>) => {
           hasStartedWriting = true;
+          assertNoUndefinedInFirestorePayload(payload);
           const docId = `auto_${seq++}`;
           if (isForeignDoc(colName, docId, payload)) {
             metrics.foreignComplexWrites.push(`${colName}/${docId}`);
@@ -481,6 +515,7 @@ function createTransactionalCancelTestEnv(initialNowMs = Date.UTC(2026, 10, 20, 
         },
         updateDoc: (colName: string, docId: string, patch: Record<string, any>) => {
           hasStartedWriting = true;
+          assertNoUndefinedInFirestorePayload(patch);
           if (isForeignDoc(colName, docId)) {
             metrics.foreignComplexWrites.push(`${colName}/${docId}`);
           }
@@ -557,6 +592,14 @@ function createTransactionalCancelTestEnv(initialNowMs = Date.UTC(2026, 10, 20, 
         }
 
         metrics.txCommitted += 1;
+        for (const item of staged) {
+          metrics.txWrites.push({
+            op: item.op,
+            col: item.col,
+            id: item.id,
+            ...(item.data ? { data: cloneVal(item.data) } : {}),
+          });
+        }
         return txResult;
       } catch (err) {
         metrics.txRolledBack += 1;
@@ -2692,4 +2735,276 @@ test('18. Dos intentos simultáneos (Promise.all) con claves distintas -> uno co
     1
   );
 });
+
+function hasAnyUndefinedProperty(val: unknown): boolean {
+  if (val === undefined) return true;
+  if (val === null || typeof val !== 'object') return false;
+  if (val instanceof FakeTimestamp || val instanceof Date) return false;
+  if (Array.isArray(val)) return val.some((el) => hasAnyUndefinedProperty(el));
+  return Object.values(val as Record<string, unknown>).some((v) => hasAnyUndefinedProperty(v));
+}
+
+test('19. Operación legacy sin notes, ticketCode ni userName/clientName -> payloads sin propiedades undefined y preservación de valores válidos', async () => {
+  const env = createTransactionalCancelTestEnv();
+  seedComplex(env, 'comp_a');
+
+  // El simulador debe rechazar propiedades undefined si algún caller intenta escribirlas sin limpiar
+  await assert.rejects(
+    () =>
+      env.financeMutationAdapter.runTransaction(async (tx) => {
+        tx.updateDoc('operations', 'nonexistent', { notes: undefined });
+      }),
+    /Unsupported field value: undefined/
+  );
+
+  // Caso A: operación legacy sin notes, ticketCode, userName ni clientName (retain_deposit sin params.notes)
+  env.seed('operations', 'op_legacy_min_19a', {
+    id: 'op_legacy_min_19a',
+    complexId: 'comp_a',
+    operationType: 'court_booking',
+    contractualAmount: 10000,
+    totalCollected: 4000,
+    totalRefunded: 0,
+    netCollected: 4000,
+    retainedAmount: 0,
+    amountPending: 6000,
+    paymentStatus: 'partial',
+    status: 'confirmado',
+    currentAccountDebtAmount: 0,
+  });
+
+  const writesStartA = env.metrics.txWrites.length;
+  const resA = await cancelOperationWithSettlementWithAdapter(
+    {
+      complexId: 'comp_a',
+      operationId: 'op_legacy_min_19a',
+      operatorId: 'uid_operator_a',
+      policy: 'retain_deposit',
+      idempotencyKey: 'cancel_legacy_19a',
+    },
+    env.financeMutationAdapter
+  );
+
+  assert.equal(resA.success, true);
+  assert.equal(resA.paymentStatus, 'cancelled_retained');
+  const opWriteA = env.metrics.txWrites
+    .slice(writesStartA)
+    .find((w) => w.col === 'operations' && w.id === 'op_legacy_min_19a');
+  assert.ok(opWriteA?.data);
+  assert.equal(Object.prototype.hasOwnProperty.call(opWriteA.data, 'notes'), false);
+  assert.equal(hasAnyUndefinedProperty(opWriteA.data), false);
+  const opDocAfterA = env.getRaw('operations', 'op_legacy_min_19a');
+  assert.equal(Object.prototype.hasOwnProperty.call(opDocAfterA, 'notes'), false);
+
+  // Caso B: operación con notes válidas preservadas cuando params.notes no se envía
+  env.seed('operations', 'op_valid_notes_19b', {
+    id: 'op_valid_notes_19b',
+    complexId: 'comp_a',
+    operationType: 'court_booking',
+    ticketCode: 'T-26-001902',
+    userName: 'Sofía Válida',
+    notes: 'Seña transferida por alias',
+    contractualAmount: 12000,
+    totalCollected: 5000,
+    totalRefunded: 0,
+    netCollected: 5000,
+    retainedAmount: 0,
+    amountPending: 7000,
+    paymentStatus: 'partial',
+    status: 'confirmado',
+    currentAccountDebtAmount: 0,
+  });
+
+  const writesStartB = env.metrics.txWrites.length;
+  const resB = await cancelOperationWithSettlementWithAdapter(
+    {
+      complexId: 'comp_a',
+      operationId: 'op_valid_notes_19b',
+      operatorId: 'uid_operator_a',
+      policy: 'retain_deposit',
+      idempotencyKey: 'cancel_valid_notes_19b',
+    },
+    env.financeMutationAdapter
+  );
+  assert.equal(resB.success, true);
+  const opWriteB = env.metrics.txWrites
+    .slice(writesStartB)
+    .find((w) => w.col === 'operations' && w.id === 'op_valid_notes_19b');
+  assert.equal(opWriteB?.data?.notes, 'Seña transferida por alias');
+  assert.equal(env.getRaw('operations', 'op_valid_notes_19b')?.notes, 'Seña transferida por alias');
+});
+
+test('20. Movimiento financiero de reembolso sin campos opcionales (ticketCode, userName/clientName, bookingId, notes) -> se construye y persiste sin undefined', async () => {
+  const env = createTransactionalCancelTestEnv();
+  seedComplex(env, 'comp_a');
+
+  env.seed('operations', 'op_mov_minimal_20', {
+    id: 'op_mov_minimal_20',
+    complexId: 'comp_a',
+    operationType: 'pos_sale',
+    contractualAmount: 6000,
+    totalCollected: 6000,
+    totalRefunded: 0,
+    netCollected: 6000,
+    retainedAmount: 0,
+    amountPending: 0,
+    paymentStatus: 'paid',
+    status: 'confirmado',
+    currentAccountDebtAmount: 0,
+  });
+
+  const writesStart = env.metrics.txWrites.length;
+  const res = await cancelOperationWithSettlementWithAdapter(
+    {
+      complexId: 'comp_a',
+      operationId: 'op_mov_minimal_20',
+      operatorId: 'uid_operator_a',
+      policy: 'refund_deposit',
+      refundPaymentMethod: 'cash',
+      idempotencyKey: 'cancel_mov_minimal_20',
+    },
+    env.financeMutationAdapter
+  );
+
+  assert.equal(res.success, true);
+  assert.equal(res.paymentStatus, 'fully_refunded');
+  assert.ok(res.refundMovementId);
+
+  const txWrites = env.metrics.txWrites.slice(writesStart);
+  const opWrite = txWrites.find((w) => w.col === 'operations' && w.id === 'op_mov_minimal_20');
+  const movWrite = txWrites.find(
+    (w) => w.col === 'financial_movements' && w.id === res.refundMovementId
+  );
+  const idemWrite = txWrites.find(
+    (w) => w.col === 'idempotency_keys' && w.id === 'cancel_mov_minimal_20'
+  );
+
+  assert.ok(opWrite?.data);
+  assert.ok(movWrite?.data);
+  assert.ok(idemWrite?.data);
+  assert.equal(hasAnyUndefinedProperty(opWrite.data), false);
+  assert.equal(hasAnyUndefinedProperty(movWrite.data), false);
+  assert.equal(hasAnyUndefinedProperty(idemWrite.data), false);
+
+  assert.equal(Object.prototype.hasOwnProperty.call(movWrite.data, 'ticketCode'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(movWrite.data, 'responsibleName'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(movWrite.data, 'bookingId'), false);
+
+  const persistedMov = env.getRaw('financial_movements', res.refundMovementId!);
+  assert.equal(persistedMov?.amount, 6000);
+  assert.equal(persistedMov?.flow, 'expense');
+  assert.equal(persistedMov?.category, 'refund');
+  assert.equal(persistedMov?.paymentMethod, 'cash');
+  assert.equal(persistedMov?.userId, null);
+  assert.equal(Object.prototype.hasOwnProperty.call(persistedMov, 'ticketCode'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(persistedMov, 'responsibleName'), false);
+});
+
+test('21. refund_deposit con priorRefunded > 0 -> idempotencia y movimiento usan el mismo importe efectivo y su reintento exacto devuelve alreadyProcessed: true', async () => {
+  const env = createTransactionalCancelTestEnv();
+  seedComplex(env, 'comp_a');
+
+  env.seed('operations', 'op_prior_refund_21', {
+    id: 'op_prior_refund_21',
+    complexId: 'comp_a',
+    operationType: 'court_booking',
+    ticketCode: 'T-26-002101',
+    userName: 'Tomás Reembolso',
+    contractualAmount: 10000,
+    totalCollected: 5000,
+    totalRefunded: 1500,
+    netCollected: 3500,
+    retainedAmount: 0,
+    amountPending: 5000,
+    paymentStatus: 'partial',
+    status: 'confirmado',
+    currentAccountDebtAmount: 0,
+  });
+
+  const first = await cancelOperationWithSettlementWithAdapter(
+    {
+      complexId: 'comp_a',
+      operationId: 'op_prior_refund_21',
+      operatorId: 'uid_operator_a',
+      policy: 'refund_deposit',
+      refundPaymentMethod: 'cash',
+      idempotencyKey: 'cancel_prior_refund_key_21',
+    },
+    env.financeMutationAdapter
+  );
+
+  assert.equal(first.success, true);
+  assert.equal(first.paymentStatus, 'fully_refunded');
+  assert.ok(first.refundMovementId);
+  assert.equal(first.alreadyProcessed, undefined);
+
+  const mov = env.getRaw('financial_movements', first.refundMovementId!);
+  const idem = env.getRaw('idempotency_keys', 'cancel_prior_refund_key_21');
+  const opAfter = env.getRaw('operations', 'op_prior_refund_21');
+
+  assert.equal(mov?.amount, 3500);
+  assert.equal(idem?.amount, 3500);
+  assert.equal(idem?.paymentMethod, 'cash');
+  assert.equal(idem?.movementId, first.refundMovementId);
+  assert.equal(opAfter?.totalRefunded, 5000);
+  assert.equal(opAfter?.netCollected, 0);
+  assert.equal(opAfter?.retainedAmount, 0);
+  assert.equal(opAfter?.amountPending, 0);
+  assert.equal(opAfter?.paymentStatus, 'fully_refunded');
+  assert.equal(opAfter?.status, 'cancelado');
+
+  // Reintento exacto con la misma idempotencyKey: debe devolver alreadyProcessed: true sin duplicar movimiento
+  const exactRetry = await cancelOperationWithSettlementWithAdapter(
+    {
+      complexId: 'comp_a',
+      operationId: 'op_prior_refund_21',
+      operatorId: 'uid_operator_a',
+      policy: 'refund_deposit',
+      refundPaymentMethod: 'cash',
+      idempotencyKey: 'cancel_prior_refund_key_21',
+    },
+    env.financeMutationAdapter
+  );
+
+  assert.equal(exactRetry.success, true);
+  assert.equal(exactRetry.alreadyProcessed, true);
+  assert.equal(exactRetry.paymentStatus, 'fully_refunded');
+  assert.equal(exactRetry.refundMovementId, first.refundMovementId);
+  assert.equal(env.listCol('financial_movements').length, 1);
+
+  // Reutilizar la misma clave con parámetros diferentes (otra política o distinto medio de pago) debe seguir rechazando
+  await assert.rejects(
+    () =>
+      cancelOperationWithSettlementWithAdapter(
+        {
+          complexId: 'comp_a',
+          operationId: 'op_prior_refund_21',
+          operatorId: 'uid_operator_a',
+          policy: 'retain_deposit',
+          idempotencyKey: 'cancel_prior_refund_key_21',
+        },
+        env.financeMutationAdapter
+      ),
+    /idempotencia.*parámetros distintos/i
+  );
+
+  await assert.rejects(
+    () =>
+      cancelOperationWithSettlementWithAdapter(
+        {
+          complexId: 'comp_a',
+          operationId: 'op_prior_refund_21',
+          operatorId: 'uid_operator_a',
+          policy: 'refund_deposit',
+          refundPaymentMethod: 'transfer',
+          idempotencyKey: 'cancel_prior_refund_key_21',
+        },
+        env.financeMutationAdapter
+      ),
+    /idempotencia.*parámetros distintos/i
+  );
+
+  assert.equal(env.listCol('financial_movements').length, 1);
+});
+
 

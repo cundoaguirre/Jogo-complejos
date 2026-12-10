@@ -418,6 +418,7 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
       const newPlayerEntry = {
         id: String(selectedUser.id),
         userId: String(selectedUser.id),
+        ...(selectedUser.canonicalId ? { canonicalId: String(selectedUser.canonicalId) } : {}),
         name: selectedUser.name,
         phone: selectedUser.phone || '',
         amountPaid: 0,

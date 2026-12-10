@@ -7,6 +7,7 @@ import {
 } from '../data/usersStatsRepository';
 import { subscribeToUsersCacheInvalidation } from '../data/usersSharedCache';
 import {
+  USERS_TOTAL_PERIOD_KEY,
   buildEmptyStatsBucket,
   buildUsersKpiSnapshot,
   resolveUsersPeriodToBuckets,
@@ -39,6 +40,7 @@ function createEmptyKpiSnapshot(
     resolution,
     currentBucket: buildEmptyStatsBucket(complexId, resolution.grain, resolution.currentPeriodKey),
     previousBucket: buildEmptyStatsBucket(complexId, resolution.grain, resolution.previousPeriodKey),
+    totalBucket: buildEmptyStatsBucket(complexId, 'total', USERS_TOTAL_PERIOD_KEY),
   });
 }
 

@@ -369,6 +369,7 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
   };
 
   const totalGrain = getTotalStatsGrainKey();
+  ensureBucket(totalGrain.grain, totalGrain.periodKey);
 
   for (const doc of directoryByIdentityKey.values()) {
     const metrics = recomputeDirectoryMetricsFromSummaries({
@@ -377,25 +378,25 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
       now,
       temporalContext: context,
     });
+    const isRegActive = !doc.hidden && doc.kind === 'registered';
+    const regYmd = isRegActive && doc.acquisitionDate ? String(doc.acquisitionDate) : null;
     Object.assign(doc, metrics, {
       updatedAtMs: nowMs,
       projectionVersion: USERS_PROJECTION_VERSION,
+      statsRegActive: isRegActive,
+      statsRegYmd: regYmd,
     });
 
     if (doc.hidden) continue;
 
     if (doc.kind === 'registered') {
       const regGrains: Array<{ grain: UsersStatsGrain; periodKey: string }> = [
-        ...(doc.acquisitionDate ? getStatsGrainKeysForYmd(doc.acquisitionDate) : []),
+        ...(regYmd ? getStatsGrainKeysForYmd(regYmd) : []),
         totalGrain,
       ];
       for (const g of regGrains) {
-        const member = ensureMember(g.grain, g.periodKey, doc.identityKey);
-        if (member.registeredRefCount === 0) {
-          member.registeredRefCount = 1;
-          const bucket = ensureBucket(g.grain, g.periodKey);
-          bucket.newUsersCount += 1;
-        }
+        const bucket = ensureBucket(g.grain, g.periodKey);
+        bucket.newUsersCount += 1;
       }
     }
 

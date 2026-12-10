@@ -85,6 +85,8 @@ export interface ComplexUserDirectoryDoc {
   bookingSummaries: Record<string, UsersBookingSummaryEntry>;
   updatedAtMs: number;
   projectionVersion: number;
+  statsRegYmd?: string | null;
+  statsRegActive?: boolean;
 }
 
 export interface UserDirectoryListItem {
@@ -138,6 +140,8 @@ export interface UsersKpiCardMetric {
   value: number;
   previousValue: number;
   badge: FinanceTrendBadgeState | null;
+  periodAdditions?: number | null;
+  periodAdditionsLabel?: string;
 }
 
 export interface UsersKpiSnapshot {
@@ -145,6 +149,7 @@ export interface UsersKpiSnapshot {
   compareLabel: string;
   currentBucket: ComplexUserStatsBucketDoc;
   previousBucket: ComplexUserStatsBucketDoc;
+  totalBucket?: ComplexUserStatsBucketDoc;
   cards: UsersKpiCardMetric[];
   timeZone: string;
 }
@@ -173,6 +178,21 @@ export interface UsersProjectionBookingSnapshot {
   data: Booking | Record<string, any>;
 }
 
+export interface UsersProjectionTx {
+  getDoc: (collectionName: string, docId: string) => Promise<{
+    exists: boolean;
+    id: string;
+    data: Record<string, any> | null;
+  }>;
+  setDoc: (
+    collectionName: string,
+    docId: string,
+    data: Record<string, any>,
+    options?: { merge?: boolean }
+  ) => void;
+  deleteDoc: (collectionName: string, docId: string) => void;
+}
+
 export interface UsersProjectionWriteAdapter {
   db?: any;
   getDoc: (collectionName: string, docId: string) => Promise<{
@@ -193,6 +213,13 @@ export interface UsersProjectionWriteAdapter {
     lookupKeys: string[],
     limitCount?: number
   ) => Promise<Array<{ id: string; data: Record<string, any> }>>;
+  findRegisteredClient?: (params: {
+    complexId: string;
+    clientId?: string | null;
+    canonicalId?: string | null;
+    normalizedPhone?: string | null;
+    email?: string | null;
+  }) => Promise<{ id: string; data: Record<string, any> } | null>;
   queryAllInComplex?: (
     collectionName: string,
     complexId: string
@@ -206,6 +233,7 @@ export interface UsersProjectionWriteAdapter {
       merge?: boolean;
     }>
   ) => Promise<void>;
+  runTransaction?: <T>(fn: (tx: UsersProjectionTx) => Promise<T>) => Promise<T>;
   getComplexData?: (complexId: string) => Promise<Record<string, any> | null>;
 }
 
@@ -226,5 +254,5 @@ export interface UsersDirectoryQueryAdapter {
 export const USERS_DIRECTORY_COLLECTION = 'complex_user_directory';
 export const USERS_STATS_BUCKETS_COLLECTION = 'complex_user_stats_buckets';
 export const USERS_STATS_MEMBERS_COLLECTION = 'complex_user_stats_members';
-export const USERS_PROJECTION_VERSION = 2;
+export const USERS_PROJECTION_VERSION = 3;
 export const DEFAULT_USERS_PAGE_SIZE = 10;

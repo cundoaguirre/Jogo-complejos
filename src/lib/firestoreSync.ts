@@ -233,6 +233,23 @@ import {
   syncClientProjectionAndStats,
   syncPlayedBookingsProjectionBatch,
 } from '../modules/users/data/usersProjectionSync';
+import { markComplexUsersNeedsReconcile } from '../modules/users/data/usersBootstrap';
+
+async function runUsersProjectionSyncWithIntegrityFlag(
+  complexId: string | undefined,
+  reason: string,
+  task: () => Promise<void>
+): Promise<void> {
+  try {
+    await task();
+  } catch (err) {
+    const cleanComplexId = String(complexId || '').trim();
+    if (cleanComplexId) {
+      await markComplexUsersNeedsReconcile({ complexId: cleanComplexId, reason }).catch(() => {});
+    }
+    throw err;
+  }
+}
 
 async function paginateComplexCollectionByDocId(params: {
   collectionName: string;
@@ -1213,21 +1230,31 @@ function getFirestoreSyncBookingMutationAdapter(): BookingMutationAdapter {
     cleanDocument: (obj) => cleanFirestoreDocument(obj),
     handlePermissionDeniedWrite: (err, path) => handleFirestoreError(err, FirestoreOpType.WRITE, path),
     onBookingProjectionSync: async ({ complexId, bookingId, beforeBooking, afterBooking }) => {
-      await syncBookingProjectionAndStats({
+      await runUsersProjectionSyncWithIntegrityFlag(
         complexId,
-        bookingId,
-        beforeBooking,
-        afterBooking,
-        adapter: createFirestoreUsersProjectionWriteAdapter(),
-      });
+        `booking_sync_failed:${bookingId}`,
+        () =>
+          syncBookingProjectionAndStats({
+            complexId,
+            bookingId,
+            beforeBooking,
+            afterBooking,
+            adapter: createFirestoreUsersProjectionWriteAdapter(),
+          })
+      );
     },
     onClientProjectionSync: async ({ complexId, client, previousClient }) => {
-      await syncClientProjectionAndStats({
+      await runUsersProjectionSyncWithIntegrityFlag(
         complexId,
-        client,
-        previousClient,
-        adapter: createFirestoreUsersProjectionWriteAdapter(),
-      });
+        `booking_client_sync_failed:${String(client?.id || '')}`,
+        () =>
+          syncClientProjectionAndStats({
+            complexId,
+            client,
+            previousClient,
+            adapter: createFirestoreUsersProjectionWriteAdapter(),
+          })
+      );
     },
   };
 }
@@ -1236,11 +1263,16 @@ export async function syncPlayedBookingsProjectionForComplex(
   complexId: string,
   bookings: Array<{ id: string; afterBooking: Record<string, any> }>
 ): Promise<void> {
-  await syncPlayedBookingsProjectionBatch({
+  await runUsersProjectionSyncWithIntegrityFlag(
     complexId,
-    bookings,
-    adapter: createFirestoreUsersProjectionWriteAdapter(),
-  });
+    'played_bookings_batch_sync_failed',
+    () =>
+      syncPlayedBookingsProjectionBatch({
+        complexId,
+        bookings,
+        adapter: createFirestoreUsersProjectionWriteAdapter(),
+      })
+  );
 }
 
 /**
@@ -1616,12 +1648,17 @@ function getFirestoreSyncClientMutationAdapter(): ClientMutationAdapter {
       await batch.commit();
     },
     onClientSynced: async ({ complexId, client, previousClient }) => {
-      await syncClientProjectionAndStats({
+      await runUsersProjectionSyncWithIntegrityFlag(
         complexId,
-        client,
-        previousClient,
-        adapter: createFirestoreUsersProjectionWriteAdapter(),
-      });
+        `client_sync_failed:${String(client?.id || '')}`,
+        () =>
+          syncClientProjectionAndStats({
+            complexId,
+            client,
+            previousClient,
+            adapter: createFirestoreUsersProjectionWriteAdapter(),
+          })
+      );
     },
   };
 }
@@ -1758,12 +1795,17 @@ export async function deleteClientInFirestore(clientId: string | number, complex
     arrayUnion: (...els) => arrayUnion(...els),
     arrayRemove: (...els) => arrayRemove(...els),
     onClientSynced: async ({ complexId, client, previousClient }) => {
-      await syncClientProjectionAndStats({
+      await runUsersProjectionSyncWithIntegrityFlag(
         complexId,
-        client,
-        previousClient,
-        adapter: createFirestoreUsersProjectionWriteAdapter(),
-      });
+        `client_delete_sync_failed:${String(client?.id || clientId || '')}`,
+        () =>
+          syncClientProjectionAndStats({
+            complexId,
+            client,
+            previousClient,
+            adapter: createFirestoreUsersProjectionWriteAdapter(),
+          })
+      );
     },
   });
 }
@@ -2196,13 +2238,18 @@ function getFirestoreSyncFinanceMutationAdapter(): FinanceMutationAdapter {
     permanentlyDeleteBooking: (bookingId) => permanentlyDeleteBookingInFirestore(bookingId),
     handlePermissionDeniedWrite: (err, path) => handleFirestoreError(err, FirestoreOpType.WRITE, path),
     onBookingProjectionSync: async ({ complexId, bookingId, beforeBooking, afterBooking }) => {
-      await syncBookingProjectionAndStats({
+      await runUsersProjectionSyncWithIntegrityFlag(
         complexId,
-        bookingId,
-        beforeBooking,
-        afterBooking,
-        adapter: createFirestoreUsersProjectionWriteAdapter(),
-      });
+        `finance_booking_sync_failed:${bookingId}`,
+        () =>
+          syncBookingProjectionAndStats({
+            complexId,
+            bookingId,
+            beforeBooking,
+            afterBooking,
+            adapter: createFirestoreUsersProjectionWriteAdapter(),
+          })
+      );
     },
     syncUserMetricsWithBookings: async ({ userId, userPhone, complexId, preloadedUserData }) => {
       await syncUserMetricsWithBookingsWithAdapter(

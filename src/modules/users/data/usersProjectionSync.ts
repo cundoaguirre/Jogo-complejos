@@ -6,18 +6,17 @@ import {
   getDocs,
   limit,
   query,
+  runTransaction,
   setDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
-import { isGenericPlaceholderName, isSameComplex } from '../../../lib/crmActivityIndex';
+import { fetchClientById, findClientByPhone } from '../../../lib/clients/clientQueries';
+import { getCachedComplejoDocSnapshot } from '../../../lib/catalogs/catalogCache';
+import { isGenericPlaceholderName } from '../../../lib/crmActivityIndex';
 import {
   DEFAULT_COMPLEX_TIMEZONE,
-  extractCalendarYmdInTimeZone,
-  resolveBookingTemporal,
-  resolveTemporalTimeZone,
-  normalizeComplexSchedule,
   type TemporalContext,
 } from '../../../shared/temporal';
 import {
@@ -36,9 +35,6 @@ import {
   recomputeDirectoryMetricsFromSummaries,
 } from '../domain/userDirectoryMetrics';
 import {
-  buildEmptyStatsBucket,
-  buildStatsBucketDocId,
-  buildStatsMemberDocId,
   getStatsGrainKeysForYmd,
   getTotalStatsGrainKey,
   resolveCreatedAtMs,
@@ -47,16 +43,20 @@ import {
 import {
   USERS_DIRECTORY_COLLECTION,
   USERS_PROJECTION_VERSION,
-  USERS_STATS_BUCKETS_COLLECTION,
-  USERS_STATS_MEMBERS_COLLECTION,
   type ComplexUserDirectoryDoc,
-  type ComplexUserStatsBucketDoc,
-  type ComplexUserStatsMemberDoc,
   type UsersBookingSummaryEntry,
   type UsersProjectionWriteAdapter,
   type UsersStatsGrain,
 } from '../types/users.types';
-import { invalidateUsersModuleCache } from './usersSharedCache';
+import {
+  invalidateUsersModuleCache,
+  resolveCachedComplexTemporalContext,
+} from './usersSharedCache';
+import {
+  commitDirectoryAndStatsSync,
+  type BookingStatsTransition,
+  type DirectoryProjectionPlan,
+} from './usersStatsSync';
 
 function rethrowIfPermissionDenied(error: any, op: OperationType, path: string): never {
   if (
@@ -128,6 +128,49 @@ export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWri
         rethrowIfPermissionDenied(error, OperationType.LIST, colName);
       }
     },
+    async findRegisteredClient({ complexId, clientId, canonicalId, normalizedPhone }) {
+      const cleanComplexId = String(complexId || '').trim();
+      if (!cleanComplexId) return null;
+
+      if (clientId) {
+        try {
+          const byId = await fetchClientById({
+            complexId: cleanComplexId,
+            clientId,
+            allowHidden: true,
+          });
+          if (byId.found && byId.client) {
+            return {
+              id: String(byId.client.id || clientId),
+              data: byId.client as Record<string, any>,
+            };
+          }
+        } catch (err: any) {
+          rethrowIfPermissionDenied(err, OperationType.GET, `users/${clientId}`);
+        }
+      }
+
+      if (normalizedPhone || canonicalId) {
+        try {
+          const byPhoneOrCanon = await findClientByPhone({
+            complexId: cleanComplexId,
+            phone: normalizedPhone || '',
+            canonicalId: canonicalId || undefined,
+            includeHidden: true,
+          });
+          if (byPhoneOrCanon.found && byPhoneOrCanon.client) {
+            return {
+              id: String(byPhoneOrCanon.client.id),
+              data: byPhoneOrCanon.client as Record<string, any>,
+            };
+          }
+        } catch (err: any) {
+          rethrowIfPermissionDenied(err, OperationType.LIST, 'users');
+        }
+      }
+
+      return null;
+    },
     async commitBatchWrites(writes) {
       try {
         for (let i = 0; i < writes.length; i += 400) {
@@ -146,11 +189,46 @@ export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWri
           await batch.commit();
         }
       } catch (error) {
-        const firstPath = writes[0] ? `${writes[0].collectionName}/${writes[0].docId}` : USERS_DIRECTORY_COLLECTION;
+        const firstPath = writes[0]
+          ? `${writes[0].collectionName}/${writes[0].docId}`
+          : USERS_DIRECTORY_COLLECTION;
         rethrowIfPermissionDenied(error, OperationType.WRITE, firstPath);
       }
     },
+    async runTransaction(fn) {
+      try {
+        return await runTransaction(db, async (t) =>
+          fn({
+            getDoc: async (colName, docId) => {
+              const snap = await t.get(doc(db, colName, docId));
+              return {
+                exists: snap.exists(),
+                id: snap.id,
+                data: snap.exists() ? (snap.data() as Record<string, any>) : null,
+              };
+            },
+            setDoc: (colName, docId, data, options) => {
+              const ref = doc(db, colName, docId);
+              if (options?.merge !== undefined) {
+                t.set(ref, data, options);
+              } else {
+                t.set(ref, data);
+              }
+            },
+            deleteDoc: (colName, docId) => {
+              t.delete(doc(db, colName, docId));
+            },
+          })
+        );
+      } catch (error) {
+        rethrowIfPermissionDenied(error, OperationType.WRITE, USERS_DIRECTORY_COLLECTION);
+      }
+    },
     async getComplexData(complexId) {
+      const cached = getCachedComplejoDocSnapshot(complexId, { allowStale: true });
+      if (cached?.exists && cached.data) {
+        return cached.data;
+      }
       try {
         const snap = await getDoc(doc(db, 'complejos', complexId));
         return snap.exists() ? (snap.data() as Record<string, any>) : null;
@@ -171,6 +249,24 @@ function chooseBestPersonName(existingName: string, incomingName: string): strin
     return cleanExisting;
   }
   return cleanIncoming || cleanExisting || 'Jugador';
+}
+
+function resolvePriorStatsRegState(doc: ComplexUserDirectoryDoc | null): {
+  active: boolean;
+  regYmd: string | null;
+} {
+  if (!doc) return { active: false, regYmd: null };
+  if (typeof doc.statsRegActive === 'boolean') {
+    return {
+      active: doc.statsRegActive,
+      regYmd: doc.statsRegYmd ?? null,
+    };
+  }
+  const active = doc.kind === 'registered' && !doc.hidden;
+  return {
+    active,
+    regYmd: active && doc.acquisitionDate ? String(doc.acquisitionDate) : null,
+  };
 }
 
 function mergeTwoDirectoryDocs(
@@ -222,6 +318,15 @@ function mergeTwoDirectoryDocs(
     temporalContext,
   });
 
+  const targetReg = resolvePriorStatsRegState(target);
+  const sourceReg = resolvePriorStatsRegState(source);
+  const statsRegActive = targetReg.active || sourceReg.active;
+  const statsRegYmd = targetReg.active
+    ? targetReg.regYmd
+    : sourceReg.active
+    ? sourceReg.regYmd
+    : target.statsRegYmd ?? source.statsRegYmd ?? null;
+
   return {
     ...source,
     ...target,
@@ -248,6 +353,8 @@ function mergeTwoDirectoryDocs(
     ...metrics,
     updatedAtMs: nowMs,
     projectionVersion: USERS_PROJECTION_VERSION,
+    statsRegActive,
+    statsRegYmd,
   };
 }
 
@@ -261,58 +368,167 @@ async function resolveOrBuildDirectoryDoc(params: {
   doc: ComplexUserDirectoryDoc;
   obsoleteDocIds: string[];
   existed: boolean;
+  effectiveIdentity: ResolvedParticipantIdentity;
+  matchedRegisteredClient: { id: string; data: Record<string, any> } | null;
 }> {
   const { complexId, identity, adapter, nowMs, temporalContext } = params;
-  const directDocId = buildDirectoryDocId(complexId, identity.identityKey);
+  let effectiveIdentity = identity;
+  let matchedRegisteredClient: { id: string; data: Record<string, any> } | null = null;
+
+  const directDocId = buildDirectoryDocId(complexId, effectiveIdentity.identityKey);
 
   const matches = await adapter.queryByLookupKeys(
     USERS_DIRECTORY_COLLECTION,
     complexId,
-    identity.lookupKeys,
+    effectiveIdentity.lookupKeys,
     10
   );
 
-  // Check exact deterministic doc if query returned nothing (safety net)
-  const allDocs: ComplexUserDirectoryDoc[] = matches
-    .filter((m) => String(m.data?.complexId || '').trim() === complexId)
-    .map((m) => ({ id: m.id, ...(m.data as any) }) as ComplexUserDirectoryDoc);
-
-  if (!allDocs.some((d) => d.id === directDocId)) {
-    const directSnap = await adapter.getDoc(USERS_DIRECTORY_COLLECTION, directDocId);
-    if (directSnap.exists && directSnap.data && String(directSnap.data.complexId || '').trim() === complexId) {
-      allDocs.push({ id: directSnap.id, ...(directSnap.data as any) } as ComplexUserDirectoryDoc);
+  const byId = new Map<string, ComplexUserDirectoryDoc>();
+  for (const m of matches) {
+    if (String(m.data?.complexId || '').trim() === complexId) {
+      byId.set(m.id, { id: m.id, ...(m.data as any) } as ComplexUserDirectoryDoc);
     }
   }
 
+  if (!byId.has(directDocId)) {
+    const directSnap = await adapter.getDoc(USERS_DIRECTORY_COLLECTION, directDocId);
+    if (
+      directSnap.exists &&
+      directSnap.data &&
+      String(directSnap.data.complexId || '').trim() === complexId
+    ) {
+      byId.set(directSnap.id, { id: directSnap.id, ...(directSnap.data as any) } as ComplexUserDirectoryDoc);
+    }
+  }
+
+  // If participant resolved as 'derived' and directory has no 'registered' doc yet,
+  // verify /users (source of truth) within complexId so existing registered companions
+  // never spawn duplicate derived rows (e.g. when players[] omits canonicalId or predates backfill).
+  const hasRegisteredDirMatch = Array.from(byId.values()).some((d) => d.kind === 'registered');
+  if (
+    effectiveIdentity.kind === 'derived' &&
+    !hasRegisteredDirMatch &&
+    adapter.findRegisteredClient &&
+    (effectiveIdentity.clientId ||
+      effectiveIdentity.canonicalId ||
+      effectiveIdentity.normalizedPhone.length >= 7 ||
+      effectiveIdentity.email)
+  ) {
+    const clientMatch = await adapter.findRegisteredClient({
+      complexId,
+      clientId: effectiveIdentity.clientId,
+      canonicalId: effectiveIdentity.canonicalId,
+      normalizedPhone: effectiveIdentity.normalizedPhone,
+      email: effectiveIdentity.email,
+    });
+    if (clientMatch) {
+      const regIdentity = resolveRegisteredClientIdentity(
+        { id: clientMatch.id, ...clientMatch.data },
+        complexId
+      );
+      if (regIdentity) {
+        matchedRegisteredClient = { id: clientMatch.id, data: clientMatch.data };
+        effectiveIdentity = {
+          ...regIdentity,
+          isOrganizer: effectiveIdentity.isOrganizer,
+          lookupKeys: Array.from(
+            new Set([...regIdentity.lookupKeys, ...effectiveIdentity.lookupKeys])
+          ),
+        };
+        const regMatches = await adapter.queryByLookupKeys(
+          USERS_DIRECTORY_COLLECTION,
+          complexId,
+          effectiveIdentity.lookupKeys,
+          10
+        );
+        for (const m of regMatches) {
+          if (String(m.data?.complexId || '').trim() === complexId) {
+            byId.set(m.id, { id: m.id, ...(m.data as any) } as ComplexUserDirectoryDoc);
+          }
+        }
+        const regDirectDocId = buildDirectoryDocId(complexId, effectiveIdentity.identityKey);
+        if (!byId.has(regDirectDocId)) {
+          const regDirectSnap = await adapter.getDoc(USERS_DIRECTORY_COLLECTION, regDirectDocId);
+          if (
+            regDirectSnap.exists &&
+            regDirectSnap.data &&
+            String(regDirectSnap.data.complexId || '').trim() === complexId
+          ) {
+            byId.set(regDirectSnap.id, {
+              id: regDirectSnap.id,
+              ...(regDirectSnap.data as any),
+            } as ComplexUserDirectoryDoc);
+          }
+        }
+      }
+    }
+  }
+
+  const allDocs = Array.from(byId.values());
+  const targetDirectDocId = buildDirectoryDocId(complexId, effectiveIdentity.identityKey);
+
   if (allDocs.length === 0) {
+    const clientPayload: Record<string, any> | null = matchedRegisteredClient
+      ? { id: matchedRegisteredClient.id, ...(matchedRegisteredClient.data as Record<string, any>) }
+      : null;
+    const isHidden = clientPayload
+      ? isClientSoftHiddenInComplex(clientPayload, complexId)
+      : false;
+    const regYmd = clientPayload ? resolveRegistrationYmd(clientPayload, temporalContext) : null;
+    const createdAtMs = clientPayload
+      ? resolveCreatedAtMs(clientPayload, temporalContext) || nowMs
+      : nowMs;
+
+    const emptyDoc = buildEmptyDirectoryDoc({
+      id: targetDirectDocId,
+      complexId,
+      identityKey: effectiveIdentity.identityKey,
+      kind: effectiveIdentity.kind,
+      name: effectiveIdentity.name,
+      phone: effectiveIdentity.phone,
+      normalizedPhone: effectiveIdentity.normalizedPhone,
+      email: effectiveIdentity.email,
+      lookupKeys: effectiveIdentity.lookupKeys,
+      clientId: effectiveIdentity.clientId,
+      canonicalId: effectiveIdentity.canonicalId,
+      canonicalUserId: effectiveIdentity.canonicalUserId,
+      personId: effectiveIdentity.personId,
+      erpUserId: effectiveIdentity.erpUserId,
+      historicalIds: effectiveIdentity.historicalIds,
+      acquisitionChannel: clientPayload
+        ? String(clientPayload.acquisitionChannel || 'WhatsApp')
+        : 'Jogo',
+      acquisitionDate: regYmd || '',
+      statsRegYmd: null,
+      statsRegActive: false,
+      createdAtMs,
+      nowMs,
+    });
+
+    if (clientPayload) {
+      emptyDoc.hidden = isHidden;
+      emptyDoc.status = isHidden ? 'inactivo' : 'activo';
+      emptyDoc.category = String(clientPayload.category || 'jugador');
+      emptyDoc.gender = String(clientPayload.gender || '');
+      emptyDoc.birthDate = String(clientPayload.birthDate || '');
+      emptyDoc.address = String(clientPayload.address || clientPayload.city || '');
+      emptyDoc.city = String(clientPayload.city || clientPayload.address || '');
+      emptyDoc.preferredFoot = String(clientPayload.preferredFoot || '');
+    }
+
     return {
-      doc: buildEmptyDirectoryDoc({
-        id: directDocId,
-        complexId,
-        identityKey: identity.identityKey,
-        kind: identity.kind,
-        name: identity.name,
-        phone: identity.phone,
-        normalizedPhone: identity.normalizedPhone,
-        email: identity.email,
-        lookupKeys: identity.lookupKeys,
-        clientId: identity.clientId,
-        canonicalId: identity.canonicalId,
-        canonicalUserId: identity.canonicalUserId,
-        personId: identity.personId,
-        erpUserId: identity.erpUserId,
-        historicalIds: identity.historicalIds,
-        nowMs,
-      }),
+      doc: emptyDoc,
       obsoleteDocIds: [],
       existed: false,
+      effectiveIdentity,
+      matchedRegisteredClient,
     };
   }
 
-  // Prefer keeping an existing registered doc or canonical docId as primary
   allDocs.sort((a, b) => {
-    const aScore = (a.kind === 'registered' ? 10 : 0) + (a.id === directDocId ? 5 : 0);
-    const bScore = (b.kind === 'registered' ? 10 : 0) + (b.id === directDocId ? 5 : 0);
+    const aScore = (a.kind === 'registered' ? 10 : 0) + (a.id === targetDirectDocId ? 5 : 0);
+    const bScore = (b.kind === 'registered' ? 10 : 0) + (b.id === targetDirectDocId ? 5 : 0);
     return bScore - aScore;
   });
 
@@ -323,368 +539,105 @@ async function resolveOrBuildDirectoryDoc(params: {
     obsoleteDocIds.push(allDocs[i].id);
   }
 
-  return { doc: primary, obsoleteDocIds, existed: true };
+  return {
+    doc: primary,
+    obsoleteDocIds,
+    existed: true,
+    effectiveIdentity,
+    matchedRegisteredClient,
+  };
 }
 
-type ProjectionWriteItem = {
-  kind: 'set' | 'delete';
-  collectionName: string;
-  docId: string;
-  data?: Record<string, any>;
-  merge?: boolean;
-};
-
-function getLatestBufferedDocData(
-  writeBuffer: ReadonlyArray<ProjectionWriteItem>,
-  collectionName: string,
-  docId: string
-): { found: boolean; data?: Record<string, any> } {
-  for (let i = writeBuffer.length - 1; i >= 0; i -= 1) {
-    const item = writeBuffer[i];
-    if (item.collectionName === collectionName && item.docId === docId) {
-      return item.kind === 'set' ? { found: true, data: item.data } : { found: true, data: undefined };
-    }
-  }
-  return { found: false };
-}
-
-type BucketTransition = {
-  grain: UsersStatsGrain;
-  periodKey: string;
+function buildBookingTransitionsForSummaries(params: {
   identityKey: string;
-  addPlayedBookingId?: string;
-  removePlayedBookingId?: string;
-  addOrganizedBookingId?: string;
-  removeOrganizedBookingId?: string;
-};
+  bookingId: string;
+  isHiddenClient: boolean;
+  beforeEntry: UsersBookingSummaryEntry | null;
+  projectedBeforeEntry: UsersBookingSummaryEntry | null;
+  afterEntry: UsersBookingSummaryEntry | null;
+}): BookingStatsTransition[] {
+  const {
+    identityKey,
+    bookingId,
+    isHiddenClient,
+    beforeEntry,
+    projectedBeforeEntry,
+    afterEntry,
+  } = params;
+  const transitions: BookingStatsTransition[] = [];
+  const totalGrain = getTotalStatsGrainKey();
 
-async function applyMemberBookingTransitions(params: {
-  complexId: string;
-  transitions: BucketTransition[];
-  adapter: UsersProjectionWriteAdapter;
-  nowMs: number;
-  writeBuffer: ProjectionWriteItem[];
-}): Promise<boolean> {
-  const { complexId, transitions, adapter, nowMs, writeBuffer } = params;
-  if (transitions.length === 0) return false;
+  const priorEntryForDelta = projectedBeforeEntry || (!afterEntry ? beforeEntry : null);
+  const beforeYmd = priorEntryForDelta?.d || beforeEntry?.d || null;
+  const afterYmd = afterEntry?.d || null;
 
-  const groupedTransitions = new Map<
-    string,
-    {
-      grain: UsersStatsGrain;
-      periodKey: string;
-      identityKey: string;
-      addPlayed: Set<string>;
-      remPlayed: Set<string>;
-      addOrg: Set<string>;
-      remOrg: Set<string>;
-    }
-  >();
+  const wasPlayed = Boolean(
+    !isHiddenClient && priorEntryForDelta && priorEntryForDelta.c === 0 && priorEntryForDelta.p === 1
+  );
+  const isPlayed = Boolean(!isHiddenClient && afterEntry && afterEntry.c === 0 && afterEntry.p === 1);
 
-  for (const t of transitions) {
-    const k = `${t.grain}::${t.periodKey}::${t.identityKey}`;
-    let g = groupedTransitions.get(k);
-    if (!g) {
-      g = {
-        grain: t.grain,
-        periodKey: t.periodKey,
-        identityKey: t.identityKey,
-        addPlayed: new Set(),
-        remPlayed: new Set(),
-        addOrg: new Set(),
-        remOrg: new Set(),
-      };
-      groupedTransitions.set(k, g);
-    }
-    if (t.addPlayedBookingId) g.addPlayed.add(t.addPlayedBookingId);
-    if (t.removePlayedBookingId) g.remPlayed.add(t.removePlayedBookingId);
-    if (t.addOrganizedBookingId) g.addOrg.add(t.addOrganizedBookingId);
-    if (t.removeOrganizedBookingId) g.remOrg.add(t.removeOrganizedBookingId);
-  }
+  const wasOrg = Boolean(
+    !isHiddenClient && priorEntryForDelta && priorEntryForDelta.c === 0 && priorEntryForDelta.o === 1
+  );
+  const isOrg = Boolean(!isHiddenClient && afterEntry && afterEntry.c === 0 && afterEntry.o === 1);
 
-  const bucketCache = new Map<string, ComplexUserStatsBucketDoc>();
-  const changedBucketIds = new Set<string>();
-
-  for (const g of groupedTransitions.values()) {
-    const bucketDocId = buildStatsBucketDocId(complexId, g.grain, g.periodKey);
-    const memberDocId = buildStatsMemberDocId(complexId, g.grain, g.periodKey, g.identityKey);
-
-    let bucketDoc = bucketCache.get(bucketDocId);
-    if (!bucketDoc) {
-      const stagedBucket = getLatestBufferedDocData(
-        writeBuffer,
-        USERS_STATS_BUCKETS_COLLECTION,
-        bucketDocId
-      );
-      if (stagedBucket.found) {
-        bucketDoc = stagedBucket.data
-          ? {
-              id: bucketDocId,
-              complexId,
-              grain: g.grain,
-              periodKey: g.periodKey,
-              newUsersCount: Number(stagedBucket.data.newUsersCount || 0),
-              activePlayersCount: Number(stagedBucket.data.activePlayersCount || 0),
-              organizersCount: Number(stagedBucket.data.organizersCount || 0),
-              updatedAtMs: Number(stagedBucket.data.updatedAtMs || 0),
-            }
-          : buildEmptyStatsBucket(complexId, g.grain, g.periodKey, nowMs);
-      } else {
-        const bSnap = await adapter.getDoc(USERS_STATS_BUCKETS_COLLECTION, bucketDocId);
-        bucketDoc =
-          bSnap.exists && bSnap.data
-            ? {
-                id: bucketDocId,
-                complexId,
-                grain: g.grain,
-                periodKey: g.periodKey,
-                newUsersCount: Number(bSnap.data.newUsersCount || 0),
-                activePlayersCount: Number(bSnap.data.activePlayersCount || 0),
-                organizersCount: Number(bSnap.data.organizersCount || 0),
-                updatedAtMs: Number(bSnap.data.updatedAtMs || 0),
-              }
-            : buildEmptyStatsBucket(complexId, g.grain, g.periodKey, nowMs);
+  if (beforeYmd && (wasPlayed || wasOrg)) {
+    const sameDate = afterYmd === beforeYmd;
+    for (const g of getStatsGrainKeysForYmd(beforeYmd)) {
+      if (wasPlayed && (!sameDate || !isPlayed)) {
+        transitions.push({
+          grain: g.grain,
+          periodKey: g.periodKey,
+          identityKey,
+          removePlayedBookingId: bookingId,
+        });
       }
-      bucketCache.set(bucketDocId, bucketDoc);
-    }
-
-    const stagedMember = getLatestBufferedDocData(
-      writeBuffer,
-      USERS_STATS_MEMBERS_COLLECTION,
-      memberDocId
-    );
-    const existingMemberData = stagedMember.found
-      ? stagedMember.data
-      : (() => undefined)();
-    const mSnap = stagedMember.found
-      ? null
-      : await adapter.getDoc(USERS_STATS_MEMBERS_COLLECTION, memberDocId);
-    const resolvedMemberData = stagedMember.found
-      ? existingMemberData
-      : mSnap && mSnap.exists && mSnap.data
-      ? mSnap.data
-      : undefined;
-
-    const memberDoc: ComplexUserStatsMemberDoc = resolvedMemberData
-      ? {
-          id: memberDocId,
-          complexId,
+      if (wasOrg && (!sameDate || !isOrg)) {
+        transitions.push({
           grain: g.grain,
           periodKey: g.periodKey,
-          identityKey: g.identityKey,
-          registeredRefCount: resolvedMemberData.registeredRefCount ? 1 : 0,
-          playedBookingIds: Array.isArray(resolvedMemberData.playedBookingIds)
-            ? resolvedMemberData.playedBookingIds.map(String)
-            : [],
-          organizedBookingIds: Array.isArray(resolvedMemberData.organizedBookingIds)
-            ? resolvedMemberData.organizedBookingIds.map(String)
-            : [],
-          updatedAtMs: Number(resolvedMemberData.updatedAtMs || 0),
-        }
-      : {
-          id: memberDocId,
-          complexId,
-          grain: g.grain,
-          periodKey: g.periodKey,
-          identityKey: g.identityKey,
-          registeredRefCount: 0,
-          playedBookingIds: [],
-          organizedBookingIds: [],
-          updatedAtMs: nowMs,
-        };
-
-    const wasActive = memberDoc.playedBookingIds.length > 0 ? 1 : 0;
-    const wasOrg = memberDoc.organizedBookingIds.length > 0 ? 1 : 0;
-
-    const nextPlayedSet = new Set(memberDoc.playedBookingIds);
-    g.remPlayed.forEach((id) => nextPlayedSet.delete(id));
-    g.addPlayed.forEach((id) => nextPlayedSet.add(id));
-
-    const nextOrgSet = new Set(memberDoc.organizedBookingIds);
-    g.remOrg.forEach((id) => nextOrgSet.delete(id));
-    g.addOrg.forEach((id) => nextOrgSet.add(id));
-
-    const nextPlayed = Array.from(nextPlayedSet);
-    const nextOrg = Array.from(nextOrgSet);
-    const isActive = nextPlayed.length > 0 ? 1 : 0;
-    const isOrg = nextOrg.length > 0 ? 1 : 0;
-
-    const activeDelta = isActive - wasActive;
-    const orgDelta = isOrg - wasOrg;
-
-    const changedMember =
-      nextPlayed.length !== memberDoc.playedBookingIds.length ||
-      nextOrg.length !== memberDoc.organizedBookingIds.length ||
-      activeDelta !== 0 ||
-      orgDelta !== 0 ||
-      nextPlayed.some((id, idx) => memberDoc.playedBookingIds[idx] !== id) ||
-      nextOrg.some((id, idx) => memberDoc.organizedBookingIds[idx] !== id);
-
-    if (changedMember) {
-      const nextMemberDoc: ComplexUserStatsMemberDoc = {
-        ...memberDoc,
-        playedBookingIds: nextPlayed,
-        organizedBookingIds: nextOrg,
-        updatedAtMs: nowMs,
-      };
-      writeBuffer.push({
-        kind: 'set',
-        collectionName: USERS_STATS_MEMBERS_COLLECTION,
-        docId: memberDocId,
-        data: nextMemberDoc,
-      });
-    }
-
-    if (activeDelta !== 0 || orgDelta !== 0) {
-      bucketDoc = {
-        ...bucketDoc,
-        activePlayersCount: Math.max(0, bucketDoc.activePlayersCount + activeDelta),
-        organizersCount: Math.max(0, bucketDoc.organizersCount + orgDelta),
-        updatedAtMs: nowMs,
-      };
-      bucketCache.set(bucketDocId, bucketDoc);
-      changedBucketIds.add(bucketDocId);
+          identityKey,
+          removeOrganizedBookingId: bookingId,
+        });
+      }
     }
   }
 
-  for (const bucketDocId of changedBucketIds) {
-    const bucketDoc = bucketCache.get(bucketDocId);
-    if (!bucketDoc) continue;
-    writeBuffer.push({
-      kind: 'set',
-      collectionName: USERS_STATS_BUCKETS_COLLECTION,
-      docId: bucketDocId,
-      data: bucketDoc,
+  if (afterYmd && (isPlayed || isOrg)) {
+    const sameDate = beforeYmd === afterYmd;
+    for (const g of getStatsGrainKeysForYmd(afterYmd)) {
+      if (isPlayed && (!sameDate || !wasPlayed)) {
+        transitions.push({
+          grain: g.grain,
+          periodKey: g.periodKey,
+          identityKey,
+          addPlayedBookingId: bookingId,
+        });
+      }
+      if (isOrg && (!sameDate || !wasOrg)) {
+        transitions.push({
+          grain: g.grain,
+          periodKey: g.periodKey,
+          identityKey,
+          addOrganizedBookingId: bookingId,
+        });
+      }
+    }
+  }
+
+  if (wasPlayed !== isPlayed || wasOrg !== isOrg) {
+    transitions.push({
+      grain: totalGrain.grain,
+      periodKey: totalGrain.periodKey,
+      identityKey,
+      ...(wasPlayed && !isPlayed ? { removePlayedBookingId: bookingId } : {}),
+      ...(isPlayed && !wasPlayed ? { addPlayedBookingId: bookingId } : {}),
+      ...(wasOrg && !isOrg ? { removeOrganizedBookingId: bookingId } : {}),
+      ...(isOrg && !wasOrg ? { addOrganizedBookingId: bookingId } : {}),
     });
   }
 
-  return changedBucketIds.size > 0;
-}
-
-async function applyStatsMemberRegistrationDelta(params: {
-  complexId: string;
-  grain: UsersStatsGrain;
-  periodKey: string;
-  identityKey: string;
-  nextRegisteredRef: 0 | 1;
-  adapter: UsersProjectionWriteAdapter;
-  nowMs: number;
-  writeBuffer: Array<{
-    kind: 'set' | 'delete';
-    collectionName: string;
-    docId: string;
-    data?: Record<string, any>;
-    merge?: boolean;
-  }>;
-}): Promise<void> {
-  const { complexId, grain, periodKey, identityKey, nextRegisteredRef, adapter, nowMs, writeBuffer } = params;
-  const bucketDocId = buildStatsBucketDocId(complexId, grain, periodKey);
-  const memberDocId = buildStatsMemberDocId(complexId, grain, periodKey, identityKey);
-
-  const stagedBucket = getLatestBufferedDocData(
-    writeBuffer,
-    USERS_STATS_BUCKETS_COLLECTION,
-    bucketDocId
-  );
-  const stagedMember = getLatestBufferedDocData(
-    writeBuffer,
-    USERS_STATS_MEMBERS_COLLECTION,
-    memberDocId
-  );
-
-  const [bucketSnap, memberSnap] = await Promise.all([
-    stagedBucket.found
-      ? Promise.resolve(null)
-      : adapter.getDoc(USERS_STATS_BUCKETS_COLLECTION, bucketDocId),
-    stagedMember.found
-      ? Promise.resolve(null)
-      : adapter.getDoc(USERS_STATS_MEMBERS_COLLECTION, memberDocId),
-  ]);
-
-  const resolvedMemberData = stagedMember.found
-    ? stagedMember.data
-    : memberSnap && memberSnap.exists && memberSnap.data
-    ? memberSnap.data
-    : undefined;
-
-  const currentMember: ComplexUserStatsMemberDoc = resolvedMemberData
-    ? {
-        id: memberDocId,
-        complexId,
-        grain,
-        periodKey,
-        identityKey,
-        registeredRefCount: resolvedMemberData.registeredRefCount ? 1 : 0,
-        playedBookingIds: Array.isArray(resolvedMemberData.playedBookingIds)
-          ? resolvedMemberData.playedBookingIds.map(String)
-          : [],
-        organizedBookingIds: Array.isArray(resolvedMemberData.organizedBookingIds)
-          ? resolvedMemberData.organizedBookingIds.map(String)
-          : [],
-        updatedAtMs: Number(resolvedMemberData.updatedAtMs || 0),
-      }
-    : {
-        id: memberDocId,
-        complexId,
-        grain,
-        periodKey,
-        identityKey,
-        registeredRefCount: 0,
-        playedBookingIds: [],
-        organizedBookingIds: [],
-        updatedAtMs: nowMs,
-      };
-
-  const prevRef = currentMember.registeredRefCount ? 1 : 0;
-  const delta = nextRegisteredRef - prevRef;
-
-  if (delta === 0) return;
-
-  const nextMember: ComplexUserStatsMemberDoc = {
-    ...currentMember,
-    registeredRefCount: nextRegisteredRef,
-    updatedAtMs: nowMs,
-  };
-
-  const resolvedBucketData = stagedBucket.found
-    ? stagedBucket.data
-    : bucketSnap && bucketSnap.exists && bucketSnap.data
-    ? bucketSnap.data
-    : undefined;
-
-  const currentBucket: ComplexUserStatsBucketDoc = resolvedBucketData
-    ? {
-        id: bucketDocId,
-        complexId,
-        grain,
-        periodKey,
-        newUsersCount: Number(resolvedBucketData.newUsersCount || 0),
-        activePlayersCount: Number(resolvedBucketData.activePlayersCount || 0),
-        organizersCount: Number(resolvedBucketData.organizersCount || 0),
-        updatedAtMs: Number(resolvedBucketData.updatedAtMs || 0),
-      }
-    : buildEmptyStatsBucket(complexId, grain, periodKey, nowMs);
-
-  const nextBucket: ComplexUserStatsBucketDoc = {
-    ...currentBucket,
-    newUsersCount: Math.max(0, currentBucket.newUsersCount + delta),
-    updatedAtMs: nowMs,
-  };
-
-  writeBuffer.push(
-    {
-      kind: 'set',
-      collectionName: USERS_STATS_MEMBERS_COLLECTION,
-      docId: memberDocId,
-      data: nextMember,
-    },
-    {
-      kind: 'set',
-      collectionName: USERS_STATS_BUCKETS_COLLECTION,
-      docId: bucketDocId,
-      data: nextBucket,
-    }
-  );
+  return transitions;
 }
 
 export async function syncClientProjectionAndStats(params: {
@@ -700,12 +653,11 @@ export async function syncClientProjectionAndStats(params: {
 
   const now = params.now ?? new Date();
   const nowMs = now.getTime();
-  const context =
-    params.temporalContext ??
-    (params.adapter.getComplexData
-      ? await params.adapter.getComplexData(cleanComplexId).catch(() => null)
-      : null) ??
-    DEFAULT_COMPLEX_TIMEZONE;
+  const context = await resolveCachedComplexTemporalContext({
+    complexId: cleanComplexId,
+    temporalContext: params.temporalContext,
+    getComplexData: params.adapter.getComplexData,
+  });
 
   const identity = resolveRegisteredClientIdentity(params.client, cleanComplexId);
   if (!identity) return;
@@ -719,201 +671,183 @@ export async function syncClientProjectionAndStats(params: {
     temporalContext: context,
   });
 
-  const wasHidden = params.previousClient
-    ? isClientSoftHiddenInComplex(params.previousClient, cleanComplexId)
-    : resolved.existed
-      ? Boolean(resolved.doc.hidden)
-      : true;
-
   const regYmd = resolveRegistrationYmd(params.client, context);
-  const prevRegYmd = params.previousClient
-    ? resolveRegistrationYmd(params.previousClient, context)
-    : resolved.existed && resolved.doc.acquisitionDate
-      ? String(resolved.doc.acquisitionDate)
-      : null;
+  const createdAtMsFallback = resolveCreatedAtMs(params.client, context) || nowMs;
+  const totalGrain = getTotalStatsGrainKey();
 
-  const createdAtMs =
-    resolveCreatedAtMs(params.client, context) || resolved.doc.createdAtMs || nowMs;
+  const plan: DirectoryProjectionPlan = {
+    docId: resolved.doc.id,
+    initialDoc: resolved.existed ? resolved.doc : null,
+    applyToLiveDoc: (liveDoc) => {
+      const baseDoc = liveDoc
+        ? resolved.doc.id === liveDoc.id && resolved.obsoleteDocIds.length > 0
+          ? mergeTwoDirectoryDocs(resolved.doc, liveDoc, nowMs, context)
+          : liveDoc
+        : resolved.doc;
 
-  const combinedHistoricalIds = Array.from(
-    new Set([...(resolved.doc.historicalIds || []), ...identity.historicalIds])
-  );
-  const combinedLookupKeys = buildLookupKeys({
-    clientId: identity.clientId || resolved.doc.clientId,
-    canonicalId: identity.canonicalId || resolved.doc.canonicalId,
-    canonicalUserId: identity.canonicalUserId || resolved.doc.canonicalUserId,
-    personId: identity.personId || resolved.doc.personId,
-    erpUserId: identity.erpUserId || resolved.doc.erpUserId,
-    historicalIds: combinedHistoricalIds,
-    normalizedPhone: identity.normalizedPhone,
-    email: identity.email,
-  });
+      const priorReg = liveDoc
+        ? resolvePriorStatsRegState(liveDoc)
+        : resolved.existed
+        ? resolvePriorStatsRegState(resolved.doc)
+        : { active: false, regYmd: null };
 
-  const updatedName = chooseBestPersonName(resolved.doc.name, identity.name);
-  const updatedPhone = identity.phone || resolved.doc.phone || '';
-  const updatedNormPhone = identity.normalizedPhone || resolved.doc.normalizedPhone || '';
-  const updatedEmail = identity.email || resolved.doc.email || '';
+      const wasHidden = params.previousClient
+        ? isClientSoftHiddenInComplex(params.previousClient, cleanComplexId)
+        : liveDoc
+        ? Boolean(liveDoc.hidden)
+        : resolved.existed
+        ? Boolean(resolved.doc.hidden)
+        : true;
 
-  const metrics = recomputeDirectoryMetricsFromSummaries({
-    bookingSummaries: resolved.doc.bookingSummaries || {},
-    createdAtMs,
-    now,
-    temporalContext: context,
-  });
+      const prevRegFallback = params.previousClient
+        ? resolveRegistrationYmd(params.previousClient, context)
+        : priorReg.regYmd;
+      const effectivePrevActive = liveDoc
+        ? typeof liveDoc.statsRegActive === 'boolean'
+          ? liveDoc.statsRegActive
+          : !wasHidden && liveDoc.kind === 'registered'
+        : priorReg.active;
+      const effectivePrevRegYmd = liveDoc
+        ? typeof liveDoc.statsRegActive === 'boolean'
+          ? liveDoc.statsRegYmd ?? null
+          : prevRegFallback
+        : priorReg.regYmd;
 
-  const nextDirectoryDoc: ComplexUserDirectoryDoc = {
-    ...resolved.doc,
-    complexId: cleanComplexId,
-    kind: 'registered',
-    clientId: identity.clientId || resolved.doc.clientId,
-    canonicalId: identity.canonicalId || resolved.doc.canonicalId,
-    canonicalUserId: identity.canonicalUserId || resolved.doc.canonicalUserId,
-    personId: identity.personId || resolved.doc.personId,
-    erpUserId: identity.erpUserId || resolved.doc.erpUserId,
-    historicalIds: combinedHistoricalIds,
-    lookupKeys: combinedLookupKeys,
-    name: updatedName,
-    nameLower: stripAccents(updatedName),
-    phone: updatedPhone,
-    normalizedPhone: updatedNormPhone,
-    email: updatedEmail,
-    searchTerms: buildSearchTermsForDirectory({
-      name: updatedName,
-      canonicalName: params.client.canonicalName,
-      phone: updatedPhone,
-      normalizedPhone: updatedNormPhone,
-    }),
-    category: String(params.client.category || resolved.doc.category || 'jugador'),
-    gender: String(params.client.gender || resolved.doc.gender || ''),
-    birthDate: String(params.client.birthDate || resolved.doc.birthDate || ''),
-    address: String(params.client.address || params.client.city || resolved.doc.address || ''),
-    city: String(params.client.city || params.client.address || resolved.doc.city || ''),
-    preferredFoot: String(params.client.preferredFoot || resolved.doc.preferredFoot || ''),
-    acquisitionChannel: String(
-      params.client.acquisitionChannel || resolved.doc.acquisitionChannel || 'WhatsApp'
-    ),
-    acquisitionDate:
-      regYmd || String(params.client.acquisitionDate || resolved.doc.acquisitionDate || ''),
-    createdAtMs,
-    hidden: isHidden,
-    status: isHidden ? 'inactivo' : 'activo',
-    ...metrics,
-    updatedAtMs: nowMs,
-    projectionVersion: USERS_PROJECTION_VERSION,
+      const createdAtMs =
+        resolveCreatedAtMs(params.client, context) || baseDoc.createdAtMs || createdAtMsFallback;
+
+      const combinedHistoricalIds = Array.from(
+        new Set([...(baseDoc.historicalIds || []), ...identity.historicalIds])
+      );
+      const combinedLookupKeys = buildLookupKeys({
+        clientId: identity.clientId || baseDoc.clientId,
+        canonicalId: identity.canonicalId || baseDoc.canonicalId,
+        canonicalUserId: identity.canonicalUserId || baseDoc.canonicalUserId,
+        personId: identity.personId || baseDoc.personId,
+        erpUserId: identity.erpUserId || baseDoc.erpUserId,
+        historicalIds: combinedHistoricalIds,
+        normalizedPhone: identity.normalizedPhone,
+        email: identity.email,
+      });
+
+      const updatedName = chooseBestPersonName(baseDoc.name, identity.name);
+      const updatedPhone = identity.phone || baseDoc.phone || '';
+      const updatedNormPhone = identity.normalizedPhone || baseDoc.normalizedPhone || '';
+      const updatedEmail = identity.email || baseDoc.email || '';
+
+      const metrics = recomputeDirectoryMetricsFromSummaries({
+        bookingSummaries: baseDoc.bookingSummaries || {},
+        createdAtMs,
+        now,
+        temporalContext: context,
+      });
+
+      const nextRegActive = !isHidden;
+      const nextRegYmd = regYmd;
+
+      const nextDirectoryDoc: ComplexUserDirectoryDoc = {
+        ...baseDoc,
+        complexId: cleanComplexId,
+        kind: 'registered',
+        clientId: identity.clientId || baseDoc.clientId,
+        canonicalId: identity.canonicalId || baseDoc.canonicalId,
+        canonicalUserId: identity.canonicalUserId || baseDoc.canonicalUserId,
+        personId: identity.personId || baseDoc.personId,
+        erpUserId: identity.erpUserId || baseDoc.erpUserId,
+        historicalIds: combinedHistoricalIds,
+        lookupKeys: combinedLookupKeys,
+        name: updatedName,
+        nameLower: stripAccents(updatedName),
+        phone: updatedPhone,
+        normalizedPhone: updatedNormPhone,
+        email: updatedEmail,
+        searchTerms: buildSearchTermsForDirectory({
+          name: updatedName,
+          canonicalName: params.client.canonicalName,
+          phone: updatedPhone,
+          normalizedPhone: updatedNormPhone,
+        }),
+        category: String(params.client.category || baseDoc.category || 'jugador'),
+        gender: String(params.client.gender || baseDoc.gender || ''),
+        birthDate: String(params.client.birthDate || baseDoc.birthDate || ''),
+        address: String(params.client.address || params.client.city || baseDoc.address || ''),
+        city: String(params.client.city || params.client.address || baseDoc.city || ''),
+        preferredFoot: String(params.client.preferredFoot || baseDoc.preferredFoot || ''),
+        acquisitionChannel: String(
+          params.client.acquisitionChannel || baseDoc.acquisitionChannel || 'WhatsApp'
+        ),
+        acquisitionDate:
+          regYmd || String(params.client.acquisitionDate || baseDoc.acquisitionDate || ''),
+        createdAtMs,
+        hidden: isHidden,
+        status: isHidden ? 'inactivo' : 'activo',
+        ...metrics,
+        updatedAtMs: nowMs,
+        projectionVersion: USERS_PROJECTION_VERSION,
+        statsRegActive: nextRegActive,
+        statsRegYmd: nextRegYmd,
+      };
+
+      const bookingTransitions: BookingStatsTransition[] = [];
+      const shouldRemoveSummariesFromStats = isHidden && (Boolean(liveDoc) || resolved.existed || !wasHidden);
+      const shouldEnsureSummariesInStats =
+        !isHidden && (wasHidden || resolved.obsoleteDocIds.length > 0);
+
+      if (shouldRemoveSummariesFromStats || shouldEnsureSummariesInStats) {
+        for (const [bId, entry] of Object.entries(nextDirectoryDoc.bookingSummaries || {})) {
+          if (!entry || entry.c === 1) continue;
+          const isElapsed = entry.endMs !== null && entry.endMs <= nowMs;
+          const isPlayed = entry.p === 1 || isElapsed;
+          const isOrg = entry.o === 1;
+          if (!isPlayed && !isOrg) continue;
+
+          const summaryGrains: Array<{ grain: UsersStatsGrain; periodKey: string }> = [
+            ...(entry.d ? getStatsGrainKeysForYmd(entry.d) : []),
+            totalGrain,
+          ];
+
+          for (const g of summaryGrains) {
+            bookingTransitions.push({
+              grain: g.grain,
+              periodKey: g.periodKey,
+              identityKey: nextDirectoryDoc.identityKey,
+              ...(shouldRemoveSummariesFromStats
+                ? {
+                    ...(isPlayed ? { removePlayedBookingId: bId } : {}),
+                    ...(isOrg ? { removeOrganizedBookingId: bId } : {}),
+                  }
+                : {
+                    ...(isPlayed ? { addPlayedBookingId: bId } : {}),
+                    ...(isOrg ? { addOrganizedBookingId: bId } : {}),
+                  }),
+            });
+          }
+        }
+      }
+
+      return {
+        directoryWrite: { kind: 'set', data: nextDirectoryDoc },
+        registrationDeltaInput: {
+          prevActive: effectivePrevActive,
+          prevRegYmd: effectivePrevRegYmd,
+          nextActive: nextRegActive,
+          nextRegYmd,
+        },
+        bookingTransitions,
+      };
+    },
   };
 
-  const writeBuffer: ProjectionWriteItem[] = [
-    {
-      kind: 'set',
-      collectionName: USERS_DIRECTORY_COLLECTION,
-      docId: nextDirectoryDoc.id,
-      data: nextDirectoryDoc,
-    },
-  ];
-
-  for (const obsId of resolved.obsoleteDocIds) {
-    if (obsId && obsId !== nextDirectoryDoc.id) {
-      writeBuffer.push({
-        kind: 'delete',
-        collectionName: USERS_DIRECTORY_COLLECTION,
-        docId: obsId,
-      });
-    }
-  }
-
-  // Sync KPI 'Usuarios' registration buckets (period grains + all-time total bucket)
-  const totalGrain = getTotalStatsGrainKey();
-  const nextRegRef: 0 | 1 = isHidden ? 0 : 1;
-  const regGrainsTarget: Array<{ grain: UsersStatsGrain; periodKey: string }> = [
-    ...(regYmd ? getStatsGrainKeysForYmd(regYmd) : []),
-    totalGrain,
-  ];
-  const regTargetKeys = new Set(regGrainsTarget.map((g) => `${g.grain}::${g.periodKey}`));
-
-  if (prevRegYmd && prevRegYmd !== regYmd) {
-    for (const pg of getStatsGrainKeysForYmd(prevRegYmd)) {
-      if (!regTargetKeys.has(`${pg.grain}::${pg.periodKey}`)) {
-        await applyStatsMemberRegistrationDelta({
-          complexId: cleanComplexId,
-          grain: pg.grain,
-          periodKey: pg.periodKey,
-          identityKey: nextDirectoryDoc.identityKey,
-          nextRegisteredRef: 0,
-          adapter: params.adapter,
-          nowMs,
-          writeBuffer,
-        });
-      }
-    }
-  }
-
-  for (const g of regGrainsTarget) {
-    await applyStatsMemberRegistrationDelta({
-      complexId: cleanComplexId,
-      grain: g.grain,
-      periodKey: g.periodKey,
-      identityKey: nextDirectoryDoc.identityKey,
-      nextRegisteredRef: nextRegRef,
-      adapter: params.adapter,
-      nowMs,
-      writeBuffer,
-    });
-  }
-
-  // Sync KPI 'Activos' / 'Organizadores' when hiding or reactivating/merging summaries
-  const bookingTransitions: BucketTransition[] = [];
-  const shouldRemoveSummariesFromStats = isHidden && (resolved.existed || !wasHidden);
-  const shouldEnsureSummariesInStats = !isHidden && (wasHidden || resolved.obsoleteDocIds.length > 0);
-
-  if (shouldRemoveSummariesFromStats || shouldEnsureSummariesInStats) {
-    for (const [bId, entry] of Object.entries(nextDirectoryDoc.bookingSummaries || {})) {
-      if (!entry || entry.c === 1) continue;
-      const isElapsed = entry.endMs !== null && entry.endMs <= nowMs;
-      const isPlayed = entry.p === 1 || isElapsed;
-      const isOrg = entry.o === 1;
-      if (!isPlayed && !isOrg) continue;
-
-      const summaryGrains: Array<{ grain: UsersStatsGrain; periodKey: string }> = [
-        ...(entry.d ? getStatsGrainKeysForYmd(entry.d) : []),
-        totalGrain,
-      ];
-
-      for (const g of summaryGrains) {
-        bookingTransitions.push({
-          grain: g.grain,
-          periodKey: g.periodKey,
-          identityKey: nextDirectoryDoc.identityKey,
-          ...(shouldRemoveSummariesFromStats
-            ? {
-                ...(isPlayed ? { removePlayedBookingId: bId } : {}),
-                ...(isOrg ? { removeOrganizedBookingId: bId } : {}),
-              }
-            : {
-                ...(isPlayed ? { addPlayedBookingId: bId } : {}),
-                ...(isOrg ? { addOrganizedBookingId: bId } : {}),
-              }),
-        });
-      }
-    }
-  }
-
-  await applyMemberBookingTransitions({
+  const { wroteStats } = await commitDirectoryAndStatsSync({
     complexId: cleanComplexId,
-    transitions: bookingTransitions,
     adapter: params.adapter,
     nowMs,
-    writeBuffer,
+    directoryPlans: [plan],
+    extraDeleteDocIds: resolved.obsoleteDocIds,
   });
 
-  const wroteStats = writeBuffer.some(
-    (w) =>
-      w.collectionName === USERS_STATS_BUCKETS_COLLECTION ||
-      w.collectionName === USERS_STATS_MEMBERS_COLLECTION
-  );
-
-  await commitWrites(params.adapter, writeBuffer);
   invalidateUsersModuleCache(cleanComplexId, {
-    affectsStats: wroteStats || isHidden !== wasHidden || !resolved.existed,
+    affectsStats: wroteStats || !resolved.existed,
     affectsDirectory: true,
     reason: isHidden ? 'client_hidden' : 'client_synced',
   });
@@ -934,12 +868,11 @@ export async function syncBookingProjectionAndStats(params: {
 
   const now = params.now ?? new Date();
   const nowMs = now.getTime();
-  const context =
-    params.temporalContext ??
-    (params.adapter.getComplexData
-      ? await params.adapter.getComplexData(cleanComplexId).catch(() => null)
-      : null) ??
-    DEFAULT_COMPLEX_TIMEZONE;
+  const context = await resolveCachedComplexTemporalContext({
+    complexId: cleanComplexId,
+    temporalContext: params.temporalContext,
+    getComplexData: params.adapter.getComplexData,
+  });
 
   const beforeIdentities = params.beforeBooking
     ? extractResolvedBookingParticipantIdentities(params.beforeBooking)
@@ -957,6 +890,7 @@ export async function syncBookingProjectionAndStats(params: {
       allIdentitiesMap.set(iden.identityKey, {
         ...prev,
         ...iden,
+        isOrganizer: prev.isOrganizer || iden.isOrganizer,
         lookupKeys: Array.from(new Set([...prev.lookupKeys, ...iden.lookupKeys])),
       });
     }
@@ -965,9 +899,17 @@ export async function syncBookingProjectionAndStats(params: {
   const afterByIdentity = new Map(afterIdentities.map((i) => [i.identityKey, i]));
   const beforeByIdentity = new Map(beforeIdentities.map((i) => [i.identityKey, i]));
 
-  const writeBuffer: ProjectionWriteItem[] = [];
-  const memberTransitions: BucketTransition[] = [];
-  const totalGrain = getTotalStatsGrainKey();
+  const directoryPlans: DirectoryProjectionPlan[] = [];
+  const extraDeleteDocIds: string[] = [];
+
+  const mergedByDocId = new Map<
+    string,
+    {
+      resolved: Awaited<ReturnType<typeof resolveOrBuildDirectoryDoc>>;
+      beforeIdent: ResolvedParticipantIdentity | null;
+      afterIdent: ResolvedParticipantIdentity | null;
+    }
+  >();
 
   for (const [identityKey, identity] of allIdentitiesMap.entries()) {
     const resolved = await resolveOrBuildDirectoryDoc({
@@ -978,186 +920,219 @@ export async function syncBookingProjectionAndStats(params: {
       temporalContext: context,
     });
 
-    const dirDoc = resolved.doc;
-    const prevSummaries = { ...(dirDoc.bookingSummaries || {}) };
-    const projectedBeforeEntry = prevSummaries[cleanBookingId] || null;
-    const beforeEntry =
-      projectedBeforeEntry ||
-      (beforeByIdentity.has(identityKey) && params.beforeBooking
-        ? buildBookingSummaryEntry({
-            booking: params.beforeBooking,
-            isOrganizer: Boolean(beforeByIdentity.get(identityKey)?.isOrganizer),
-            temporalContext: context,
-            now,
-          })
-        : null);
-
-    const afterIdent = afterByIdentity.get(identityKey);
-    const afterEntry =
-      afterIdent && params.afterBooking
-        ? buildBookingSummaryEntry({
-            booking: params.afterBooking,
-            isOrganizer: afterIdent.isOrganizer,
-            temporalContext: context,
-            now,
-          })
-        : null;
-
-    if (afterEntry) {
-      prevSummaries[cleanBookingId] = afterEntry;
-    } else {
-      delete prevSummaries[cleanBookingId];
-    }
-
-    const summaryCount = Object.keys(prevSummaries).length;
-    if (dirDoc.kind === 'derived' && summaryCount === 0) {
-      // Derived player with no bookings left -> delete phantom directory entry
-      writeBuffer.push({
-        kind: 'delete',
-        collectionName: USERS_DIRECTORY_COLLECTION,
-        docId: dirDoc.id,
-      });
-    } else {
-      const nextLookupKeys = Array.from(new Set([...(dirDoc.lookupKeys || []), ...identity.lookupKeys]));
-      const nextName = chooseBestPersonName(dirDoc.name, identity.name);
-      const nextPhone = dirDoc.phone || identity.phone || '';
-      const nextNormPhone = dirDoc.normalizedPhone || identity.normalizedPhone || '';
-      const metrics = recomputeDirectoryMetricsFromSummaries({
-        bookingSummaries: prevSummaries,
-        createdAtMs: dirDoc.createdAtMs || nowMs,
-        now,
-        temporalContext: context,
-      });
-
-      const nextDirDoc: ComplexUserDirectoryDoc = {
-        ...dirDoc,
-        complexId: cleanComplexId,
-        clientId: dirDoc.clientId || identity.clientId,
-        canonicalId: dirDoc.canonicalId || identity.canonicalId,
-        canonicalUserId: dirDoc.canonicalUserId || identity.canonicalUserId,
-        lookupKeys: nextLookupKeys,
-        name: nextName,
-        nameLower: stripAccents(nextName),
-        phone: nextPhone,
-        normalizedPhone: nextNormPhone,
-        email: dirDoc.email || identity.email || '',
-        searchTerms: buildSearchTermsForDirectory({
-          name: nextName,
-          phone: nextPhone,
-          normalizedPhone: nextNormPhone,
-        }),
-        bookingSummaries: prevSummaries,
-        ...metrics,
-        updatedAtMs: nowMs,
-        projectionVersion: USERS_PROJECTION_VERSION,
-      };
-      writeBuffer.push({
-        kind: 'set',
-        collectionName: USERS_DIRECTORY_COLLECTION,
-        docId: nextDirDoc.id,
-        data: nextDirDoc,
-      });
-    }
-
     for (const obsId of resolved.obsoleteDocIds) {
-      if (obsId && obsId !== dirDoc.id) {
-        writeBuffer.push({
-          kind: 'delete',
-          collectionName: USERS_DIRECTORY_COLLECTION,
-          docId: obsId,
-        });
+      if (obsId && obsId !== resolved.doc.id) {
+        extraDeleteDocIds.push(obsId);
       }
     }
 
-    // Track KPI bucket membership transitions using canonical directory identityKey
-    const canonicalIdentityKey = dirDoc.identityKey;
-    const isHiddenClient = dirDoc.hidden === true;
+    const bIden = beforeByIdentity.get(identityKey) ?? null;
+    const aIden = afterByIdentity.get(identityKey) ?? null;
+    const prevEntry = mergedByDocId.get(resolved.doc.id);
 
-    const beforeYmd = beforeEntry?.d || null;
-    const afterYmd = afterEntry?.d || null;
-
-    // When booking wasn't yet projected in dirDoc.bookingSummaries (and still has an active afterEntry),
-    // treat wasPlayed/wasOrg as false so idempotent addPlayed/addOrganized transitions still run.
-    const priorEntryForDelta = projectedBeforeEntry || (!afterEntry ? beforeEntry : null);
-
-    const wasPlayed = Boolean(
-      !isHiddenClient && priorEntryForDelta && priorEntryForDelta.c === 0 && priorEntryForDelta.p === 1
-    );
-    const isPlayed = Boolean(!isHiddenClient && afterEntry && afterEntry.c === 0 && afterEntry.p === 1);
-
-    const wasOrg = Boolean(
-      !isHiddenClient && priorEntryForDelta && priorEntryForDelta.c === 0 && priorEntryForDelta.o === 1
-    );
-    const isOrg = Boolean(!isHiddenClient && afterEntry && afterEntry.c === 0 && afterEntry.o === 1);
-
-    if (beforeYmd && (wasPlayed || wasOrg)) {
-      const sameDate = afterYmd === beforeYmd;
-      for (const g of getStatsGrainKeysForYmd(beforeYmd)) {
-        if (wasPlayed && (!sameDate || !isPlayed)) {
-          memberTransitions.push({
-            grain: g.grain,
-            periodKey: g.periodKey,
-            identityKey: canonicalIdentityKey,
-            removePlayedBookingId: cleanBookingId,
-          });
-        }
-        if (wasOrg && (!sameDate || !isOrg)) {
-          memberTransitions.push({
-            grain: g.grain,
-            periodKey: g.periodKey,
-            identityKey: canonicalIdentityKey,
-            removeOrganizedBookingId: cleanBookingId,
-          });
-        }
-      }
-    }
-
-    if (afterYmd && (isPlayed || isOrg)) {
-      const sameDate = beforeYmd === afterYmd;
-      for (const g of getStatsGrainKeysForYmd(afterYmd)) {
-        if (isPlayed && (!sameDate || !wasPlayed)) {
-          memberTransitions.push({
-            grain: g.grain,
-            periodKey: g.periodKey,
-            identityKey: canonicalIdentityKey,
-            addPlayedBookingId: cleanBookingId,
-          });
-        }
-        if (isOrg && (!sameDate || !wasOrg)) {
-          memberTransitions.push({
-            grain: g.grain,
-            periodKey: g.periodKey,
-            identityKey: canonicalIdentityKey,
-            addOrganizedBookingId: cleanBookingId,
-          });
-        }
-      }
-    }
-
-    if (wasPlayed !== isPlayed || wasOrg !== isOrg) {
-      memberTransitions.push({
-        grain: totalGrain.grain,
-        periodKey: totalGrain.periodKey,
-        identityKey: canonicalIdentityKey,
-        ...(wasPlayed && !isPlayed ? { removePlayedBookingId: cleanBookingId } : {}),
-        ...(isPlayed && !wasPlayed ? { addPlayedBookingId: cleanBookingId } : {}),
-        ...(wasOrg && !isOrg ? { removeOrganizedBookingId: cleanBookingId } : {}),
-        ...(isOrg && !wasOrg ? { addOrganizedBookingId: cleanBookingId } : {}),
+    if (!prevEntry) {
+      mergedByDocId.set(resolved.doc.id, {
+        resolved,
+        beforeIdent: bIden,
+        afterIdent: aIden,
+      });
+    } else {
+      const mergedDoc = prevEntry.resolved.existed
+        ? prevEntry.resolved.doc
+        : resolved.existed
+        ? resolved.doc
+        : prevEntry.resolved.doc;
+      mergedByDocId.set(resolved.doc.id, {
+        resolved: {
+          ...prevEntry.resolved,
+          doc: mergedDoc,
+          existed: prevEntry.resolved.existed || resolved.existed,
+          matchedRegisteredClient:
+            prevEntry.resolved.matchedRegisteredClient ?? resolved.matchedRegisteredClient,
+          effectiveIdentity: {
+            ...prevEntry.resolved.effectiveIdentity,
+            isOrganizer:
+              prevEntry.resolved.effectiveIdentity.isOrganizer ||
+              resolved.effectiveIdentity.isOrganizer,
+            lookupKeys: Array.from(
+              new Set([
+                ...prevEntry.resolved.effectiveIdentity.lookupKeys,
+                ...resolved.effectiveIdentity.lookupKeys,
+              ])
+            ),
+          },
+        },
+        beforeIdent:
+          prevEntry.beforeIdent && bIden
+            ? {
+                ...prevEntry.beforeIdent,
+                isOrganizer: prevEntry.beforeIdent.isOrganizer || bIden.isOrganizer,
+              }
+            : prevEntry.beforeIdent || bIden,
+        afterIdent:
+          prevEntry.afterIdent && aIden
+            ? {
+                ...prevEntry.afterIdent,
+                isOrganizer: prevEntry.afterIdent.isOrganizer || aIden.isOrganizer,
+              }
+            : prevEntry.afterIdent || aIden,
       });
     }
   }
 
-  const affectsStats = await applyMemberBookingTransitions({
+  for (const { resolved, beforeIdent, afterIdent } of mergedByDocId.values()) {
+    const effIdentity = resolved.effectiveIdentity;
+    const matchedClientPayload = resolved.matchedRegisteredClient
+      ? { id: resolved.matchedRegisteredClient.id, ...resolved.matchedRegisteredClient.data }
+      : null;
+
+    directoryPlans.push({
+      docId: resolved.doc.id,
+      initialDoc: resolved.existed ? resolved.doc : null,
+      applyToLiveDoc: (liveDoc) => {
+        const dirDoc = liveDoc
+          ? resolved.doc.id === liveDoc.id && resolved.obsoleteDocIds.length > 0
+            ? mergeTwoDirectoryDocs(resolved.doc, liveDoc, nowMs, context)
+            : liveDoc
+          : resolved.doc;
+
+        const prevSummaries = { ...(dirDoc.bookingSummaries || {}) };
+        const projectedBeforeEntry = prevSummaries[cleanBookingId] || null;
+        const beforeEntry =
+          projectedBeforeEntry ||
+          (beforeIdent && params.beforeBooking
+            ? buildBookingSummaryEntry({
+                booking: params.beforeBooking,
+                isOrganizer: Boolean(beforeIdent.isOrganizer),
+                temporalContext: context,
+                now,
+              })
+            : null);
+
+        const afterEntry =
+          afterIdent && params.afterBooking
+            ? buildBookingSummaryEntry({
+                booking: params.afterBooking,
+                isOrganizer: afterIdent.isOrganizer,
+                temporalContext: context,
+                now,
+              })
+            : null;
+
+        if (afterEntry) {
+          prevSummaries[cleanBookingId] = afterEntry;
+        } else {
+          delete prevSummaries[cleanBookingId];
+        }
+
+        const isPromotedToRegistered =
+          dirDoc.kind === 'registered' || Boolean(matchedClientPayload);
+        const isHiddenClient = matchedClientPayload
+          ? isClientSoftHiddenInComplex(matchedClientPayload, cleanComplexId)
+          : dirDoc.hidden === true;
+
+        const regYmdFromMatchedClient = matchedClientPayload
+          ? resolveRegistrationYmd(matchedClientPayload, context)
+          : null;
+        const priorReg = resolvePriorStatsRegState(liveDoc ?? (resolved.existed ? resolved.doc : null));
+        const nextRegActive = isPromotedToRegistered && !isHiddenClient;
+        const nextRegYmd = isPromotedToRegistered
+          ? regYmdFromMatchedClient ?? (dirDoc.acquisitionDate ? String(dirDoc.acquisitionDate) : priorReg.regYmd)
+          : null;
+
+        const bookingTransitions = buildBookingTransitionsForSummaries({
+          identityKey: dirDoc.identityKey,
+          bookingId: cleanBookingId,
+          isHiddenClient,
+          beforeEntry,
+          projectedBeforeEntry,
+          afterEntry,
+        });
+
+        const summaryCount = Object.keys(prevSummaries).length;
+        if (!isPromotedToRegistered && summaryCount === 0) {
+          return {
+            directoryWrite: { kind: 'delete' },
+            bookingTransitions,
+          };
+        }
+
+        const nextLookupKeys = Array.from(
+          new Set([...(dirDoc.lookupKeys || []), ...effIdentity.lookupKeys])
+        );
+        const nextName = chooseBestPersonName(dirDoc.name, effIdentity.name);
+        const nextPhone = dirDoc.phone || effIdentity.phone || '';
+        const nextNormPhone = dirDoc.normalizedPhone || effIdentity.normalizedPhone || '';
+        const metrics = recomputeDirectoryMetricsFromSummaries({
+          bookingSummaries: prevSummaries,
+          createdAtMs: dirDoc.createdAtMs || nowMs,
+          now,
+          temporalContext: context,
+        });
+
+        const nextDirDoc: ComplexUserDirectoryDoc = {
+          ...dirDoc,
+          complexId: cleanComplexId,
+          kind: isPromotedToRegistered ? 'registered' : 'derived',
+          clientId: effIdentity.clientId || dirDoc.clientId,
+          canonicalId: effIdentity.canonicalId || dirDoc.canonicalId,
+          canonicalUserId: effIdentity.canonicalUserId || dirDoc.canonicalUserId,
+          personId: effIdentity.personId || dirDoc.personId,
+          erpUserId: effIdentity.erpUserId || dirDoc.erpUserId,
+          historicalIds: Array.from(
+            new Set([...(dirDoc.historicalIds || []), ...effIdentity.historicalIds])
+          ),
+          lookupKeys: nextLookupKeys,
+          name: nextName,
+          nameLower: stripAccents(nextName),
+          phone: nextPhone,
+          normalizedPhone: nextNormPhone,
+          email: dirDoc.email || effIdentity.email || '',
+          searchTerms: buildSearchTermsForDirectory({
+            name: nextName,
+            phone: nextPhone,
+            normalizedPhone: nextNormPhone,
+          }),
+          hidden: isHiddenClient,
+          status: isHiddenClient ? 'inactivo' : 'activo',
+          acquisitionDate:
+            nextRegYmd || dirDoc.acquisitionDate || '',
+          bookingSummaries: prevSummaries,
+          ...metrics,
+          updatedAtMs: nowMs,
+          projectionVersion: USERS_PROJECTION_VERSION,
+          statsRegActive: nextRegActive,
+          statsRegYmd: nextRegYmd,
+        };
+
+        return {
+          directoryWrite: { kind: 'set', data: nextDirDoc },
+          ...(matchedClientPayload || priorReg.active !== nextRegActive
+            ? {
+                registrationDeltaInput: {
+                  prevActive: priorReg.active,
+                  prevRegYmd: priorReg.regYmd,
+                  nextActive: nextRegActive,
+                  nextRegYmd,
+                },
+              }
+            : {}),
+          bookingTransitions,
+        };
+      },
+    });
+  }
+
+  const { wroteStats } = await commitDirectoryAndStatsSync({
     complexId: cleanComplexId,
-    transitions: memberTransitions,
     adapter: params.adapter,
     nowMs,
-    writeBuffer,
+    directoryPlans,
+    extraDeleteDocIds,
   });
 
-  await commitWrites(params.adapter, writeBuffer);
   invalidateUsersModuleCache(cleanComplexId, {
-    affectsStats,
+    affectsStats: wroteStats,
     affectsDirectory: true,
     reason: 'booking_synced',
   });
@@ -1165,13 +1140,23 @@ export async function syncBookingProjectionAndStats(params: {
 
 export async function syncPlayedBookingsProjectionBatch(params: {
   complexId: string;
-  bookings: Array<{ id: string; beforeBooking?: Record<string, any> | null; afterBooking: Record<string, any> }>;
+  bookings: Array<{
+    id: string;
+    beforeBooking?: Record<string, any> | null;
+    afterBooking: Record<string, any>;
+  }>;
   adapter: UsersProjectionWriteAdapter;
   temporalContext?: TemporalContext;
   now?: Date;
 }): Promise<void> {
   const cleanComplexId = String(params.complexId || '').trim();
   if (!cleanComplexId || !Array.isArray(params.bookings) || params.bookings.length === 0) return;
+
+  const context = await resolveCachedComplexTemporalContext({
+    complexId: cleanComplexId,
+    temporalContext: params.temporalContext,
+    getComplexData: params.adapter.getComplexData,
+  });
 
   for (const item of params.bookings) {
     if (!item?.id || !item.afterBooking) continue;
@@ -1181,34 +1166,8 @@ export async function syncPlayedBookingsProjectionBatch(params: {
       beforeBooking: item.beforeBooking ?? { ...item.afterBooking, status: 'confirmado' },
       afterBooking: { ...item.afterBooking, status: 'jugado' },
       adapter: params.adapter,
-      temporalContext: params.temporalContext,
+      temporalContext: context,
       now: params.now,
     });
-  }
-}
-
-async function commitWrites(
-  adapter: UsersProjectionWriteAdapter,
-  writes: Array<{
-    kind: 'set' | 'delete';
-    collectionName: string;
-    docId: string;
-    data?: Record<string, any>;
-    merge?: boolean;
-  }>
-): Promise<void> {
-  if (writes.length === 0) return;
-  if (adapter.commitBatchWrites) {
-    await adapter.commitBatchWrites(writes);
-    return;
-  }
-  for (const w of writes) {
-    if (w.kind === 'delete') {
-      if (adapter.deleteDoc) {
-        await adapter.deleteDoc(w.collectionName, w.docId);
-      }
-    } else {
-      await adapter.setDoc(w.collectionName, w.docId, w.data || {}, { merge: w.merge });
-    }
   }
 }

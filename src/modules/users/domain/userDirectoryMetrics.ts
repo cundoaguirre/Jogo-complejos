@@ -11,12 +11,13 @@ import {
   resolveTemporalTimeZone,
   type TemporalContext,
 } from '../../../shared/temporal';
-import type {
-  ComplexUserDirectoryDoc,
-  UserDirectoryListItem,
-  UsersBookingSummaryEntry,
-  UsersCountFilter,
-  UsersDaysInactiveFilter,
+import {
+  USERS_PROJECTION_VERSION,
+  type ComplexUserDirectoryDoc,
+  type UserDirectoryListItem,
+  type UsersBookingSummaryEntry,
+  type UsersCountFilter,
+  type UsersDaysInactiveFilter,
 } from '../types/users.types';
 import {
   buildSearchTermsForDirectory,
@@ -378,6 +379,8 @@ export function buildEmptyDirectoryDoc(params: {
   historicalIds?: string[];
   acquisitionChannel?: string;
   acquisitionDate?: string;
+  statsRegYmd?: string | null;
+  statsRegActive?: boolean;
   createdAtMs?: number;
   nowMs?: number;
 }): ComplexUserDirectoryDoc {
@@ -427,6 +430,13 @@ export function buildEmptyDirectoryDoc(params: {
     sortActivityMs: params.createdAtMs ?? nowMs,
     bookingSummaries: {},
     updatedAtMs: nowMs,
-    projectionVersion: 2,
+    projectionVersion: USERS_PROJECTION_VERSION,
+    statsRegYmd:
+      params.statsRegYmd !== undefined
+        ? params.statsRegYmd
+        : params.acquisitionDate
+        ? params.acquisitionDate
+        : null,
+    statsRegActive: params.statsRegActive ?? false,
   };
 }

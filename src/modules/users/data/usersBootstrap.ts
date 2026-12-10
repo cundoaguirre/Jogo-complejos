@@ -14,7 +14,12 @@ import {
 import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
 import { sharedInFlightCoordinator } from '../../../shared/data';
 import { DEFAULT_COMPLEX_TIMEZONE, type TemporalContext } from '../../../shared/temporal';
-import { buildEmptyStatsBucket, encodeComplexScopeKey } from '../domain/userPeriods';
+import {
+  USERS_TOTAL_PERIOD_KEY,
+  buildEmptyStatsBucket,
+  buildStatsBucketDocId,
+  encodeComplexScopeKey,
+} from '../domain/userPeriods';
 import {
   USERS_PROJECTION_VERSION,
   USERS_STATS_BUCKETS_COLLECTION,
@@ -27,7 +32,6 @@ import {
 } from './usersBackfill';
 import { createFirestoreUsersProjectionWriteAdapter } from './usersProjectionSync';
 import {
-  getUsersCacheEpoch,
   invalidateUsersModuleCache,
   registerUsersBootstrapResetHandler,
 } from './usersSharedCache';
@@ -36,6 +40,7 @@ export interface UsersBootstrapMarkerState {
   exists: boolean;
   projectionVersion: number;
   status?: 'running' | 'completed' | 'failed';
+  needsReconcile?: boolean;
   phase?: string;
   clientsProcessed?: number;
   bookingsProcessed?: number;
@@ -52,10 +57,19 @@ export interface UsersBootstrapAdapter {
   writeAdapter: UsersProjectionWriteAdapter;
 }
 
-const readyEpochByComplex = new Map<string, number>();
+const DEFAULT_USERS_BOOTSTRAP_SCOPE = {};
+const verifiedBootstrapComplexIds = new Set<string>();
 
 export function clearUsersBootstrapSession(): void {
-  readyEpochByComplex.clear();
+  verifiedBootstrapComplexIds.clear();
+}
+
+export function invalidateUsersBootstrapVerification(complexId?: string): void {
+  if (complexId) {
+    verifiedBootstrapComplexIds.delete(String(complexId).trim());
+  } else {
+    verifiedBootstrapComplexIds.clear();
+  }
 }
 
 registerUsersBootstrapResetHandler(() => {
@@ -147,6 +161,7 @@ export function createFirestoreUsersBootstrapAdapter(): UsersBootstrapAdapter {
             data?.status === 'running' || data?.status === 'completed' || data?.status === 'failed'
               ? data.status
               : undefined,
+          needsReconcile: Boolean(data?.needsReconcile),
           phase: typeof data?.phase === 'string' ? data.phase : undefined,
           clientsProcessed:
             typeof data?.clientsProcessed === 'number' ? data.clientsProcessed : undefined,
@@ -212,8 +227,18 @@ export function createFirestoreUsersBootstrapAdapter(): UsersBootstrapAdapter {
 function isMarkerCompleteForCurrentVersion(marker: UsersBootstrapMarkerState): boolean {
   if (!marker.exists) return false;
   if (Number(marker.projectionVersion || 0) < USERS_PROJECTION_VERSION) return false;
+  if (marker.needsReconcile === true) return false;
   if (marker.status === 'running' || marker.status === 'failed') return false;
   return marker.status === 'completed' || marker.status === undefined;
+}
+
+async function isProjectionIntegrityIntact(
+  complexId: string,
+  adapter: UsersBootstrapAdapter
+): Promise<boolean> {
+  const totalBucketId = buildStatsBucketDocId(complexId, 'total', USERS_TOTAL_PERIOD_KEY);
+  const totalSnap = await adapter.writeAdapter.getDoc(USERS_STATS_BUCKETS_COLLECTION, totalBucketId);
+  return totalSnap.exists && Boolean(totalSnap.data);
 }
 
 async function runCheckpointedBackfill(params: {
@@ -236,6 +261,7 @@ async function runCheckpointedBackfill(params: {
     kind: 'backfill_marker',
     projectionVersion: USERS_PROJECTION_VERSION,
     status,
+    needsReconcile: status === 'completed' ? false : true,
     startedAtMs,
     updatedAtMs: Date.now(),
     ...extra,
@@ -276,6 +302,7 @@ async function runCheckpointedBackfill(params: {
       complexId,
       buildBaseMarkerPayload('completed', {
         phase: 'completed',
+        needsReconcile: false,
         clientsProcessed: result.clientsProcessed,
         bookingsProcessed: result.bookingsProcessed,
         writesCommitted: totalPlannedWrites,
@@ -291,6 +318,7 @@ async function runCheckpointedBackfill(params: {
         complexId,
         buildBaseMarkerPayload('failed', {
           phase: 'failed',
+          needsReconcile: true,
           lastError: String(error?.message || error || 'unknown_error').slice(0, 300),
         })
       );
@@ -299,6 +327,28 @@ async function runCheckpointedBackfill(params: {
     }
     throw error;
   }
+}
+
+export async function markComplexUsersNeedsReconcile(params: {
+  complexId: string;
+  reason?: string;
+  bootstrapAdapter?: UsersBootstrapAdapter;
+}): Promise<void> {
+  const cleanComplexId = String(params.complexId || '').trim();
+  if (!cleanComplexId) return;
+
+  verifiedBootstrapComplexIds.delete(cleanComplexId);
+  const adapter = params.bootstrapAdapter ?? createFirestoreUsersBootstrapAdapter();
+  const markerId = buildBackfillMarkerDocId(cleanComplexId);
+  await adapter.writeMarker(cleanComplexId, {
+    ...buildEmptyStatsBucket(cleanComplexId, 'day', `backfill_v${USERS_PROJECTION_VERSION}`, Date.now()),
+    id: markerId,
+    kind: 'backfill_marker',
+    projectionVersion: USERS_PROJECTION_VERSION,
+    needsReconcile: true,
+    reconcileReason: String(params.reason || 'sync_failure').slice(0, 200),
+    updatedAtMs: Date.now(),
+  });
 }
 
 export async function ensureComplexUsersProjectionReady(params: {
@@ -322,28 +372,30 @@ export async function ensureComplexUsersProjectionReady(params: {
     throw err;
   }
 
-  const epoch = getUsersCacheEpoch(cleanComplexId);
-  if (readyEpochByComplex.get(cleanComplexId) === epoch) {
+  if (verifiedBootstrapComplexIds.has(cleanComplexId)) {
     return { mode: 'firestore', backfilled: false };
   }
 
   const adapter = params.bootstrapAdapter ?? createFirestoreUsersBootstrapAdapter();
-  const dedupeKey = `users_module::${cleanComplexId}::ep:${epoch}::bootstrap`;
+  const dedupeKey = `users_module::${cleanComplexId}::bootstrap`;
 
   return sharedInFlightCoordinator.run({
-    scope: adapter,
+    scope: DEFAULT_USERS_BOOTSTRAP_SCOPE,
     key: dedupeKey,
     signal: params.signal,
     abortMessage: 'Inicialización de Usuarios cancelada.',
     task: async () => {
-      if (readyEpochByComplex.get(cleanComplexId) === epoch) {
+      if (verifiedBootstrapComplexIds.has(cleanComplexId)) {
         return { mode: 'firestore', backfilled: false };
       }
 
       const marker = await adapter.readMarker(cleanComplexId);
       if (isMarkerCompleteForCurrentVersion(marker)) {
-        readyEpochByComplex.set(cleanComplexId, epoch);
-        return { mode: 'firestore', backfilled: false };
+        const intact = await isProjectionIntegrityIntact(cleanComplexId, adapter);
+        if (intact) {
+          verifiedBootstrapComplexIds.add(cleanComplexId);
+          return { mode: 'firestore', backfilled: false };
+        }
       }
 
       const result = await runCheckpointedBackfill({
@@ -354,7 +406,7 @@ export async function ensureComplexUsersProjectionReady(params: {
         skipInvalidation: true,
       });
 
-      readyEpochByComplex.set(cleanComplexId, epoch);
+      verifiedBootstrapComplexIds.add(cleanComplexId);
       return { mode: 'firestore', backfilled: true, result };
     },
   });
@@ -381,12 +433,12 @@ export async function reconcileComplexUsersProjection(params: {
     throw err;
   }
 
-  readyEpochByComplex.delete(cleanComplexId);
+  verifiedBootstrapComplexIds.delete(cleanComplexId);
   const adapter = params.bootstrapAdapter ?? createFirestoreUsersBootstrapAdapter();
   const dedupeKey = `users_module::${cleanComplexId}::reconcile`;
 
   return sharedInFlightCoordinator.run({
-    scope: adapter,
+    scope: DEFAULT_USERS_BOOTSTRAP_SCOPE,
     key: dedupeKey,
     signal: params.signal,
     abortMessage: 'Reconciliación de Usuarios cancelada.',
@@ -404,7 +456,7 @@ export async function reconcileComplexUsersProjection(params: {
         affectsDirectory: true,
         reason: 'reconciliation_completed',
       });
-      readyEpochByComplex.set(cleanComplexId, getUsersCacheEpoch(cleanComplexId));
+      verifiedBootstrapComplexIds.add(cleanComplexId);
       return {
         mode: 'firestore',
         reconciled: true,

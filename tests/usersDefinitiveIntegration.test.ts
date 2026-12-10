@@ -204,6 +204,34 @@ function createFullStackInMemoryEnv(
     async getComplexData(complexId) {
       return readDoc('complejos', complexId) || { timeZone: 'America/Argentina/Buenos_Aires' };
     },
+    async findRegisteredClient({ complexId, clientId, normalizedPhone }) {
+      const users = listCol('users').filter((u) => u.complexId === complexId);
+      if (clientId) {
+        const byId = users.find(
+          (u) =>
+            u.id === clientId ||
+            String(u.canonicalId || '').trim() === clientId ||
+            String(u.canonicalUserId || '').trim() === clientId
+        );
+        if (byId) return { id: byId.id, data: byId };
+      }
+      if (normalizedPhone) {
+        const wantedDigits = String(normalizedPhone).replace(/\D/g, '');
+        const byPhone = users.find((u) => {
+          const docDigits = String(u.phone || '').replace(/\D/g, '');
+          return (
+            docDigits &&
+            wantedDigits &&
+            (docDigits === wantedDigits ||
+              (docDigits.length >= 10 &&
+                wantedDigits.length >= 10 &&
+                docDigits.slice(-10) === wantedDigits.slice(-10)))
+          );
+        });
+        if (byPhone) return { id: byPhone.id, data: byPhone };
+      }
+      return null;
+    },
   };
 
   const queryAdapter: UsersDirectoryQueryAdapter = {
@@ -536,6 +564,7 @@ function createFullStackInMemoryEnv(
         exists: true,
         projectionVersion: Number(d.projectionVersion || 0),
         status: d.status,
+        needsReconcile: Boolean(d.needsReconcile),
         phase: d.phase,
         clientsProcessed: d.clientsProcessed,
         bookingsProcessed: d.bookingsProcessed,
@@ -1063,15 +1092,25 @@ test('3. KPI Total exacto (sin sumar buckets, incluye usuarios sin acquisitionDa
     temporalContext: tz,
     adapter: env.statsAdapter,
   });
-  assert.equal(monthRes.snapshot.cards.find((c) => c.key === 'usuarios')?.value, 0);
+  const monthUsuariosCard = monthRes.snapshot.cards.find((c) => c.key === 'usuarios')!;
+  assert.equal(monthUsuariosCard.value, 2); // Stock total siempre en Usuarios
+  assert.equal(monthUsuariosCard.periodAdditions, 0); // Altas de noviembre = 0
+  assert.equal(monthUsuariosCard.periodAdditionsLabel, 'incorporados este mes');
   assert.equal(monthRes.snapshot.cards.find((c) => c.key === 'activos')?.value, 1);
 
-  // Render UI: Total oculta comparativa manteniendo min-h-[16px]
+  const cardsMonthHtml = renderToStaticMarkup(
+    React.createElement(UsersKpiCards, { snapshot: monthRes.snapshot, loading: false })
+  );
+  assert.match(cardsMonthHtml, /\+0/);
+  assert.match(cardsMonthHtml, /incorporados este mes/);
+
+  // Render UI: Total oculta comparativa y fila secundaria manteniendo min-h-[16px]
   const cardsTotalHtml = renderToStaticMarkup(
     React.createElement(UsersKpiCards, { snapshot: totalRes.snapshot, loading: false })
   );
   assert.match(cardsTotalHtml, /min-h-\[16px\]/);
   assert.doesNotMatch(cardsTotalHtml, /anterior/i);
+  assert.doesNotMatch(cardsTotalHtml, /incorporados/i);
 
   const selectorHtml = renderToStaticMarkup(
     React.createElement(UsersPeriodSelector, { value: 'total', onChange: () => {} })
@@ -1366,3 +1405,96 @@ test('5. Backfill endurecido (>250 lotes sin truncado, marker con estado running
     265
   );
 });
+
+test('6. Fallo de sincronización post-commit marca needsReconcile y el siguiente bootstrap auto-repara la proyección', async () => {
+  const now = new Date('2026-11-20T15:00:00Z');
+  const tz = { timeZone: 'America/Argentina/Buenos_Aires' };
+  const env = createFullStackInMemoryEnv(
+    {
+      comp_heal: { timeZone: 'America/Argentina/Buenos_Aires', courts: [{ id: 'c1', name: 'Cancha 1' }] },
+    },
+    now
+  );
+
+  env.seed('users', 'u_heal', {
+    id: 'u_heal',
+    complexId: 'comp_heal',
+    name: 'Paciente Recuperable',
+    phone: '1155880011',
+    createdAt: '2026-11-10T10:00:00.000Z',
+  });
+
+  const boot1 = await ensureComplexUsersProjectionReady({
+    complexId: 'comp_heal',
+    now,
+    temporalContext: tz,
+    bootstrapAdapter: env.makeBootstrapAdapter(),
+  });
+  assert.equal(boot1.backfilled, true);
+
+  // Simular wrapper de firestoreSync: falla onBookingProjectionSync, marca needsReconcile y re-lanza
+  const { markComplexUsersNeedsReconcile } = await import('../src/modules/users');
+  const failingAdapter: BookingMutationAdapter = {
+    ...env.bookingMutationAdapter,
+    onBookingProjectionSync: async ({ complexId }) => {
+      try {
+        throw new Error('Transient Firestore projection timeout');
+      } catch (err) {
+        await markComplexUsersNeedsReconcile({
+          complexId,
+          reason: 'booking_sync_failed',
+          bootstrapAdapter: env.makeBootstrapAdapter(),
+        });
+        throw err;
+      }
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      createBookingWithAdapter(
+        {
+          complexId: 'comp_heal',
+          courtId: 'c1',
+          courtName: 'Cancha 1',
+          date: '2026-11-19',
+          startTime: '20:00',
+          endTime: '21:00',
+          durationMinutes: 60,
+          price: 20000,
+          deposit: 0,
+          status: 'jugado',
+          paymentStatus: 'pagado',
+          userId: 'u_heal',
+          userName: 'Paciente Recuperable',
+          userPhone: '1155880011',
+        },
+        failingAdapter
+      ),
+    /Transient Firestore projection timeout/i
+  );
+
+  const marker = env.readDoc(USERS_STATS_BUCKETS_COLLECTION, buildBackfillMarkerDocId('comp_heal'))!;
+  assert.equal(marker.needsReconcile, true);
+
+  // Siguiente entrada detecta needsReconcile y repara tanto directorio como buckets sin intervención manual
+  const boot2 = await ensureComplexUsersProjectionReady({
+    complexId: 'comp_heal',
+    now,
+    temporalContext: tz,
+    bootstrapAdapter: env.makeBootstrapAdapter(),
+  });
+  assert.equal(boot2.backfilled, true);
+
+  const kpis = await fetchUsersPeriodKpis({
+    complexId: 'comp_heal',
+    period: 'this_month',
+    now,
+    temporalContext: tz,
+    adapter: env.statsAdapter,
+  });
+  assert.equal(kpis.snapshot.cards.find((c) => c.key === 'usuarios')?.value, 1);
+  assert.equal(kpis.snapshot.cards.find((c) => c.key === 'activos')?.value, 1);
+  assert.equal(kpis.snapshot.cards.find((c) => c.key === 'organizadores')?.value, 1);
+});
+

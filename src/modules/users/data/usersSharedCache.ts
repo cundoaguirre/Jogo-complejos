@@ -5,6 +5,8 @@ import {
   sharedInFlightCoordinator,
   sharedQueryPageStore,
 } from '../../../shared/data';
+import { DEFAULT_COMPLEX_TIMEZONE, type TemporalContext } from '../../../shared/temporal';
+import { getCachedComplejoDocSnapshot } from '../../../lib/catalogs/catalogCache';
 import {
   USERS_DIRECTORY_COLLECTION,
   USERS_STATS_BUCKETS_COLLECTION,
@@ -12,6 +14,7 @@ import {
 
 export const USERS_MODULE_NAMESPACE = 'users_directory';
 export const DEFAULT_USERS_CACHE_TTL_MS = 60_000;
+export const DEFAULT_COMPLEX_TEMPORAL_CACHE_TTL_MS = 5 * 60_000;
 
 export interface UsersCacheInvalidationEvent {
   complexId: string;
@@ -28,9 +31,51 @@ type BootstrapResetHandler = () => void;
 const cacheEpochByComplex = new Map<string, number>();
 const listenersByComplex = new Map<string, Set<InvalidationListener>>();
 const bootstrapResetHandlers = new Set<BootstrapResetHandler>();
+const complexTemporalCache = new Map<string, { data: Record<string, any>; cachedAtMs: number }>();
 
 export function registerUsersBootstrapResetHandler(handler: BootstrapResetHandler): void {
   bootstrapResetHandlers.add(handler);
+}
+
+export async function resolveCachedComplexTemporalContext(params: {
+  complexId: string;
+  temporalContext?: TemporalContext;
+  getComplexData?: (complexId: string) => Promise<Record<string, any> | null>;
+  ttlMs?: number;
+}): Promise<TemporalContext> {
+  if (params.temporalContext !== undefined) {
+    return params.temporalContext;
+  }
+
+  const cleanComplexId = normalizeComplexId(params.complexId);
+  if (!cleanComplexId) return DEFAULT_COMPLEX_TIMEZONE;
+
+  const catalogSnap = getCachedComplejoDocSnapshot(cleanComplexId, { allowStale: true });
+  if (catalogSnap?.exists && catalogSnap.data) {
+    return catalogSnap.data;
+  }
+
+  const nowMs = Date.now();
+  const ttlMs = params.ttlMs ?? DEFAULT_COMPLEX_TEMPORAL_CACHE_TTL_MS;
+  const cached = complexTemporalCache.get(cleanComplexId);
+  if (cached && nowMs - cached.cachedAtMs <= ttlMs) {
+    return cached.data;
+  }
+
+  if (params.getComplexData) {
+    const startGen = getSessionGeneration();
+    try {
+      const fetched = await params.getComplexData(cleanComplexId);
+      if (fetched && typeof fetched === 'object' && getSessionGeneration() === startGen) {
+        complexTemporalCache.set(cleanComplexId, { data: fetched, cachedAtMs: Date.now() });
+        return fetched;
+      }
+    } catch {
+      // Fallback safely to default complex timezone on transient complex fetch failure
+    }
+  }
+
+  return cached?.data ?? DEFAULT_COMPLEX_TIMEZONE;
 }
 
 function normalizeComplexId(complexId: string): string {
@@ -120,6 +165,7 @@ export function invalidateUsersModuleCache(
 export function clearUsersModuleCacheSession(): void {
   cacheEpochByComplex.clear();
   listenersByComplex.clear();
+  complexTemporalCache.clear();
   for (const handler of bootstrapResetHandlers) {
     try {
       handler();

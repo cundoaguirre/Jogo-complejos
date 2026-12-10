@@ -113,6 +113,38 @@ export function getStatsGrainKeysForYmd(
   ];
 }
 
+function tryParseSlashDmyToYmd(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  const match = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[\s,T].*)?$/.exec(clean);
+  if (!match) return null;
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  if (
+    !Number.isInteger(day) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(year) ||
+    year < 1900 ||
+    year > 2100 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return null;
+  }
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
 export function resolveRegistrationYmd(
   clientData: Record<string, any>,
   context: TemporalContext = DEFAULT_COMPLEX_TIMEZONE
@@ -125,7 +157,11 @@ export function resolveRegistrationYmd(
     clientData?.registeredAt,
   ];
   for (const cand of candidates) {
-    if (!cand) continue;
+    if (cand === undefined || cand === null || cand === '') continue;
+    const slashYmd = tryParseSlashDmyToYmd(cand);
+    if (slashYmd) {
+      return slashYmd;
+    }
     const ymd = extractCalendarYmdInTimeZone(cand, timeZone);
     if (ymd && /^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
       return ymd;
@@ -230,18 +266,50 @@ export function buildStatsMemberDocId(
   return `${encodeComplexScopeKey(complexId)}__${grain}__${String(periodKey).trim()}__${fnv1aHex(identityKey)}`;
 }
 
+export function formatUsersPeriodAdditionsLabel(period: UsersPeriod, count: number): string {
+  const singular = Math.abs(Math.round(Number(count) || 0)) === 1;
+  switch (period) {
+    case 'today':
+      return singular ? 'incorporado hoy' : 'incorporados hoy';
+    case 'this_week':
+      return singular ? 'incorporado esta semana' : 'incorporados esta semana';
+    case 'last_week':
+      return singular ? 'incorporado semana ant.' : 'incorporados semana ant.';
+    case 'this_month':
+      return singular ? 'incorporado este mes' : 'incorporados este mes';
+    case 'last_month':
+      return singular ? 'incorporado mes ant.' : 'incorporados mes ant.';
+    case 'total':
+    default:
+      return '';
+  }
+}
+
 export function buildUsersKpiSnapshot(params: {
   resolution: UsersPeriodResolution;
   currentBucket: ComplexUserStatsBucketDoc;
   previousBucket: ComplexUserStatsBucketDoc;
+  totalBucket?: ComplexUserStatsBucketDoc;
 }): UsersKpiSnapshot {
-  const { resolution, currentBucket, previousBucket } = params;
+  const { resolution, currentBucket, previousBucket, totalBucket } = params;
   const isTotalPeriod = resolution.period === 'total' || resolution.grain === 'total';
   const compareLabel = isTotalPeriod ? '' : resolution.compareLabel;
 
-  const makeCard = (
-    key: 'usuarios' | 'activos' | 'organizadores',
-    label: 'Usuarios' | 'Activos' | 'Organizadores',
+  const totalRegisteredUsers = Math.max(
+    0,
+    Math.round(
+      Number(totalBucket ? totalBucket.newUsersCount : currentBucket.newUsersCount) || 0
+    )
+  );
+  const periodAdditions = isTotalPeriod
+    ? null
+    : Math.max(0, Math.round(Number(currentBucket.newUsersCount) || 0));
+  const periodAdditionsLabel =
+    periodAdditions === null ? '' : formatUsersPeriodAdditionsLabel(resolution.period, periodAdditions);
+
+  const makeComparisonCard = (
+    key: 'activos' | 'organizadores',
+    label: 'Activos' | 'Organizadores',
     currentVal: number,
     previousVal: number
   ) => {
@@ -279,11 +347,20 @@ export function buildUsersKpiSnapshot(params: {
     compareLabel,
     currentBucket,
     previousBucket,
+    totalBucket,
     timeZone: resolution.timeZone,
     cards: [
-      makeCard('usuarios', 'Usuarios', currentBucket.newUsersCount, previousBucket.newUsersCount),
-      makeCard('activos', 'Activos', currentBucket.activePlayersCount, previousBucket.activePlayersCount),
-      makeCard('organizadores', 'Organizadores', currentBucket.organizersCount, previousBucket.organizersCount),
+      {
+        key: 'usuarios',
+        label: 'Usuarios',
+        value: totalRegisteredUsers,
+        previousValue: 0,
+        badge: null,
+        periodAdditions,
+        periodAdditionsLabel,
+      },
+      makeComparisonCard('activos', 'Activos', currentBucket.activePlayersCount, previousBucket.activePlayersCount),
+      makeComparisonCard('organizadores', 'Organizadores', currentBucket.organizersCount, previousBucket.organizersCount),
     ],
   };
 }

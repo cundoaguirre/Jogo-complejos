@@ -38,11 +38,13 @@ import {
   hydrateDirectoryDocDynamicFields,
   invalidateUsersModuleCache,
   isClientSoftHiddenInComplex,
+  markComplexUsersNeedsReconcile,
   matchesDirectoryItemFilters,
   recomputeDirectoryMetricsFromSummaries,
   resetUsersModuleStateForTests,
   resolveDaysInactiveLastPlayedRange,
   resolveRegisteredClientIdentity,
+  resolveRegistrationYmd,
   resolveSearchQueryToken,
   resolveUsersPeriodToBuckets,
   syncBookingProjectionAndStats,
@@ -51,6 +53,7 @@ import {
   USERS_DIRECTORY_COLLECTION,
   USERS_STATS_BUCKETS_COLLECTION,
   USERS_STATS_MEMBERS_COLLECTION,
+  USERS_TOTAL_PERIOD_KEY,
   type BackfillComplexUsersSourceAdapter,
   type UsersBootstrapAdapter,
   type UsersDirectoryQueryAdapter,
@@ -154,6 +157,71 @@ function createInMemoryUsersHarness(complexConfigs: Record<string, { timeZone?: 
     },
     async getComplexData(complexId) {
       return complexConfigs[complexId] || { timeZone: 'America/Argentina/Buenos_Aires' };
+    },
+    async findRegisteredClient({ complexId, clientId, normalizedPhone }) {
+      const usersCol = getCol('users');
+      const matchesComplex = (d: Record<string, any>) => String(d.complexId || '').trim() === complexId;
+      if (clientId) {
+        const direct = usersCol.get(clientId);
+        if (direct && matchesComplex(direct)) {
+          return { id: clientId, data: structuredClone(direct) };
+        }
+        for (const [id, d] of usersCol.entries()) {
+          if (!matchesComplex(d)) continue;
+          if (
+            String(d.canonicalId || '').trim() === clientId ||
+            String(d.canonicalUserId || '').trim() === clientId
+          ) {
+            return { id, data: structuredClone(d) };
+          }
+        }
+      }
+      if (normalizedPhone) {
+        const wantedDigits = String(normalizedPhone).replace(/\D/g, '');
+        for (const [id, d] of usersCol.entries()) {
+          if (!matchesComplex(d)) continue;
+          const docDigits = String(d.phone || '').replace(/\D/g, '');
+          if (!docDigits || !wantedDigits) continue;
+          if (
+            docDigits === wantedDigits ||
+            (docDigits.length >= 10 && wantedDigits.length >= 10 && docDigits.slice(-10) === wantedDigits.slice(-10))
+          ) {
+            return { id, data: structuredClone(d) };
+          }
+        }
+      }
+      return null;
+    },
+    async runTransaction(fn) {
+      const staged: Array<
+        | { op: 'set'; col: string; id: string; data: Record<string, any>; merge?: boolean }
+        | { op: 'delete'; col: string; id: string }
+      > = [];
+      let wroteAny = false;
+      const result = await fn({
+        async getDoc(colName, docId) {
+          if (wroteAny) {
+            throw new Error('Firestore transactions require all reads to be executed before all writes.');
+          }
+          return writeAdapter.getDoc(colName, docId);
+        },
+        setDoc(colName, docId, data, options) {
+          wroteAny = true;
+          staged.push({ op: 'set', col: colName, id: docId, data: structuredClone(data), merge: options?.merge });
+        },
+        deleteDoc(colName, docId) {
+          wroteAny = true;
+          staged.push({ op: 'delete', col: colName, id: docId });
+        },
+      });
+      for (const s of staged) {
+        if (s.op === 'delete') {
+          await writeAdapter.deleteDoc!(s.col, s.id);
+        } else {
+          await writeAdapter.setDoc(s.col, s.id, s.data, { merge: s.merge });
+        }
+      }
+      return result;
     },
   };
 
@@ -590,8 +658,8 @@ test('4. KPIs por período: 5 períodos, <= 2 lecturas getDoc, deduplicación Ac
   });
 
   assert.equal(res1.fromCache, false);
-  assert.equal(res1.docsRead, 2);
-  assert.equal(h.counters.getDocCalls, 2);
+  assert.equal(res1.docsRead, 3); // cur(month) + prev(month) + total__all
+  assert.equal(h.counters.getDocCalls, 3);
   assert.equal(h.counters.getDocsCalls, 0);
 
   const uCard = res1.snapshot.cards.find((c) => c.key === 'usuarios')!;
@@ -601,7 +669,10 @@ test('4. KPIs por período: 5 períodos, <= 2 lecturas getDoc, deduplicación Ac
   assert.equal(uCard.label, 'Usuarios');
   assert.equal(aCard.label, 'Activos');
   assert.equal(oCard.label, 'Organizadores');
-  assert.equal(uCard.value, 1);
+  assert.equal(uCard.value, 1); // Total histórico en el complejo
+  assert.equal(uCard.periodAdditions, 1); // Incorporado en noviembre (límite TZ AR)
+  assert.equal(uCard.periodAdditionsLabel, 'incorporado este mes');
+  assert.equal(uCard.badge, null);
   assert.equal(aCard.value, 2); // cli_border + Invitado Activo
   assert.equal(oCard.value, 1); // cli_border único organizador
   assert.equal(oCard.badge?.isFavorable, false); // bajó de 2 a 1
@@ -618,6 +689,22 @@ test('4. KPIs por período: 5 períodos, <= 2 lecturas getDoc, deduplicación Ac
   assert.equal(resWarm.fromCache, true);
   assert.equal(resWarm.docsRead, 0);
   assert.equal(h.counters.getDocCalls, 0);
+
+  // Cambiar a 'today' reutiliza total__all cacheado -> solo 2 lecturas (hoy + ayer)
+  h.resetCounters();
+  const resToday = await fetchUsersPeriodKpis({
+    complexId: 'comp_kpi',
+    period: 'today',
+    now,
+    temporalContext: tz,
+    adapter: h.statsAdapter,
+  });
+  assert.equal(resToday.docsRead, 2);
+  assert.equal(h.counters.getDocCalls, 2);
+  const uToday = resToday.snapshot.cards.find((c) => c.key === 'usuarios')!;
+  assert.equal(uToday.value, 1);
+  assert.equal(uToday.periodAdditions, 0);
+  assert.equal(uToday.periodAdditionsLabel, 'incorporados hoy');
 });
 
 test('5. Ciclo reactivo e idempotencia: editar fecha/jugadores, cancelar, eliminar y rollback exacto de lastPlayedYmd', async () => {
@@ -1251,7 +1338,9 @@ test('9. Escenarios 1, 4 y 5: Usuarios preexistentes en /users, jugadores deriva
     bootstrapAdapter,
   });
   assert.equal(backfillCalls, 1);
-  assert.equal(kpis.snapshot.cards.find((c) => c.key === 'usuarios')?.value, 1); // Lucia en Nov
+  const uNovCard = kpis.snapshot.cards.find((c) => c.key === 'usuarios')!;
+  assert.equal(uNovCard.value, 2); // Total stock: Lucia + Mateo
+  assert.equal(uNovCard.periodAdditions, 1); // Solo Lucia en Nov
   assert.equal(kpis.snapshot.cards.find((c) => c.key === 'activos')?.value, 2); // Lucia + Invitado Sin Ficha
   assert.equal(kpis.snapshot.cards.find((c) => c.key === 'organizadores')?.value, 1);
 
@@ -1515,4 +1604,270 @@ test('12. Escenario 8: Validación visual de KPIs, selector de período, fila ú
   assert.match(filtersSrc, /label:\s*'\+50'/);
   assert.match(filtersSrc, /label="Jugados"/);
 });
+
+test('13. Bootstrap concurrency, desacoplamiento de epoch, complejo 0 usuarios y self-healing por needsReconcile o total__all faltante', async () => {
+  const h = createInMemoryUsersHarness();
+  const now = new Date('2026-11-20T15:00:00Z');
+  const tz = { timeZone: 'America/Argentina/Buenos_Aires' };
+  const complexId = 'comp_boot';
+
+  let readMarkerCalls = 0;
+  let backfillExecutions = 0;
+  let storedMarker: Record<string, any> | null = null;
+
+  const makeAdapterInstance = (): UsersBootstrapAdapter => ({
+    async readMarker() {
+      readMarkerCalls += 1;
+      if (!storedMarker) return { exists: false, projectionVersion: 0 };
+      return {
+        exists: true,
+        projectionVersion: Number(storedMarker.projectionVersion || 0),
+        status: storedMarker.status,
+        needsReconcile: Boolean(storedMarker.needsReconcile),
+      };
+    },
+    async writeMarker(_cId, payload) {
+      storedMarker = { ...(storedMarker || {}), ...payload };
+    },
+    sourceAdapter: {
+      async paginateClients({ onBatch }) {
+        backfillExecutions += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        await onBatch([]);
+        return 0;
+      },
+      async paginateBookings({ onBatch }) {
+        await onBatch([]);
+        return 0;
+      },
+    },
+    writeAdapter: h.writeAdapter,
+  });
+
+  // 1) Llamadas concurrentes con DISTINTAS instancias de bootstrapAdapter deduplican el backfill
+  await Promise.all([
+    fetchUsersPeriodKpis({
+      complexId,
+      period: 'today',
+      now,
+      temporalContext: tz,
+      adapter: h.statsAdapter,
+      bootstrapAdapter: makeAdapterInstance(),
+    }),
+    fetchUsersDirectoryPage({
+      complexId,
+      now,
+      temporalContext: tz,
+      adapter: h.queryAdapter,
+      bootstrapAdapter: makeAdapterInstance(),
+    }),
+  ]);
+  assert.equal(backfillExecutions, 1);
+  assert.equal(readMarkerCalls, 1);
+
+  // Complejo con 0 usuarios materializa igual total__all con 0
+  const totalBucketId = buildStatsBucketDocId(complexId, 'total', USERS_TOTAL_PERIOD_KEY);
+  const totalZero = h.readDoc(USERS_STATS_BUCKETS_COLLECTION, totalBucketId);
+  assert.ok(totalZero);
+  assert.equal(totalZero.newUsersCount, 0);
+
+  // 2) invalidateUsersModuleCache NO dispara nueva lectura de marker en sesión verificada
+  invalidateUsersModuleCache(complexId, { affectsStats: true, affectsDirectory: true, reason: 'edit' });
+  await ensureComplexUsersProjectionReady({
+    complexId,
+    now,
+    temporalContext: tz,
+    bootstrapAdapter: makeAdapterInstance(),
+  });
+  assert.equal(readMarkerCalls, 1);
+  assert.equal(backfillExecutions, 1);
+
+  // 3) Si falta total__all tras borrar sesión, detecta pérdida de integridad y re-ejecuta backfill
+  resetUsersModuleStateForTests();
+  await h.writeAdapter.deleteDoc!(USERS_STATS_BUCKETS_COLLECTION, totalBucketId);
+  await ensureComplexUsersProjectionReady({
+    complexId,
+    now,
+    temporalContext: tz,
+    bootstrapAdapter: makeAdapterInstance(),
+  });
+  assert.equal(backfillExecutions, 2);
+  assert.ok(h.readDoc(USERS_STATS_BUCKETS_COLLECTION, totalBucketId));
+
+  // 4) markComplexUsersNeedsReconcile fuerza reconciliación en siguiente entrada
+  await markComplexUsersNeedsReconcile({
+    complexId,
+    reason: 'test_sync_error',
+    bootstrapAdapter: makeAdapterInstance(),
+  });
+  assert.equal(storedMarker?.needsReconcile, true);
+  await ensureComplexUsersProjectionReady({
+    complexId,
+    now,
+    temporalContext: tz,
+    bootstrapAdapter: makeAdapterInstance(),
+  });
+  assert.equal(backfillExecutions, 3);
+  assert.equal(storedMarker?.needsReconcile, false);
+});
+
+test('14. Acompañantes registrados sin canonicalId, eliminación de stats_members en altas, placeholders rechazados y DD/MM/YYYY', async () => {
+  const h = createInMemoryUsersHarness();
+  const now = new Date('2026-11-20T15:00:00Z');
+  const tz = { timeZone: 'America/Argentina/Buenos_Aires' };
+  const complexId = 'comp_comp';
+
+  // Parseo estricto DD/MM/YYYY vs ausencia de fecha
+  assert.equal(resolveRegistrationYmd({ acquisitionDate: '17/11/2026' }, tz), '2026-11-17');
+  assert.equal(resolveRegistrationYmd({ acquisitionDate: '31/02/2026' }, tz), null);
+  assert.equal(resolveRegistrationYmd({ name: 'Sin fecha' }, tz), null);
+
+  // Tres jugadores ya registrados en /users ANTES de haber corrido backfill o directorio
+  h.seed('users', 'cli_org', {
+    id: 'cli_org',
+    complexId,
+    name: 'Organizador Oficial',
+    phone: '1155001001',
+    acquisitionDate: '10/11/2026',
+  });
+  h.seed('users', 'cli_comp_1', {
+    id: 'cli_comp_1',
+    complexId,
+    name: 'Acompañante Uno',
+    phone: '1155001002',
+    canonicalId: 'canon_comp_1',
+    acquisitionDate: '12/11/2026',
+  });
+  h.seed('users', 'cli_comp_2', {
+    id: 'cli_comp_2',
+    complexId,
+    name: 'Acompañante Dos',
+    phone: '1155001003',
+    acquisitionDate: '14/11/2026',
+  });
+
+  // Alta directa de cli_org: NO debe crear docs en complex_user_stats_members
+  await syncClientProjectionAndStats({
+    complexId,
+    client: h.readDoc('users', 'cli_org')!,
+    adapter: h.writeAdapter,
+    temporalContext: tz,
+    now,
+  });
+  assert.equal(h.getCol(USERS_STATS_MEMBERS_COLLECTION).size, 0);
+
+  // Reserva con acompañantes registrados SIN canonicalId en players[] + slot inválido 'Jugador 4' + userId:'nn'
+  await syncBookingProjectionAndStats({
+    complexId,
+    bookingId: 'bk_match',
+    afterBooking: {
+      complexId,
+      date: '2026-11-18',
+      startTime: '20:00',
+      duration: 60,
+      status: 'jugado',
+      userId: 'cli_org',
+      userName: 'Organizador Oficial',
+      userPhone: '1155001001',
+      players: [
+        { id: 'cli_comp_1', userId: 'cli_comp_1', name: 'Acompañante Uno', phone: '' },
+        { name: 'Acompañante Dos', phone: '1155001003' },
+        { userId: 'nn', name: 'Jugador 4', phone: '' },
+      ],
+    },
+    adapter: h.writeAdapter,
+    temporalContext: tz,
+    now,
+  });
+
+  const allDir = Array.from(h.getCol(USERS_DIRECTORY_COLLECTION).values());
+  assert.equal(allDir.length, 3); // Organizador + Comp 1 + Comp 2 (cero derivados duplicados, cero Jugador 4)
+  assert.ok(allDir.every((d) => d.kind === 'registered'));
+  const comp1Doc = allDir.find((d) => d.clientId === 'cli_comp_1')!;
+  const comp2Doc = allDir.find((d) => d.clientId === 'cli_comp_2')!;
+  assert.equal(comp1Doc.playedCount, 1);
+  assert.equal(comp1Doc.statsRegActive, true);
+  assert.equal(comp1Doc.statsRegYmd, '2026-11-12');
+  assert.equal(comp2Doc.playedCount, 1);
+
+  // Si luego se sincroniza el alta formal de cli_comp_1, reutiliza su doc sin duplicar ni sumar dos veces
+  await syncClientProjectionAndStats({
+    complexId,
+    client: h.readDoc('users', 'cli_comp_1')!,
+    adapter: h.writeAdapter,
+    temporalContext: tz,
+    now,
+  });
+  assert.equal(h.getCol(USERS_DIRECTORY_COLLECTION).size, 3);
+  const totalBucket = h.readDoc(
+    USERS_STATS_BUCKETS_COLLECTION,
+    buildStatsBucketDocId(complexId, 'total', USERS_TOTAL_PERIOD_KEY)
+  )!;
+  assert.equal(totalBucket.newUsersCount, 3);
+  assert.equal(totalBucket.activePlayersCount, 3);
+  assert.equal(totalBucket.organizersCount, 1);
+});
+
+test('15. Concurrencia transaccional y medición real de lecturas/escrituras', async () => {
+  const h = createInMemoryUsersHarness();
+  const now = new Date('2026-11-20T15:00:00Z');
+  const tz = { timeZone: 'America/Argentina/Buenos_Aires' };
+  const complexId = 'comp_tx';
+
+  // Serializador realista de runTransaction con retry ante conflicto
+  let txQueue = Promise.resolve();
+  const serializingWriteAdapter: UsersProjectionWriteAdapter = {
+    ...h.writeAdapter,
+    async runTransaction(fn) {
+      const next = txQueue.then(() => h.writeAdapter.runTransaction!(fn));
+      txQueue = next.then(() => undefined, () => undefined);
+      return next;
+    },
+  };
+
+  h.resetCounters();
+  await Promise.all([
+    syncClientProjectionAndStats({
+      complexId,
+      client: {
+        id: 'u_tx_1',
+        complexId,
+        name: 'Tx Uno',
+        phone: '1155002001',
+        acquisitionDate: '2026-11-20',
+      },
+      adapter: serializingWriteAdapter,
+      temporalContext: tz,
+      now,
+    }),
+    syncClientProjectionAndStats({
+      complexId,
+      client: {
+        id: 'u_tx_2',
+        complexId,
+        name: 'Tx Dos',
+        phone: '1155002002',
+        acquisitionDate: '2026-11-20',
+      },
+      adapter: serializingWriteAdapter,
+      temporalContext: tz,
+      now,
+    }),
+  ]);
+
+  const totalBucket = h.readDoc(
+    USERS_STATS_BUCKETS_COLLECTION,
+    buildStatsBucketDocId(complexId, 'total', USERS_TOTAL_PERIOD_KEY)
+  )!;
+  const dayBucket = h.readDoc(
+    USERS_STATS_BUCKETS_COLLECTION,
+    buildStatsBucketDocId(complexId, 'day', '2026-11-20')
+  )!;
+  assert.equal(totalBucket.newUsersCount, 2);
+  assert.equal(dayBucket.newUsersCount, 2);
+  assert.equal(h.getCol(USERS_STATS_MEMBERS_COLLECTION).size, 0);
+  // 2 clientes => 0 writes/reads en stats_members
+  assert.ok(h.counters.writesCount <= 10);
+});
+
 

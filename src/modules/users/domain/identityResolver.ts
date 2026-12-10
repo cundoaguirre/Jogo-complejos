@@ -50,6 +50,37 @@ export function buildDirectoryDocId(complexId: string, identityKey: string): str
   return `${encodeComplexScopeKey(complexId)}__${fnv1aHex(identityKey)}`;
 }
 
+const INVALID_IDENTITY_TOKENS = new Set([
+  '0',
+  'nn',
+  'n/n',
+  'n.n.',
+  'cliente',
+  'invitado',
+  'jugador',
+  'participante',
+  'anon',
+  'anonimo',
+  'anónimo',
+  'null',
+  'undefined',
+  'na',
+  'n/a',
+  '-',
+]);
+
+function isInvalidIdentityToken(raw: unknown): boolean {
+  if (isSyntheticClientId(raw)) return true;
+  const clean = String(raw || '').trim().toLowerCase();
+  return INVALID_IDENTITY_TOKENS.has(clean);
+}
+
+function isPlaceholderOrGenericSlotName(name?: string | null): boolean {
+  if (isGenericPlaceholderName(name)) return true;
+  const clean = stripAccents(String(name || '')).replace(/\s+/g, ' ');
+  return /^(jugador|invitado|participante|cliente|player)\s*#?\d+$/.test(clean);
+}
+
 export function buildLookupKeys(input: {
   clientId?: string | null;
   canonicalId?: string | null;
@@ -63,7 +94,7 @@ export function buildLookupKeys(input: {
 }): string[] {
   const keys = new Set<string>();
   const cleanClientId =
-    input.clientId && !isSyntheticClientId(input.clientId) ? String(input.clientId).trim() : '';
+    input.clientId && !isInvalidIdentityToken(input.clientId) ? String(input.clientId).trim() : '';
   if (cleanClientId) keys.add(`id:${cleanClientId}`);
 
   const canonCandidates = [
@@ -73,7 +104,7 @@ export function buildLookupKeys(input: {
     input.erpUserId,
   ]
     .map((v) => String(v || '').trim())
-    .filter((v) => v && v !== '0' && !isSyntheticClientId(v));
+    .filter((v) => v && !isInvalidIdentityToken(v));
 
   for (const c of canonCandidates) {
     keys.add(`canon:${c}`);
@@ -235,19 +266,29 @@ export function resolveRegisteredClientIdentity(
   }
 
   const clientId =
-    client.id && !isSyntheticClientId(client.id) ? String(client.id).trim() : null;
+    client.id && !isInvalidIdentityToken(client.id) ? String(client.id).trim() : null;
   if (!clientId) return null;
 
+  const pickValidId = (val: unknown): string | null => {
+    const clean = String(val || '').trim();
+    return clean && !isInvalidIdentityToken(clean) ? clean : null;
+  };
+
   const canonicalId =
-    String(client.canonicalId || client.canonicalUserId || client.personId || client.erpUserId || '').trim() ||
+    pickValidId(client.canonicalId) ||
+    pickValidId(client.canonicalUserId) ||
+    pickValidId(client.personId) ||
+    pickValidId(client.erpUserId) ||
     null;
-  const canonicalUserId = String(client.canonicalUserId || canonicalId || '').trim() || null;
-  const personId = String(client.personId || '').trim() || null;
-  const erpUserId = String(client.erpUserId || '').trim() || null;
+  const canonicalUserId = pickValidId(client.canonicalUserId) || canonicalId;
+  const personId = pickValidId(client.personId);
+  const erpUserId = pickValidId(client.erpUserId);
   const rawHist = Array.isArray(client.historicalIds)
-    ? client.historicalIds.map((h: any) => String(h || '').trim()).filter(Boolean)
+    ? client.historicalIds.map((h: any) => String(h || '').trim()).filter((h: string) => h && !isInvalidIdentityToken(h))
     : [];
-  if (client.historicalId) rawHist.push(String(client.historicalId).trim());
+  if (client.historicalId && !isInvalidIdentityToken(client.historicalId)) {
+    rawHist.push(String(client.historicalId).trim());
+  }
   const historicalIds = Array.from(new Set(rawHist));
 
   const phone = String(client.phone || '').trim();
@@ -340,15 +381,15 @@ export function extractResolvedBookingParticipantIdentities(
 function mapExtractedParticipantToIdentity(
   p: ExtractedParticipant
 ): ResolvedParticipantIdentity | null {
-  const cleanRawId = p.rawId && !isSyntheticClientId(p.rawId) ? String(p.rawId).trim() : null;
+  const cleanRawId = p.rawId && !isInvalidIdentityToken(p.rawId) ? String(p.rawId).trim() : null;
   const cleanCanon =
-    p.canonicalId && !isSyntheticClientId(p.canonicalId) ? String(p.canonicalId).trim() : null;
+    p.canonicalId && !isInvalidIdentityToken(p.canonicalId) ? String(p.canonicalId).trim() : null;
   const normPhone = normalizePhoneNumber(p.normPhone || p.rawPhone || '');
   const cleanEmail = normalizeEmail(p.email || '');
   const nameKey = normalizeNameKey(p.name || '');
 
   const hasStrongKey = Boolean(cleanRawId || cleanCanon || normPhone.length >= 7 || cleanEmail);
-  if (!hasStrongKey && (!nameKey || isGenericPlaceholderName(p.name))) {
+  if (!hasStrongKey && (!nameKey || isPlaceholderOrGenericSlotName(p.name))) {
     return null;
   }
 
