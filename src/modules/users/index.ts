@@ -12,6 +12,7 @@ export * from './data/usersBootstrap';
 export * from './data/usersClientService';
 export * from './hooks/useUsersStats';
 export * from './hooks/useUsersDirectory';
+export * from './hooks/useDirectoryClientPicker';
 export { UsersModuleView, type UsersModuleViewProps } from './components/UsersModuleView';
 export { UsersPeriodSelector, type UsersPeriodSelectorProps } from './components/UsersPeriodSelector';
 export { UsersKpiCards, type UsersKpiCardsProps } from './components/UsersKpiCards';

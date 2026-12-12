@@ -12,6 +12,9 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  instrumentedGetDoc,
+  instrumentedGetDocs,
+  instrumentedOnSnapshot,
   sharedEntityStore,
   sharedInFlightCoordinator,
   sharedQueryPageStore,
@@ -77,9 +80,24 @@ export const defaultFinanceQueryAdapter: FinanceQueryAdapter = {
   orderBy: orderBy as FinanceQueryAdapter['orderBy'],
   limit: limit as FinanceQueryAdapter['limit'],
   startAfter: startAfter as FinanceQueryAdapter['startAfter'],
-  getDoc: getDoc as FinanceQueryAdapter['getDoc'],
-  getDocs: getDocs as FinanceQueryAdapter['getDocs'],
-  onSnapshot: onSnapshot as FinanceQueryAdapter['onSnapshot'],
+  getDoc: ((ref: any) =>
+    instrumentedGetDoc(ref, {
+      module: 'finance',
+      operation: 'finance_get_doc',
+      collection: OPERATIONS_COLLECTION_NAME,
+    })) as FinanceQueryAdapter['getDoc'],
+  getDocs: ((q: any) =>
+    instrumentedGetDocs(q, {
+      module: 'finance',
+      operation: 'finance_get_docs',
+      collection: OPERATIONS_COLLECTION_NAME,
+    })) as FinanceQueryAdapter['getDocs'],
+  onSnapshot: ((q: any, onNext: any, onError?: any) =>
+    instrumentedOnSnapshot(q, onNext, onError, {
+      module: 'finance',
+      operation: 'finance_on_snapshot',
+      collection: OPERATIONS_COLLECTION_NAME,
+    })) as FinanceQueryAdapter['onSnapshot'],
   timestampFromMillis: (ms: number) => Timestamp.fromMillis(ms),
 };
 

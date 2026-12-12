@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { sharedEntityStore } from '../../../shared/data';
+import { readTelemetry, sharedEntityStore } from '../../../shared/data';
 import { parseTemporalValue } from '../../../shared/temporal';
-import { formatBookingToMatch, subscribeToBookingsCacheInvalidation, type BookingQueryAdapter } from '../../../lib/bookings';
+import { fetchBookingsByIds, formatBookingToMatch, subscribeToBookingsCacheInvalidation, type BookingQueryAdapter } from '../../../lib/bookings';
 import {
   DEFAULT_FINANCE_CACHE_TTL_MS,
   fetchBookingById,
@@ -787,19 +787,22 @@ export function useFinanceQueries({
         let resolvedExtraBookings: any[] = [];
         if (bookingsPendingHydration.length > 0) {
           const batchIds = bookingsPendingHydration.slice(0, MAX_BATCH_HYDRATIONS);
-          const fetchedBookings = await Promise.all(
-            batchIds.map((bId) =>
-              fetchBookingById(targetId, bId, {
-                adapter: bookingAdapter,
-              })
-                .then((bk) => {
-                  hydratedBookingIdsRef.current.add(bId);
-                  return bk;
-                })
-                .catch(() => null)
-            )
-          );
-          resolvedExtraBookings = fetchedBookings.filter(Boolean);
+          try {
+            const fetchedBookings = await fetchBookingsByIds(targetId, batchIds, {
+              adapter: bookingAdapter,
+              freshnessTtlMs,
+              signal: controller.signal,
+            });
+            for (const bId of batchIds) {
+              hydratedBookingIdsRef.current.add(bId);
+            }
+            resolvedExtraBookings = fetchedBookings.filter(Boolean);
+          } catch (batchErr: any) {
+            if (batchErr?.name === 'AbortError') {
+              throw batchErr;
+            }
+            resolvedExtraBookings = [];
+          }
         }
 
         if (controller.signal.aborted || requestIdRef.current !== requestId) return;
@@ -975,6 +978,13 @@ export function useFinanceQueries({
               timelineAfterMs === undefined || timelineAfterMs < windowStartMs;
 
             if (inWindowMatching.length >= pageSize || !canGoBeforeWindow) {
+              readTelemetry.recordCacheHit({
+                module: 'finance',
+                operation: 'finance_timeline_movements_window_slice',
+                collection: 'financial_movements',
+                complexId: targetId,
+                source: 'finance_window_snapshot',
+              });
               const firstItems = inWindowMatching.slice(0, pageSize);
               const tail = inWindowMatching.slice(pageSize);
               const hasMore = tail.length > 0 || canGoBeforeWindow;
@@ -1260,6 +1270,13 @@ export function useFinanceQueries({
               timelineAfterMs === undefined || timelineAfterMs < windowStartMs;
 
             if (inWindowMatching.length >= pageSize || !canGoBeforeWindow) {
+              readTelemetry.recordCacheHit({
+                module: 'finance',
+                operation: 'finance_timeline_operations_window_slice',
+                collection: 'operations',
+                complexId: targetId,
+                source: 'finance_window_snapshot',
+              });
               const firstItems = inWindowMatching.slice(0, pageSize);
               const tail = inWindowMatching.slice(pageSize);
               const hasMore = tail.length > 0 || canGoBeforeWindow;

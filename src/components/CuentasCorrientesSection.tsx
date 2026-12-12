@@ -26,34 +26,33 @@ import {
   type FinanceQueryAdapter,
 } from '../lib/financeQueries';
 import { sharedEntityStore } from '../shared/data';
-import { useComplexClients } from '../lib/clients';
+import {
+  fetchComplexDebtors,
+  subscribeToClientsCacheInvalidation,
+  type ClientQueryAdapter,
+} from '../lib/clients';
 
 interface CuentasCorrientesSectionProps {
   complexId?: string;
   onNavigateToPOS?: () => void;
   financeQueryAdapter?: FinanceQueryAdapter;
+  clientQueryAdapter?: ClientQueryAdapter;
 }
 
 export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> = ({
   complexId = '',
   onNavigateToPOS,
   financeQueryAdapter,
+  clientQueryAdapter,
 }) => {
   const targetId = String(complexId || '').trim();
 
   const [transactions, setTransactions] = useState<any[]>([]);
+  const [debtorClients, setDebtorClients] = useState<UserType[]>([]);
+  const [isClientsLoading, setIsClientsLoading] = useState(false);
+  const [clientsError, setClientsError] = useState<Error | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [settleError, setSettleError] = useState<string | null>(null);
-
-  const {
-    clients,
-    isLoading: isClientsLoading,
-    error: clientsError,
-    retry: retryClients,
-  } = useComplexClients({
-    complexId: targetId,
-    enabled: Boolean(targetId),
-  });
   
   // Settle modal state
   const [settlingTx, setSettlingTx] = useState<{
@@ -107,25 +106,86 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
     [targetId, financeQueryAdapter]
   );
 
-  // Bounded pending debt fetch + invalidation refresh (0 full /transactions or /users snapshot)
+  const loadComplexDebtors = useCallback(
+    async (signal?: AbortSignal, forceRefresh = false) => {
+      if (!targetId) {
+        setDebtorClients([]);
+        setIsClientsLoading(false);
+        return;
+      }
+      setIsClientsLoading(true);
+      setClientsError(null);
+      try {
+        const res = await fetchComplexDebtors({
+          complexId: targetId,
+          forceRefresh,
+          adapter: clientQueryAdapter,
+          signal,
+        });
+        if (signal?.aborted) return;
+        setDebtorClients(res.debtors as UserType[]);
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || signal?.aborted) return;
+        console.warn('[CuentasCorrientes] Error cargando deudores acotados:', err);
+        setClientsError(err instanceof Error ? err : new Error(String(err || 'Error')));
+      } finally {
+        if (!signal?.aborted) {
+          setIsClientsLoading(false);
+        }
+      }
+    },
+    [targetId, clientQueryAdapter]
+  );
+
+  const retryClients = useCallback(() => {
+    void loadComplexDebtors(undefined, true);
+  }, [loadComplexDebtors]);
+
+  // Bounded pending debt + debtors fetch + invalidation refresh (0 full /transactions or /users snapshot)
   useEffect(() => {
     if (!targetId) {
       setTransactions([]);
+      setDebtorClients([]);
       return;
     }
 
     const controller = new AbortController();
     void loadPendingTransactions(controller.signal);
+    void loadComplexDebtors(controller.signal);
 
-    const unsubInvalidation = subscribeToFinanceCacheInvalidation(targetId, () => {
+    const unsubFinance = subscribeToFinanceCacheInvalidation(targetId, () => {
       void loadPendingTransactions();
+      void loadComplexDebtors();
+    });
+    const unsubClients = subscribeToClientsCacheInvalidation(targetId, () => {
+      void loadComplexDebtors();
     });
 
     return () => {
       controller.abort();
-      unsubInvalidation();
+      unsubFinance();
+      unsubClients();
     };
-  }, [targetId, loadPendingTransactions]);
+  }, [targetId, loadPendingTransactions, loadComplexDebtors]);
+
+  // Clientes conocidos en memoria para resolver nombres sin descargar todo /users
+  const clients = useMemo(() => {
+    const map = new Map<string, UserType>();
+    for (const d of debtorClients) {
+      if (d?.id) map.set(String(d.id), d);
+    }
+    for (const cachedClient of sharedEntityStore.listEntities<UserType>(
+      targetId,
+      'clients',
+      undefined,
+      { allowStale: true, minFidelity: 'raw', touchAccess: false }
+    )) {
+      if (cachedClient?.id && !map.has(String(cachedClient.id))) {
+        map.set(String(cachedClient.id), cachedClient);
+      }
+    }
+    return Array.from(map.values());
+  }, [debtorClients, targetId]);
 
   // Pending fiado transactions
   const pendingFiados = useMemo(() => {
@@ -148,8 +208,8 @@ export const CuentasCorrientesSection: React.FC<CuentasCorrientesSectionProps> =
 
   // Clients with active debt > 0
   const debtors = useMemo(() => {
-    return clients.filter(c => Number(c.debt || 0) > 0);
-  }, [clients]);
+    return debtorClients.filter(c => Number(c.debt || 0) > 0);
+  }, [debtorClients]);
 
   // Total outstanding fiado amount
   const totalOutstanding = useMemo(() => {

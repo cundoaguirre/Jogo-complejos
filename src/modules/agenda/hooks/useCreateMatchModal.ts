@@ -58,8 +58,9 @@ import type {
 } from '../../users/types/users.types';
 
 export function mapDirectoryItemToSelectorUser(item: UserDirectoryListItem): User {
-  const resolvedId = item.clientId
-    ? item.clientId
+  const isRegistered = item.kind === 'registered' && Boolean(item.clientId);
+  const resolvedId = isRegistered
+    ? String(item.clientId)
     : item.normalizedPhone
     ? `derived_phone_${item.normalizedPhone}`
     : `derived_${item.identityKey || item.id}`;
@@ -79,7 +80,7 @@ export function mapDirectoryItemToSelectorUser(item: UserDirectoryListItem): Use
     canonicalName: item.name || undefined,
     historicalId: historicalIds[0] || item.userForModal?.historicalId || undefined,
     historicalIds,
-    isDerived: item.kind === 'derived',
+    isDerived: !isRegistered,
   };
 }
 
@@ -173,9 +174,10 @@ export async function executeQuickAddUserFlow(params: {
 }
 
 export function resolveValidatedBookingHostId(params: {
-  selectedHost?: Pick<User, 'id'> | null;
+  selectedHost?: Pick<User, 'id' | 'isDerived'> | null;
   hostId?: unknown;
   hasPendingPayment?: boolean;
+  assignToCurrentAccount?: boolean;
   isCancelled?: boolean;
 }): string {
   const selectedId =
@@ -192,6 +194,19 @@ export function resolveValidatedBookingHostId(params: {
   }
 
   const resolved = selectedId || (rawHostId && rawHostId !== '0' ? rawHostId : '0');
+
+  if (!params.isCancelled && params.assignToCurrentAccount) {
+    if (
+      !resolved ||
+      resolved === '0' ||
+      resolved.startsWith('derived_') ||
+      Boolean(params.selectedHost?.isDerived)
+    ) {
+      throw new Error(
+        'Para asignar deuda a cuenta corriente es obligatorio asociar una ficha de cliente local válida.'
+      );
+    }
+  }
 
   if (!params.isCancelled && params.hasPendingPayment && (!resolved || resolved === '0')) {
     throw new Error(
@@ -775,8 +790,27 @@ export function useCreateMatchModal({
 
   useEffect(() => {
     const cleanHostId = data?.host_id !== undefined && data?.host_id !== null ? String(data.host_id).trim() : '';
-    if (!isOpen || !isDirectoryMode || !cleanComplexId || !isValidPersistedUserId(cleanHostId)) {
-      if (!cleanHostId || !isValidPersistedUserId(cleanHostId)) {
+    const initialRawHostId = String(initialData?.host_id ?? initialData?.userId ?? '').trim();
+    const isInitialExternalJogoHost = Boolean(
+      initialData?.id &&
+        initialData?.createdSource === 'jogo' &&
+        cleanHostId &&
+        cleanHostId === initialRawHostId
+    );
+    const matchingListedHost =
+      directoryItems.find((item) => item.clientId === cleanHostId) || null;
+    const isUnverifiedDerivedItem =
+      matchingListedHost && matchingListedHost.kind === 'derived';
+
+    if (
+      !isOpen ||
+      !isDirectoryMode ||
+      !cleanComplexId ||
+      !isValidPersistedUserId(cleanHostId) ||
+      isInitialExternalJogoHost ||
+      isUnverifiedDerivedItem
+    ) {
+      if (!cleanHostId || !isValidPersistedUserId(cleanHostId) || isInitialExternalJogoHost || isUnverifiedDerivedItem) {
         setHydratedSelectedHost(null);
       }
       return;
@@ -810,16 +844,31 @@ export function useCreateMatchModal({
           };
         });
       })
-      .catch((err) => {
+      .catch((err: any) => {
         if (!cancelled) {
-          console.warn('[useCreateMatchModal] Error hidratando cliente seleccionado:', err);
+          const code = String(err?.code || '').toLowerCase();
+          if (!code.includes('permission-denied')) {
+            console.warn('[useCreateMatchModal] Error hidratando cliente seleccionado:', err);
+          }
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [isOpen, isDirectoryMode, cleanComplexId, data?.host_id, hydratedSelectedHost, onHydrateClientById]);
+  }, [
+    isOpen,
+    isDirectoryMode,
+    cleanComplexId,
+    data?.host_id,
+    hydratedSelectedHost,
+    onHydrateClientById,
+    initialData?.id,
+    initialData?.createdSource,
+    initialData?.host_id,
+    initialData?.userId,
+    directoryItems,
+  ]);
 
   // Escuchar cambios de orden de métodos emitidos globalmente
   useEffect(() => {

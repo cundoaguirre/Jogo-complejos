@@ -2,9 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_ANALYTICS_BOOKINGS_FAST_LIMIT,
   DEFAULT_ANALYTICS_BOOKINGS_PAGE_SIZE,
+  DEFAULT_ANALYTICS_DIRECTORY_PAGE_SIZE,
   fetchAnalyticsCohortBookings,
+  fetchDirectoryCohortUsers,
   type AnalyticsBookingsCompleteness,
   type AnalyticsCohortBookingsMetrics,
+  type AnalyticsDirectoryCohortsMetrics,
 } from '../../lib/analyticsCohortQueries';
 import {
   DEFAULT_BOOKING_CACHE_TTL_MS,
@@ -13,6 +16,12 @@ import {
   type BookingQueryAdapter,
   type BookingQueryError,
 } from '../../lib/bookings';
+import {
+  DEFAULT_USERS_CACHE_TTL_MS,
+  subscribeToUsersCacheInvalidation,
+  type ComplexUserDirectoryDoc,
+  type UsersDirectoryQueryAdapter,
+} from '../users';
 import type { Match } from '../../types';
 
 export interface UseCohortBookingsParams {
@@ -234,3 +243,211 @@ export function useCohortBookings({
     refresh,
   };
 }
+
+export interface UseCohortDirectoryParams {
+  complexId: string;
+  complexDoc?: any;
+  enabled?: boolean;
+  pageSize?: number;
+  freshnessTtlMs?: number;
+  adapter?: UsersDirectoryQueryAdapter;
+}
+
+export interface UseCohortDirectoryResult {
+  directoryDocs: ComplexUserDirectoryDoc[];
+  hasLoaded: boolean;
+  isLoading: boolean;
+  isPartial: boolean;
+  completeness: 'idle' | AnalyticsBookingsCompleteness;
+  error: Error | null;
+  metrics: AnalyticsDirectoryCohortsMetrics | null;
+  retry: () => void;
+  refresh: (force?: boolean) => void;
+}
+
+interface CohortDirectoryHookState {
+  scopedComplexId: string;
+  directoryDocs: ComplexUserDirectoryDoc[];
+  hasLoaded: boolean;
+  completeness: 'idle' | AnalyticsBookingsCompleteness;
+  metrics: AnalyticsDirectoryCohortsMetrics | null;
+}
+
+function createEmptyCohortDirectoryState(scopedComplexId = ''): CohortDirectoryHookState {
+  return {
+    scopedComplexId,
+    directoryDocs: [],
+    hasLoaded: false,
+    completeness: 'idle',
+    metrics: null,
+  };
+}
+
+/**
+ * Hook desacoplado de cohortes de retención sobre `complex_user_directory`.
+ * Reemplaza las descargas completas de `/users` y `/bookings` en `RetentionStats` y `AnalyticsView`.
+ */
+export function useCohortDirectory({
+  complexId,
+  complexDoc,
+  enabled = true,
+  pageSize = DEFAULT_ANALYTICS_DIRECTORY_PAGE_SIZE,
+  freshnessTtlMs = DEFAULT_USERS_CACHE_TTL_MS,
+  adapter,
+}: UseCohortDirectoryParams): UseCohortDirectoryResult {
+  const targetId = String(complexId || '').trim();
+  const [state, setState] = useState<CohortDirectoryHookState>(() =>
+    createEmptyCohortDirectoryState(targetId)
+  );
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [error, setError] = useState<Error | null>(null);
+  const [reloadNonce, setReloadNonce] = useState<number>(0);
+
+  const requestIdRef = useRef<number>(0);
+  const prevComplexIdRef = useRef<string>(targetId);
+  const pendingForceRefreshRef = useRef<boolean>(false);
+  const complexDocRef = useRef<any>(complexDoc);
+  complexDocRef.current = complexDoc;
+  const enabledRef = useRef<boolean>(enabled);
+  enabledRef.current = enabled;
+
+  const refresh = useCallback((force = false) => {
+    if (force) {
+      pendingForceRefreshRef.current = true;
+    }
+    setReloadNonce((prev) => prev + 1);
+  }, []);
+
+  const retry = useCallback(() => {
+    setError(null);
+    pendingForceRefreshRef.current = true;
+    setReloadNonce((prev) => prev + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!targetId) return;
+    return subscribeToUsersCacheInvalidation(targetId, (event) => {
+      if (enabledRef.current && event.affectsDirectory) {
+        refresh(true);
+      }
+    });
+  }, [targetId, refresh]);
+
+  useEffect(() => {
+    const requestId = ++requestIdRef.current;
+
+    if (prevComplexIdRef.current !== targetId) {
+      prevComplexIdRef.current = targetId;
+      pendingForceRefreshRef.current = false;
+      setState(createEmptyCohortDirectoryState(targetId));
+      setError(null);
+    }
+
+    if (!targetId) {
+      setState(createEmptyCohortDirectoryState(''));
+      setIsLoading(false);
+      setError(null);
+      return;
+    }
+
+    if (!enabled) {
+      setIsLoading(false);
+      return;
+    }
+
+    const forceRefresh = pendingForceRefreshRef.current;
+    pendingForceRefreshRef.current = false;
+
+    const controller = new AbortController();
+    setIsLoading(true);
+    setError(null);
+
+    const run = async () => {
+      try {
+        const res = await fetchDirectoryCohortUsers({
+          complexId: targetId,
+          complexDoc: complexDocRef.current,
+          pageSize,
+          forceRefresh,
+          freshnessTtlMs,
+          signal: controller.signal,
+          adapter,
+          onPartialProgress: (partial) => {
+            if (controller.signal.aborted || requestIdRef.current !== requestId) {
+              return;
+            }
+            setState({
+              scopedComplexId: targetId,
+              directoryDocs: partial.directoryDocs,
+              hasLoaded: false,
+              completeness: 'partial',
+              metrics: {
+                docsRead: partial.docsRead,
+                pagesFetched: partial.pagesFetched,
+                userCount: partial.directoryDocs.length,
+                fromCache: false,
+                completeness: 'partial',
+                usedOverflowPagination: true,
+              },
+            });
+          },
+        });
+
+        if (controller.signal.aborted || requestIdRef.current !== requestId) {
+          return;
+        }
+
+        setState({
+          scopedComplexId: targetId,
+          directoryDocs: res.directoryDocs,
+          hasLoaded: true,
+          completeness: 'complete',
+          metrics: res.metrics,
+        });
+        setError(null);
+      } catch (err: any) {
+        if (
+          controller.signal.aborted ||
+          err?.name === 'AbortError' ||
+          requestIdRef.current !== requestId
+        ) {
+          return;
+        }
+        console.warn('[Analytics] Error obteniendo directorio para cohortes:', err);
+        setError(err instanceof Error ? err : new Error(String(err?.message || 'Error al cargar cohortes')));
+      } finally {
+        if (!controller.signal.aborted && requestIdRef.current === requestId) {
+          setIsLoading(false);
+        }
+      }
+    };
+
+    void run();
+
+    return () => {
+      controller.abort();
+    };
+  }, [targetId, enabled, pageSize, freshnessTtlMs, reloadNonce, adapter]);
+
+  const directoryDocs = useMemo(
+    () => (state.scopedComplexId === targetId ? state.directoryDocs : []),
+    [state.scopedComplexId, state.directoryDocs, targetId]
+  );
+
+  const hasLoaded = state.scopedComplexId === targetId && state.hasLoaded;
+  const completeness = state.scopedComplexId === targetId ? state.completeness : 'idle';
+  const metrics = state.scopedComplexId === targetId ? state.metrics : null;
+
+  return {
+    directoryDocs,
+    hasLoaded,
+    isLoading,
+    isPartial: completeness === 'partial',
+    completeness,
+    error,
+    metrics,
+    retry,
+    refresh,
+  };
+}
+

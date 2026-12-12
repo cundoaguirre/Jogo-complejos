@@ -1386,16 +1386,21 @@ test('BLOQUE 3.1 — Integración completa de clientes (/users) independientes p
       );
       assert.equal(env.store.get('users/u_ownerless_1')?.debt, 1500);
 
-      await fsSync.registerOperationPayment({
-        complexId: compA,
-        operationId: 'op_ownerless',
-        amount: 500,
-        paymentMethod: 'cash',
-        operatorId: 'uid_admin',
-        idempotencyKey: 'op_pay_ownerless',
-      });
-      // La deuda de un documento sin pertenencia demostrable no debe modificarse
+      await assert.rejects(
+        () =>
+          fsSync.registerOperationPayment({
+            complexId: compA,
+            operationId: 'op_ownerless',
+            amount: 500,
+            paymentMethod: 'cash',
+            operatorId: 'uid_admin',
+            idempotencyKey: 'op_pay_ownerless',
+          }),
+        /Acceso denegado/i
+      );
+      // Ni la deuda del documento sin pertenencia ni la operación deben modificarse parcialmente
       assert.equal(env.store.get('users/u_ownerless_1')?.debt, 1500);
+      assert.equal(env.store.get('operations/op_ownerless')?.currentAccountDebtAmount, 1500);
 
       await fsSync.syncUserMetricsWithBookings('u_ownerless_1', '1155550001');
       assert.equal(env.store.get('users/u_ownerless_1')?.totalBookings, undefined);

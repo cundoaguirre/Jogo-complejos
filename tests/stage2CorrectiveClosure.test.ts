@@ -106,9 +106,10 @@ function createInMemoryFirestoreEnv(initialDocs: DocRecord[] = []) {
       const docId = fullPath.slice(prefix.length);
       if (docId.includes('/')) continue;
       const ok = wheres.every((w) => {
-        if (w.op === '==') return val[w.field] === w.value;
-        if (w.op === '>=') return val[w.field] >= w.value;
-        if (w.op === '<=') return val[w.field] <= w.value;
+        const fieldVal = w.field === '__name__' ? docId : val[w.field];
+        if (w.op === '==') return fieldVal === w.value;
+        if (w.op === '>=') return fieldVal >= w.value;
+        if (w.op === '<=') return fieldVal <= w.value;
         return true;
       });
       if (ok) {
@@ -195,7 +196,12 @@ function createInMemoryFirestoreEnv(initialDocs: DocRecord[] = []) {
       const col = segs.slice(0, -1).join('/');
       return { path: segs.join('/'), id, __collection: col };
     },
-    where: (field: string, op: string, value: any) => ({ __kind: 'where', field, op, value }),
+    where: (field: any, op: string, value: any) => ({
+      __kind: 'where',
+      field: typeof field === 'string' ? field : field?.__docId ? '__name__' : String(field),
+      op,
+      value,
+    }),
     orderBy: (field: any, dir: string = 'asc') => ({
       __kind: 'orderBy',
       field: typeof field === 'string' ? field : field?.__docId ? '__name__' : '__name__',

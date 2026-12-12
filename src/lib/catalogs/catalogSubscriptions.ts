@@ -1,8 +1,6 @@
 import {
   collection,
   doc,
-  getDoc,
-  onSnapshot,
   query,
   where,
   writeBatch,
@@ -10,6 +8,8 @@ import {
 } from 'firebase/firestore';
 import {
   getSessionGeneration,
+  instrumentedGetDoc,
+  instrumentedOnSnapshot,
   isSessionGenerationCurrent,
   registerSessionResetHandler,
   sharedInFlightCoordinator,
@@ -190,7 +190,7 @@ export function createDefaultCatalogSubscriptionAdapter(): CatalogSubscriptionAd
   return {
     subscribeComplejoDoc(complexId, onData, onError) {
       const compRef = doc(db, COMPLEJOS_COLLECTION, complexId);
-      return onSnapshot(
+      return instrumentedOnSnapshot(
         compRef,
         (snap) => {
           onData({
@@ -199,19 +199,32 @@ export function createDefaultCatalogSubscriptionAdapter(): CatalogSubscriptionAd
             data: snap.exists() ? snap.data() : null,
           });
         },
-        onError
+        onError,
+        {
+          module: 'catalogs',
+          operation: 'subscribe_complejo_doc',
+          collection: COMPLEJOS_COLLECTION,
+          complexId,
+          isDocumentRef: true,
+        }
       );
     },
     subscribeProducts(complexId, onDocs, onError) {
       const q = query(collection(db, PRODUCTS_COLLECTION), where('complexId', '==', complexId));
-      return onSnapshot(
+      return instrumentedOnSnapshot(
         q,
         (snap) => {
           const docs: CatalogRawRecord[] = [];
           snap.forEach((d) => docs.push({ id: d.id, ...d.data() }));
           onDocs(docs);
         },
-        onError
+        onError,
+        {
+          module: 'catalogs',
+          operation: 'subscribe_products',
+          collection: PRODUCTS_COLLECTION,
+          complexId,
+        }
       );
     },
     subscribeCategoriesByType(complexId, catalogType, onDocs, onError) {
@@ -220,18 +233,29 @@ export function createDefaultCatalogSubscriptionAdapter(): CatalogSubscriptionAd
         where('complexId', '==', complexId),
         where('catalogType', '==', catalogType)
       );
-      return onSnapshot(
+      return instrumentedOnSnapshot(
         q,
         (snap) => {
           const docs: CatalogRawRecord[] = [];
           snap.forEach((d) => docs.push({ id: d.id, ...d.data() }));
           onDocs(docs);
         },
-        onError
+        onError,
+        {
+          module: 'catalogs',
+          operation: `subscribe_categories_${catalogType}`,
+          collection: CATEGORIES_COLLECTION,
+          complexId,
+        }
       );
     },
     async getComplexCounterDoc(complexId) {
-      const snap = await getDoc(doc(db, COMPLEX_COUNTERS_COLLECTION, complexId));
+      const snap = await instrumentedGetDoc(doc(db, COMPLEX_COUNTERS_COLLECTION, complexId), {
+        module: 'catalogs',
+        operation: 'get_complex_counter_doc',
+        collection: COMPLEX_COUNTERS_COLLECTION,
+        complexId,
+      });
       return {
         exists: snap.exists(),
         data: snap.exists() ? snap.data() : null,

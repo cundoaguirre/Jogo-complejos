@@ -2,11 +2,15 @@ import { isSameComplex } from '../../../lib/crmActivityIndex';
 import { resolveExplicitClientOriginComplexId } from '../../../shared/data';
 import { DEFAULT_COMPLEX_TIMEZONE, type TemporalContext } from '../../../shared/temporal';
 import {
+  areIdentityRecordsConflicting,
   buildDirectoryDocId,
   buildLookupKeys,
   buildSearchTermsForDirectory,
   extractResolvedBookingParticipantIdentities,
   isClientSoftHiddenInComplex,
+  isDirectoryDocEligibleForUsersKpi,
+  resolveBookingProvenance,
+  resolveClientProvenance,
   resolveRegisteredClientIdentity,
   stripAccents,
 } from '../domain/identityResolver';
@@ -14,6 +18,7 @@ import {
   buildBookingSummaryEntry,
   buildEmptyDirectoryDoc,
   recomputeDirectoryMetricsFromSummaries,
+  resolveDirectoryDocEffectiveRegYmd,
 } from '../domain/userDirectoryMetrics';
 import {
   buildEmptyStatsBucket,
@@ -105,18 +110,63 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
   let bookingsProcessed = 0;
 
   const directoryByIdentityKey = new Map<string, ComplexUserDirectoryDoc>();
-  const lookupIndex = new Map<string, string>(); // lookupKey -> canonical identityKey
+  const lookupIndex = new Map<string, Set<string>>(); // lookupKey -> Set<canonical identityKey>
 
   const indexDirectoryKeys = (identityKey: string, lookupKeys: string[]) => {
     for (const k of lookupKeys) {
-      lookupIndex.set(k, identityKey);
+      let set = lookupIndex.get(k);
+      if (!set) {
+        set = new Set<string>();
+        lookupIndex.set(k, set);
+      }
+      set.add(identityKey);
     }
   };
 
-  const findExistingIdentityKey = (lookupKeys: string[]): string | null => {
-    for (const k of lookupKeys) {
-      const hit = lookupIndex.get(k);
-      if (hit) return hit;
+  const sortLookupKeysByStrength = (keys: string[]): string[] => {
+    const rank = (k: string): number => {
+      if (k.startsWith('id:')) return 0;
+      if (k.startsWith('canon:')) return 1;
+      if (k.startsWith('phone:')) return 2;
+      if (k.startsWith('hist:')) return 3;
+      if (k.startsWith('email:')) return 4;
+      return 5;
+    };
+    return [...keys].sort((a, b) => rank(a) - rank(b));
+  };
+
+  const findExistingIdentityKey = (
+    lookupKeys: string[],
+    candidate?: {
+      kind?: string | null;
+      clientId?: string | null;
+      canonicalId?: string | null;
+      canonicalUserId?: string | null;
+      personId?: string | null;
+      erpUserId?: string | null;
+      normalizedPhone?: string | null;
+    }
+  ): string | null => {
+    const orderedKeys = sortLookupKeysByStrength(lookupKeys);
+    for (const k of orderedKeys) {
+      const hitSet = lookupIndex.get(k);
+      if (!hitSet || hitSet.size === 0) continue;
+
+      const compatibleHits: string[] = [];
+      for (const hitIdentityKey of hitSet) {
+        const doc = directoryByIdentityKey.get(hitIdentityKey);
+        if (!doc) continue;
+        if (!candidate || !areIdentityRecordsConflicting(candidate, doc)) {
+          compatibleHits.push(hitIdentityKey);
+        }
+      }
+
+      if (compatibleHits.length === 0) continue;
+      // Colisión ambigua sobre email (o clave compartida por 2+ identidades): no fusionar arbitrariamente
+      if (k.startsWith('email:') && (hitSet.size > 1 || compatibleHits.length > 1)) {
+        continue;
+      }
+      return compatibleHits[0];
     }
     return null;
   };
@@ -156,8 +206,9 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
           const isHidden = isClientSoftHiddenInComplex(clientPayload, cleanComplexId);
           const regYmd = resolveRegistrationYmd(clientPayload, context);
           const createdAtMs = resolveCreatedAtMs(clientPayload, context) || nowMs;
+          const clientProvenance = resolveClientProvenance(raw);
 
-          const matchedKey = findExistingIdentityKey(identity.lookupKeys);
+          const matchedKey = findExistingIdentityKey(identity.lookupKeys, identity);
           const targetIdentityKey = matchedKey || identity.identityKey;
           const existing = directoryByIdentityKey.get(targetIdentityKey);
 
@@ -167,6 +218,12 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
           const mergedHist = Array.from(
             new Set([...(existing?.historicalIds || []), ...identity.historicalIds])
           );
+          const resolvedChannel =
+            clientProvenance.acquisitionChannel || existing?.acquisitionChannel || '';
+          const resolvedProvenance =
+            clientProvenance.provenanceSource !== 'unknown'
+              ? clientProvenance.provenanceSource
+              : existing?.provenanceSource || 'unknown';
 
           const docId = buildDirectoryDocId(cleanComplexId, targetIdentityKey);
           const doc: ComplexUserDirectoryDoc = {
@@ -187,7 +244,8 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
                 personId: identity.personId,
                 erpUserId: identity.erpUserId,
                 historicalIds: mergedHist,
-                acquisitionChannel: String(raw.acquisitionChannel || 'WhatsApp'),
+                acquisitionChannel: resolvedChannel,
+                provenanceSource: resolvedProvenance,
                 acquisitionDate: regYmd || '',
                 createdAtMs,
                 nowMs,
@@ -218,7 +276,8 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
             address: String(raw.address || raw.city || existing?.address || ''),
             city: String(raw.city || raw.address || existing?.city || ''),
             preferredFoot: String(raw.preferredFoot || existing?.preferredFoot || ''),
-            acquisitionChannel: String(raw.acquisitionChannel || existing?.acquisitionChannel || 'WhatsApp'),
+            acquisitionChannel: resolvedChannel,
+            provenanceSource: resolvedProvenance,
             acquisitionDate: regYmd || existing?.acquisitionDate || '',
             createdAtMs: existing ? Math.min(existing.createdAtMs, createdAtMs) : createdAtMs,
             hidden: isHidden,
@@ -275,8 +334,16 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
             continue;
           }
 
+          const bookingProvenance = resolveBookingProvenance(booking);
+
           for (const p of participants) {
-            const matchedKey = findExistingIdentityKey(p.lookupKeys);
+            const backfillProbeKeys = Array.from(
+              new Set([
+                ...p.lookupKeys,
+                ...p.historicalIds.map((h) => `id:${h}`),
+              ])
+            );
+            const matchedKey = findExistingIdentityKey(backfillProbeKeys, p);
             const targetKey = matchedKey || p.identityKey;
             let doc = directoryByIdentityKey.get(targetKey);
 
@@ -292,12 +359,30 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
                 normalizedPhone: p.normalizedPhone,
                 email: p.email,
                 lookupKeys: p.lookupKeys,
-                clientId: p.clientId,
+                clientId: null,
                 canonicalId: p.canonicalId,
                 canonicalUserId: p.canonicalUserId,
                 historicalIds: p.historicalIds,
+                acquisitionChannel: bookingProvenance.acquisitionChannel,
+                provenanceSource: bookingProvenance.provenanceSource,
                 nowMs,
               });
+            } else if (doc.kind === 'derived') {
+              if (
+                (!doc.provenanceSource || doc.provenanceSource === 'unknown') &&
+                bookingProvenance.provenanceSource !== 'unknown'
+              ) {
+                doc.provenanceSource = bookingProvenance.provenanceSource;
+              }
+              if (!doc.acquisitionChannel && bookingProvenance.acquisitionChannel) {
+                doc.acquisitionChannel = bookingProvenance.acquisitionChannel;
+              }
+              if (!doc.email && p.email) {
+                doc.email = p.email;
+              }
+              if (!doc.canonicalId && p.canonicalId) {
+                doc.canonicalId = p.canonicalId;
+              }
             }
 
             const summary = buildBookingSummaryEntry({
@@ -378,18 +463,30 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
       now,
       temporalContext: context,
     });
-    const isRegActive = !doc.hidden && doc.kind === 'registered';
-    const regYmd = isRegActive && doc.acquisitionDate ? String(doc.acquisitionDate) : null;
+    const isRegActive = isDirectoryDocEligibleForUsersKpi(doc, cleanComplexId);
+    const regYmd = isRegActive
+      ? resolveDirectoryDocEffectiveRegYmd({
+          kind: doc.kind,
+          clientRegYmd: doc.kind === 'registered' && doc.acquisitionDate ? String(doc.acquisitionDate) : null,
+          existingStatsRegYmd: doc.statsRegYmd,
+          existingAcquisitionDate: doc.acquisitionDate,
+          firstPlayedYmd: metrics.firstPlayedYmd,
+          bookingSummaries: doc.bookingSummaries,
+          preserveEarlierDerivedHistory: doc.kind === 'registered',
+        })
+      : null;
     Object.assign(doc, metrics, {
       updatedAtMs: nowMs,
       projectionVersion: USERS_PROJECTION_VERSION,
       statsRegActive: isRegActive,
       statsRegYmd: regYmd,
+      membershipEligible: isRegActive,
+      ...(regYmd ? { acquisitionDate: regYmd } : {}),
     });
 
     if (doc.hidden) continue;
 
-    if (doc.kind === 'registered') {
+    if (isRegActive) {
       const regGrains: Array<{ grain: UsersStatsGrain; periodKey: string }> = [
         ...(regYmd ? getStatsGrainKeysForYmd(regYmd) : []),
         totalGrain,

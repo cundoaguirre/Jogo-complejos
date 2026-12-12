@@ -36,7 +36,7 @@ import { usePOSCart } from './POSCartContext';
 import { playAddToCartSound, playCashRegisterSound } from '../lib/posAudio';
 import { auth } from '../lib/firebase';
 import { cn } from '../lib/utils';
-import { useComplexClients } from '../lib/clients';
+import { useDirectoryClientPicker } from '../modules/users';
 
 const DEFAULT_PAYMENT_METHODS = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
 const EXPENSE_PAYMENT_METHODS = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
@@ -90,20 +90,31 @@ export const POSModal: React.FC<POSModalProps> = ({
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Clients State (compartido y bajo demanda solo cuando isOpen)
-  const {
-    clients,
-    isLoading: isClientsLoading,
-    error: clientsError,
-    retry: retryClients,
-  } = useComplexClients({
-    complexId: targetId,
-    enabled: Boolean(targetId && isOpen),
-  });
+  // Clients State (directorio paginado y bajo demanda solo al abrir buscador)
   const [selectedClient, setSelectedClient] = useState<User | null>(null);
   const [isClientSearchOpen, setIsClientSearchOpen] = useState(false);
   const [clientSearchText, setClientSearchText] = useState('');
   const clientBoxRef = useRef<HTMLDivElement>(null);
+  const {
+    clients,
+    loading: isClientsLoading,
+    loadingMore: isClientsLoadingMore,
+    hasMore: hasMoreClients,
+    error: clientsError,
+    setSearch: setDirectoryClientSearch,
+    loadMore: loadMoreClients,
+    retry: retryClients,
+    verifySelectedClientForCredit,
+  } = useDirectoryClientPicker({
+    complexId: targetId,
+    enabled: Boolean(targetId && isOpen && isClientSearchOpen),
+    onlyRegistered: true,
+    pageSize: 20,
+  });
+
+  useEffect(() => {
+    setDirectoryClientSearch(clientSearchText);
+  }, [clientSearchText, setDirectoryClientSearch]);
 
   // Payment Methods Order (customizable via drag-and-drop & saved in localStorage)
   const [orderedMethods, setOrderedMethods] = useState<string[]>(() => {
@@ -392,7 +403,7 @@ export const POSModal: React.FC<POSModalProps> = ({
       });
   }, [products, searchQuery, selectedCategories]);
 
-  // Todos los usuarios registrados: unificación completa de propUsers y clientes compartidos (useComplexClients)
+  // Todos los usuarios registrados disponibles en la página/búsqueda actual del selector paginado
   const allAvailableClients = useMemo(() => {
     const map = new Map<string, User>();
     clients.forEach((c) => {
@@ -400,7 +411,7 @@ export const POSModal: React.FC<POSModalProps> = ({
     });
     if (propUsers && Array.isArray(propUsers)) {
       propUsers.forEach((u) => {
-        if (u && u.id && !isUserHiddenForComplex(u, complexId)) {
+        if (u && u.id && !u.isDerived && !isUserHiddenForComplex(u, complexId)) {
           const existing = map.get(String(u.id));
           map.set(String(u.id), { ...existing, ...u });
         }
@@ -409,7 +420,7 @@ export const POSModal: React.FC<POSModalProps> = ({
     return Array.from(map.values()).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   }, [clients, propUsers, complexId]);
 
-  // Filtered clients for quick selection (sin .slice(0, 10), todos disponibles con scroll max-h-28)
+  // Filtered clients for quick selection (sobre los resultados paginados y filtrados en servidor)
   const filteredClients = useMemo(() => {
     if (!clientSearchText.trim()) return allAvailableClients;
     const q = clientSearchText.toLowerCase();
@@ -557,11 +568,29 @@ export const POSModal: React.FC<POSModalProps> = ({
       }));
 
       const hasClient = Boolean(selectedClient && selectedClient.id);
-      const resolvedClientName = (hasClient && selectedClient?.name && !isGenericClientPlaceholder(selectedClient.name))
+      let resolvedClientName = (hasClient && selectedClient?.name && !isGenericClientPlaceholder(selectedClient.name))
         ? selectedClient.name.trim()
         : (hasClient ? (selectedClient?.name || 'NN') : 'NN');
       const resolvedClientId = hasClient ? String(selectedClient!.id) : null;
-      const resolvedClientPhone = selectedClient?.phone ? String(selectedClient.phone).trim() : '';
+      let resolvedClientPhone = selectedClient?.phone ? String(selectedClient.phone).trim() : '';
+
+      if (fiadoAmount > 0) {
+        const creditVerification = await verifySelectedClientForCredit(resolvedClientId);
+        if (!creditVerification.ok || !creditVerification.client) {
+          setSaleError(
+            creditVerification.message ||
+              'El cliente seleccionado no tiene una ficha local válida para imputar deuda.'
+          );
+          setIsSubmitting(false);
+          return;
+        }
+        if (creditVerification.client.name && !isGenericClientPlaceholder(creditVerification.client.name)) {
+          resolvedClientName = creditVerification.client.name.trim();
+        }
+        if (creditVerification.client.phone) {
+          resolvedClientPhone = String(creditVerification.client.phone).trim();
+        }
+      }
 
       const result = await createOperationWithInitialPayment({
         complexId: targetId,
@@ -1803,31 +1832,48 @@ export const POSModal: React.FC<POSModalProps> = ({
                             {isClientsLoading ? 'Cargando clientes...' : 'No se encontraron clientes'}
                           </p>
                         ) : (
-                          filteredClients.map((client, cIdx) => (
-                            <div
-                              key={`client-opt-${client.id || cIdx}-${cIdx}`}
-                              onClick={() => {
-                                setSelectedClient(client);
-                                setIsClientSearchOpen(false);
-                                setClientSearchText('');
-                              }}
-                              className="p-2 hover:bg-[#EEF1FF] dark:hover:bg-slate-700/60 rounded-lg flex items-center justify-between cursor-pointer transition-colors"
-                            >
-                              <div>
-                                <span className="font-bold text-gray-900 dark:text-white block">
-                                  {client.name}
-                                </span>
-                                <span className="text-[11px] text-[#129D44]">
-                                  {client.phone || '-'}
-                                </span>
+                          <>
+                            {filteredClients.map((client, cIdx) => (
+                              <div
+                                key={`client-opt-${client.id || cIdx}-${cIdx}`}
+                                onClick={() => {
+                                  setSelectedClient(client);
+                                  setIsClientSearchOpen(false);
+                                  setClientSearchText('');
+                                }}
+                                className="p-2 hover:bg-[#EEF1FF] dark:hover:bg-slate-700/60 rounded-lg flex items-center justify-between cursor-pointer transition-colors"
+                              >
+                                <div>
+                                  <span className="font-bold text-gray-900 dark:text-white block">
+                                    {client.name}
+                                  </span>
+                                  <span className="text-[11px] text-[#129D44]">
+                                    {client.phone || '-'}
+                                  </span>
+                                </div>
+                                {Number(client.debt || 0) > 0 && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 text-rose-700">
+                                    Debe ${Number(client.debt).toLocaleString()}
+                                  </span>
+                                )}
                               </div>
-                              {Number(client.debt || 0) > 0 && (
-                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 text-rose-700">
-                                  Debe ${Number(client.debt).toLocaleString()}
-                                </span>
-                              )}
-                            </div>
-                          ))
+                            ))}
+                            {hasMoreClients && (
+                              <div className="pt-1.5 text-center">
+                                <button
+                                  type="button"
+                                  disabled={isClientsLoadingMore}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void loadMoreClients();
+                                  }}
+                                  className="w-full py-1.5 text-[11px] font-bold text-[#062EFC] hover:bg-[#EEF1FF] rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  {isClientsLoadingMore ? 'Cargando...' : 'Cargar más clientes'}
+                                </button>
+                              </div>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>

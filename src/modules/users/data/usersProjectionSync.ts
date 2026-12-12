@@ -2,8 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
-  getDoc,
-  getDocs,
+  documentId,
   limit,
   query,
   runTransaction,
@@ -12,7 +11,16 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
-import { fetchClientById, findClientByPhone } from '../../../lib/clients/clientQueries';
+import { instrumentedGetDoc, instrumentedGetDocs } from '../../../shared/data';
+import {
+  fetchClientById,
+  findClientByPhone,
+  getCachedClientById,
+  isClientAccessibleToComplex,
+  isSyntheticClientId,
+  upsertClientInCache,
+  type ClientRawRecord,
+} from '../../../lib/clients';
 import { getCachedComplejoDocSnapshot } from '../../../lib/catalogs/catalogCache';
 import { isGenericPlaceholderName } from '../../../lib/crmActivityIndex';
 import {
@@ -20,19 +28,25 @@ import {
   type TemporalContext,
 } from '../../../shared/temporal';
 import {
+  areIdentityRecordsConflicting,
   buildDirectoryDocId,
   buildLookupKeys,
   buildSearchTermsForDirectory,
   extractResolvedBookingParticipantIdentities,
   isClientSoftHiddenInComplex,
+  isDirectoryDocEligibleForUsersKpi,
+  resolveBookingProvenance,
+  resolveClientProvenance,
   resolveRegisteredClientIdentity,
   stripAccents,
   type ResolvedParticipantIdentity,
+  type UserProvenanceSource,
 } from '../domain/identityResolver';
 import {
   buildBookingSummaryEntry,
   buildEmptyDirectoryDoc,
   recomputeDirectoryMetricsFromSummaries,
+  resolveDirectoryDocEffectiveRegYmd,
 } from '../domain/userDirectoryMetrics';
 import {
   getStatsGrainKeysForYmd,
@@ -58,11 +72,15 @@ import {
   type DirectoryProjectionPlan,
 } from './usersStatsSync';
 
-function rethrowIfPermissionDenied(error: any, op: OperationType, path: string): never {
-  if (
+function isPermissionDeniedError(error: any): boolean {
+  return (
     error?.code === 'permission-denied' ||
     String(error?.message || '').toLowerCase().includes('missing or insufficient permissions')
-  ) {
+  );
+}
+
+function rethrowIfPermissionDenied(error: any, op: OperationType, path: string): never {
+  if (isPermissionDeniedError(error)) {
     handleFirestoreError(error, op, path);
   }
   throw error;
@@ -73,7 +91,11 @@ export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWri
     db,
     async getDoc(colName, docId) {
       try {
-        const snap = await getDoc(doc(db, colName, docId));
+        const snap = await instrumentedGetDoc(doc(db, colName, docId), {
+          module: 'users',
+          operation: 'projection_get_doc',
+          collection: colName,
+        });
         return {
           exists: snap.exists(),
           id: snap.id,
@@ -116,7 +138,12 @@ export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWri
             where('lookupKeys', 'array-contains-any', ch),
             limit(limitCount)
           );
-          const snap = await getDocs(q);
+          const snap = await instrumentedGetDocs(q, {
+            module: 'users',
+            operation: 'projection_query_lookup_keys',
+            collection: colName,
+            complexId,
+          });
           for (const s of snap.docs) {
             if (!seen.has(s.id)) {
               seen.set(s.id, s.data() as Record<string, any>);
@@ -128,27 +155,9 @@ export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWri
         rethrowIfPermissionDenied(error, OperationType.LIST, colName);
       }
     },
-    async findRegisteredClient({ complexId, clientId, canonicalId, normalizedPhone }) {
+    async findRegisteredClient({ complexId, clientId, canonicalId, normalizedPhone, email }) {
       const cleanComplexId = String(complexId || '').trim();
       if (!cleanComplexId) return null;
-
-      if (clientId) {
-        try {
-          const byId = await fetchClientById({
-            complexId: cleanComplexId,
-            clientId,
-            allowHidden: true,
-          });
-          if (byId.found && byId.client) {
-            return {
-              id: String(byId.client.id || clientId),
-              data: byId.client as Record<string, any>,
-            };
-          }
-        } catch (err: any) {
-          rethrowIfPermissionDenied(err, OperationType.GET, `users/${clientId}`);
-        }
-      }
 
       if (normalizedPhone || canonicalId) {
         try {
@@ -166,6 +175,126 @@ export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWri
           }
         } catch (err: any) {
           rethrowIfPermissionDenied(err, OperationType.LIST, 'users');
+        }
+      }
+
+      const cleanClientId = String(clientId || '').trim();
+      if (cleanClientId && !isSyntheticClientId(cleanClientId)) {
+        const cached = getCachedClientById(cleanComplexId, cleanClientId, { allowStale: true });
+        if (cached && isClientAccessibleToComplex(cached, cleanComplexId)) {
+          return {
+            id: String(cached.id || cleanClientId),
+            data: cached as Record<string, any>,
+          };
+        }
+        try {
+          const scopedSnap = await instrumentedGetDocs(
+            query(
+              collection(db, 'users'),
+              where('complexId', '==', cleanComplexId),
+              where(documentId(), '==', cleanClientId),
+              limit(1)
+            ),
+            {
+              module: 'users',
+              operation: 'projection_find_registered_by_id',
+              collection: 'users',
+              complexId: cleanComplexId,
+            }
+          );
+          if (!scopedSnap.empty) {
+            const d = scopedSnap.docs[0];
+            const raw = { id: d.id, ...d.data() } as ClientRawRecord;
+            if (isClientAccessibleToComplex(raw, cleanComplexId)) {
+              upsertClientInCache(cleanComplexId, raw, {
+                provenance: 'point_lookup',
+                forceOverwrite: false,
+              });
+              return { id: String(d.id), data: raw as Record<string, any> };
+            }
+          }
+          return null;
+        } catch (err: any) {
+          const code = String(err?.code || '').toLowerCase();
+          const msg = String(err?.message || '').toLowerCase();
+          if (isPermissionDeniedError(err)) {
+            return null;
+          }
+          if (code === 'failed-precondition' || msg.includes('index')) {
+            try {
+              const byId = await fetchClientById({
+                complexId: cleanComplexId,
+                clientId: cleanClientId,
+                allowHidden: true,
+              });
+              if (byId.found && byId.client) {
+                return {
+                  id: String(byId.client.id || cleanClientId),
+                  data: byId.client as Record<string, any>,
+                };
+              }
+            } catch (fbErr: any) {
+              if (!isPermissionDeniedError(fbErr)) {
+                rethrowIfPermissionDenied(fbErr, OperationType.GET, `users/${cleanClientId}`);
+              }
+            }
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      const rawEmail = String(email || '').trim();
+      const cleanEmail = rawEmail.toLowerCase();
+      if (cleanEmail && cleanEmail.includes('@') && !cleanEmail.includes('@sin-correo.com')) {
+        try {
+          const emailQueries = Array.from(new Set([cleanEmail, rawEmail].filter(Boolean)));
+          const emailMatches = new Map<string, ClientRawRecord>();
+          for (const candidateEmail of emailQueries) {
+            const emailSnap = await instrumentedGetDocs(
+              query(
+                collection(db, 'users'),
+                where('complexId', '==', cleanComplexId),
+                where('email', '==', candidateEmail),
+                limit(5)
+              ),
+              {
+                module: 'users',
+                operation: 'projection_find_registered_by_email',
+                collection: 'users',
+                complexId: cleanComplexId,
+              }
+            );
+            for (const d of emailSnap.docs) {
+              const raw = { id: d.id, ...d.data() } as ClientRawRecord;
+              if (isClientAccessibleToComplex(raw, cleanComplexId)) {
+                emailMatches.set(String(d.id), raw);
+              }
+            }
+          }
+          if (emailMatches.size === 1) {
+            const uniqueMatch = Array.from(emailMatches.values())[0];
+            upsertClientInCache(cleanComplexId, uniqueMatch, {
+              provenance: 'point_lookup',
+              forceOverwrite: false,
+            });
+            return {
+              id: String(uniqueMatch.id),
+              data: uniqueMatch as Record<string, any>,
+            };
+          }
+          // Más de 1 ficha distinta con el mismo email => colisión ambigua, no fusionar
+          return null;
+        } catch (err: any) {
+          if (isPermissionDeniedError(err)) {
+            return null;
+          }
+          const code = String(err?.code || '').toLowerCase();
+          const msg = String(err?.message || '').toLowerCase();
+          if (code === 'failed-precondition' || msg.includes('index')) {
+            return null;
+          }
+          throw err;
         }
       }
 
@@ -230,7 +359,12 @@ export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWri
         return cached.data;
       }
       try {
-        const snap = await getDoc(doc(db, 'complejos', complexId));
+        const snap = await instrumentedGetDoc(doc(db, 'complejos', complexId), {
+          module: 'users',
+          operation: 'projection_get_complejo',
+          collection: 'complejos',
+          complexId,
+        });
         return snap.exists() ? (snap.data() as Record<string, any>) : null;
       } catch (error) {
         rethrowIfPermissionDenied(error, OperationType.GET, `complejos/${complexId}`);
@@ -279,14 +413,23 @@ function mergeTwoDirectoryDocs(
     ...(source.bookingSummaries || {}),
     ...(target.bookingSummaries || {}),
   };
+  const mergedKind: 'registered' | 'derived' =
+    target.kind === 'registered' || source.kind === 'registered' ? 'registered' : 'derived';
+  const resolvedRegisteredClientId =
+    (target.kind === 'registered' ? target.clientId : null) ||
+    (source.kind === 'registered' ? source.clientId : null) ||
+    target.clientId ||
+    source.clientId ||
+    null;
+  const clientId = mergedKind === 'registered' ? resolvedRegisteredClientId : null;
   const historicalIds = Array.from(
     new Set([
       ...(source.historicalIds || []),
       ...(target.historicalIds || []),
-      ...(source.clientId && source.clientId !== target.clientId ? [source.clientId] : []),
+      ...(source.clientId && source.clientId !== clientId ? [source.clientId] : []),
+      ...(mergedKind === 'derived' && target.clientId ? [target.clientId] : []),
     ])
   );
-  const clientId = target.clientId || source.clientId || null;
   const canonicalId = target.canonicalId || source.canonicalId || null;
   const canonicalUserId = target.canonicalUserId || source.canonicalUserId || canonicalId;
   const personId = target.personId || source.personId || null;
@@ -327,10 +470,16 @@ function mergeTwoDirectoryDocs(
     ? sourceReg.regYmd
     : target.statsRegYmd ?? source.statsRegYmd ?? null;
 
+  const mergedProvenance =
+    target.provenanceSource && target.provenanceSource !== 'unknown'
+      ? target.provenanceSource
+      : source.provenanceSource || 'unknown';
+  const mergedChannel = target.acquisitionChannel || source.acquisitionChannel || '';
+
   return {
     ...source,
     ...target,
-    kind: target.kind === 'registered' || source.kind === 'registered' ? 'registered' : 'derived',
+    kind: mergedKind,
     clientId,
     canonicalId,
     canonicalUserId,
@@ -343,6 +492,8 @@ function mergeTwoDirectoryDocs(
     phone,
     normalizedPhone,
     email,
+    acquisitionChannel: mergedChannel,
+    provenanceSource: mergedProvenance,
     searchTerms: buildSearchTermsForDirectory({
       name,
       phone,
@@ -355,7 +506,34 @@ function mergeTwoDirectoryDocs(
     projectionVersion: USERS_PROJECTION_VERSION,
     statsRegActive,
     statsRegYmd,
+    membershipEligible: isDirectoryDocEligibleForUsersKpi({
+      complexId: target.complexId || source.complexId,
+      kind: mergedKind,
+      clientId,
+      identityKey: target.identityKey || source.identityKey,
+      canonicalId,
+      canonicalUserId,
+      personId,
+      erpUserId,
+      normalizedPhone,
+      phone,
+      email,
+      name,
+      hidden: target.hidden ?? source.hidden,
+      status: target.status ?? source.status,
+    }),
   };
+}
+
+function hasIncompatibleDirectoryPair(docs: ComplexUserDirectoryDoc[]): boolean {
+  for (let i = 0; i < docs.length; i += 1) {
+    for (let j = i + 1; j < docs.length; j += 1) {
+      if (areIdentityRecordsConflicting(docs[i], docs[j])) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 async function resolveOrBuildDirectoryDoc(params: {
@@ -364,6 +542,8 @@ async function resolveOrBuildDirectoryDoc(params: {
   adapter: UsersProjectionWriteAdapter;
   nowMs: number;
   temporalContext?: TemporalContext;
+  isExternalBookingSource?: boolean;
+  bookingProvenance?: { provenanceSource: UserProvenanceSource; acquisitionChannel: string };
 }): Promise<{
   doc: ComplexUserDirectoryDoc;
   obsoleteDocIds: string[];
@@ -371,23 +551,44 @@ async function resolveOrBuildDirectoryDoc(params: {
   effectiveIdentity: ResolvedParticipantIdentity;
   matchedRegisteredClient: { id: string; data: Record<string, any> } | null;
 }> {
-  const { complexId, identity, adapter, nowMs, temporalContext } = params;
+  const {
+    complexId,
+    identity,
+    adapter,
+    nowMs,
+    temporalContext,
+    isExternalBookingSource,
+    bookingProvenance,
+  } = params;
   let effectiveIdentity = identity;
   let matchedRegisteredClient: { id: string; data: Record<string, any> } | null = null;
 
   const directDocId = buildDirectoryDocId(complexId, effectiveIdentity.identityKey);
+  const directoryProbeKeys = Array.from(
+    new Set([
+      ...effectiveIdentity.lookupKeys,
+      ...(effectiveIdentity.kind === 'derived'
+        ? effectiveIdentity.historicalIds.map((h) => `id:${h}`)
+        : []),
+    ])
+  );
 
   const matches = await adapter.queryByLookupKeys(
     USERS_DIRECTORY_COLLECTION,
     complexId,
-    effectiveIdentity.lookupKeys,
+    directoryProbeKeys,
     10
   );
 
   const byId = new Map<string, ComplexUserDirectoryDoc>();
   for (const m of matches) {
-    if (String(m.data?.complexId || '').trim() === complexId) {
-      byId.set(m.id, { id: m.id, ...(m.data as any) } as ComplexUserDirectoryDoc);
+    if (String(m.data?.complexId || '').trim() !== complexId) continue;
+    const candidateDoc = { id: m.id, ...(m.data as any) } as ComplexUserDirectoryDoc;
+    if (
+      candidateDoc.id === directDocId ||
+      !areIdentityRecordsConflicting(effectiveIdentity, candidateDoc)
+    ) {
+      byId.set(m.id, candidateDoc);
     }
   }
 
@@ -398,26 +599,46 @@ async function resolveOrBuildDirectoryDoc(params: {
       directSnap.data &&
       String(directSnap.data.complexId || '').trim() === complexId
     ) {
-      byId.set(directSnap.id, { id: directSnap.id, ...(directSnap.data as any) } as ComplexUserDirectoryDoc);
+      byId.set(directSnap.id, {
+        id: directSnap.id,
+        ...(directSnap.data as any),
+      } as ComplexUserDirectoryDoc);
+    }
+  }
+
+  // Detectar ambigüedad de colisión (p. ej. 2 fichas distintas con mismo email y distinta persona)
+  let ambiguousMatchDetected = false;
+  const nonConflictingMatchedList = Array.from(byId.values());
+  if (nonConflictingMatchedList.length > 1 && hasIncompatibleDirectoryPair(nonConflictingMatchedList)) {
+    ambiguousMatchDetected = true;
+    const directHit = byId.get(directDocId) || null;
+    byId.clear();
+    if (directHit) {
+      byId.set(directHit.id, directHit);
     }
   }
 
   // If participant resolved as 'derived' and directory has no 'registered' doc yet,
-  // verify /users (source of truth) within complexId so existing registered companions
-  // never spawn duplicate derived rows (e.g. when players[] omits canonicalId or predates backfill).
+  // verify /users within complexId. For external Jogo bookings, never run speculative
+  // point reads by external booking userId; only lookup by scoped phone/canonicalId/email.
   const hasRegisteredDirMatch = Array.from(byId.values()).some((d) => d.kind === 'registered');
+  const candidateLocalClientId =
+    !isExternalBookingSource
+      ? effectiveIdentity.clientId || effectiveIdentity.historicalIds[0] || null
+      : null;
   if (
     effectiveIdentity.kind === 'derived' &&
     !hasRegisteredDirMatch &&
+    !ambiguousMatchDetected &&
     adapter.findRegisteredClient &&
-    (effectiveIdentity.clientId ||
+    (candidateLocalClientId ||
       effectiveIdentity.canonicalId ||
       effectiveIdentity.normalizedPhone.length >= 7 ||
       effectiveIdentity.email)
   ) {
     const clientMatch = await adapter.findRegisteredClient({
       complexId,
-      clientId: effectiveIdentity.clientId,
+      clientId: candidateLocalClientId,
       canonicalId: effectiveIdentity.canonicalId,
       normalizedPhone: effectiveIdentity.normalizedPhone,
       email: effectiveIdentity.email,
@@ -427,7 +648,7 @@ async function resolveOrBuildDirectoryDoc(params: {
         { id: clientMatch.id, ...clientMatch.data },
         complexId
       );
-      if (regIdentity) {
+      if (regIdentity && !areIdentityRecordsConflicting(effectiveIdentity, regIdentity)) {
         matchedRegisteredClient = { id: clientMatch.id, data: clientMatch.data };
         effectiveIdentity = {
           ...regIdentity,
@@ -443,8 +664,10 @@ async function resolveOrBuildDirectoryDoc(params: {
           10
         );
         for (const m of regMatches) {
-          if (String(m.data?.complexId || '').trim() === complexId) {
-            byId.set(m.id, { id: m.id, ...(m.data as any) } as ComplexUserDirectoryDoc);
+          if (String(m.data?.complexId || '').trim() !== complexId) continue;
+          const candidateDoc = { id: m.id, ...(m.data as any) } as ComplexUserDirectoryDoc;
+          if (!areIdentityRecordsConflicting(effectiveIdentity, candidateDoc)) {
+            byId.set(m.id, candidateDoc);
           }
         }
         const regDirectDocId = buildDirectoryDocId(complexId, effectiveIdentity.identityKey);
@@ -479,6 +702,9 @@ async function resolveOrBuildDirectoryDoc(params: {
     const createdAtMs = clientPayload
       ? resolveCreatedAtMs(clientPayload, temporalContext) || nowMs
       : nowMs;
+    const provenance = clientPayload
+      ? resolveClientProvenance(clientPayload)
+      : bookingProvenance ?? { provenanceSource: 'unknown' as const, acquisitionChannel: '' };
 
     const emptyDoc = buildEmptyDirectoryDoc({
       id: targetDirectDocId,
@@ -496,12 +722,12 @@ async function resolveOrBuildDirectoryDoc(params: {
       personId: effectiveIdentity.personId,
       erpUserId: effectiveIdentity.erpUserId,
       historicalIds: effectiveIdentity.historicalIds,
-      acquisitionChannel: clientPayload
-        ? String(clientPayload.acquisitionChannel || 'WhatsApp')
-        : 'Jogo',
+      acquisitionChannel: provenance.acquisitionChannel,
+      provenanceSource: provenance.provenanceSource,
       acquisitionDate: regYmd || '',
       statsRegYmd: null,
       statsRegActive: false,
+      membershipEligible: false,
       createdAtMs,
       nowMs,
     });
@@ -535,6 +761,9 @@ async function resolveOrBuildDirectoryDoc(params: {
   let primary = allDocs[0];
   const obsoleteDocIds: string[] = [];
   for (let i = 1; i < allDocs.length; i += 1) {
+    if (areIdentityRecordsConflicting(primary, allDocs[i])) {
+      continue;
+    }
     primary = mergeTwoDirectoryDocs(primary, allDocs[i], nowMs, temporalContext);
     obsoleteDocIds.push(allDocs[i].id);
   }
@@ -742,8 +971,30 @@ export async function syncClientProjectionAndStats(params: {
         temporalContext: context,
       });
 
+      const clientProvenance = resolveClientProvenance(params.client);
+      const preserveEarlierDerivedHistory = baseDoc.kind === 'derived';
+      const resolvedRegYmd = resolveDirectoryDocEffectiveRegYmd({
+        kind: 'registered',
+        clientRegYmd: regYmd,
+        existingStatsRegYmd: baseDoc.statsRegYmd,
+        existingAcquisitionDate: baseDoc.acquisitionDate,
+        firstPlayedYmd: baseDoc.firstPlayedYmd,
+        bookingSummaries: baseDoc.bookingSummaries,
+        preserveEarlierDerivedHistory,
+      });
+
       const nextRegActive = !isHidden;
-      const nextRegYmd = regYmd;
+      const nextRegYmd = nextRegActive ? resolvedRegYmd : null;
+
+      const resolvedProvenanceChannel =
+        clientProvenance.acquisitionChannel ||
+        (baseDoc.provenanceSource === 'jogo' || baseDoc.acquisitionChannel === 'Jogo'
+          ? 'Jogo'
+          : baseDoc.acquisitionChannel || '');
+      const resolvedProvenanceSource =
+        clientProvenance.provenanceSource !== 'unknown'
+          ? clientProvenance.provenanceSource
+          : baseDoc.provenanceSource || 'unknown';
 
       const nextDirectoryDoc: ComplexUserDirectoryDoc = {
         ...baseDoc,
@@ -773,11 +1024,10 @@ export async function syncClientProjectionAndStats(params: {
         address: String(params.client.address || params.client.city || baseDoc.address || ''),
         city: String(params.client.city || params.client.address || baseDoc.city || ''),
         preferredFoot: String(params.client.preferredFoot || baseDoc.preferredFoot || ''),
-        acquisitionChannel: String(
-          params.client.acquisitionChannel || baseDoc.acquisitionChannel || 'WhatsApp'
-        ),
+        acquisitionChannel: resolvedProvenanceChannel,
+        provenanceSource: resolvedProvenanceSource,
         acquisitionDate:
-          regYmd || String(params.client.acquisitionDate || baseDoc.acquisitionDate || ''),
+          resolvedRegYmd || String(params.client.acquisitionDate || baseDoc.acquisitionDate || ''),
         createdAtMs,
         hidden: isHidden,
         status: isHidden ? 'inactivo' : 'activo',
@@ -786,6 +1036,7 @@ export async function syncClientProjectionAndStats(params: {
         projectionVersion: USERS_PROJECTION_VERSION,
         statsRegActive: nextRegActive,
         statsRegYmd: nextRegYmd,
+        membershipEligible: nextRegActive,
       };
 
       const bookingTransitions: BookingStatsTransition[] = [];
@@ -881,16 +1132,24 @@ export async function syncBookingProjectionAndStats(params: {
     ? extractResolvedBookingParticipantIdentities(params.afterBooking)
     : [];
 
+  const bookingProvenance = resolveBookingProvenance(params.afterBooking ?? params.beforeBooking);
+  const isExternalBookingSource = bookingProvenance.provenanceSource === 'jogo';
+
   const allIdentitiesMap = new Map<string, ResolvedParticipantIdentity>();
   for (const iden of [...beforeIdentities, ...afterIdentities]) {
     const prev = allIdentitiesMap.get(iden.identityKey);
     if (!prev) {
       allIdentitiesMap.set(iden.identityKey, iden);
     } else {
+      const mergedKind: 'registered' | 'derived' =
+        prev.kind === 'registered' || iden.kind === 'registered' ? 'registered' : 'derived';
       allIdentitiesMap.set(iden.identityKey, {
         ...prev,
         ...iden,
+        kind: mergedKind,
+        clientId: mergedKind === 'registered' ? prev.clientId || iden.clientId : null,
         isOrganizer: prev.isOrganizer || iden.isOrganizer,
+        historicalIds: Array.from(new Set([...prev.historicalIds, ...iden.historicalIds])),
         lookupKeys: Array.from(new Set([...prev.lookupKeys, ...iden.lookupKeys])),
       });
     }
@@ -918,6 +1177,8 @@ export async function syncBookingProjectionAndStats(params: {
       adapter: params.adapter,
       nowMs,
       temporalContext: context,
+      isExternalBookingSource,
+      bookingProvenance,
     });
 
     for (const obsId of resolved.obsoleteDocIds) {
@@ -1029,16 +1290,9 @@ export async function syncBookingProjectionAndStats(params: {
           dirDoc.kind === 'registered' || Boolean(matchedClientPayload);
         const isHiddenClient = matchedClientPayload
           ? isClientSoftHiddenInComplex(matchedClientPayload, cleanComplexId)
-          : dirDoc.hidden === true;
+          : dirDoc.hidden === true || dirDoc.status === 'inactivo';
 
-        const regYmdFromMatchedClient = matchedClientPayload
-          ? resolveRegistrationYmd(matchedClientPayload, context)
-          : null;
         const priorReg = resolvePriorStatsRegState(liveDoc ?? (resolved.existed ? resolved.doc : null));
-        const nextRegActive = isPromotedToRegistered && !isHiddenClient;
-        const nextRegYmd = isPromotedToRegistered
-          ? regYmdFromMatchedClient ?? (dirDoc.acquisitionDate ? String(dirDoc.acquisitionDate) : priorReg.regYmd)
-          : null;
 
         const bookingTransitions = buildBookingTransitionsForSummaries({
           identityKey: dirDoc.identityKey,
@@ -1053,16 +1307,51 @@ export async function syncBookingProjectionAndStats(params: {
         if (!isPromotedToRegistered && summaryCount === 0) {
           return {
             directoryWrite: { kind: 'delete' },
+            ...(priorReg.active
+              ? {
+                  registrationDeltaInput: {
+                    prevActive: true,
+                    prevRegYmd: priorReg.regYmd,
+                    nextActive: false,
+                    nextRegYmd: null,
+                  },
+                }
+              : {}),
             bookingTransitions,
           };
         }
 
+        const nextKind: 'registered' | 'derived' = isPromotedToRegistered ? 'registered' : 'derived';
+        const nextClientId =
+          nextKind === 'registered' ? effIdentity.clientId || dirDoc.clientId || null : null;
+        const staleDerivedClientId =
+          nextKind === 'derived' && dirDoc.clientId && String(dirDoc.clientId).trim()
+            ? String(dirDoc.clientId).trim()
+            : null;
+        const nextHistoricalIds = Array.from(
+          new Set([
+            ...(dirDoc.historicalIds || []),
+            ...effIdentity.historicalIds,
+            ...(staleDerivedClientId ? [staleDerivedClientId] : []),
+          ])
+        );
         const nextLookupKeys = Array.from(
-          new Set([...(dirDoc.lookupKeys || []), ...effIdentity.lookupKeys])
+          new Set([
+            ...(dirDoc.lookupKeys || []).filter(
+              (k) => nextKind === 'registered' || !String(k).startsWith('id:')
+            ),
+            ...effIdentity.lookupKeys,
+            ...(staleDerivedClientId ? [`hist:${staleDerivedClientId}`] : []),
+          ])
         );
         const nextName = chooseBestPersonName(dirDoc.name, effIdentity.name);
         const nextPhone = dirDoc.phone || effIdentity.phone || '';
         const nextNormPhone = dirDoc.normalizedPhone || effIdentity.normalizedPhone || '';
+        const nextEmail = dirDoc.email || effIdentity.email || '';
+        const nextCanonicalId = effIdentity.canonicalId || dirDoc.canonicalId;
+        const nextCanonicalUserId = effIdentity.canonicalUserId || dirDoc.canonicalUserId;
+        const nextPersonId = effIdentity.personId || dirDoc.personId;
+        const nextErpUserId = effIdentity.erpUserId || dirDoc.erpUserId;
         const metrics = recomputeDirectoryMetricsFromSummaries({
           bookingSummaries: prevSummaries,
           createdAtMs: dirDoc.createdAtMs || nowMs,
@@ -1070,24 +1359,76 @@ export async function syncBookingProjectionAndStats(params: {
           temporalContext: context,
         });
 
+        const nextMembershipEligible = isDirectoryDocEligibleForUsersKpi(
+          {
+            complexId: cleanComplexId,
+            kind: nextKind,
+            clientId: nextClientId,
+            identityKey: dirDoc.identityKey,
+            canonicalId: nextCanonicalId,
+            canonicalUserId: nextCanonicalUserId,
+            personId: nextPersonId,
+            erpUserId: nextErpUserId,
+            normalizedPhone: nextNormPhone,
+            phone: nextPhone,
+            email: nextEmail,
+            name: nextName,
+            hidden: isHiddenClient,
+            status: isHiddenClient ? 'inactivo' : 'activo',
+          },
+          cleanComplexId
+        );
+
+        const regYmdFromMatchedClient = matchedClientPayload
+          ? resolveRegistrationYmd(matchedClientPayload, context)
+          : null;
+        const nextEffectiveRegYmd = nextMembershipEligible
+          ? resolveDirectoryDocEffectiveRegYmd({
+              kind: nextKind,
+              clientRegYmd: regYmdFromMatchedClient,
+              existingStatsRegYmd: dirDoc.statsRegYmd,
+              existingAcquisitionDate: dirDoc.acquisitionDate,
+              firstPlayedYmd: metrics.firstPlayedYmd,
+              bookingSummaries: prevSummaries,
+              preserveEarlierDerivedHistory:
+                dirDoc.kind === 'derived' && Boolean(matchedClientPayload),
+            })
+          : null;
+        const nextRegActive = nextMembershipEligible;
+        const nextRegYmd = nextRegActive ? nextEffectiveRegYmd : null;
+
+        const clientProvenance = matchedClientPayload
+          ? resolveClientProvenance(matchedClientPayload)
+          : null;
+        const nextProvenanceSource = clientProvenance
+          ? clientProvenance.provenanceSource !== 'unknown'
+            ? clientProvenance.provenanceSource
+            : dirDoc.provenanceSource || bookingProvenance.provenanceSource
+          : dirDoc.provenanceSource && dirDoc.provenanceSource !== 'unknown'
+          ? dirDoc.provenanceSource
+          : bookingProvenance.provenanceSource;
+        const nextAcquisitionChannel = clientProvenance
+          ? clientProvenance.acquisitionChannel ||
+            dirDoc.acquisitionChannel ||
+            bookingProvenance.acquisitionChannel
+          : dirDoc.acquisitionChannel || bookingProvenance.acquisitionChannel || '';
+
         const nextDirDoc: ComplexUserDirectoryDoc = {
           ...dirDoc,
           complexId: cleanComplexId,
-          kind: isPromotedToRegistered ? 'registered' : 'derived',
-          clientId: effIdentity.clientId || dirDoc.clientId,
-          canonicalId: effIdentity.canonicalId || dirDoc.canonicalId,
-          canonicalUserId: effIdentity.canonicalUserId || dirDoc.canonicalUserId,
-          personId: effIdentity.personId || dirDoc.personId,
-          erpUserId: effIdentity.erpUserId || dirDoc.erpUserId,
-          historicalIds: Array.from(
-            new Set([...(dirDoc.historicalIds || []), ...effIdentity.historicalIds])
-          ),
+          kind: nextKind,
+          clientId: nextClientId,
+          canonicalId: nextCanonicalId,
+          canonicalUserId: nextCanonicalUserId,
+          personId: nextPersonId,
+          erpUserId: nextErpUserId,
+          historicalIds: nextHistoricalIds,
           lookupKeys: nextLookupKeys,
           name: nextName,
           nameLower: stripAccents(nextName),
           phone: nextPhone,
           normalizedPhone: nextNormPhone,
-          email: dirDoc.email || effIdentity.email || '',
+          email: nextEmail,
           searchTerms: buildSearchTermsForDirectory({
             name: nextName,
             phone: nextPhone,
@@ -1095,6 +1436,8 @@ export async function syncBookingProjectionAndStats(params: {
           }),
           hidden: isHiddenClient,
           status: isHiddenClient ? 'inactivo' : 'activo',
+          acquisitionChannel: nextAcquisitionChannel,
+          provenanceSource: nextProvenanceSource,
           acquisitionDate:
             nextRegYmd || dirDoc.acquisitionDate || '',
           bookingSummaries: prevSummaries,
@@ -1103,11 +1446,14 @@ export async function syncBookingProjectionAndStats(params: {
           projectionVersion: USERS_PROJECTION_VERSION,
           statsRegActive: nextRegActive,
           statsRegYmd: nextRegYmd,
+          membershipEligible: nextMembershipEligible,
         };
 
         return {
           directoryWrite: { kind: 'set', data: nextDirDoc },
-          ...(matchedClientPayload || priorReg.active !== nextRegActive
+          ...(matchedClientPayload ||
+          priorReg.active !== nextRegActive ||
+          priorReg.regYmd !== nextRegYmd
             ? {
                 registrationDeltaInput: {
                   prevActive: priorReg.active,

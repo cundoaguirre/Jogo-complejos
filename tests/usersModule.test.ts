@@ -158,7 +158,7 @@ function createInMemoryUsersHarness(complexConfigs: Record<string, { timeZone?: 
     async getComplexData(complexId) {
       return complexConfigs[complexId] || { timeZone: 'America/Argentina/Buenos_Aires' };
     },
-    async findRegisteredClient({ complexId, clientId, normalizedPhone }) {
+    async findRegisteredClient({ complexId, clientId, normalizedPhone, email }) {
       const usersCol = getCol('users');
       const matchesComplex = (d: Record<string, any>) => String(d.complexId || '').trim() === complexId;
       if (clientId) {
@@ -188,6 +188,19 @@ function createInMemoryUsersHarness(complexConfigs: Record<string, { timeZone?: 
           ) {
             return { id, data: structuredClone(d) };
           }
+        }
+      }
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (cleanEmail && cleanEmail.includes('@') && !cleanEmail.includes('@sin-correo.com')) {
+        const emailHits: Array<{ id: string; data: Record<string, any> }> = [];
+        for (const [id, d] of usersCol.entries()) {
+          if (!matchesComplex(d)) continue;
+          if (String(d.email || '').trim().toLowerCase() === cleanEmail) {
+            emailHits.push({ id, data: structuredClone(d) });
+          }
+        }
+        if (emailHits.length === 1) {
+          return emailHits[0];
         }
       }
       return null;
@@ -669,9 +682,10 @@ test('4. KPIs por período: 5 períodos, <= 2 lecturas getDoc, deduplicación Ac
   assert.equal(uCard.label, 'Usuarios');
   assert.equal(aCard.label, 'Activos');
   assert.equal(oCard.label, 'Organizadores');
-  assert.equal(uCard.value, 1); // Total histórico en el complejo
-  assert.equal(uCard.periodAdditions, 1); // Incorporado en noviembre (límite TZ AR)
-  assert.equal(uCard.periodAdditionsLabel, 'incorporado este mes');
+  // V5: cli_border (registered) + Invitado Activo (derived c/tel) + Solo Cancelado (derived c/tel en padrón) => 3
+  assert.equal(uCard.value, 3);
+  assert.equal(uCard.periodAdditions, 3); // Incorporados en noviembre (límite TZ AR)
+  assert.equal(uCard.periodAdditionsLabel, 'incorporados este mes');
   assert.equal(uCard.badge, null);
   assert.equal(aCard.value, 2); // cli_border + Invitado Activo
   assert.equal(oCard.value, 1); // cli_border único organizador
@@ -702,7 +716,7 @@ test('4. KPIs por período: 5 períodos, <= 2 lecturas getDoc, deduplicación Ac
   assert.equal(resToday.docsRead, 2);
   assert.equal(h.counters.getDocCalls, 2);
   const uToday = resToday.snapshot.cards.find((c) => c.key === 'usuarios')!;
-  assert.equal(uToday.value, 1);
+  assert.equal(uToday.value, 3);
   assert.equal(uToday.periodAdditions, 0);
   assert.equal(uToday.periodAdditionsLabel, 'incorporados hoy');
 });
@@ -1233,7 +1247,8 @@ test('8. Backfill controlado: paridad 100% con buildCrmActivityIndex, aislamient
     temporalContext: tz,
     adapter: h.statsAdapter,
   });
-  assert.equal(novKpis.snapshot.cards.find((c) => c.key === 'usuarios')?.value, 2); // c_1, c_2 (excluye c_hidden)
+  // V5: c_1, c_2 + Invitado Carlos (derived con teléfono válido) => 3 (excluye c_hidden)
+  assert.equal(novKpis.snapshot.cards.find((c) => c.key === 'usuarios')?.value, 3);
   assert.equal(novKpis.snapshot.cards.find((c) => c.key === 'activos')?.value, 3); // c_1, c_2, Invitado Carlos
   assert.equal(novKpis.snapshot.cards.find((c) => c.key === 'organizadores')?.value, 1); // solo c_1
 });
@@ -1339,8 +1354,9 @@ test('9. Escenarios 1, 4 y 5: Usuarios preexistentes en /users, jugadores deriva
   });
   assert.equal(backfillCalls, 1);
   const uNovCard = kpis.snapshot.cards.find((c) => c.key === 'usuarios')!;
-  assert.equal(uNovCard.value, 2); // Total stock: Lucia + Mateo
-  assert.equal(uNovCard.periodAdditions, 1); // Solo Lucia en Nov
+  // V5: Lucia + Mateo + Invitado Sin Ficha (derived con teléfono válido) => 3
+  assert.equal(uNovCard.value, 3);
+  assert.equal(uNovCard.periodAdditions, 2); // Lucia (Nov 5) + Invitado Sin Ficha (Nov 18)
   assert.equal(kpis.snapshot.cards.find((c) => c.key === 'activos')?.value, 2); // Lucia + Invitado Sin Ficha
   assert.equal(kpis.snapshot.cards.find((c) => c.key === 'organizadores')?.value, 1);
 

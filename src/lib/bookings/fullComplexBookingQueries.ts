@@ -1,8 +1,11 @@
 import {
+  readTelemetry,
   sharedEntityStore,
   sharedInFlightCoordinator,
 } from '../../shared/data';
 import { computeBoundedLegacySeedDates } from '../bookingLockProtocol';
+import { buildPhoneQueryVariants } from '../clients';
+import { normalizePhoneNumber } from '../crmActivityIndex';
 import {
   BOOKING_QUERY_NAMESPACES,
   getCachedFullComplexBookings,
@@ -231,6 +234,7 @@ export async function fetchBoundedLegacyBookingsForDatesWithCache(params: {
 export async function fetchPlayerBookingsForMetricsSync(params: {
   complexId: string;
   userId?: string;
+  canonicalId?: string;
   userPhone?: string;
   adapter: BookingQueryAdapter;
   pageSize?: number;
@@ -238,23 +242,54 @@ export async function fetchPlayerBookingsForMetricsSync(params: {
 }): Promise<BookingRawRecord[]> {
   const cleanComplexId = assertValidComplexId(params.complexId, 'fetch_page');
   const uId = String(params.userId ?? '').trim();
-  const cleanPhone = String(params.userPhone ?? '').trim();
+  const cId = String(params.canonicalId ?? '').trim();
+  const phoneInfo = buildPhoneQueryVariants(params.userPhone);
+  const cleanPhone = phoneInfo.trimmed;
+  const normPhone = phoneInfo.normalized;
 
   const cachedFull = getCachedFullComplexBookings(cleanComplexId, {
     freshnessTtlMs: params.freshnessTtlMs,
   });
   if (cachedFull.hit) {
+    readTelemetry.recordCacheHit({
+      module: 'bookings',
+      collection: BOOKINGS_COLLECTION_NAME,
+      operation: 'fetch_player_bookings_for_metrics_sync',
+      complexId: cleanComplexId,
+      count: cachedFull.rawDocs.length,
+    });
     return cachedFull.rawDocs.filter((b) => {
-      const matchId = uId && uId !== '0' && String((b as any).userId || (b as any).host_id || '') === uId;
-      const matchPhone =
-        cleanPhone &&
-        String((b as any).userPhone || (b as any).host_phone || '').trim() === cleanPhone;
-      return Boolean(matchId || matchPhone);
+      const rec = b as any;
+      const matchId =
+        uId &&
+        uId !== '0' &&
+        (String(rec.userId || '') === uId || String(rec.host_id || '') === uId);
+      const matchCanon =
+        cId &&
+        cId !== '0' &&
+        (String(rec.canonicalId || '') === cId || String(rec.canonicalUserId || '') === cId);
+      let matchPhone = false;
+      if (cleanPhone || normPhone) {
+        for (const candidatePhone of [rec.userPhone, rec.clientPhone, rec.host_phone]) {
+          const trimmed = typeof candidatePhone === 'string' ? candidatePhone.trim() : '';
+          if (!trimmed) continue;
+          if (phoneInfo.variants.includes(trimmed)) {
+            matchPhone = true;
+            break;
+          }
+          const candNorm = normalizePhoneNumber(trimmed);
+          if (normPhone && candNorm && candNorm === normPhone) {
+            matchPhone = true;
+            break;
+          }
+        }
+      }
+      return Boolean(matchId || matchCanon || matchPhone);
     });
   }
 
   const pageSize = params.pageSize ?? DEFAULT_PLAYER_METRICS_PAGE_SIZE;
-  const dedupeKey = `player_metrics_bookings::${cleanComplexId}::${uId || 'none'}::${cleanPhone || 'none'}`;
+  const dedupeKey = `player_metrics_bookings::${cleanComplexId}::${uId || 'none'}::${cId || 'none'}::${normPhone || cleanPhone || 'none'}`;
 
   return sharedInFlightCoordinator.run<BookingRawRecord[]>({
     scope: params.adapter,
@@ -272,7 +307,10 @@ export async function fetchPlayerBookingsForMetricsSync(params: {
         typeof params.adapter.documentId === 'function' ? params.adapter.documentId() : '__name__'
       ) as any;
 
-      const queryByFieldPaginated = async (fieldName: 'userId' | 'userPhone', fieldVal: string) => {
+      const queryByFieldPaginated = async (
+        fieldName: 'userId' | 'host_id' | 'canonicalId' | 'userPhone' | 'clientPhone' | 'host_phone',
+        fieldVal: string
+      ) => {
         const collected = new Map<string, BookingRawRecord>();
         let cursor: BookingPageCursor | null = null;
         let pages = 0;
@@ -322,13 +360,32 @@ export async function fetchPlayerBookingsForMetricsSync(params: {
         return Array.from(collected.values());
       };
 
-      let results: BookingRawRecord[] = [];
+      const queriesToRun: Array<Promise<BookingRawRecord[]>> = [];
       if (uId && uId !== '0') {
-        results = await queryByFieldPaginated('userId', uId);
+        queriesToRun.push(queryByFieldPaginated('userId', uId));
+        queriesToRun.push(queryByFieldPaginated('host_id', uId));
       }
-      if (results.length === 0 && cleanPhone) {
-        results = await queryByFieldPaginated('userPhone', cleanPhone);
+      if (cId && cId !== '0') {
+        queriesToRun.push(queryByFieldPaginated('canonicalId', cId));
       }
+      for (const phoneVariant of phoneInfo.variants) {
+        queriesToRun.push(queryByFieldPaginated('userPhone', phoneVariant));
+        queriesToRun.push(queryByFieldPaginated('clientPhone', phoneVariant));
+        queriesToRun.push(queryByFieldPaginated('host_phone', phoneVariant));
+      }
+
+      const mergedById = new Map<string, BookingRawRecord>();
+      if (queriesToRun.length > 0) {
+        const groups = await Promise.all(queriesToRun);
+        for (const group of groups) {
+          for (const rec of group) {
+            if (rec?.id && !mergedById.has(rec.id)) {
+              mergedById.set(rec.id, rec);
+            }
+          }
+        }
+      }
+      const results = Array.from(mergedById.values());
 
       if (getComplexCacheEpoch(cleanComplexId) === startEpoch && results.length > 0) {
         for (const rec of results) {

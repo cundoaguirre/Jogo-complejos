@@ -44,6 +44,7 @@ export const BOOKING_QUERY_NAMESPACES = {
   AGENDA_SECTION: 'booking_agenda_section',
   BILLING_JOGO: 'booking_billing_jogo',
   FULL_COMPLEX: 'booking_full_complex',
+  USER_DETAIL: 'booking_user_detail',
 } as const;
 
 interface ActiveRangeSubscriber {
@@ -1068,9 +1069,12 @@ export function storeUserDetailBookingsCache(params: {
 
 export interface InvalidateBookingsCacheOptions {
   range?: BookingQueryDateRange;
+  ranges?: ReadonlyArray<BookingQueryDateRange>;
   bookingIds?: ReadonlyArray<string>;
   reason?: string;
   createdSource?: string;
+  previousStatus?: string;
+  nextStatus?: string;
   preserveEntityStore?: boolean;
   preservePageListOnUpdate?: boolean;
   preserveFullComplex?: boolean;
@@ -1243,6 +1247,16 @@ export function deleteBookingFromCache(
   return { deletedDate };
 }
 
+function normalizeBookingStatusCategoryForCache(
+  rawStatus?: string
+): 'cancelled' | 'played' | 'active' | null {
+  const s = String(rawStatus ?? '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'cancelado' || s === 'cancelled' || s === 'canceled') return 'cancelled';
+  if (s === 'jugado' || s === 'completed') return 'played';
+  return 'active';
+}
+
 export function invalidateBookingsCache(
   complexId?: string,
   options?: InvalidateBookingsCacheOptions
@@ -1269,17 +1283,36 @@ export function invalidateBookingsCache(
   }
 
   const cleanComplexId = assertValidComplexId(complexId, 'cache_lookup');
-  const filterRange = options?.range
-    ? assertValidDateRange(options.range.startDate, options.range.endDate, 'cache_lookup', cleanComplexId)
-    : null;
+  const rawRanges: BookingQueryDateRange[] = [];
+  if (options?.range) {
+    rawRanges.push(
+      assertValidDateRange(options.range.startDate, options.range.endDate, 'cache_lookup', cleanComplexId)
+    );
+  }
+  if (Array.isArray(options?.ranges)) {
+    for (const r of options.ranges) {
+      if (!r?.startDate || !r?.endDate) continue;
+      rawRanges.push(assertValidDateRange(r.startDate, r.endDate, 'cache_lookup', cleanComplexId));
+    }
+  }
+  const dedupedRangeMap = new Map<string, BookingQueryDateRange>();
+  for (const r of rawRanges) {
+    dedupedRangeMap.set(`${r.startDate}::${r.endDate}`, r);
+  }
+  const filterRanges = Array.from(dedupedRangeMap.values());
+  const filterRange = filterRanges.length === 1 ? filterRanges[0] : null;
   const filterBookingIdSet =
     options?.bookingIds && options.bookingIds.length > 0
       ? new Set(options.bookingIds.map((id) => String(id).trim()).filter(Boolean))
       : null;
-  const isScoped = Boolean(filterRange || (filterBookingIdSet && filterBookingIdSet.size > 0));
+  const isScoped = Boolean(
+    filterRanges.length > 0 || (filterBookingIdSet && filterBookingIdSet.size > 0)
+  );
+  const prevCat = normalizeBookingStatusCategoryForCache(options?.previousStatus);
+  const nextCat = normalizeBookingStatusCategoryForCache(options?.nextStatus);
 
   // Invalidación total del complejo -> sube epoch en EntityStore para reservas;
-  // invalidación acotada por rango o IDs -> conserva entidades y rangos/páginas no afectados.
+  // invalidación acotada por rango(s) discretos o IDs -> conserva entidades y rangos/páginas no afectados.
   bumpComplexCacheEpoch(cleanComplexId, !isScoped);
 
   if (isScoped && !options?.preserveEntityStore) {
@@ -1287,10 +1320,10 @@ export function invalidateBookingsCache(
       if (filterBookingIdSet && filterBookingIdSet.size > 0) {
         return filterBookingIdSet.has(String(data?.id ?? '').trim());
       }
-      if (filterRange) {
+      if (filterRanges.length > 0) {
         const docDate = extractCanonicalBookingDate(data);
         if (!docDate) return true;
-        return docDate >= filterRange.startDate && docDate <= filterRange.endDate;
+        return filterRanges.some((r) => docDate >= r.startDate && docDate <= r.endDate);
       }
       return false;
     });
@@ -1326,6 +1359,24 @@ export function invalidateBookingsCache(
         return true;
       }
 
+      if (entry.namespace === BOOKING_QUERY_NAMESPACES.USER_DETAIL) {
+        if (options?.mutationKind === 'updated_irrelevant') {
+          return false;
+        }
+        if (
+          options?.mutationKind === 'created' ||
+          options?.mutationKind === 'updated_owner' ||
+          options?.mutationKind === 'updated_participants' ||
+          options?.reason === 'booking_created'
+        ) {
+          return true;
+        }
+        if (filterBookingIdSet && filterBookingIdSet.size > 0) {
+          return entry.docIds.length === 0 || entry.docIds.some((id) => filterBookingIdSet.has(id));
+        }
+        return true;
+      }
+
       if (entry.namespace === BOOKING_QUERY_NAMESPACES.AGENDA_SECTION) {
         if (options?.preserveAgendaSections && options?.preserveEntityStore) {
           return false;
@@ -1343,22 +1394,47 @@ export function invalidateBookingsCache(
         }
         const sectionKey = String((entry.filters as any)?.section ?? '');
         const sectionToday = String((entry.filters as any)?.todayYmd ?? '');
+
         if (sectionKey === 'cancelados' && reason === 'booking_created') {
           return false;
         }
-        if (filterRange && /^\d{4}-\d{2}-\d{2}$/.test(sectionToday)) {
+        if (prevCat && nextCat) {
+          if (sectionKey === 'cancelados' && prevCat !== 'cancelled' && nextCat !== 'cancelled') {
+            return false;
+          }
+          if (sectionKey === 'en_juego' && prevCat !== 'active' && nextCat !== 'active') {
+            return false;
+          }
+          if (sectionKey === 'proximos' && prevCat !== 'active' && nextCat !== 'active') {
+            return false;
+          }
+        }
+
+        if (filterRanges.length > 0 && /^\d{4}-\d{2}-\d{2}$/.test(sectionToday)) {
           const minRecentYmd = addDaysToYmd(sectionToday, -1);
           const maxRecentYmd = addDaysToYmd(sectionToday, 1);
           if (sectionKey === 'en_juego') {
-            return doRangesOverlap({ startDate: minRecentYmd, endDate: maxRecentYmd }, filterRange);
+            return filterRanges.some((r) =>
+              doRangesOverlap({ startDate: minRecentYmd, endDate: maxRecentYmd }, r)
+            );
           }
           if (sectionKey === 'proximos') {
-            return filterRange.endDate >= minRecentYmd;
+            return filterRanges.some((r) => r.endDate >= minRecentYmd);
           }
           if (sectionKey === 'jugados') {
             return (
-              filterRange.startDate <= maxRecentYmd ||
-              reason.includes('status') ||
+              prevCat === 'played' ||
+              nextCat === 'played' ||
+              filterRanges.some((r) => r.startDate <= maxRecentYmd) ||
+              reason.includes('delete') ||
+              reason.includes('restore')
+            );
+          }
+          if (sectionKey === 'cancelados') {
+            return (
+              prevCat === 'cancelled' ||
+              nextCat === 'cancelled' ||
+              reason.includes('cancel') ||
               reason.includes('delete') ||
               reason.includes('restore')
             );
@@ -1384,18 +1460,22 @@ export function invalidateBookingsCache(
         return false;
       }
 
-      if (filterRange) {
+      if (filterRanges.length > 0) {
         const cov = entry.coverage;
         if (cov.kind === 'range' || cov.kind === 'time_window') {
           if (cov.startDate && cov.endDate) {
-            return doRangesOverlap({ startDate: cov.startDate, endDate: cov.endDate }, filterRange);
+            return filterRanges.some((r) =>
+              doRangesOverlap({ startDate: cov.startDate!, endDate: cov.endDate! }, r)
+            );
           }
           return true;
         }
         if (cov.kind === 'paged_list') {
           const boundStart = cov.startDate ?? '0000-01-01';
           const boundEnd = cov.endDate ?? '9999-12-31';
-          return doRangesOverlap({ startDate: boundStart, endDate: boundEnd }, filterRange);
+          return filterRanges.some((r) =>
+            doRangesOverlap({ startDate: boundStart, endDate: boundEnd }, r)
+          );
         }
         return true;
       }
@@ -1414,9 +1494,12 @@ export function invalidateBookingsCache(
   notifyCacheInvalidation(cleanComplexId, {
     complexId: cleanComplexId,
     ...(filterRange ? { range: filterRange } : {}),
+    ...(filterRanges.length > 0 ? { ranges: filterRanges } : {}),
     ...(filterBookingIdSet ? { bookingIds: Array.from(filterBookingIdSet) } : {}),
     ...(options?.reason ? { reason: options.reason } : {}),
     ...(options?.createdSource ? { createdSource: options.createdSource } : {}),
+    ...(options?.previousStatus ? { previousStatus: options.previousStatus } : {}),
+    ...(options?.nextStatus ? { nextStatus: options.nextStatus } : {}),
     ...(options?.mutationKind ? { mutationKind: options.mutationKind } : {}),
     ...(options?.affectsFinance !== undefined ? { affectsFinance: options.affectsFinance } : {}),
     ...(options?.affectsSchedule !== undefined ? { affectsSchedule: options.affectsSchedule } : {}),

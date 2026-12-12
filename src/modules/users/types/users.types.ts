@@ -87,6 +87,8 @@ export interface ComplexUserDirectoryDoc {
   projectionVersion: number;
   statsRegYmd?: string | null;
   statsRegActive?: boolean;
+  membershipEligible?: boolean;
+  provenanceSource?: string;
 }
 
 export interface UserDirectoryListItem {
@@ -254,5 +256,5 @@ export interface UsersDirectoryQueryAdapter {
 export const USERS_DIRECTORY_COLLECTION = 'complex_user_directory';
 export const USERS_STATS_BUCKETS_COLLECTION = 'complex_user_stats_buckets';
 export const USERS_STATS_MEMBERS_COLLECTION = 'complex_user_stats_members';
-export const USERS_PROJECTION_VERSION = 3;
+export const USERS_PROJECTION_VERSION = 5;
 export const DEFAULT_USERS_PAGE_SIZE = 10;

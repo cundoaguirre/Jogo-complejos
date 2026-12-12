@@ -4,6 +4,7 @@ export const CLIENT_QUERY_NAMESPACES = {
   PAGE: 'clients_page',
   FULL_COMPLEX: 'clients_full_complex',
   PHONE_LOOKUP: 'clients_phone_lookup',
+  DEBTORS: 'clients_debtors',
 } as const;
 
 export const DEFAULT_CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -29,6 +30,7 @@ export type ClientQueryOperation =
   | 'find_by_phone'
   | 'fetch_page'
   | 'fetch_full_complex'
+  | 'fetch_debtors'
   | 'cache_lookup'
   | 'mutate_client';
 
@@ -86,6 +88,12 @@ export interface ClientQueryAdapter {
     limitCount: number;
     signal?: AbortSignal;
   }): Promise<ClientRawRecord[]>;
+  queryDebtorsPage?(params: {
+    complexId: string;
+    afterCursor?: any;
+    limitCount: number;
+    signal?: AbortSignal;
+  }): Promise<{ records: ClientRawRecord[]; nextCursor: any; hasMore: boolean }>;
 }
 
 export interface FetchClientByIdOptions {
@@ -158,6 +166,23 @@ export interface FetchFullComplexClientsParams {
 
 export interface FetchFullComplexClientsResult {
   clients: ClientRawRecord[];
+  fromCache: boolean;
+  docsRead: number;
+  pagesFetched: number;
+}
+
+export interface FetchComplexDebtorsParams {
+  complexId: string;
+  pageSize?: number;
+  includeHidden?: boolean;
+  forceRefresh?: boolean;
+  freshnessTtlMs?: number;
+  signal?: AbortSignal;
+  adapter?: ClientQueryAdapter;
+}
+
+export interface FetchComplexDebtorsResult {
+  debtors: ClientRawRecord[];
   fromCache: boolean;
   docsRead: number;
   pagesFetched: number;

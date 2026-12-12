@@ -2,8 +2,6 @@ import {
   collection,
   doc,
   documentId,
-  getDoc,
-  getDocs,
   limit,
   orderBy,
   query,
@@ -12,7 +10,11 @@ import {
   where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
-import { sharedInFlightCoordinator } from '../../../shared/data';
+import {
+  instrumentedGetDoc,
+  instrumentedGetDocs,
+  sharedInFlightCoordinator,
+} from '../../../shared/data';
 import { DEFAULT_COMPLEX_TIMEZONE, type TemporalContext } from '../../../shared/temporal';
 import {
   USERS_TOTAL_PERIOD_KEY,
@@ -113,7 +115,12 @@ export async function paginateFirestoreCollectionForComplex(params: {
     );
     let snap;
     try {
-      snap = await getDocs(qRef);
+      snap = await instrumentedGetDocs(qRef, {
+        module: 'users',
+        operation: 'bootstrap_paginate_collection',
+        collection: collectionName,
+        complexId,
+      });
     } catch (error) {
       if (isUsersPermissionDeniedError(error)) {
         handleFirestoreError(error, OperationType.LIST, collectionName);
@@ -149,7 +156,12 @@ export function createFirestoreUsersBootstrapAdapter(): UsersBootstrapAdapter {
     async readMarker(complexId) {
       const markerId = buildBackfillMarkerDocId(complexId);
       try {
-        const snap = await getDoc(doc(db, USERS_STATS_BUCKETS_COLLECTION, markerId));
+        const snap = await instrumentedGetDoc(doc(db, USERS_STATS_BUCKETS_COLLECTION, markerId), {
+          module: 'users',
+          operation: 'bootstrap_read_marker',
+          collection: USERS_STATS_BUCKETS_COLLECTION,
+          complexId,
+        });
         if (!snap.exists()) {
           return { exists: false, projectionVersion: 0 };
         }

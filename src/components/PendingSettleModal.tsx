@@ -35,7 +35,7 @@ import {
   formatTimeInTimeZone,
   resolveTemporalTimeZone,
 } from '../shared/temporal';
-import { useComplexClients } from '../lib/clients';
+import { useDirectoryClientPicker } from '../modules/users';
 
 const DEFAULT_METHODS = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
 const STORAGE_PAYMENT_ORDER_KEY = 'jogo_payment_methods_order';
@@ -137,10 +137,23 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
   const isPurchase = Boolean(operation?.originalDoc?.operationType === 'purchase');
   const isExpenseOrPurchase = isExpense || isPurchase;
 
-  const { clients: sharedClients } = useComplexClients({
+  const {
+    clients: sharedClients,
+    loading: isClientsLoading,
+    loadingMore: isClientsLoadingMore,
+    hasMore: hasMoreClients,
+    setSearch: setDirectoryClientSearch,
+    loadMore: loadMoreClients,
+  } = useDirectoryClientPicker({
     complexId,
     enabled: Boolean(isOpen && complexId && !isExpenseOrPurchase && clientSearchOpen),
+    onlyRegistered: true,
+    pageSize: 20,
   });
+
+  useEffect(() => {
+    setDirectoryClientSearch(clientSearchQuery);
+  }, [clientSearchQuery, setDirectoryClientSearch]);
 
   const users = useMemo(() => {
     const map = new Map<string, any>();
@@ -613,7 +626,7 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
     if (!clientSearchQuery) return true;
     const q = clientSearchQuery.toLowerCase();
     return (u.name && u.name.toLowerCase().includes(q)) || (u.phone && u.phone.includes(q));
-  }).slice(0, 10);
+  });
 
   const filteredEntities = expenseEntities.filter((e: any) => {
     if (!clientSearchQuery) return true;
@@ -835,28 +848,44 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
                           )
                         ) : (
                           filteredUsers.length === 0 ? (
-                            <div className="p-2 text-center text-gray-400">Sin coincidencias</div>
+                            <div className="p-2 text-center text-gray-400">
+                              {isClientsLoading ? 'Cargando clientes...' : 'Sin coincidencias'}
+                            </div>
                           ) : (
-                            filteredUsers.map((u: any, uIdx: number) => (
-                              <div
-                                key={`p-client-opt-${u.id || uIdx}-${uIdx}`}
-                                onClick={() => {
-                                  setAssignedClient({ id: u.id, name: u.name, phone: u.phone });
-                                  setClientSearchOpen(false);
-                                  setClientSearchQuery('');
-                                }}
-                                className="p-2 hover:bg-gray-50 rounded-lg flex items-center justify-between cursor-pointer"
-                              >
-                                <div className="flex items-center gap-2">
-                                  <UserIcon size={14} className="text-gray-400 shrink-0" />
-                                  <div>
-                                    <span className="font-bold text-gray-900 block">{u.name}</span>
-                                    {u.phone && <span className="text-[10px] text-gray-400 font-mono">{u.phone}</span>}
+                            <>
+                              {filteredUsers.map((u: any, uIdx: number) => (
+                                <div
+                                  key={`p-client-opt-${u.id || uIdx}-${uIdx}`}
+                                  onClick={() => {
+                                    setAssignedClient({ id: u.id, name: u.name, phone: u.phone });
+                                    setClientSearchOpen(false);
+                                    setClientSearchQuery('');
+                                  }}
+                                  className="p-2 hover:bg-gray-50 rounded-lg flex items-center justify-between cursor-pointer"
+                                >
+                                  <div className="flex items-center gap-2">
+                                    <UserIcon size={14} className="text-gray-400 shrink-0" />
+                                    <div>
+                                      <span className="font-bold text-gray-900 block">{u.name}</span>
+                                      {u.phone && <span className="text-[10px] text-gray-400 font-mono">{u.phone}</span>}
+                                    </div>
                                   </div>
+                                  <span className="text-xs font-bold text-emerald-600">Elegir</span>
                                 </div>
-                                <span className="text-xs font-bold text-emerald-600">Elegir</span>
-                              </div>
-                            ))
+                              ))}
+                              {hasMoreClients && (
+                                <div className="pt-1.5 text-center">
+                                  <button
+                                    type="button"
+                                    disabled={isClientsLoadingMore}
+                                    onClick={() => void loadMoreClients()}
+                                    className="w-full py-1.5 text-[11px] font-bold text-emerald-600 hover:bg-gray-50 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                  >
+                                    {isClientsLoadingMore ? 'Cargando...' : 'Cargar más clientes'}
+                                  </button>
+                                </div>
+                              )}
+                            </>
                           )
                         )}
                       </div>

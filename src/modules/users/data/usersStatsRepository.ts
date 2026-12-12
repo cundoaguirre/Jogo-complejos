@@ -1,7 +1,9 @@
-import { doc, getDoc } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
 import {
+  instrumentedGetDoc,
   isSessionGenerationCurrent,
+  readTelemetry,
   sharedEntityStore,
   sharedInFlightCoordinator,
 } from '../../../shared/data';
@@ -37,7 +39,11 @@ export interface UsersStatsReadAdapter {
 
 const defaultStatsAdapter: UsersStatsReadAdapter = {
   async getBucketDoc(bucketDocId) {
-    const snap = await getDoc(doc(db, USERS_STATS_BUCKETS_COLLECTION, bucketDocId));
+    const snap = await instrumentedGetDoc(doc(db, USERS_STATS_BUCKETS_COLLECTION, bucketDocId), {
+      module: 'users',
+      operation: 'stats_bucket_get',
+      collection: USERS_STATS_BUCKETS_COLLECTION,
+    });
     if (!snap.exists()) return null;
     const data = snap.data() as Record<string, any>;
     return {
@@ -151,6 +157,13 @@ export async function fetchUsersPeriodKpis(params: {
       }
     }
     if (allCached) {
+      readTelemetry.recordCacheHit({
+        module: 'users',
+        operation: 'fetch_users_period_kpis',
+        collection: USERS_STATS_BUCKETS_COLLECTION,
+        docsReturned: neededMeta.size,
+        complexId: cleanComplexId,
+      });
       return {
         snapshot: buildUsersKpiSnapshot({
           resolution,

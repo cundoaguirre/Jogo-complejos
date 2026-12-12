@@ -1,4 +1,5 @@
 import {
+  Timestamp,
   collection,
   doc,
   documentId,
@@ -12,6 +13,10 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  instrumentedGetDoc,
+  instrumentedGetDocs,
+  instrumentedOnSnapshot,
+  readTelemetry,
   sharedEntityStore,
   sharedInFlightCoordinator,
   sharedQueryPageStore,
@@ -83,9 +88,25 @@ export const defaultBookingQueryAdapter: BookingQueryAdapter = {
   limit: limit as BookingQueryAdapter['limit'],
   startAfter: startAfter as BookingQueryAdapter['startAfter'],
   documentId: documentId as BookingQueryAdapter['documentId'],
-  getDoc: getDoc as BookingQueryAdapter['getDoc'],
-  getDocs: getDocs as BookingQueryAdapter['getDocs'],
-  onSnapshot: onSnapshot as BookingQueryAdapter['onSnapshot'],
+  timestampFromMillis: (ms: number) => Timestamp.fromMillis(ms),
+  getDoc: ((ref: any) =>
+    instrumentedGetDoc(ref, {
+      module: 'bookings',
+      operation: 'bookings_get_doc',
+      collection: BOOKINGS_COLLECTION_NAME,
+    })) as BookingQueryAdapter['getDoc'],
+  getDocs: ((q: any) =>
+    instrumentedGetDocs(q, {
+      module: 'bookings',
+      operation: 'bookings_get_docs',
+      collection: BOOKINGS_COLLECTION_NAME,
+    })) as BookingQueryAdapter['getDocs'],
+  onSnapshot: ((q: any, onNext: any, onError?: any) =>
+    instrumentedOnSnapshot(q, onNext, onError, {
+      module: 'bookings',
+      operation: 'bookings_on_snapshot',
+      collection: BOOKINGS_COLLECTION_NAME,
+    })) as BookingQueryAdapter['onSnapshot'],
 };
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -627,6 +648,195 @@ export async function fetchBookingById(
       bookingId: cleanBookingId,
     });
   }
+}
+
+/**
+ * Carga por lotes de hasta 10 IDs (`documentId() in [...]`) consultando primero `sharedEntityStore`
+ * para resolver con 0 lecturas las reservas ya presentes en memoria y validando aislamiento por `complexId`.
+ */
+export async function fetchBookingsByIds(
+  complexId: string,
+  bookingIds: ReadonlyArray<string>,
+  options?: FetchBookingByIdOptions
+): Promise<{
+  rawDocs: BookingRawRecord[];
+  bookings: Match[];
+  docsRead: number;
+  queriesExecuted: number;
+}> {
+  const cleanComplexId = assertValidComplexId(complexId, 'fetch_by_id');
+  throwIfAborted(options?.signal);
+
+  const uniqueIds = Array.from(
+    new Set(
+      (bookingIds || [])
+        .map((id) => String(id ?? '').trim())
+        .filter((id) => Boolean(id))
+    )
+  ).sort();
+
+  if (uniqueIds.length === 0) {
+    return { rawDocs: [], bookings: [], docsRead: 0, queriesExecuted: 0 };
+  }
+
+  const rawById = new Map<string, BookingRawRecord>();
+  const missingIds: string[] = [];
+  const ttlMs = options?.freshnessTtlMs ?? DEFAULT_BOOKING_CACHE_TTL_MS;
+
+  for (const bid of uniqueIds) {
+    if (!options?.forceRefresh && options?.useCache !== false) {
+      const cachedRaw = sharedEntityStore.getEntity<BookingRawRecord>(
+        cleanComplexId,
+        BOOKINGS_COLLECTION_NAME,
+        bid,
+        {
+          freshnessTtlMs: ttlMs,
+          minFidelity: 'raw',
+          allowStale: false,
+        }
+      );
+      if (cachedRaw) {
+        rawById.set(bid, cachedRaw);
+        continue;
+      }
+    }
+    missingIds.push(bid);
+  }
+
+  if (rawById.size > 0) {
+    readTelemetry.recordCacheHit({
+      module: 'bookings',
+      operation: 'fetch_bookings_by_ids',
+      collection: BOOKINGS_COLLECTION_NAME,
+      docsReturned: rawById.size,
+      complexId: cleanComplexId,
+    });
+  }
+
+  let docsRead = 0;
+  let queriesExecuted = 0;
+
+  if (missingIds.length > 0) {
+    const adapter = options?.adapter ?? defaultBookingQueryAdapter;
+    const dedupeKey = `bookings_by_ids::${cleanComplexId}::${missingIds.join(',')}`;
+
+    const fetched = await sharedInFlightCoordinator.run<{
+      docs: BookingRawRecord[];
+      docsRead: number;
+      queriesExecuted: number;
+    }>({
+      scope: adapter,
+      key: dedupeKey,
+      signal: options?.signal,
+      forceNew: options?.forceRefresh,
+      abortMessage: 'Consulta por lotes de reservas cancelada.',
+      task: async (ctx) => {
+        const requestStartedAtMs = Date.now();
+        const startWriteEpoch = getComplexCacheEpoch(cleanComplexId);
+        const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
+          cleanComplexId,
+          BOOKINGS_COLLECTION_NAME
+        );
+        const colRef = adapter.collection(adapter.db, BOOKINGS_COLLECTION_NAME);
+        const docIdField =
+          typeof adapter.documentId === 'function' ? adapter.documentId() : null;
+
+        const collected = new Map<string, BookingRawRecord>();
+        let batchDocsRead = 0;
+        let batchQueries = 0;
+
+        for (let i = 0; i < missingIds.length; i += 10) {
+          throwIfAborted(ctx.signal);
+          const chunk = missingIds.slice(i, i + 10);
+          let loadedByIn = false;
+
+          if (docIdField) {
+            try {
+              batchQueries += 1;
+              const q = adapter.query(
+                colRef,
+                adapter.where('complexId', '==', cleanComplexId),
+                adapter.where(docIdField as any, 'in', chunk)
+              );
+              const snap = await adapter.getDocs(q);
+              throwIfAborted(ctx.signal);
+              batchDocsRead += snap.docs.length;
+              for (const d of snap.docs) {
+                const rawData = typeof d.data === 'function' ? d.data() : undefined;
+                if (!rawData || typeof rawData !== 'object') continue;
+                if (String(rawData.complexId ?? '').trim() !== cleanComplexId) continue;
+                collected.set(String(d.id).trim(), { id: String(d.id).trim(), ...rawData });
+              }
+              loadedByIn = true;
+            } catch (inErr: any) {
+              if (inErr?.name === 'AbortError') throw inErr;
+              // Fallback puntual por getDoc si el adapter/entorno no soporta `documentId() in [...]`
+              loadedByIn = false;
+            }
+          }
+
+          if (!loadedByIn) {
+            const pointSnaps = await Promise.all(
+              chunk.map(async (bid) => {
+                batchQueries += 1;
+                const snap = await adapter.getDoc(adapter.doc(adapter.db, BOOKINGS_COLLECTION_NAME, bid));
+                return { bid, snap };
+              })
+            );
+            throwIfAborted(ctx.signal);
+            for (const { bid, snap } of pointSnaps) {
+              if (!snap.exists()) continue;
+              batchDocsRead += 1;
+              const rawData = snap.data() as Record<string, any> | undefined;
+              if (!rawData || typeof rawData !== 'object') continue;
+              if (String(rawData.complexId ?? '').trim() !== cleanComplexId) continue;
+              collected.set(String(snap.id || bid).trim(), {
+                id: String(snap.id || bid).trim(),
+                ...rawData,
+              });
+            }
+          }
+        }
+
+        const docs = Array.from(collected.values());
+        if (getComplexCacheEpoch(cleanComplexId) === startWriteEpoch) {
+          for (const rawRecord of docs) {
+            sharedEntityStore.upsertEntity({
+              complexId: cleanComplexId,
+              collection: BOOKINGS_COLLECTION_NAME,
+              documentId: rawRecord.id,
+              data: rawRecord,
+              provenance: 'point_lookup',
+              fidelity: 'raw',
+              representation: 'firestore_raw',
+              updatedAtMs: requestStartedAtMs,
+              expectedEpoch: startEntityEpoch,
+            });
+          }
+        }
+
+        return {
+          docs,
+          docsRead: batchDocsRead,
+          queriesExecuted: batchQueries,
+        };
+      },
+    });
+
+    docsRead = fetched.docsRead;
+    queriesExecuted = fetched.queriesExecuted;
+    for (const raw of fetched.docs) {
+      rawById.set(raw.id, raw);
+    }
+  }
+
+  const rawDocs = Array.from(rawById.values());
+  return {
+    rawDocs,
+    bookings: rawDocs.map((raw) => formatBookingToMatch(raw, options?.users)),
+    docsRead,
+    queriesExecuted,
+  };
 }
 
 interface InternalRangeFetchPayload {

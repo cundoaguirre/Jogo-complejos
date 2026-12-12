@@ -252,6 +252,38 @@ export function resolveSearchQueryToken(rawSearch: string): {
   };
 }
 
+export function resolveSearchQueryCandidates(rawSearch: string): {
+  rawLower: string;
+  normalizedText: string;
+  digitsOnly: string;
+  normPhoneDigits: string;
+  candidates: string[];
+} {
+  const parsed = resolveSearchQueryToken(rawSearch);
+  const candidates = new Set<string>();
+
+  if (parsed.digitsOnly.length >= 3 && /^[+\d\s\-()]+$/.test(parsed.rawLower)) {
+    const addCandidate = (token: string | null | undefined) => {
+      const clean = String(token || '').replace(/\D/g, '').slice(0, 15);
+      if (clean.length >= 3) candidates.add(clean);
+    };
+    addCandidate(parsed.normPhoneDigits);
+    addCandidate(parsed.digitsOnly);
+    const strippedZero = parsed.digitsOnly.replace(/^0+/, '');
+    if (strippedZero.length >= 3) addCandidate(strippedZero);
+    const strippedAr15 = strippedZero.replace(/^(\d{2,4})15(\d{6,8})$/, '$1$2');
+    if (strippedAr15.length >= 3) addCandidate(strippedAr15);
+    if (parsed.queryToken) addCandidate(parsed.queryToken);
+  } else if (parsed.queryToken) {
+    candidates.add(parsed.queryToken);
+  }
+
+  return {
+    ...parsed,
+    candidates: Array.from(candidates).slice(0, 10),
+  };
+}
+
 export function resolveRegisteredClientIdentity(
   client: Record<string, any>,
   complexId: string
@@ -354,10 +386,13 @@ export function extractResolvedBookingParticipantIdentities(
     if (!prev) {
       byIdentity.set(resolved.identityKey, resolved);
     } else {
+      const mergedKind: 'registered' | 'derived' =
+        prev.kind === 'registered' || resolved.kind === 'registered' ? 'registered' : 'derived';
       byIdentity.set(resolved.identityKey, {
         ...prev,
+        kind: mergedKind,
         isOrganizer: prev.isOrganizer || resolved.isOrganizer,
-        clientId: prev.clientId || resolved.clientId,
+        clientId: mergedKind === 'registered' ? prev.clientId || resolved.clientId : null,
         canonicalId: prev.canonicalId || resolved.canonicalId,
         canonicalUserId: prev.canonicalUserId || resolved.canonicalUserId,
         personId: prev.personId || resolved.personId,
@@ -404,16 +439,25 @@ function mapExtractedParticipantToIdentity(
     : `name:${nameKey}`;
 
   const displayName =
-    p.name && !isGenericPlaceholderName(p.name)
+    p.name && !isPlaceholderOrGenericSlotName(p.name)
       ? p.name.trim()
       : p.rawPhone
       ? `Jugador (${p.rawPhone})`
       : 'Jugador';
 
+  const historicalIds = Array.from(
+    new Set([
+      ...(Array.isArray(p.historicalIds)
+        ? p.historicalIds.map((h) => String(h || '').trim()).filter((h) => h && !isInvalidIdentityToken(h))
+        : []),
+      ...(cleanRawId ? [cleanRawId] : []),
+    ])
+  );
+
   const lookupKeys = buildLookupKeys({
-    clientId: cleanRawId,
+    clientId: null,
     canonicalId: cleanCanon,
-    historicalIds: p.historicalIds,
+    historicalIds,
     normalizedPhone: normPhone,
     email: cleanEmail,
     nameKey,
@@ -422,12 +466,12 @@ function mapExtractedParticipantToIdentity(
   return {
     identityKey,
     kind: 'derived',
-    clientId: cleanRawId,
+    clientId: null,
     canonicalId: cleanCanon,
     canonicalUserId: cleanCanon,
     personId: null,
     erpUserId: null,
-    historicalIds: p.historicalIds || [],
+    historicalIds,
     normalizedPhone: normPhone,
     email: cleanEmail,
     name: displayName,
@@ -445,4 +489,230 @@ export function isClientSoftHiddenInComplex(
   if (clientData.hidden === true) return true;
   if (clientData.status === 'inactivo') return true;
   return isUserHiddenForComplex(clientData as any, complexId);
+}
+
+export type UserProvenanceSource = 'complejo' | 'jogo' | 'erp' | 'booking' | 'unknown';
+
+export function resolveBookingProvenance(booking?: Record<string, any> | null): {
+  provenanceSource: UserProvenanceSource;
+  acquisitionChannel: string;
+} {
+  const createdSource = String(
+    booking?.createdSource || booking?.originSource || booking?.source || ''
+  )
+    .trim()
+    .toLowerCase();
+  const explicitChannel = String(booking?.acquisitionChannel || '').trim();
+
+  if (
+    createdSource === 'jogo' ||
+    createdSource === 'player_app' ||
+    createdSource === 'app_jugadores'
+  ) {
+    return {
+      provenanceSource: 'jogo',
+      acquisitionChannel: explicitChannel || 'Jogo',
+    };
+  }
+  if (createdSource === 'erp') {
+    return {
+      provenanceSource: 'erp',
+      acquisitionChannel: explicitChannel || '',
+    };
+  }
+  if (
+    createdSource === 'complejo' ||
+    createdSource === 'saas' ||
+    createdSource === 'panel' ||
+    createdSource === 'admin'
+  ) {
+    return {
+      provenanceSource: 'complejo',
+      acquisitionChannel: explicitChannel || '',
+    };
+  }
+  if (explicitChannel) {
+    return {
+      provenanceSource: explicitChannel.toLowerCase() === 'jogo' ? 'jogo' : 'unknown',
+      acquisitionChannel: explicitChannel,
+    };
+  }
+  return {
+    provenanceSource: 'unknown',
+    acquisitionChannel: '',
+  };
+}
+
+export function resolveClientProvenance(client?: Record<string, any> | null): {
+  provenanceSource: UserProvenanceSource;
+  acquisitionChannel: string;
+} {
+  const explicitChannel = String(client?.acquisitionChannel || '').trim();
+  const createdSource = String(client?.createdSource || client?.originSource || '')
+    .trim()
+    .toLowerCase();
+
+  if (createdSource === 'jogo' || explicitChannel.toLowerCase() === 'jogo') {
+    return {
+      provenanceSource: 'jogo',
+      acquisitionChannel: explicitChannel || 'Jogo',
+    };
+  }
+  if (createdSource === 'erp') {
+    return {
+      provenanceSource: 'erp',
+      acquisitionChannel: explicitChannel || '',
+    };
+  }
+  if (
+    createdSource === 'complejo' ||
+    createdSource === 'saas' ||
+    createdSource === 'panel' ||
+    createdSource === 'admin'
+  ) {
+    return {
+      provenanceSource: 'complejo',
+      acquisitionChannel: explicitChannel || '',
+    };
+  }
+  if (explicitChannel) {
+    return {
+      provenanceSource: 'complejo',
+      acquisitionChannel: explicitChannel,
+    };
+  }
+  return {
+    provenanceSource: 'unknown',
+    acquisitionChannel: '',
+  };
+}
+
+export function hasStrongMemberIdentity(input: {
+  canonicalId?: string | null;
+  canonicalUserId?: string | null;
+  personId?: string | null;
+  erpUserId?: string | null;
+  normalizedPhone?: string | null;
+  phone?: string | null;
+  email?: string | null;
+}): boolean {
+  const pickValid = (v: unknown) => {
+    const s = String(v || '').trim();
+    return Boolean(s && !isInvalidIdentityToken(s));
+  };
+  if (
+    pickValid(input.canonicalId) ||
+    pickValid(input.canonicalUserId) ||
+    pickValid(input.personId) ||
+    pickValid(input.erpUserId)
+  ) {
+    return true;
+  }
+  const normPhone = normalizePhoneNumber(input.normalizedPhone || input.phone || '');
+  if (normPhone.length >= 7) {
+    return true;
+  }
+  if (normalizeEmail(input.email || '')) {
+    return true;
+  }
+  return false;
+}
+
+export function isDirectoryDocEligibleForUsersKpi(
+  doc:
+    | {
+        complexId?: string | null;
+        kind?: 'registered' | 'derived' | string | null;
+        clientId?: string | null;
+        identityKey?: string | null;
+        canonicalId?: string | null;
+        canonicalUserId?: string | null;
+        personId?: string | null;
+        erpUserId?: string | null;
+        normalizedPhone?: string | null;
+        phone?: string | null;
+        email?: string | null;
+        name?: string | null;
+        hidden?: boolean | null;
+        status?: string | null;
+      }
+    | null
+    | undefined,
+  expectedComplexId?: string
+): boolean {
+  if (!doc || typeof doc !== 'object') return false;
+  if (expectedComplexId && (!doc.complexId || !isSameComplex(doc.complexId, expectedComplexId))) {
+    return false;
+  }
+  if (doc.hidden === true || doc.status === 'inactivo') {
+    return false;
+  }
+  if (doc.kind === 'registered') {
+    const cid = String(doc.clientId || '').trim();
+    return Boolean(cid && !isInvalidIdentityToken(cid));
+  }
+  if (String(doc.identityKey || '').startsWith('name:')) {
+    return false;
+  }
+  if (!hasStrongMemberIdentity(doc)) {
+    return false;
+  }
+  return true;
+}
+
+export function areIdentityRecordsConflicting(
+  a: {
+    kind?: string | null;
+    clientId?: string | null;
+    canonicalId?: string | null;
+    canonicalUserId?: string | null;
+    personId?: string | null;
+    erpUserId?: string | null;
+    normalizedPhone?: string | null;
+  },
+  b: {
+    kind?: string | null;
+    clientId?: string | null;
+    canonicalId?: string | null;
+    canonicalUserId?: string | null;
+    personId?: string | null;
+    erpUserId?: string | null;
+    normalizedPhone?: string | null;
+  }
+): boolean {
+  const aClientId =
+    a.kind === 'registered' && a.clientId && !isInvalidIdentityToken(a.clientId)
+      ? String(a.clientId).trim()
+      : null;
+  const bClientId =
+    b.kind === 'registered' && b.clientId && !isInvalidIdentityToken(b.clientId)
+      ? String(b.clientId).trim()
+      : null;
+  if (aClientId && bClientId && aClientId !== bClientId) {
+    return true;
+  }
+
+  const pickCanon = (r: typeof a) =>
+    [r.canonicalId, r.canonicalUserId, r.personId, r.erpUserId]
+      .map((v) => String(v || '').trim())
+      .find((v) => v && !isInvalidIdentityToken(v)) || null;
+  const aCanon = pickCanon(a);
+  const bCanon = pickCanon(b);
+  if (aCanon && bCanon && aCanon !== bCanon) {
+    return true;
+  }
+
+  const aPhone = normalizePhoneNumber(a.normalizedPhone || '');
+  const bPhone = normalizePhoneNumber(b.normalizedPhone || '');
+  if (
+    aPhone.length >= 7 &&
+    bPhone.length >= 7 &&
+    aPhone !== bPhone &&
+    !(aCanon && bCanon && aCanon === bCanon) &&
+    !(aClientId && bClientId && aClientId === bClientId)
+  ) {
+    return true;
+  }
+
+  return false;
 }

@@ -98,6 +98,7 @@ export {
   defaultBookingQueryAdapter,
   fetchAgendaSectionPage,
   fetchBookingById,
+  fetchBookingsByIds,
   fetchBookingsInDateRange,
   fetchBookingsPage,
   getCachedAgendaSectionQuery,

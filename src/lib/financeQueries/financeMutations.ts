@@ -902,23 +902,35 @@ export async function createOperationWithInitialPaymentWithAdapter(
   const opIdemKey = params.idempotencyKey ? String(params.idempotencyKey) : null;
   const paymentIdemItems = rawPayments.filter((p) => Boolean(p.idempotencyKey));
 
-  let resolvedParamUserId =
-    params.userId && String(params.userId).trim() !== '' && String(params.userId) !== '0'
-      ? String(params.userId).trim()
+  const rawParamUserId = !isSyntheticClientId(params.userId)
+    ? String(params.userId).trim()
+    : !isSyntheticClientId(params.clientId)
+      ? String(params.clientId).trim()
       : '';
-  if (!resolvedParamUserId || resolvedParamUserId.startsWith('derived_')) {
+  let resolvedParamUserId = rawParamUserId;
+  if (!resolvedParamUserId) {
     const cachedMatch = findHiddenOrExistingClientInCache(params.complexId, {
-      id: resolvedParamUserId,
+      id: params.userId || params.clientId || undefined,
       phone: params.userPhone,
       canonicalId: (params as any).canonicalId,
     });
-    if (cachedMatch?.id && !String(cachedMatch.id).startsWith('derived_')) {
+    if (cachedMatch?.id && !isSyntheticClientId(cachedMatch.id)) {
       resolvedParamUserId = String(cachedMatch.id);
     }
   }
-  const hasRealUserRef = Boolean(
-    resolvedParamUserId && !resolvedParamUserId.startsWith('derived_')
+  const hasRealUserRef = !isSyntheticClientId(resolvedParamUserId);
+  const requiresCurrentAccountCard = Boolean(
+    params.assignToCurrentAccount || Number(params.customDebtAmount || 0) > 0
   );
+  const canAccessLocalUser =
+    hasRealUserRef && (requiresCurrentAccountCard || params.clientId !== null)
+      ? await precheckUserDocAccessible(resolvedParamUserId, params.complexId, adapter)
+      : false;
+  if (requiresCurrentAccountCard && (!hasRealUserRef || !canAccessLocalUser)) {
+    throw new Error(
+      'Para asignar deuda a cuenta corriente el cliente debe tener una ficha local registrada y accesible en este complejo.'
+    );
+  }
 
   const productQuantities = new Map<string, number>();
   for (const it of params.items || []) {
@@ -939,7 +951,9 @@ export async function createOperationWithInitialPaymentWithAdapter(
       opIdemKey ? t.getDoc(IDEMPOTENCY_COLLECTION, opIdemKey) : Promise.resolve(null),
       ...paymentIdemItems.map((item) => t.getDoc(IDEMPOTENCY_COLLECTION, item.idempotencyKey)),
     ]);
-    const userSnap = hasRealUserRef ? await t.getDoc(USERS_COLLECTION, resolvedParamUserId) : null;
+    const userSnap = canAccessLocalUser
+      ? await t.getDoc(USERS_COLLECTION, resolvedParamUserId)
+      : null;
     const bookingSnap = params.bookingId
       ? await t.getDoc(BOOKINGS_COLLECTION, params.bookingId)
       : null;
@@ -1061,13 +1075,26 @@ export async function createOperationWithInitialPaymentWithAdapter(
       totalRefunded: 0,
     });
 
-    const assignCC = Boolean(params.assignToCurrentAccount && params.userId);
+    const assignCC = Boolean(params.assignToCurrentAccount && hasRealUserRef);
     const ccResult = calculateCurrentAccountAssignment(
       balances.amountPending,
       assignCC,
       params.customDebtAmount
     );
     const currentAccountDebtAmount = ccResult.assignedToCurrentAccount ? ccResult.debtToAssign : 0;
+
+    const hasVerifiedLocalUser = Boolean(
+      canAccessLocalUser &&
+        userSnap &&
+        userSnap.exists &&
+        userSnap.data &&
+        isClientAccessibleToComplex(userSnap.data, params.complexId)
+    );
+    if ((currentAccountDebtAmount > 0 || requiresCurrentAccountCard) && !hasVerifiedLocalUser) {
+      throw new Error(
+        'Para asignar deuda a cuenta corriente el cliente debe tener una ficha local registrada y accesible en este complejo.'
+      );
+    }
 
     const complexTz = compSnap.exists ? resolveTemporalTimeZone(compSnap.data) : preResolvedTz;
     const nowParts = getComplexNowParts(complexTz);
@@ -1092,7 +1119,7 @@ export async function createOperationWithInitialPaymentWithAdapter(
     let resolvedUserName = resolveClientName(params);
     let resolvedUserPhone = resolveClientPhone(params);
 
-    if (userSnap && userSnap.exists && userSnap.data) {
+    if (hasVerifiedLocalUser && userSnap && userSnap.exists && userSnap.data) {
       const uData = userSnap.data;
       if (resolvedUserName === 'NN' && uData.name && !isGenericClientPlaceholder(uData.name)) {
         resolvedUserName = String(uData.name).trim();
@@ -1113,12 +1140,12 @@ export async function createOperationWithInitialPaymentWithAdapter(
       }
     }
 
-    const effectiveUserId =
-      resolvedParamUserId && !resolvedParamUserId.startsWith('derived_')
-        ? resolvedParamUserId
-        : params.clientId && String(params.clientId).trim() !== '' && String(params.clientId) !== '0'
-          ? String(params.clientId).trim()
-          : null;
+    const effectiveUserId = hasRealUserRef
+      ? resolvedParamUserId
+      : !isSyntheticClientId(params.clientId)
+        ? String(params.clientId).trim()
+        : null;
+    const verifiedLocalClientId = hasVerifiedLocalUser ? resolvedParamUserId : null;
 
     const trackedIdempotencyKeys = Array.from(
       new Set(
@@ -1137,7 +1164,7 @@ export async function createOperationWithInitialPaymentWithAdapter(
       ...(params.legacySaleId ? { legacySaleId: params.legacySaleId } : {}),
       responsibleType: params.responsibleType || (effectiveUserId ? 'user' : 'anonymous'),
       userId: effectiveUserId,
-      clientId: effectiveUserId,
+      clientId: verifiedLocalClientId,
       userName: resolvedUserName,
       clientName: resolvedUserName,
       userPhone: resolvedUserPhone,
@@ -1281,16 +1308,15 @@ export async function createOperationWithInitialPaymentWithAdapter(
       });
     }
 
-    if (hasRealUserRef && userSnap && userSnap.exists && userSnap.data) {
+    if (hasVerifiedLocalUser && userSnap && userSnap.exists && userSnap.data) {
       const uData = userSnap.data;
-      const isOwnOrigin = isClientAccessibleToComplex(uData, params.complexId);
       const userPatch: Record<string, any> =
         buildUserReactivationPatch(uData, params.complexId, {
           arrayUnion: adapter.arrayUnion,
           arrayRemove: adapter.arrayRemove,
         }) || {};
 
-      if (currentAccountDebtAmount > 0 && isOwnOrigin) {
+      if (currentAccountDebtAmount > 0) {
         userPatch.debt = adapter.increment(currentAccountDebtAmount);
         userPatch.updatedAt = adapter.serverTimestamp();
       }
@@ -1509,6 +1535,25 @@ export async function settleFiadoTransactionWithAdapter(
   }
 
   const txData = snap.data;
+  const txComplex = String(txData.complexId || '').trim();
+  const rawTargetUserId = params.userId ?? txData.userId ?? txData.clientId;
+  const targetUserId = !isSyntheticClientId(rawTargetUserId) ? String(rawTargetUserId).trim() : '';
+  const fiadoAmt = Math.max(0, Number(params.fiadoAmount || 0));
+
+  if (fiadoAmt > 0) {
+    if (!txComplex || !targetUserId) {
+      throw new Error(
+        'No se puede liquidar la deuda en cuenta corriente porque la transacción no está vinculada a una ficha local válida del complejo.'
+      );
+    }
+    const canAccessUser = await precheckUserDocAccessible(targetUserId, txComplex, adapter);
+    if (!canAccessUser) {
+      throw new Error(
+        'Acceso denegado: la ficha local del cliente no existe o no es accesible en este complejo para liquidar la deuda.'
+      );
+    }
+  }
+
   const currentPayments: TransactionPayment[] = Array.isArray(txData.payments)
     ? txData.payments
     : [];
@@ -1534,49 +1579,54 @@ export async function settleFiadoTransactionWithAdapter(
 
   const stillHasFiado = updatedPayments.some((p) => p.method === 'fiado' && p.amount > 0);
 
-  await adapter.updateDoc(TRANSACTIONS_COLLECTION, params.transactionId, {
-    payments: updatedPayments,
-    paymentStatus: stillHasFiado ? 'fiado' : 'paid',
-    settledAt: adapter.serverTimestamp(),
-  });
-
-  const targetUserId = params.userId || txData.userId;
   let updatedTargetUserDebt: number | null = null;
-  if (targetUserId && params.fiadoAmount > 0) {
-    try {
-      await adapter.runTransaction(async (t) => {
-        const userSnap = await t.getDoc(USERS_COLLECTION, String(targetUserId));
-        if (!userSnap.exists || !userSnap.data) return;
-        const uData = userSnap.data;
-        const txComplex = txData.complexId;
-        if (isClientAccessibleToComplex(uData, txComplex)) {
-          const currentDebt = Math.max(0, Number(uData?.debt || 0));
-          const nextDebt = Math.max(0, currentDebt - Number(params.fiadoAmount));
-          t.updateDoc(USERS_COLLECTION, String(targetUserId), {
-            debt: nextDebt,
-            updatedAt: adapter.serverTimestamp(),
-          });
-          updatedTargetUserDebt = nextDebt;
-        }
+  if (fiadoAmt > 0) {
+    await adapter.runTransaction(async (t) => {
+      const userSnap = await t.getDoc(USERS_COLLECTION, targetUserId);
+      if (
+        !userSnap.exists ||
+        !userSnap.data ||
+        !isClientAccessibleToComplex(userSnap.data, txComplex)
+      ) {
+        throw new Error(
+          'Acceso denegado: la ficha local del cliente no existe o no es accesible en este complejo.'
+        );
+      }
+      const currentDebt = Math.max(0, Number(userSnap.data?.debt || 0));
+      const nextDebt = Math.max(0, currentDebt - fiadoAmt);
+
+      t.updateDoc(TRANSACTIONS_COLLECTION, params.transactionId, {
+        payments: updatedPayments,
+        paymentStatus: stillHasFiado ? 'fiado' : 'paid',
+        settledAt: adapter.serverTimestamp(),
       });
-    } catch (err) {
-      console.warn(`[Firestore] Error al restar deuda del usuario ${targetUserId}:`, err);
-    }
+      t.updateDoc(USERS_COLLECTION, targetUserId, {
+        debt: nextDebt,
+        updatedAt: adapter.serverTimestamp(),
+      });
+      updatedTargetUserDebt = nextDebt;
+    });
+  } else {
+    await adapter.updateDoc(TRANSACTIONS_COLLECTION, params.transactionId, {
+      payments: updatedPayments,
+      paymentStatus: stillHasFiado ? 'fiado' : 'paid',
+      settledAt: adapter.serverTimestamp(),
+    });
   }
-  if (txData?.complexId) {
-    const cleanTxComplexId = String(txData.complexId).trim();
+
+  if (txComplex) {
     if (updatedTargetUserDebt !== null && targetUserId) {
-      patchClientDebtInCache(cleanTxComplexId, String(targetUserId), updatedTargetUserDebt);
+      patchClientDebtInCache(txComplex, targetUserId, updatedTargetUserDebt);
     }
-    patchFinanceEntityInCache(cleanTxComplexId, 'transactions', params.transactionId, {
+    patchFinanceEntityInCache(txComplex, 'transactions', params.transactionId, {
       payments: updatedPayments,
       paymentStatus: stillHasFiado ? 'fiado' : 'paid',
     });
-    invalidateFinanceCache(cleanTxComplexId, {
+    invalidateFinanceCache(txComplex, {
       collections: ['transactions'],
       operationIds: [params.transactionId],
       affectsPending: true,
-      userIds: targetUserId ? [String(targetUserId)] : [],
+      userIds: targetUserId ? [targetUserId] : [],
       reason: 'settle_fiado_tx',
     });
   }
@@ -1608,14 +1658,24 @@ export async function registerOperationPaymentWithAdapter(
     throw new Error(`Operación '${params.operationId}' no encontrada.`);
   }
 
+  const preUserCandidate = preOp.opData ? preOp.opData.userId || preOp.opData.clientId : null;
   const shouldCheckUserDebt = Boolean(
-    preOp.opData &&
-      Number(preOp.opData.currentAccountDebtAmount || 0) > 0 &&
-      !isSyntheticClientId(preOp.opData.userId)
+    preOp.opData && Number(preOp.opData.currentAccountDebtAmount || 0) > 0
   );
-  const canAccessUserDebt = shouldCheckUserDebt
-    ? await precheckUserDocAccessible(preOp.opData?.userId, targetComplexId, adapter)
-    : false;
+  if (shouldCheckUserDebt && isSyntheticClientId(preUserCandidate)) {
+    throw new Error(
+      'No se puede registrar el cobro porque la deuda en cuenta corriente no está vinculada a una ficha local válida.'
+    );
+  }
+  const canAccessUserDebt =
+    shouldCheckUserDebt && !isSyntheticClientId(preUserCandidate)
+      ? await precheckUserDocAccessible(preUserCandidate, targetComplexId, adapter)
+      : false;
+  if (shouldCheckUserDebt && !canAccessUserDebt) {
+    throw new Error(
+      'Acceso denegado: no se puede cobrar la deuda en cuenta corriente porque la ficha local del cliente no existe o no es accesible en este complejo.'
+    );
+  }
 
   let updatedBooking = false;
   let opBookingId: string | null = null;
@@ -1636,8 +1696,8 @@ export async function registerOperationPaymentWithAdapter(
         ? String(opData.userId || opData.clientId).trim()
         : null;
       const resolvedDebtUserId =
-        opData.userId && Number(opData.currentAccountDebtAmount || 0) > 0 && canAccessUserDebt
-          ? String(opData.userId)
+        opUserId && Number(opData.currentAccountDebtAmount || 0) > 0 && canAccessUserDebt
+          ? opUserId
           : null;
 
       const userSnap = resolvedDebtUserId
@@ -1724,6 +1784,19 @@ export async function registerOperationPaymentWithAdapter(
         );
         clearedDebt = clearing.clearedDebtAmount;
         remainingOpDebt = clearing.remainingOperationDebt;
+      }
+
+      if (
+        clearedDebt > 0 &&
+        (!resolvedDebtUserId ||
+          !userSnap ||
+          !userSnap.exists ||
+          !userSnap.data ||
+          !isClientAccessibleToComplex(userSnap.data, targetComplexId))
+      ) {
+        throw new Error(
+          'Acceso denegado: no se puede liquidar la deuda en cuenta corriente porque la ficha local del cliente no existe o no es accesible en este complejo.'
+        );
       }
 
       const category: FinancialMovementCategory =
@@ -1890,6 +1963,22 @@ export async function registerHistoricalDebtPaymentWithAdapter(
   if (!normalizedMethod || normalizedMethod === 'mixed') {
     throw new Error(
       'Debe seleccionar un medio de pago monetario válido (Efectivo, Transferencia, Tarjeta o Mercado Pago).'
+    );
+  }
+
+  if (isSyntheticClientId(params.userId)) {
+    throw new Error(
+      `Acceso denegado: el cliente '${params.userId}' no corresponde a una ficha local registrada.`
+    );
+  }
+  const canAccessHistUser = await precheckUserDocAccessible(
+    params.userId,
+    params.complexId,
+    adapter
+  );
+  if (!canAccessHistUser) {
+    throw new Error(
+      `Acceso denegado: el cliente '${params.userId}' no existe o no pertenece al complejo activo '${params.complexId}'.`
     );
   }
 
@@ -2289,6 +2378,25 @@ export async function cancelOperationWithSettlementWithAdapter(
     if (preOpComplex && !isSameComplex(preOpComplex, targetComplexId)) {
       throw new Error('La operación no pertenece al complejo activo.');
     }
+    const preOpDebtAmount = Number(preOpData.currentAccountDebtAmount || 0);
+    if (preOpDebtAmount > 0) {
+      const preOpDebtUser = preOpData.userId || preOpData.clientId;
+      if (isSyntheticClientId(preOpDebtUser)) {
+        throw new Error(
+          'No se puede cancelar la operación con deuda en cuenta corriente porque no está asociada a un cliente local válido del complejo.'
+        );
+      }
+      const canAccessPreOpUser = await precheckUserDocAccessible(
+        String(preOpDebtUser).trim(),
+        targetComplexId,
+        adapter
+      );
+      if (!canAccessPreOpUser) {
+        throw new Error(
+          'No se puede cancelar la operación con deuda en cuenta corriente porque la ficha local del cliente no existe o no es accesible en este complejo.'
+        );
+      }
+    }
   }
 
   let opBookingId: string | null = null;
@@ -2439,16 +2547,18 @@ export async function cancelOperationWithSettlementWithAdapter(
       opData.bookingId ? t.getDoc(BOOKINGS_COLLECTION, opData.bookingId) : Promise.resolve(null),
     ]);
 
-    if (
-      Number(opData.currentAccountDebtAmount || 0) > 0 &&
-      userSnap &&
-      userSnap.exists &&
-      userSnap.data &&
-      !isClientAccessibleToComplex(userSnap.data, targetComplexId)
-    ) {
-      throw new Error(
-        'El cliente asociado a la deuda en cuenta corriente no pertenece al complejo activo.'
-      );
+    if (Number(opData.currentAccountDebtAmount || 0) > 0) {
+      if (
+        !opUserId ||
+        !userSnap ||
+        !userSnap.exists ||
+        !userSnap.data ||
+        !isClientAccessibleToComplex(userSnap.data, targetComplexId)
+      ) {
+        throw new Error(
+          'No se puede cancelar la operación con deuda en cuenta corriente porque no está asociada a una ficha local válida del complejo activo.'
+        );
+      }
     }
 
     if (bookingSnap && bookingSnap.exists && bookingSnap.data?.createdSource === 'jogo') {
@@ -2559,6 +2669,18 @@ export async function cancelOperationWithSettlementWithAdapter(
     }
 
     const debtToExtinguish = opData.currentAccountDebtAmount > 0 ? opData.currentAccountDebtAmount : 0;
+    if (
+      debtToExtinguish > 0 &&
+      (!resolvedDebtUserId ||
+        !userSnap ||
+        !userSnap.exists ||
+        !userSnap.data ||
+        !isClientAccessibleToComplex(userSnap.data, targetComplexId))
+    ) {
+      throw new Error(
+        'No se puede extinguir la deuda en cuenta corriente porque la ficha local del cliente no existe o no es accesible en este complejo.'
+      );
+    }
 
     // --- FASE DE ESCRITURA (todas las lecturas ya finalizaron) ---
     const opUpdatePayload = {
@@ -2858,10 +2980,14 @@ export async function cancelOperationWithSettlementWithAdapter(
       ]);
       invalidateBookingsCache(targetComplexId, {
         ...(bookingDateForCache
-          ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
+          ? { ranges: [{ startDate: bookingDateForCache, endDate: bookingDateForCache }] }
           : {}),
         bookingIds: [opBookingId],
         createdSource: 'complejo',
+        ...(result.beforeBooking?.status
+          ? { previousStatus: String(result.beforeBooking.status) }
+          : {}),
+        nextStatus: 'cancelado',
         preserveEntityStore: true,
         preserveFullComplex: true,
         preservePageListOnUpdate: false,
@@ -3299,12 +3425,28 @@ export async function permanentlyDeleteFinancialRecordWithAdapter(
     }
 
     const debtAmt = Number(opDocData.currentAccountDebtAmount || 0);
-    const userId = opDocData.userId || opDocData.clientId;
-    if (debtAmt > 0 && userId && String(userId) !== '0') {
+    const rawDebtUserId = opDocData.userId || opDocData.clientId;
+    const opDebtComplex = String(opDocData.complexId || targetComplexId || '').trim();
+    if (debtAmt > 0) {
+      if (isSyntheticClientId(rawDebtUserId) || !opDebtComplex) {
+        throw new Error(
+          'No se puede eliminar la operación con deuda en cuenta corriente porque no está asociada a un cliente local válido del complejo.'
+        );
+      }
+      const canAccessDebtUser = await precheckUserDocAccessible(
+        String(rawDebtUserId).trim(),
+        opDebtComplex,
+        adapter
+      );
+      if (!canAccessDebtUser) {
+        throw new Error(
+          'No se puede eliminar la operación con deuda en cuenta corriente porque la ficha local del cliente no existe o no es accesible en este complejo.'
+        );
+      }
       debtRevert = {
-        userId: String(userId),
+        userId: String(rawDebtUserId).trim(),
         debtAmt,
-        opComplex: opDocData.complexId,
+        opComplex: opDebtComplex,
       };
     }
   }
@@ -3345,6 +3487,18 @@ export async function permanentlyDeleteFinancialRecordWithAdapter(
         const userDocSnap = debtRevert
           ? await t.getDoc(USERS_COLLECTION, debtRevert.userId)
           : null;
+
+        if (
+          debtRevert &&
+          (!userDocSnap ||
+            !userDocSnap.exists ||
+            !userDocSnap.data ||
+            !isClientAccessibleToComplex(userDocSnap.data, debtRevert.opComplex))
+        ) {
+          throw new Error(
+            'No se puede revertir la deuda en cuenta corriente porque la ficha local del cliente no existe o no es accesible en este complejo.'
+          );
+        }
 
         revertedProductsForCache.length = 0;
         productSnaps.forEach((pSnap, idx) => {
@@ -3575,14 +3729,24 @@ export async function registerOperationPaymentsBatchWithAdapter(
     throw new Error(`Operación '${params.operationId}' no encontrada.`);
   }
 
+  const preUserCandidate = preOp.opData ? preOp.opData.userId || preOp.opData.clientId : null;
   const shouldCheckUserDebt = Boolean(
-    preOp.opData &&
-      Number(preOp.opData.currentAccountDebtAmount || 0) > 0 &&
-      !isSyntheticClientId(preOp.opData.userId)
+    preOp.opData && Number(preOp.opData.currentAccountDebtAmount || 0) > 0
   );
-  const canAccessUserDebt = shouldCheckUserDebt
-    ? await precheckUserDocAccessible(preOp.opData?.userId, targetComplexId, adapter)
-    : false;
+  if (shouldCheckUserDebt && isSyntheticClientId(preUserCandidate)) {
+    throw new Error(
+      'No se puede registrar el cobro porque la deuda en cuenta corriente no está vinculada a una ficha local válida.'
+    );
+  }
+  const canAccessUserDebt =
+    shouldCheckUserDebt && !isSyntheticClientId(preUserCandidate)
+      ? await precheckUserDocAccessible(preUserCandidate, targetComplexId, adapter)
+      : false;
+  if (shouldCheckUserDebt && !canAccessUserDebt) {
+    throw new Error(
+      'Acceso denegado: no se puede cobrar la deuda en cuenta corriente porque la ficha local del cliente no existe o no es accesible en este complejo.'
+    );
+  }
 
   let updatedBooking = false;
   let opBookingId: string | null = null;
@@ -3601,8 +3765,8 @@ export async function registerOperationPaymentsBatchWithAdapter(
         ? String(opData.userId || opData.clientId).trim()
         : null;
       const resolvedDebtUserId =
-        opData.userId && Number(opData.currentAccountDebtAmount || 0) > 0 && canAccessUserDebt
-          ? String(opData.userId)
+        opUserId && Number(opData.currentAccountDebtAmount || 0) > 0 && canAccessUserDebt
+          ? opUserId
           : null;
 
       const [userSnap, bookingSnap] = await Promise.all([
@@ -3676,6 +3840,19 @@ export async function registerOperationPaymentsBatchWithAdapter(
         );
         clearedDebt = clearing.clearedDebtAmount;
         remainingOpDebt = clearing.remainingOperationDebt;
+      }
+
+      if (
+        clearedDebt > 0 &&
+        (!resolvedDebtUserId ||
+          !userSnap ||
+          !userSnap.exists ||
+          !userSnap.data ||
+          !isClientAccessibleToComplex(userSnap.data, targetComplexId))
+      ) {
+        throw new Error(
+          'Acceso denegado: no se puede liquidar la deuda en cuenta corriente porque la ficha local del cliente no existe o no es accesible en este complejo.'
+        );
       }
 
       const isExpense = opData.operationType === 'expense' || opData.operationType === 'purchase';
@@ -3894,7 +4071,7 @@ export async function settleLegacyOrVirtualDebtWithAdapter(
 
   const resolvedSettleName = resolveClientName(params);
   const resolvedSettlePhone = resolveClientPhone(params);
-  const settleClientId = !isSyntheticClientId(params.userId) ? String(params.userId) : null;
+  const settleClientId = !isSyntheticClientId(params.userId) ? String(params.userId).trim() : null;
   const isExp = Boolean(params.isExpense);
   const movFlow: 'income' | 'expense' = isExp ? 'expense' : 'income';
   const category: FinancialMovementCategory = isExp
@@ -3903,6 +4080,61 @@ export async function settleLegacyOrVirtualDebtWithAdapter(
       ? 'booking_settlement'
       : 'historical_debt_payment';
   const settleIdemKey = realPayments[0].idempotencyKey;
+
+  const bookingSnapPre = params.bookingId
+    ? await adapter.fetchDoc(BOOKINGS_COLLECTION, params.bookingId)
+    : null;
+  const preOpDocId = params.bookingId ? `${params.bookingId}-booking` : params.operationId;
+  const opPrecheck = await precheckOperationExistsWithAdapter(targetComplexId, preOpDocId, adapter);
+  const preOpData = opPrecheck.opData;
+  const txSnapPre = !params.bookingId
+    ? await adapter.fetchDoc(TRANSACTIONS_COLLECTION, params.operationId)
+    : null;
+
+  const opDebtAmount = preOpData
+    ? Math.max(0, Number(preOpData.currentAccountDebtAmount || 0))
+    : 0;
+  const txHasFiadoDebt = Boolean(
+    txSnapPre?.exists &&
+      txSnapPre.data &&
+      (String(txSnapPre.data.paymentStatus || '').toLowerCase() === 'fiado' ||
+        (Array.isArray(txSnapPre.data.payments) &&
+          txSnapPre.data.payments.some((p: any) => p.method === 'fiado' && Number(p.amount || 0) > 0)))
+  );
+  const requiresLocalUserDebtCard = !isExp && (opDebtAmount > 0 || txHasFiadoDebt);
+  const resolvedDebtUserId = !isSyntheticClientId(
+    settleClientId ||
+      preOpData?.userId ||
+      preOpData?.clientId ||
+      txSnapPre?.data?.userId ||
+      txSnapPre?.data?.clientId
+  )
+    ? String(
+        settleClientId ||
+          preOpData?.userId ||
+          preOpData?.clientId ||
+          txSnapPre?.data?.userId ||
+          txSnapPre?.data?.clientId
+      ).trim()
+    : null;
+
+  if (requiresLocalUserDebtCard) {
+    if (!resolvedDebtUserId) {
+      throw new Error(
+        'No se puede liquidar la deuda en cuenta corriente porque no está asociada a un cliente local válido del complejo.'
+      );
+    }
+    const canTouchUser = await precheckUserDocAccessible(
+      resolvedDebtUserId,
+      targetComplexId,
+      adapter
+    );
+    if (!canTouchUser) {
+      throw new Error(
+        'No se puede liquidar la deuda en cuenta corriente porque la ficha local del cliente no existe o no es accesible en este complejo.'
+      );
+    }
+  }
 
   try {
     const builtSettleMov = buildSingleMovementPayload({
@@ -3953,7 +4185,8 @@ export async function settleLegacyOrVirtualDebtWithAdapter(
   let bookingDateForCache: string | null = null;
   if (params.bookingId) {
     try {
-      const bSnap = await adapter.fetchDoc(BOOKINGS_COLLECTION, params.bookingId);
+      const bSnap =
+        bookingSnapPre || (await adapter.fetchDoc(BOOKINGS_COLLECTION, params.bookingId));
       if (bSnap.exists && bSnap.data) {
         const bData = bSnap.data;
         bookingDateForCache = resolveBookingCanonicalDateForCache(bData);
@@ -4033,7 +4266,8 @@ export async function settleLegacyOrVirtualDebtWithAdapter(
     }
   } else {
     try {
-      const txSnap = await adapter.fetchDoc(TRANSACTIONS_COLLECTION, params.operationId);
+      const txSnap =
+        txSnapPre || (await adapter.fetchDoc(TRANSACTIONS_COLLECTION, params.operationId));
       if (txSnap.exists && txSnap.data) {
         const txData = txSnap.data;
         const currentPayments = Array.isArray(txData.payments) ? [...txData.payments] : [];
@@ -4064,34 +4298,28 @@ export async function settleLegacyOrVirtualDebtWithAdapter(
     }
   }
 
-  if (settleClientId) {
-    try {
-      const canTouchUser = await precheckUserDocAccessible(
-        settleClientId,
-        targetComplexId,
-        adapter
-      );
-      if (canTouchUser) {
-        let settledNextDebt: number | null = null;
-        await adapter.runTransaction(async (t) => {
-          const userSnap = await t.getDoc(USERS_COLLECTION, settleClientId);
-          if (!userSnap.exists || !userSnap.data) return;
-          const uData = userSnap.data;
-          if (isClientAccessibleToComplex(uData, targetComplexId)) {
-            const currentDebt = Math.max(0, Number(uData?.debt || 0));
-            settledNextDebt = Math.max(0, currentDebt - totalAmount);
-            t.updateDoc(USERS_COLLECTION, settleClientId, {
-              debt: settledNextDebt,
-              updatedAt: adapter.serverTimestamp(),
-            });
-          }
-        });
-        if (settledNextDebt !== null) {
-          patchClientDebtInCache(targetComplexId, settleClientId, settledNextDebt);
-        }
+  if (requiresLocalUserDebtCard && resolvedDebtUserId) {
+    let settledNextDebt: number | null = null;
+    await adapter.runTransaction(async (t) => {
+      const userSnap = await t.getDoc(USERS_COLLECTION, resolvedDebtUserId);
+      if (
+        !userSnap.exists ||
+        !userSnap.data ||
+        !isClientAccessibleToComplex(userSnap.data, targetComplexId)
+      ) {
+        throw new Error(
+          'No se puede liquidar la deuda en cuenta corriente porque la ficha local del cliente no existe o no es accesible en este complejo.'
+        );
       }
-    } catch (uErr) {
-      console.warn('[Firestore] Error actualizando deuda de usuario:', uErr);
+      const currentDebt = Math.max(0, Number(userSnap.data?.debt || 0));
+      settledNextDebt = Math.max(0, currentDebt - totalAmount);
+      t.updateDoc(USERS_COLLECTION, resolvedDebtUserId, {
+        debt: settledNextDebt,
+        updatedAt: adapter.serverTimestamp(),
+      });
+    });
+    if (settledNextDebt !== null) {
+      patchClientDebtInCache(targetComplexId, resolvedDebtUserId, settledNextDebt);
     }
   }
   const nowMs = Date.now();

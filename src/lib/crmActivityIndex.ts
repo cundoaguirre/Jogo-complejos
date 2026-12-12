@@ -217,9 +217,15 @@ export function extractBookingParticipants(booking: Match | any): ExtractedParti
   const orgName = typeof orgRawName === 'string' && !isGenericPlaceholderName(orgRawName) ? orgRawName.trim() : undefined;
 
   const orgEmail = booking.userEmail ?? booking.clientEmail ?? booking.email ?? booking.user_email ?? booking.canonicalEmail;
+  const orgEmailClean = typeof orgEmail === 'string' ? orgEmail.trim() : '';
+  const validOrgEmail = Boolean(
+    orgEmailClean &&
+      orgEmailClean.includes('@') &&
+      !orgEmailClean.toLowerCase().includes('@sin-correo.com')
+  );
 
   // Si el organizador tiene alguna identificación válida, lo incorporamos
-  if (validOrgId || validOrgCanon || orgNormPhone || orgName) {
+  if (validOrgId || validOrgCanon || orgNormPhone || orgName || validOrgEmail) {
     participants.push({
       rawId: validOrgId,
       canonicalId: validOrgCanon,
@@ -298,8 +304,14 @@ export function extractBookingParticipants(booking: Match | any): ExtractedParti
       const pName = typeof pRawName === 'string' && !isGenericPlaceholderName(pRawName) ? pRawName.trim() : undefined;
 
       const pEmail = p.email ?? p.userEmail ?? p.user_email ?? p.clientEmail;
+      const pEmailClean = typeof pEmail === 'string' ? pEmail.trim() : '';
+      const validPEmail = Boolean(
+        pEmailClean &&
+          pEmailClean.includes('@') &&
+          !pEmailClean.toLowerCase().includes('@sin-correo.com')
+      );
 
-      if (validPId || validPCanon || pNormPhone || pName) {
+      if (validPId || validPCanon || pNormPhone || pName || validPEmail) {
         // Verificar si es exactamente el mismo host/organizador ya registrado en esta reserva
         const isHost = (validOrgId && validPId && validOrgId === validPId) ||
                        (validOrgCanon && validPCanon && validOrgCanon === validPCanon) ||

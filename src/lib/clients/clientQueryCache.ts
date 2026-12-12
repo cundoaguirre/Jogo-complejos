@@ -141,6 +141,19 @@ export function buildPhoneLookupDescriptor(params: {
   };
 }
 
+export function buildComplexDebtorsDescriptor(
+  complexId: string,
+  includeHidden = false
+): QueryIdentityDescriptor {
+  return {
+    complexId: assertValidClientComplexId(complexId, 'cache_lookup'),
+    collection: 'clients',
+    namespace: CLIENT_QUERY_NAMESPACES.DEBTORS,
+    filters: { includeHidden: Boolean(includeHidden) },
+    sort: [{ field: 'debt', direction: 'desc' }],
+  };
+}
+
 export function isClientsScopeCompleteInMemory(
   complexId: string,
   options?: { freshnessTtlMs?: number; includeHidden?: boolean }
@@ -381,6 +394,7 @@ export function invalidateClientsCache(
   bumpClientsCacheEpoch(cleanComplexId, Boolean(options?.bumpEpoch));
 
   const targetNamespaces = new Set<string>();
+  targetNamespaces.add(CLIENT_QUERY_NAMESPACES.DEBTORS);
   if (options?.invalidatePages !== false) {
     targetNamespaces.add(CLIENT_QUERY_NAMESPACES.PAGE);
   }

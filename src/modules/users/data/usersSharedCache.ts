@@ -135,6 +135,14 @@ export function invalidateUsersModuleCache(
       mode: 'stale',
       bumpEpoch: false,
     });
+    sharedQueryPageStore.invalidateQueries({
+      complexId: cleanComplexId,
+      collection: USERS_DIRECTORY_COLLECTION,
+      namespace: 'analytics_cohorts_directory',
+      reason,
+      mode: 'stale',
+      bumpEpoch: false,
+    });
     sharedEntityStore.bumpCollectionEpoch(cleanComplexId, USERS_DIRECTORY_COLLECTION);
   }
 

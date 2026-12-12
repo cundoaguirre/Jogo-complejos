@@ -1,13 +1,13 @@
 import {
   collection,
   doc,
-  getDoc,
-  getDocs,
   query,
   where,
 } from 'firebase/firestore';
 import {
   getSessionGeneration,
+  instrumentedGetDoc,
+  instrumentedGetDocs,
   isSessionGenerationCurrent,
   sharedEntityStore,
   sharedInFlightCoordinator,
@@ -61,7 +61,12 @@ function createDefaultCatalogQueryAdapter(): CatalogQueryAdapter {
   return {
     async fetchComplejoDoc(complexId, signal) {
       throwIfCatalogAborted(signal, 'fetch_complejo', complexId);
-      const snap = await getDoc(doc(db, COMPLEJOS_COLLECTION, complexId));
+      const snap = await instrumentedGetDoc(doc(db, COMPLEJOS_COLLECTION, complexId), {
+        module: 'catalogs',
+        operation: 'fetch_complejo',
+        collection: COMPLEJOS_COLLECTION,
+        complexId,
+      });
       throwIfCatalogAborted(signal, 'fetch_complejo', complexId);
       if (!snap.exists()) return null;
       return { id: snap.id, ...snap.data() };
@@ -69,7 +74,12 @@ function createDefaultCatalogQueryAdapter(): CatalogQueryAdapter {
     async queryProductsByComplex(complexId, signal) {
       throwIfCatalogAborted(signal, 'fetch_products', complexId);
       const q = query(collection(db, PRODUCTS_COLLECTION), where('complexId', '==', complexId));
-      const snap = await getDocs(q);
+      const snap = await instrumentedGetDocs(q, {
+        module: 'catalogs',
+        operation: 'fetch_products',
+        collection: PRODUCTS_COLLECTION,
+        complexId,
+      });
       throwIfCatalogAborted(signal, 'fetch_products', complexId);
       const rows: CatalogRawRecord[] = [];
       snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
@@ -77,7 +87,11 @@ function createDefaultCatalogQueryAdapter(): CatalogQueryAdapter {
     },
     async fetchProductById(productId, signal) {
       throwIfCatalogAborted(signal, 'fetch_product_by_id');
-      const snap = await getDoc(doc(db, PRODUCTS_COLLECTION, productId));
+      const snap = await instrumentedGetDoc(doc(db, PRODUCTS_COLLECTION, productId), {
+        module: 'catalogs',
+        operation: 'fetch_product_by_id',
+        collection: PRODUCTS_COLLECTION,
+      });
       throwIfCatalogAborted(signal, 'fetch_product_by_id');
       if (!snap.exists()) return null;
       return { id: snap.id, ...snap.data() };
@@ -91,7 +105,12 @@ function createDefaultCatalogQueryAdapter(): CatalogQueryAdapter {
         where('complexId', '==', complexId),
         where('catalogType', '==', catalogType)
       );
-      const snap = await getDocs(q);
+      const snap = await instrumentedGetDocs(q, {
+        module: 'catalogs',
+        operation: op,
+        collection: CATEGORIES_COLLECTION,
+        complexId,
+      });
       throwIfCatalogAborted(signal, op, complexId);
       const rows: CatalogRawRecord[] = [];
       snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
@@ -99,7 +118,11 @@ function createDefaultCatalogQueryAdapter(): CatalogQueryAdapter {
     },
     async fetchCategoryById(categoryId, signal) {
       throwIfCatalogAborted(signal, 'fetch_expense_categories');
-      const snap = await getDoc(doc(db, CATEGORIES_COLLECTION, categoryId));
+      const snap = await instrumentedGetDoc(doc(db, CATEGORIES_COLLECTION, categoryId), {
+        module: 'catalogs',
+        operation: 'fetch_category_by_id',
+        collection: CATEGORIES_COLLECTION,
+      });
       throwIfCatalogAborted(signal, 'fetch_expense_categories');
       if (!snap.exists()) return null;
       return { id: snap.id, ...snap.data() };

@@ -44,7 +44,7 @@ import {
 import { shareOrDownloadTicketImage, TicketImageData } from '../lib/ticketImageGenerator';
 import { useFirebase } from './FirebaseContext';
 import { ConfirmDeleteCardModal } from './ConfirmDeleteCardModal';
-import { useComplexClients } from '../lib/clients';
+import { useDirectoryClientPicker } from '../modules/users';
 
 const normalizePhoneDigits = (phone?: string) => String(phone || '').replace(/\D/g, '');
 
@@ -128,10 +128,23 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
   const { isStaff } = useFirebase();
 
   const effectiveComplexId = complexId || operation?.complexId || '';
-  const { clients: sharedClients } = useComplexClients({
+  const {
+    clients: sharedClients,
+    loading: isClientsLoading,
+    loadingMore: isClientsLoadingMore,
+    hasMore: hasMoreClients,
+    setSearch: setDirectoryPlayerSearch,
+    loadMore: loadMorePlayers,
+  } = useDirectoryClientPicker({
     complexId: effectiveComplexId,
     enabled: Boolean(isOpen && addPlayerModalOpen && effectiveComplexId),
+    onlyRegistered: true,
+    pageSize: 20,
   });
+
+  useEffect(() => {
+    setDirectoryPlayerSearch(playerSearchQuery);
+  }, [playerSearchQuery, setDirectoryPlayerSearch]);
 
   const users = useMemo(() => {
     const map = new Map<string, User>();
@@ -1133,24 +1146,38 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
                 >
                   {availableUsersToAdd.length === 0 ? (
                     <div className="p-4 text-center text-gray-400">
-                      No se encontraron usuarios disponibles
+                      {isClientsLoading ? 'Buscando usuarios...' : 'No se encontraron usuarios disponibles'}
                     </div>
                   ) : (
-                    availableUsersToAdd.map((u, uIdx) => (
-                      <div
-                        key={`add-p-user-${u.id || uIdx}-${uIdx}`}
-                        onClick={() => handleAddPlayer(u)}
-                        className="py-2.5 px-2 hover:bg-emerald-50/60 rounded-xl flex items-center justify-between cursor-pointer transition-colors"
-                      >
-                        <div>
-                          <div className="font-bold text-gray-800">{u.name}</div>
-                          {u.phone ? (
-                            <div className="text-[10px] text-gray-400 font-mono">{u.phone}</div>
-                          ) : null}
+                    <>
+                      {availableUsersToAdd.map((u, uIdx) => (
+                        <div
+                          key={`add-p-user-${u.id || uIdx}-${uIdx}`}
+                          onClick={() => handleAddPlayer(u)}
+                          className="py-2.5 px-2 hover:bg-emerald-50/60 rounded-xl flex items-center justify-between cursor-pointer transition-colors"
+                        >
+                          <div>
+                            <div className="font-bold text-gray-800">{u.name}</div>
+                            {u.phone ? (
+                              <div className="text-[10px] text-gray-400 font-mono">{u.phone}</div>
+                            ) : null}
+                          </div>
+                          <span className="text-[#129D44] font-bold text-xs">+ Agregar</span>
                         </div>
-                        <span className="text-[#129D44] font-bold text-xs">+ Agregar</span>
-                      </div>
-                    ))
+                      ))}
+                      {hasMoreClients && (
+                        <div className="pt-2 text-center">
+                          <button
+                            type="button"
+                            disabled={isClientsLoadingMore}
+                            onClick={() => void loadMorePlayers()}
+                            className="w-full py-2 text-xs font-bold text-[#129D44] hover:bg-emerald-50 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {isClientsLoadingMore ? 'Cargando...' : 'Cargar más jugadores'}
+                          </button>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               </div>

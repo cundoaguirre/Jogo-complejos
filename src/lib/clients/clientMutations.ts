@@ -878,11 +878,10 @@ async function runClientFinancialAndBookingsCascade(params: {
   } finally {
     if (anyWriteCommitted) {
       if (bookingPatchesForCache.length > 0) {
-        const sortedDates = bookingDatesForInvalidation.sort();
+        const uniqueDates = Array.from(new Set(bookingDatesForInvalidation)).sort();
+        const discreteRanges = uniqueDates.map((d) => ({ startDate: d, endDate: d }));
         invalidateBookingsCache(targetId, {
-          ...(sortedDates.length > 0
-            ? { range: { startDate: sortedDates[0], endDate: sortedDates[sortedDates.length - 1] } }
-            : {}),
+          ...(discreteRanges.length > 0 ? { ranges: discreteRanges } : {}),
           bookingIds: bookingPatchesForCache.map((p) => p.id),
           preserveEntityStore: true,
           preserveFullComplex: true,

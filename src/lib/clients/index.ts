@@ -16,6 +16,8 @@ export {
   type FetchClientByIdResult,
   type FetchClientsPageParams,
   type FetchClientsPageResult,
+  type FetchComplexDebtorsParams,
+  type FetchComplexDebtorsResult,
   type FetchFullComplexClientsParams,
   type FetchFullComplexClientsResult,
   type FindClientByPhoneOptions,
@@ -38,6 +40,7 @@ export {
 } from './clientQueryValidation';
 
 export {
+  buildComplexDebtorsDescriptor,
   buildFullComplexClientsDescriptor,
   buildPhoneLookupDescriptor,
   buildClientsPageDescriptor,
@@ -62,6 +65,7 @@ export {
   defaultClientQueryAdapter,
   fetchClientById,
   fetchClientsPage,
+  fetchComplexDebtors,
   fetchFullComplexClients,
   findClientByPhone,
 } from './clientQueries';

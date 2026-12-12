@@ -273,8 +273,8 @@ export function hydrateDirectoryDocDynamicFields(
     address: doc.address || '',
     city: doc.city || doc.address || '',
     preferredFoot: doc.preferredFoot || '',
-    acquisitionChannel: doc.acquisitionChannel || 'Jogo',
-    acquisitionDate: doc.acquisitionDate || undefined,
+    acquisitionChannel: doc.acquisitionChannel || '',
+    acquisitionDate: doc.acquisitionDate || '',
     isDerived: !isRegistered,
     isActivated: playedCount > 0 || isRegistered,
     totalBookings: doc.reservasCount,
@@ -379,6 +379,8 @@ export function buildEmptyDirectoryDoc(params: {
   historicalIds?: string[];
   acquisitionChannel?: string;
   acquisitionDate?: string;
+  provenanceSource?: string;
+  membershipEligible?: boolean;
   statsRegYmd?: string | null;
   statsRegActive?: boolean;
   createdAtMs?: number;
@@ -390,7 +392,7 @@ export function buildEmptyDirectoryDoc(params: {
     complexId: params.complexId,
     identityKey: params.identityKey,
     kind: params.kind,
-    clientId: params.clientId ?? null,
+    clientId: params.kind === 'registered' ? (params.clientId ?? null) : null,
     canonicalId: params.canonicalId ?? null,
     canonicalUserId: params.canonicalUserId ?? null,
     personId: params.personId ?? null,
@@ -414,8 +416,12 @@ export function buildEmptyDirectoryDoc(params: {
     address: '',
     city: '',
     preferredFoot: '',
-    acquisitionChannel: params.acquisitionChannel || 'Jogo',
+    acquisitionChannel: params.acquisitionChannel || '',
     acquisitionDate: params.acquisitionDate || '',
+    ...(params.provenanceSource ? { provenanceSource: params.provenanceSource } : {}),
+    ...(typeof params.membershipEligible === 'boolean'
+      ? { membershipEligible: params.membershipEligible }
+      : {}),
     createdAtMs: params.createdAtMs ?? nowMs,
     hidden: false,
     status: 'activo',
@@ -439,4 +445,71 @@ export function buildEmptyDirectoryDoc(params: {
         : null,
     statsRegActive: params.statsRegActive ?? false,
   };
+}
+
+function isCanonicalYmd(val: unknown): val is string {
+  return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim());
+}
+
+export function resolveEarliestValidYmd(candidates: Array<unknown>): string | null {
+  let earliest: string | null = null;
+  for (const cand of candidates) {
+    if (!isCanonicalYmd(cand)) continue;
+    const clean = cand.trim();
+    if (!earliest || clean < earliest) {
+      earliest = clean;
+    }
+  }
+  return earliest;
+}
+
+export function resolveEarliestBookingSummaryYmd(
+  bookingSummaries?: Record<string, UsersBookingSummaryEntry> | null
+): string | null {
+  if (!bookingSummaries) return null;
+  const nonCancelledDates: string[] = [];
+  const anyDates: string[] = [];
+  for (const entry of Object.values(bookingSummaries)) {
+    if (!entry || !isCanonicalYmd(entry.d)) continue;
+    const clean = entry.d.trim();
+    anyDates.push(clean);
+    if (entry.c !== 1) {
+      nonCancelledDates.push(clean);
+    }
+  }
+  return resolveEarliestValidYmd(nonCancelledDates.length > 0 ? nonCancelledDates : anyDates);
+}
+
+export function resolveDirectoryDocEffectiveRegYmd(params: {
+  kind: 'registered' | 'derived';
+  clientRegYmd?: string | null;
+  existingStatsRegYmd?: string | null;
+  existingAcquisitionDate?: string | null;
+  firstPlayedYmd?: string | null;
+  bookingSummaries?: Record<string, UsersBookingSummaryEntry> | null;
+  preserveEarlierDerivedHistory?: boolean;
+}): string | null {
+  const summaryEarliest = resolveEarliestBookingSummaryYmd(params.bookingSummaries);
+  const existingCandidates: Array<string | null> = [
+    isCanonicalYmd(params.existingStatsRegYmd) ? params.existingStatsRegYmd.trim() : null,
+    isCanonicalYmd(params.existingAcquisitionDate) ? params.existingAcquisitionDate.trim() : null,
+    isCanonicalYmd(params.firstPlayedYmd) ? params.firstPlayedYmd.trim() : null,
+    summaryEarliest,
+  ];
+
+  if (params.kind === 'registered') {
+    const clientYmd = isCanonicalYmd(params.clientRegYmd) ? params.clientRegYmd.trim() : null;
+    if (params.preserveEarlierDerivedHistory) {
+      return resolveEarliestValidYmd([clientYmd, ...existingCandidates]);
+    }
+    if (clientYmd) {
+      return clientYmd;
+    }
+    return resolveEarliestValidYmd([
+      isCanonicalYmd(params.existingAcquisitionDate) ? params.existingAcquisitionDate.trim() : null,
+      isCanonicalYmd(params.existingStatsRegYmd) ? params.existingStatsRegYmd.trim() : null,
+    ]);
+  }
+
+  return resolveEarliestValidYmd(existingCandidates);
 }

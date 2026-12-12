@@ -1,4 +1,5 @@
 import {
+  Timestamp,
   doc as firestoreDoc,
   serverTimestamp as firestoreServerTimestamp,
   writeBatch as firestoreWriteBatch,
@@ -6,7 +7,6 @@ import {
 import {
   addDaysToYmd,
   DEFAULT_COMPLEX_TIMEZONE,
-  extractCalendarYmdInTimeZone,
   formatYmd,
   getComplexDayBoundsUtcMs,
   getTodayYmdInTimeZone,
@@ -18,12 +18,11 @@ import {
   type BookingTemporalContext,
   type TemporalContext,
 } from '../shared/temporal';
-import { sharedInFlightCoordinator } from '../shared/data';
+import { readTelemetry, sharedInFlightCoordinator } from '../shared/data';
 import type { Match, User } from '../types';
 import {
   BookingQueryError,
   defaultBookingQueryAdapter,
-  fetchBookingsDocIdCursorPage,
   formatBookingToMatch,
   getCachedBillingJogoBookings,
   getCachedBookingsCoveringRange,
@@ -92,10 +91,11 @@ export interface ClosedWeeklyPeriodsContext {
 
 export type WeeklyBillingFetchStrategy =
   | 'no_closed_periods'
+  | 'all_periods_settled'
   | 'booking_query_cache'
   | 'billing_cache'
   | 'source_jogo_bounded'
-  | 'doc_id_cursor_paginated';
+  | 'source_jogo_paginated';
 
 export interface WeeklyBillingQueryMetrics {
   docsRead: number;
@@ -132,6 +132,7 @@ export interface CalculateWeeklyObligationsFromFirestoreParams {
   now?: Date;
   subcollectionObligations?: any[];
   users?: User[];
+  onlyUnsettled?: boolean;
   pageSize?: number;
   fastLimit?: number;
   forceRefresh?: boolean;
@@ -150,7 +151,7 @@ export interface CalculateWeeklyObligationsFromFirestoreResult {
 export type PlayedSyncFetchStrategy =
   | 'skipped_empty_complex'
   | 'status_equality_bounded'
-  | 'overflow_doc_id_cursor_paginated';
+  | 'status_bounded_paginated';
 
 export interface SyncPlayedBookingsQueryMetrics {
   docsRead: number;
@@ -236,18 +237,6 @@ function awaitWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Pro
       }
     );
   });
-}
-
-function assertValidFastLimit(
-  fastLimit: number | undefined,
-  defaultLimit: number,
-  operation: 'fetch_weekly_billing' | 'sync_played_bookings',
-  complexId: string
-): number {
-  if (fastLimit === undefined || fastLimit === null) {
-    return defaultLimit;
-  }
-  return assertValidPageSize(fastLimit, operation, complexId);
 }
 
 /**
@@ -383,18 +372,26 @@ interface InternalWeeklyBillingPayload {
   rawDocs: BookingRawRecord[];
   docsRead: number;
   pagesFetched: number;
-  strategy: Exclude<WeeklyBillingFetchStrategy, 'no_closed_periods' | 'booking_query_cache' | 'billing_cache'>;
+  strategy: Exclude<
+    WeeklyBillingFetchStrategy,
+    'no_closed_periods' | 'all_periods_settled' | 'booking_query_cache' | 'billing_cache'
+  >;
   usedOverflowPagination: boolean;
 }
 
+function buildFirestoreTimestamp(adapter: BookingQueryAdapter, ms: number): unknown {
+  if (typeof adapter.timestampFromMillis === 'function') {
+    return adapter.timestampFromMillis(ms);
+  }
+  return Timestamp.fromMillis(ms);
+}
+
 /**
- * Obtiene únicamente las reservas `createdSource === 'jogo'` relevantes para los períodos cerrados
- * del complejo activo, usando:
+ * Obtiene únicamente las reservas `createdSource === 'jogo'` dentro del rango `[startDate, endDate]`:
  * 1) Reutilización de caché existente (`bookingQueryCache` y `billing_cache`) -> 0 lecturas.
- * 2) Consulta acotada `(complexId == X, createdSource == 'jogo', limit(fastLimit + 1))`
- *    sin requerir índices compuestos adicionales y preservando reservas Timestamp-only/sin `date`.
- * 3) Paginación determinista por cursor (`fetchBookingsPage` sobre `(complexId, date)`) ante overflow
- *    para no perder reservas históricas sin degradar nunca a descargas completas.
+ * 2) Dos flujos paginados acotados por rango sin fallback de colección completa:
+ *    - Canónico por `date >= startDate && date <= endDate`
+ *    - Legacy sin `date` por `startAt >= startTs && startAt <= endTs`
  */
 export async function fetchClosedPeriodJogoBookings(
   params: FetchClosedPeriodJogoBookingsParams
@@ -413,12 +410,6 @@ export async function fetchClosedPeriodJogoBookings(
     'fetch_weekly_billing',
     cleanComplexId
   );
-  const fastLimit = assertValidFastLimit(
-    params?.fastLimit,
-    DEFAULT_WEEKLY_BILLING_FAST_LIMIT,
-    'fetch_weekly_billing',
-    cleanComplexId
-  );
 
   if (!params?.forceRefresh) {
     const coveredByRangeCache = getCachedBookingsCoveringRange(
@@ -431,6 +422,13 @@ export async function fetchClosedPeriodJogoBookings(
       }
     );
     if (coveredByRangeCache.coverage.isComplete) {
+      readTelemetry.recordCacheHit({
+        module: 'billing',
+        operation: 'fetch_weekly_billing',
+        collection: 'bookings',
+        complexId: cleanComplexId,
+        source: 'booking_query_cache',
+      });
       const jogoMatches = coveredByRangeCache.bookings.filter(
         (b) => b && b.createdSource === 'jogo'
       );
@@ -452,6 +450,13 @@ export async function fetchClosedPeriodJogoBookings(
       freshnessTtlMs: params?.freshnessTtlMs,
     });
     if (cachedBilling.hit) {
+      readTelemetry.recordCacheHit({
+        module: 'billing',
+        operation: 'fetch_weekly_billing',
+        collection: 'bookings',
+        complexId: cleanComplexId,
+        source: 'billing_cache',
+      });
       const mapped = cachedBilling.rawDocs.map((raw) =>
         formatBookingToMatch(raw, params?.users, params?.complexDoc)
       );
@@ -471,7 +476,13 @@ export async function fetchClosedPeriodJogoBookings(
   }
 
   const adapter = params?.adapter ?? defaultBookingQueryAdapter;
-  const dedupeKey = `weekly_jogo::${cleanComplexId}::${range.startDate}::${range.endDate}::${fastLimit}::${pageSize}`;
+  const tz = resolveTemporalTimeZone(params?.complexDoc as TemporalContext);
+  const rawStartBounds = getComplexDayBoundsUtcMs(range.startDate, tz);
+  const rawEndBounds = getComplexDayBoundsUtcMs(range.endDate, tz);
+  const padMs = params?.complexDoc ? 0 : 14 * 3_600_000;
+  const startTs = buildFirestoreTimestamp(adapter, rawStartBounds.startMs - padMs);
+  const endTs = buildFirestoreTimestamp(adapter, rawEndBounds.endMs + padMs);
+  const dedupeKey = `weekly_jogo::${cleanComplexId}::${range.startDate}::${range.endDate}::${pageSize}`;
 
   const payload = await sharedInFlightCoordinator.run<InternalWeeklyBillingPayload>({
     scope: adapter,
@@ -483,84 +494,73 @@ export async function fetchClosedPeriodJogoBookings(
       const startEpoch = getComplexCacheEpoch(cleanComplexId);
       try {
         const colRef = adapter.collection(adapter.db, 'bookings');
-        const fastQuery = adapter.query(
-          colRef,
-          adapter.where('complexId', '==', cleanComplexId),
-          adapter.where('createdSource', '==', 'jogo'),
-          adapter.limit(fastLimit + 1)
-        );
-        const fastSnap = await adapter.getDocs(fastQuery);
-        let docsRead = fastSnap.docs.length;
-        let pagesFetched = 1;
-
         const collectedById = new Map<string, BookingRawRecord>();
-        for (const d of fastSnap.docs) {
-          const data = typeof d.data === 'function' ? d.data() : undefined;
-          if (!data || typeof data !== 'object') continue;
-          const docComplexId = String(data.complexId ?? '').trim();
-          if (docComplexId !== cleanComplexId) continue;
-          if (data.createdSource !== 'jogo') continue;
-          collectedById.set(String(d.id), { id: String(d.id), ...data });
-        }
+        let docsRead = 0;
+        let pagesFetched = 0;
+        let usedMultiPageStream = false;
+        const maxPages = Math.max(
+          MAX_PAGINATION_PAGES,
+          Math.ceil(MAX_OVERFLOW_PAGINATION_DOCS / pageSize)
+        );
 
-        const hasOverflow = fastSnap.docs.length > fastLimit;
-        let coversAllJogo = !hasOverflow;
-        let strategy: InternalWeeklyBillingPayload['strategy'] = 'source_jogo_bounded';
-
-        if (hasOverflow) {
-          strategy = 'doc_id_cursor_paginated';
-          coversAllJogo = true;
-
-          // Nivel 2: paginación determinista por cursor de ID de documento sobre `complexId == X`.
-          // Conserva los registros recolectados en el lote inicial (sin .clear()) y fusiona por ID.
-          const maxPages = Math.max(
-            MAX_PAGINATION_PAGES,
-            Math.ceil(MAX_OVERFLOW_PAGINATION_DOCS / pageSize)
-          );
+        const paginateBoundedStream = async (
+          field: 'date' | 'startAt',
+          lowerBound: unknown,
+          upperBound: unknown
+        ) => {
           let cursor: BookingPageCursor | null = null;
-          let pageCounter = 0;
-
+          let streamPages = 0;
           do {
             if (!ctx.hasActiveWaiters() || ctx.signal.aborted) {
               throw Object.assign(new Error('Operación de reservas cancelada.'), {
                 name: 'AbortError',
               });
             }
-            const page = await fetchBookingsDocIdCursorPage({
-              adapter,
-              complexId: cleanComplexId,
-              pageSize,
-              cursor,
-            });
-            docsRead += page.rawDocCount;
+            const constraints = [
+              adapter.where('complexId', '==', cleanComplexId),
+              adapter.where('createdSource', '==', 'jogo'),
+              adapter.where(field, '>=', lowerBound),
+              adapter.where(field, '<=', upperBound),
+              adapter.orderBy(field, 'asc'),
+              ...(cursor ? [adapter.startAfter(cursor)] : []),
+              adapter.limit(pageSize + 1),
+            ];
+            const snap = await adapter.getDocs(adapter.query(colRef, ...constraints));
+            const snapDocs = Array.isArray(snap?.docs) ? snap.docs : [];
+            docsRead += snapDocs.length;
             pagesFetched += 1;
-            pageCounter += 1;
+            streamPages += 1;
 
-            for (const rec of page.rawRecords) {
-              if (rec.createdSource === 'jogo') {
-                collectedById.set(rec.id, rec);
+            const hasMore = snapDocs.length > pageSize;
+            const pageSnaps = hasMore ? snapDocs.slice(0, pageSize) : snapDocs;
+            for (const d of pageSnaps) {
+              const data = typeof d.data === 'function' ? d.data() : undefined;
+              if (!data || typeof data !== 'object') continue;
+              const docComplexId = String(data.complexId ?? '').trim();
+              if (docComplexId !== cleanComplexId) continue;
+              if (data.createdSource !== 'jogo') continue;
+              collectedById.set(String(d.id), { id: String(d.id), ...data });
+            }
+
+            if (!hasMore || pageSnaps.length === 0) {
+              cursor = null;
+            } else {
+              const nextCursor = pageSnaps[pageSnaps.length - 1] as BookingPageCursor;
+              if (cursor && String(nextCursor.id) === String(cursor.id)) {
+                throw new BookingQueryError(
+                  `El cursor de paginación (${field}) no avanzó al consultar cobranza semanal.`,
+                  {
+                    code: 'failed-precondition',
+                    operation: 'fetch_weekly_billing',
+                    complexId: cleanComplexId,
+                    range,
+                  }
+                );
               }
+              cursor = nextCursor;
+              usedMultiPageStream = true;
             }
-
-            if (
-              page.hasMore &&
-              page.nextCursor &&
-              cursor &&
-              String(page.nextCursor.id) === String(cursor.id)
-            ) {
-              throw new BookingQueryError(
-                'El cursor de paginación por ID no avanzó al consultar reservas de cobranza.',
-                {
-                  code: 'failed-precondition',
-                  operation: 'fetch_weekly_billing',
-                  complexId: cleanComplexId,
-                  range,
-                }
-              );
-            }
-
-            cursor = page.hasMore ? page.nextCursor : null;
-          } while (cursor && pageCounter < maxPages);
+          } while (cursor && streamPages < maxPages);
 
           if (cursor) {
             throw new BookingQueryError(
@@ -573,13 +573,16 @@ export async function fetchClosedPeriodJogoBookings(
               }
             );
           }
-        }
+        };
+
+        await paginateBoundedStream('date', range.startDate, range.endDate);
+        await paginateBoundedStream('startAt', startTs, endTs);
 
         const rawDocs = Array.from(collectedById.values());
         storeBillingJogoBookingsCache({
           complexId: cleanComplexId,
           rawDocs,
-          coversAllJogo,
+          coversAllJogo: false,
           coveredRange: range,
           retainedAtMs: Date.now(),
           expectedEpoch: startEpoch,
@@ -589,8 +592,8 @@ export async function fetchClosedPeriodJogoBookings(
           rawDocs,
           docsRead,
           pagesFetched,
-          strategy,
-          usedOverflowPagination: hasOverflow,
+          strategy: usedMultiPageStream ? 'source_jogo_paginated' : 'source_jogo_bounded',
+          usedOverflowPagination: usedMultiPageStream,
         };
       } catch (err: any) {
         if (err?.name === 'AbortError') throw err;
@@ -623,10 +626,22 @@ export async function fetchClosedPeriodJogoBookings(
   };
 }
 
+function isClosedPeriodSettledInErp(
+  period: ClosedWeeklyPeriodSummary,
+  erpMap: ReturnType<typeof extractNormalizedErpObligations>
+): boolean {
+  const periodKey = `${period.startDateStr}_${period.endDateStr}`;
+  const erpMatch =
+    erpMap.get(periodKey) ||
+    Array.from(erpMap.values()).find((e) => e.endDateStr === period.endDateStr);
+  return Boolean(erpMatch && (erpMatch.status === 'paid' || erpMatch.remainingBalance === 0));
+}
+
 /**
  * Orquestador desacoplado de Cobranza Semanal:
- * Resuelve períodos cerrados antes de consultar Firestore y calcula `WeeklyPaymentObligation[]`
- * con paridad exacta respecto a `calculateWeeklyObligations` sin depender de `activeBookings`.
+ * Resuelve períodos cerrados antes de consultar Firestore, evita lecturas de semanas ya
+ * conciliadas como pagadas (`onlyUnsettled: true` por defecto) y consulta exclusivamente
+ * el rango necesario de períodos abiertos/impagos.
  */
 export async function calculateWeeklyObligationsFromFirestore(
   params: CalculateWeeklyObligationsFromFirestoreParams
@@ -657,10 +672,49 @@ export async function calculateWeeklyObligationsFromFirestore(
     };
   }
 
+  const onlyUnsettled = params?.onlyUnsettled !== false;
+  let targetStartDate = periodContext.minStartDate;
+  let targetEndDate = periodContext.maxEndDate;
+
+  if (onlyUnsettled) {
+    const erpMap = extractNormalizedErpObligations(params.complexDoc, subObls);
+    const unsettledPeriods = periodContext.periods.filter(
+      (p) => !isClosedPeriodSettledInErp(p, erpMap)
+    );
+    if (unsettledPeriods.length === 0) {
+      const obligations = calculateWeeklyObligations(
+        params.complexId,
+        params.complexDoc,
+        [],
+        now,
+        subObls
+      );
+      return {
+        obligations,
+        bookings: [],
+        periodContext,
+        metrics: {
+          docsRead: 0,
+          pagesFetched: 0,
+          fromCache: false,
+          strategy: 'all_periods_settled',
+          usedOverflowPagination: false,
+        },
+      };
+    }
+
+    targetStartDate = unsettledPeriods[0].startDateStr;
+    targetEndDate = unsettledPeriods[0].endDateStr;
+    for (const p of unsettledPeriods) {
+      if (p.startDateStr < targetStartDate) targetStartDate = p.startDateStr;
+      if (p.endDateStr > targetEndDate) targetEndDate = p.endDateStr;
+    }
+  }
+
   const fetchRes = await fetchClosedPeriodJogoBookings({
     complexId: params.complexId,
-    startDate: periodContext.minStartDate,
-    endDate: periodContext.maxEndDate,
+    startDate: targetStartDate,
+    endDate: targetEndDate,
     complexDoc: params.complexDoc,
     users: params.users,
     pageSize: params.pageSize,
@@ -689,11 +743,10 @@ export async function calculateWeeklyObligationsFromFirestore(
 
 /**
  * Consulta acotada de candidatos elegibles para `syncPlayedBookings`:
- * - Nivel 1: consultas por igualdad exacta `(complexId, status)` sobre los 3 estados activos
- *   elegibles (`'confirmado'`, `'confirmed'`, `'activa'`) con límite acotado. Evita leer todo
- *   el historial `'jugado'` / `'cancelado'` y no requiere nuevos índices compuestos.
- * - Nivel 2: si algún estado excede `fastLimit`, recorre mediante paginación determinista por cursor
- *   (`fetchBookingsPage` hasta `upperDateBound`) conservando reservas antiguas y sin `date`.
+ * Para cada estado activo elegible (`'confirmado'`, `'confirmed'`, `'activa'`), ejecuta
+ * dos flujos paginados estrictamente acotados al horizonte `<= upperDateBound` (o `startAt <= upperEndTs`
+ * para documentos legacy sin `date`), sin leer reservas `'jugado'` ni `'cancelado'` ni futuras,
+ * y sin degradar nunca a escaneo completo por ID de documento.
  */
 export async function fetchCandidateBookingsForPlayedSync(
   params: FetchCandidateBookingsForPlayedSyncParams
@@ -712,115 +765,83 @@ export async function fetchCandidateBookingsForPlayedSync(
     'sync_played_bookings',
     cleanComplexId
   );
-  const fastLimit = assertValidFastLimit(
-    params?.fastLimit,
-    DEFAULT_PLAYED_SYNC_FAST_LIMIT,
-    'sync_played_bookings',
-    cleanComplexId
-  );
 
   const adapter = params?.adapter ?? defaultBookingQueryAdapter;
+  const upperEndMs = getComplexDayBoundsUtcMs(upperDateBound, schedule.timeZone).endMs;
+  const upperEndTs = buildFirestoreTimestamp(adapter, upperEndMs);
 
   try {
     const colRef = adapter.collection(adapter.db, 'bookings');
-
-    const statusSnaps = await Promise.all(
-      PLAYED_SYNC_ELIGIBLE_STATUSES.map(async (statusValue) => {
-        const q = adapter.query(
-          colRef,
-          adapter.where('complexId', '==', cleanComplexId),
-          adapter.where('status', '==', statusValue),
-          adapter.limit(fastLimit + 1)
-        );
-        const snap = await adapter.getDocs(q);
-        return { statusValue, snap };
-      })
-    );
-
-    throwIfAborted(params?.signal);
-
-    let docsRead = 0;
-    let pagesFetched = 0;
-    let hasOverflow = false;
-    const rawById = new Map<string, BookingRawRecord>();
-
-    for (const { snap } of statusSnaps) {
-      docsRead += snap.docs.length;
-      pagesFetched += 1;
-      if (snap.docs.length > fastLimit) {
-        hasOverflow = true;
-      }
-      for (const d of snap.docs) {
-        const data = typeof d.data === 'function' ? d.data() : undefined;
-        if (!data || typeof data !== 'object') continue;
-        const docComplexId = String(data.complexId ?? '').trim();
-        if (docComplexId !== cleanComplexId) continue;
-        rawById.set(String(d.id), { id: String(d.id), ...data });
-      }
-    }
-
-    const candidatesById = new Map<string, Match>();
-
-    if (!hasOverflow) {
-      for (const [id, raw] of rawById.entries()) {
-        candidatesById.set(id, formatBookingToMatch(raw, undefined, params?.temporalContext));
-      }
-
-      const candidates = Array.from(candidatesById.values());
-      return {
-        candidates,
-        upperDateBound,
-        metrics: {
-          docsRead,
-          pagesFetched,
-          candidateCount: candidates.length,
-          strategy: 'status_equality_bounded',
-          usedOverflowPagination: false,
-        },
-      };
-    }
-
-    // Nivel 2: si algún estado excedió fastLimit, paginar determinísticamente por cursor de ID de documento
-    // sobre `complexId == X` (índice automático simple, sin requerir `date` ni nuevos índices compuestos),
-    // garantizando cero omisiones en reservas legacy sin `date` más allá de `fastLimit`.
     const maxPages = Math.max(
       MAX_PAGINATION_PAGES,
       Math.ceil(MAX_OVERFLOW_PAGINATION_DOCS / pageSize)
     );
-    let cursor: BookingPageCursor | null = null;
-    let pageCounter = 0;
+    let docsRead = 0;
+    let pagesFetched = 0;
+    let usedMultiPageStream = false;
+    const rawById = new Map<string, BookingRawRecord>();
 
-    do {
-      throwIfAborted(params?.signal);
-      const page = await fetchBookingsDocIdCursorPage({
-        adapter,
-        complexId: cleanComplexId,
-        pageSize,
-        cursor,
-      });
-      docsRead += page.rawDocCount;
-      pagesFetched += 1;
-      pageCounter += 1;
+    const paginateStatusStream = async (
+      statusValue: string,
+      field: 'date' | 'startAt',
+      upperValue: unknown
+    ) => {
+      let cursor: BookingPageCursor | null = null;
+      let streamPages = 0;
+      do {
+        throwIfAborted(params?.signal);
+        const constraints = [
+          adapter.where('complexId', '==', cleanComplexId),
+          adapter.where('status', '==', statusValue),
+          adapter.where(field, '<=', upperValue),
+          adapter.orderBy(field, 'desc'),
+          ...(cursor ? [adapter.startAfter(cursor)] : []),
+          adapter.limit(pageSize + 1),
+        ];
+        const snap = await adapter.getDocs(adapter.query(colRef, ...constraints));
+        throwIfAborted(params?.signal);
 
-      for (const raw of page.rawRecords) {
-        const rawStatus = String(raw.status || '').toLowerCase().trim();
-        if (rawStatus !== 'confirmado' && rawStatus !== 'confirmed' && rawStatus !== 'activa') {
-          continue;
+        const snapDocs = Array.isArray(snap?.docs) ? snap.docs : [];
+        docsRead += snapDocs.length;
+        pagesFetched += 1;
+        streamPages += 1;
+
+        const hasMore = snapDocs.length > pageSize;
+        const pageSnaps = hasMore ? snapDocs.slice(0, pageSize) : snapDocs;
+        for (const d of pageSnaps) {
+          const data = typeof d.data === 'function' ? d.data() : undefined;
+          if (!data || typeof data !== 'object') continue;
+          const docComplexId = String(data.complexId ?? '').trim();
+          if (docComplexId !== cleanComplexId) continue;
+          const rawStatus = String(data.status || '').toLowerCase().trim();
+          if (rawStatus !== 'confirmado' && rawStatus !== 'confirmed' && rawStatus !== 'activa') {
+            continue;
+          }
+          rawById.set(String(d.id), { id: String(d.id), ...data });
         }
-        candidatesById.set(
-          raw.id,
-          formatBookingToMatch(raw, undefined, params?.temporalContext)
-        );
-      }
 
-      if (
-        page.hasMore &&
-        page.nextCursor &&
-        cursor &&
-        String(page.nextCursor.id) === String(cursor.id)
-      ) {
+        if (!hasMore || pageSnaps.length === 0) {
+          cursor = null;
+        } else {
+          const nextCursor = pageSnaps[pageSnaps.length - 1] as BookingPageCursor;
+          if (cursor && String(nextCursor.id) === String(cursor.id)) {
+            throw new BookingQueryError(
+              `El cursor de paginación (${statusValue}/${field}) no avanzó al sincronizar reservas jugadas.`,
+              {
+                code: 'failed-precondition',
+                operation: 'sync_played_bookings',
+                complexId: cleanComplexId,
+              }
+            );
+          }
+          cursor = nextCursor;
+          usedMultiPageStream = true;
+        }
+      } while (cursor && streamPages < maxPages);
+
+      if (cursor) {
         throw new BookingQueryError(
-          'El cursor de paginación por ID no avanzó al sincronizar reservas jugadas.',
+          `Se superó el límite máximo seguro de paginación (${maxPages} páginas) al sincronizar reservas jugadas.`,
           {
             code: 'failed-precondition',
             operation: 'sync_played_bookings',
@@ -828,22 +849,18 @@ export async function fetchCandidateBookingsForPlayedSync(
           }
         );
       }
+    };
 
-      cursor = page.hasMore ? page.nextCursor : null;
-    } while (cursor && pageCounter < maxPages);
-
-    if (cursor) {
-      throw new BookingQueryError(
-        `Se superó el límite máximo seguro de paginación (${maxPages} páginas) al sincronizar reservas jugadas.`,
-        {
-          code: 'failed-precondition',
-          operation: 'sync_played_bookings',
-          complexId: cleanComplexId,
-        }
-      );
+    for (const statusValue of PLAYED_SYNC_ELIGIBLE_STATUSES) {
+      await paginateStatusStream(statusValue, 'date', upperDateBound);
+      await paginateStatusStream(statusValue, 'startAt', upperEndTs);
     }
 
-    const candidates = Array.from(candidatesById.values());
+    const candidates: Match[] = [];
+    for (const raw of rawById.values()) {
+      candidates.push(formatBookingToMatch(raw, undefined, params?.temporalContext));
+    }
+
     return {
       candidates,
       upperDateBound,
@@ -851,8 +868,8 @@ export async function fetchCandidateBookingsForPlayedSync(
         docsRead,
         pagesFetched,
         candidateCount: candidates.length,
-        strategy: 'overflow_doc_id_cursor_paginated',
-        usedOverflowPagination: true,
+        strategy: usedMultiPageStream ? 'status_bounded_paginated' : 'status_equality_bounded',
+        usedOverflowPagination: usedMultiPageStream,
       },
     };
   } catch (err) {

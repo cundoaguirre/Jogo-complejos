@@ -94,10 +94,26 @@ export {
   type SessionResetReason,
 } from './sessionLifecycle';
 
+export {
+  computeGetDocsBillableReads,
+  inferCollectionFromTarget,
+  instrumentedGetDoc,
+  instrumentedGetDocs,
+  instrumentedOnSnapshot,
+  readTelemetry,
+  type FirestoreReadPrimitive,
+  type InstrumentedSnapshotMeta,
+  type ReadTelemetryEvent,
+  type TelemetryCacheOutcome,
+  type TelemetryRecordMeta,
+  type TelemetrySummaryRow,
+} from './readTelemetry';
+
 import { sharedEntityStore } from './entityStore';
 import { sharedInFlightCoordinator } from './inFlightCoordinator';
 import { clearNavigationStateForTests } from './navigationState';
 import { sharedQueryPageStore } from './queryPageStore';
+import { readTelemetry } from './readTelemetry';
 import { resetClientSessionState } from './sessionLifecycle';
 
 /**
@@ -109,4 +125,5 @@ export function resetSharedDataStoresForTests(): void {
   sharedEntityStore.clearScope();
   clearNavigationStateForTests();
   resetClientSessionState('test_reset');
+  readTelemetry.reset();
 }

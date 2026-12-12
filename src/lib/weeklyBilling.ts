@@ -10,7 +10,7 @@
  * - ID determinístico: obl_${complexId}_${startDateStr}_${endDateStr}
  */
 
-import { collection, doc, onSnapshot, writeBatch, serverTimestamp } from 'firebase/firestore';
+import { collection, doc } from 'firebase/firestore';
 import { db } from './firebase';
 import { SUPPORT_CONFIG } from '../config/support';
 import {
@@ -34,6 +34,7 @@ import {
 import { isBookingPlayed as isBookingPlayedTemporal } from './userMetrics';
 import {
   getSessionGeneration,
+  instrumentedOnSnapshot,
   isSessionGenerationCurrent,
   registerSessionResetHandler,
 } from '../shared/data';
@@ -346,7 +347,7 @@ function createBillingSharedChannel<T>(
 
 const sharedBillingConfigChannel = createBillingSharedChannel<BillingConfig>((_key, emit) => {
   const configRef = doc(db, 'settings', 'billing_config');
-  return onSnapshot(
+  return instrumentedOnSnapshot(
     configRef,
     (snap) => {
       if (!snap.exists()) {
@@ -389,6 +390,12 @@ const sharedBillingConfigChannel = createBillingSharedChannel<BillingConfig>((_k
         whatsappNumber: (SUPPORT_CONFIG.whatsappNumber || '').trim(),
         email: (SUPPORT_CONFIG.email || 'soporte@jogo.app').trim(),
       });
+    },
+    {
+      module: 'billing',
+      operation: 'subscribe_billing_config',
+      collection: 'settings',
+      isDocumentRef: true,
     }
   );
 });
@@ -400,7 +407,7 @@ const sharedComplexPaymentObligationsChannel = createBillingSharedChannel<any[]>
     return () => {};
   }
   const oblColRef = collection(db, 'complejos', cleanId, 'payment_obligations');
-  return onSnapshot(
+  return instrumentedOnSnapshot(
     oblColRef,
     (snapshot) => {
       const items = snapshot.docs.map((d) => ({
@@ -412,6 +419,12 @@ const sharedComplexPaymentObligationsChannel = createBillingSharedChannel<any[]>
     (err) => {
       console.warn('[Billing] Error listening to payment_obligations:', err);
       emit([]);
+    },
+    {
+      module: 'billing',
+      operation: 'subscribe_payment_obligations',
+      collection: 'payment_obligations',
+      complexId: cleanId,
     }
   );
 });

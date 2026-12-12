@@ -323,11 +323,11 @@ export async function syncUserMetricsWithBookingsWithAdapter(
     let bookings: any[] = [];
     const normalizedComplexKey = complexId ? String(complexId).trim() : undefined;
 
-    let hasTargetUser = Boolean(uId && uId !== '0');
+    let hasTargetUser = Boolean(uId && !isSyntheticClientId(uId));
     let uData: any = preloadedUserData || null;
     let resolvedUserDocId: string = uId;
 
-    if (!uData && uId && uId !== '0' && normalizedComplexKey) {
+    if (!uData && hasTargetUser && normalizedComplexKey) {
       const cachedRaw = getCachedClientById(normalizedComplexKey, uId, { allowStale: true });
       if (cachedRaw) uData = cachedRaw;
     }
@@ -335,20 +335,39 @@ export async function syncUserMetricsWithBookingsWithAdapter(
     if (!uData) {
       if (hasTargetUser) {
         if (normalizedComplexKey) {
-          const pointRes = await adapter.fetchClientByIdForSync({
-            complexId: normalizedComplexKey,
-            clientId: uId,
-            allowHidden: true,
-          });
-          if (pointRes.found && pointRes.client) {
-            uData = pointRes.client;
-            resolvedUserDocId = String(pointRes.client.id);
+          try {
+            const accessible = await precheckUserDocAccessibleForBooking(
+              uId,
+              normalizedComplexKey,
+              adapter
+            );
+            if (accessible) {
+              const pointRes = await adapter.fetchClientByIdForSync({
+                complexId: normalizedComplexKey,
+                clientId: uId,
+                allowHidden: true,
+              });
+              if (pointRes.found && pointRes.client) {
+                uData = pointRes.client;
+                resolvedUserDocId = String(pointRes.client.id);
+              }
+            }
+          } catch (pointErr) {
+            if (!isPermissionDeniedError(pointErr)) {
+              throw pointErr;
+            }
           }
         } else {
-          const uSnap = await adapter.fetchDoc(USERS_COLLECTION, uId);
-          if (uSnap.exists && uSnap.data) {
-            uData = uSnap.data;
-            resolvedUserDocId = uSnap.id;
+          try {
+            const uSnap = await adapter.fetchDoc(USERS_COLLECTION, uId);
+            if (uSnap.exists && uSnap.data) {
+              uData = uSnap.data;
+              resolvedUserDocId = uSnap.id;
+            }
+          } catch (docErr) {
+            if (!isPermissionDeniedError(docErr)) {
+              throw docErr;
+            }
           }
         }
       }
@@ -390,6 +409,7 @@ export async function syncUserMetricsWithBookingsWithAdapter(
     bookings = await fetchPlayerBookingsForMetricsSync({
       complexId: effectiveCacheKey,
       userId: uId,
+      canonicalId: uData?.canonicalId ? String(uData.canonicalId) : undefined,
       userPhone,
       adapter: adapter.queryAdapter,
     });
@@ -537,13 +557,17 @@ export async function createBookingWithAdapter(
     }
   }
 
-  const effectiveReactivateUserId =
-    resolvedUserId && resolvedUserId !== '0' && !resolvedUserId.startsWith('derived_')
-      ? resolvedUserId
-      : null;
+  const effectiveReactivateUserId = !isSyntheticClientId(resolvedUserId) ? resolvedUserId : null;
+  const isJogoSource = data.createdSource === 'jogo';
+  const canAccessUserDoc =
+    !isJogoSource && effectiveReactivateUserId
+      ? await precheckUserDocAccessibleForBooking(effectiveReactivateUserId, targetComplexId, adapter)
+      : false;
+  const verifiedLocalClientId =
+    canAccessUserDoc && effectiveReactivateUserId ? effectiveReactivateUserId : null;
 
-  if (resolvedUserName === 'NN' && effectiveReactivateUserId) {
-    const cachedRawUser = getCachedClientById(targetComplexId, effectiveReactivateUserId, {
+  if (resolvedUserName === 'NN' && verifiedLocalClientId) {
+    const cachedRawUser = getCachedClientById(targetComplexId, verifiedLocalClientId, {
       allowStale: true,
     });
     if (cachedRawUser?.name && !isGenericClientPlaceholder(cachedRawUser.name)) {
@@ -580,7 +604,7 @@ export async function createBookingWithAdapter(
     : [];
 
   const bookingPhone = (data.userPhone || data.clientPhone || '').trim();
-  const bookingClientId = resolvedUserId && resolvedUserId !== '0' ? resolvedUserId : null;
+  const bookingUserRef = !isSyntheticClientId(resolvedUserId) ? resolvedUserId : null;
   const ticketCode = `B-${newBookingId.slice(0, 6).toUpperCase()}`;
   const idemKey = data.idempotencyKey ? String(data.idempotencyKey) : `booking_dep_${newBookingId}`;
 
@@ -620,8 +644,8 @@ export async function createBookingWithAdapter(
       await adapter.runTransaction(async (transaction) => {
         const [compSnap, userSnap] = await Promise.all([
           transaction.getDoc(COMPLEJOS_COLLECTION, targetComplexId),
-          effectiveReactivateUserId
-            ? transaction.getDoc(USERS_COLLECTION, effectiveReactivateUserId)
+          verifiedLocalClientId
+            ? transaction.getDoc(USERS_COLLECTION, verifiedLocalClientId)
             : Promise.resolve(null),
         ]);
 
@@ -654,7 +678,7 @@ export async function createBookingWithAdapter(
                 flow: 'income',
                 category: movCategory,
                 responsibleName: txResolvedUserName,
-                userId: bookingClientId,
+                userId: verifiedLocalClientId || bookingUserRef,
                 userPhone: bookingPhone,
                 operatorId: authUid || data.ownerId || 'pos_operator',
                 notes:
@@ -835,9 +859,9 @@ export async function createBookingWithAdapter(
             ticketCode,
             operationType: 'court_booking',
             bookingId: newBookingId,
-            responsibleType: bookingClientId ? 'user' : 'anonymous',
-            userId: bookingClientId,
-            clientId: bookingClientId,
+            responsibleType: bookingUserRef ? 'user' : 'anonymous',
+            userId: bookingUserRef,
+            clientId: verifiedLocalClientId,
             userName: txResolvedUserName,
             clientName: txResolvedUserName,
             userPhone: bookingPhone,
@@ -881,13 +905,13 @@ export async function createBookingWithAdapter(
           }
         }
 
-        if (effectiveReactivateUserId && userSnap && userSnap.exists && userSnap.data) {
+        if (verifiedLocalClientId && userSnap && userSnap.exists && userSnap.data) {
           const reactivatePatch = buildUserReactivationPatch(userSnap.data, targetComplexId, {
             arrayUnion: adapter.arrayUnion,
             arrayRemove: adapter.arrayRemove,
           });
           if (reactivatePatch) {
-            transaction.updateDoc(USERS_COLLECTION, effectiveReactivateUserId, reactivatePatch);
+            transaction.updateDoc(USERS_COLLECTION, verifiedLocalClientId, reactivatePatch);
             const aliases = getComplexAliasIds(targetComplexId);
             const prevHidden = Array.isArray(userSnap.data.hiddenForComplexIds)
               ? userSnap.data.hiddenForComplexIds.map(String)
@@ -896,10 +920,10 @@ export async function createBookingWithAdapter(
               ? userSnap.data.deletedByComplexIds.map(String)
               : [];
             reactivatedUserTransition = {
-              previousClient: { id: effectiveReactivateUserId, ...userSnap.data },
+              previousClient: { id: verifiedLocalClientId, ...userSnap.data },
               client: {
                 ...userSnap.data,
-                id: effectiveReactivateUserId,
+                id: verifiedLocalClientId,
                 hiddenForComplexIds: prevHidden.filter((h) => !aliases.includes(h)),
                 deletedByComplexIds: prevDeleted.filter((h) => !aliases.includes(h)),
                 ...(userSnap.data.status === 'inactivo' ? { status: 'activo' } : {}),
@@ -909,14 +933,14 @@ export async function createBookingWithAdapter(
           }
         }
       });
-      if (effectiveReactivateUserId && reactivatedUserTransition) {
+      if (verifiedLocalClientId && reactivatedUserTransition) {
         upsertClientInCache(targetComplexId, reactivatedUserTransition.client as any, {
           provenance: 'mutation_patch',
           forceOverwrite: true,
         });
-        invalidateClientsCacheCompat(targetComplexId, [effectiveReactivateUserId]);
-      } else if (effectiveReactivateUserId) {
-        const prevCachedUser = getCachedClientById(targetComplexId, effectiveReactivateUserId, {
+        invalidateClientsCacheCompat(targetComplexId, [verifiedLocalClientId]);
+      } else if (verifiedLocalClientId) {
+        const prevCachedUser = getCachedClientById(targetComplexId, verifiedLocalClientId, {
           allowStale: true,
         });
         if (
@@ -929,12 +953,12 @@ export async function createBookingWithAdapter(
           const prevHidden = Array.isArray((prevCachedUser as any).hiddenForComplexIds)
             ? (prevCachedUser as any).hiddenForComplexIds.map(String)
             : [];
-          patchClientInCache(targetComplexId, effectiveReactivateUserId, {
+          patchClientInCache(targetComplexId, verifiedLocalClientId, {
             hiddenForComplexIds: prevHidden.filter((h) => !aliases.includes(h)),
             ...(prevCachedUser.status === 'inactivo' ? { status: 'activo' } : {}),
             updatedAt: new Date().toISOString(),
           });
-          invalidateClientsCacheCompat(targetComplexId, [effectiveReactivateUserId]);
+          invalidateClientsCacheCompat(targetComplexId, [verifiedLocalClientId]);
         }
       }
       break;
@@ -996,9 +1020,10 @@ export async function createBookingWithAdapter(
   );
   const createdAffectsFinance = price > 0 || finalActualCollected > 0;
   invalidateBookingsCache(targetComplexId, {
-    ...(createdRange ? { range: createdRange } : {}),
+    ...(createdRange ? { ranges: [createdRange] } : {}),
     bookingIds: [newBookingId],
     createdSource: createdSourceTag,
+    nextStatus: status,
     reason: 'booking_created',
     preserveEntityStore: true,
     preserveFullComplex: true,
@@ -1010,10 +1035,7 @@ export async function createBookingWithAdapter(
   });
   if (price > 0 || finalActualCollected > 0) {
     const nowMs = Date.now();
-    const clientUid =
-      resolvedUserId && resolvedUserId !== '0' && !resolvedUserId.startsWith('derived_')
-        ? [resolvedUserId]
-        : [];
+    const clientUid = verifiedLocalClientId ? [verifiedLocalClientId] : [];
     invalidateFinanceCache(targetComplexId, {
       collections: finalActualCollected > 0 ? ['operations', 'financial_movements'] : ['operations'],
       operationIds: [`${newBookingId}-booking`],
@@ -1031,15 +1053,15 @@ export async function createBookingWithAdapter(
     finalPersistedStartTime
   );
 
-  if (resolvedUserId && resolvedUserId !== '0') {
+  if (verifiedLocalClientId) {
     syncUserMetricsWithBookingsWithAdapter(
-      resolvedUserId,
+      verifiedLocalClientId,
       bookingPhone,
       targetComplexId,
       undefined,
       adapter
     );
-  } else if (bookingPhone) {
+  } else if (!bookingUserRef && bookingPhone && !isJogoSource) {
     syncUserMetricsWithBookingsWithAdapter('', bookingPhone, targetComplexId, undefined, adapter);
   }
 
@@ -1109,7 +1131,54 @@ export async function updateBookingWithAdapter(
     nextUserId: '',
     nextUserPhone: '',
     nextUserDebt: undefined as number | undefined,
+    createdSource: 'complejo' as 'jogo' | 'complejo',
+    previousStatus: undefined as string | undefined,
+    nextStatus: undefined as string | undefined,
   };
+
+  const precheckedUserAccessMap = new Map<string, boolean>();
+  let preBookingData: Record<string, any> | null = null;
+  try {
+    const preBookingSnap = await adapter.fetchDoc(BOOKINGS_COLLECTION, strBookingId);
+    if (preBookingSnap.exists && preBookingSnap.data) {
+      preBookingData = preBookingSnap.data;
+    }
+  } catch (preErr) {
+    if (!isPermissionDeniedError(preErr)) {
+      throw preErr;
+    }
+  }
+
+  const preComplexHint = String(preBookingData?.complexId || patch.complexId || '').trim();
+  const preOpCheck =
+    preComplexHint
+      ? await precheckOperationExistsForBooking(preComplexHint, opDocId, adapter)
+      : { exists: false, opData: null };
+  const preIsJogo = preBookingData?.createdSource === 'jogo';
+  const preOrigHostId = String(preBookingData?.userId || preBookingData?.host_id || '').trim();
+  const prePatchHostId =
+    patch.userId !== undefined || patch.host_id !== undefined
+      ? String(patch.userId ?? patch.host_id ?? '').trim()
+      : '';
+  const candidatePrecheckUserIds = Array.from(
+    new Set(
+      [
+        prePatchHostId,
+        preOrigHostId,
+        String(preOpCheck.opData?.userId || '').trim(),
+      ].filter((id) => Boolean(id) && !isSyntheticClientId(id))
+    )
+  );
+  if (preComplexHint) {
+    for (const candUid of candidatePrecheckUserIds) {
+      if (preIsJogo && preOrigHostId && candUid === preOrigHostId) {
+        precheckedUserAccessMap.set(candUid, false);
+        continue;
+      }
+      const accessible = await precheckUserDocAccessibleForBooking(candUid, preComplexHint, adapter);
+      precheckedUserAccessMap.set(candUid, accessible);
+    }
+  }
 
   for (let attempt = 0; attempt < 2; attempt++) {
     reactivatedUserTransition = null;
@@ -1132,6 +1201,7 @@ export async function updateBookingWithAdapter(
         }
         resolvedBookingComplexId = targetComplexId;
         resolvedBookingCreatedSource = curr.createdSource === 'jogo' ? 'jogo' : 'complejo';
+        txMeta.createdSource = resolvedBookingCreatedSource;
         const existingDate = extractCanonicalBookingDate(curr);
         if (existingDate) invalidationDates.push(existingDate);
 
@@ -1163,10 +1233,19 @@ export async function updateBookingWithAdapter(
             effectiveUserId = String(cachedMatch.id);
           }
         }
-        const hasRealUserRef = Boolean(
-          effectiveUserId && effectiveUserId !== '0' && !effectiveUserId.startsWith('derived_')
-        );
-        const userSnap = hasRealUserRef
+        const hasRealUserRef = !isSyntheticClientId(effectiveUserId);
+        const isUnchangedJogoHost =
+          curr.createdSource === 'jogo' &&
+          effectiveUserId === String(curr.userId || curr.host_id || '').trim();
+        const cachedUserAccess =
+          hasRealUserRef && !isUnchangedJogoHost
+            ? Boolean(getCachedClientById(targetComplexId, effectiveUserId, { allowStale: true }))
+            : false;
+        const canAccessEffectiveUser =
+          hasRealUserRef &&
+          !isUnchangedJogoHost &&
+          (precheckedUserAccessMap.get(effectiveUserId) === true || cachedUserAccess);
+        const userSnap = canAccessEffectiveUser
           ? await transaction.getDoc(USERS_COLLECTION, effectiveUserId)
           : null;
 
@@ -1387,7 +1466,9 @@ export async function updateBookingWithAdapter(
               : [];
 
         const ticketCode = opData?.ticketCode || `B-${strBookingId.slice(0, 6).toUpperCase()}`;
-        const bookingClientId = effectiveUserId && effectiveUserId !== '0' ? effectiveUserId : null;
+        const bookingClientId = hasRealUserRef ? effectiveUserId : null;
+        const verifiedLocalClientId =
+          canAccessEffectiveUser && bookingClientId ? bookingClientId : null;
 
         const movementIdemKey = editIdemKey || `booking_edit_${strBookingId}_${Date.now()}`;
         const provisionalNextPaid =
@@ -1483,6 +1564,20 @@ export async function updateBookingWithAdapter(
           const clearing = calculateCurrentAccountClearing(remainingOpDebt, deltaPaidAmount);
           clearedDebt = clearing.clearedDebtAmount;
           remainingOpDebt = clearing.remainingOperationDebt;
+        }
+
+        if (clearedDebt > 0) {
+          if (
+            !verifiedLocalClientId ||
+            !userSnap ||
+            !userSnap.exists ||
+            !userSnap.data ||
+            !isClientAccessibleToComplex(userSnap.data, targetComplexId)
+          ) {
+            throw new Error(
+              'No es posible modificar la deuda en cuenta corriente porque la operación no tiene una ficha local válida en el complejo activo.'
+            );
+          }
         }
 
         if (isScheduleChange && lockMutationsToApply.length > 0) {
@@ -1702,10 +1797,10 @@ export async function updateBookingWithAdapter(
           }
           if (patch.userId !== undefined || patch.host_id !== undefined) {
             opPatch.userId = bookingClientId;
-            opPatch.clientId = bookingClientId;
+            opPatch.clientId = verifiedLocalClientId;
             opPatch.responsibleType = bookingClientId ? 'user' : 'anonymous';
             plainOpPatch.userId = bookingClientId;
-            plainOpPatch.clientId = bookingClientId;
+            plainOpPatch.clientId = verifiedLocalClientId;
             plainOpPatch.responsibleType = bookingClientId ? 'user' : 'anonymous';
           }
           if (patch.userName !== undefined || patch.clientName !== undefined) {
@@ -1741,9 +1836,18 @@ export async function updateBookingWithAdapter(
           opExisted: opSnap.exists,
           opPatchForCache,
           bookingCachePatch,
-          nextUserId: nextOwnerId,
+          nextUserId: verifiedLocalClientId || '',
           nextUserPhone: nextOwnerPhone,
           nextUserDebt: undefined,
+          createdSource: resolvedBookingCreatedSource,
+          previousStatus: curr.status ? String(curr.status) : undefined,
+          nextStatus: isCancelled
+            ? 'cancelado'
+            : patch.status !== undefined
+              ? String(patch.status)
+              : curr.status
+                ? String(curr.status)
+                : undefined,
         };
 
         if (!opSnap.exists && !isCancelled && (nextPrice > 0 || nextTotalPaid > 0)) {
@@ -1755,7 +1859,7 @@ export async function updateBookingWithAdapter(
             bookingId: strBookingId,
             responsibleType: bookingClientId ? 'user' : 'anonymous',
             userId: bookingClientId,
-            clientId: bookingClientId,
+            clientId: verifiedLocalClientId,
             userName: resolvedClientName,
             clientName: resolvedClientName,
             userPhone: resolvedClientPhone,
@@ -1885,14 +1989,10 @@ export async function updateBookingWithAdapter(
 
   const affectedComplexId = String(resolvedBookingComplexId || patch.complexId || '').trim();
   if (affectedComplexId) {
-    const validInvalidationDates = invalidationDates.filter((d) => isValidIsoDate(d)).sort();
-    const updatedRange =
-      validInvalidationDates.length > 0
-        ? {
-            startDate: validInvalidationDates[0],
-            endDate: validInvalidationDates[validInvalidationDates.length - 1],
-          }
-        : undefined;
+    const validInvalidationDates = Array.from(
+      new Set(invalidationDates.filter((d) => isValidIsoDate(d)))
+    ).sort();
+    const updatedRanges = validInvalidationDates.map((d) => ({ startDate: d, endDate: d }));
     const hasScheduleOrStatusOrCancelDiff =
       txMeta.temporalChanged ||
       txMeta.courtChanged ||
@@ -1932,9 +2032,11 @@ export async function updateBookingWithAdapter(
     }
 
     invalidateBookingsCache(affectedComplexId, {
-      ...(updatedRange ? { range: updatedRange } : {}),
+      ...(updatedRanges.length > 0 ? { ranges: updatedRanges } : {}),
       bookingIds: [strBookingId],
-      createdSource: resolvedBookingCreatedSource,
+      createdSource: txMeta.createdSource,
+      ...(txMeta.previousStatus ? { previousStatus: txMeta.previousStatus } : {}),
+      ...(txMeta.nextStatus ? { nextStatus: txMeta.nextStatus } : {}),
       reason: txMeta.cancelledTransition
         ? 'booking_cancelled'
         : txMeta.statusChanged
@@ -1975,22 +2077,44 @@ export async function updateBookingWithAdapter(
     txMeta.cancelledTransition ||
     txMeta.temporalChanged;
   if (shouldSyncUserMetrics) {
-    const finalUserId = txMeta.nextUserId || patch.userId;
+    const finalUserId = txMeta.nextUserId;
     const finalPhone = txMeta.nextUserPhone || patch.userPhone || patch.clientPhone;
-    if ((finalUserId && finalUserId !== '0') || finalPhone) {
+    const canSyncFinalUser = Boolean(
+      finalUserId &&
+        !isSyntheticClientId(finalUserId) &&
+        (precheckedUserAccessMap.get(finalUserId) === true ||
+          Boolean(
+            affectedComplexId && getCachedClientById(affectedComplexId, finalUserId, { allowStale: true })
+          ))
+    );
+    if (canSyncFinalUser) {
       syncUserMetricsWithBookingsWithAdapter(
-        finalUserId || '',
+        finalUserId,
+        finalPhone,
+        resolvedBookingComplexId || patch.complexId,
+        undefined,
+        adapter
+      );
+    } else if (finalPhone && txMeta.createdSource !== 'jogo') {
+      syncUserMetricsWithBookingsWithAdapter(
+        '',
         finalPhone,
         resolvedBookingComplexId || patch.complexId,
         undefined,
         adapter
       );
     }
-    if (
+    const canSyncPrevUser = Boolean(
       previousUserIdForSync &&
-      previousUserIdForSync !== '0' &&
-      previousUserIdForSync !== String(finalUserId || '')
-    ) {
+        !isSyntheticClientId(previousUserIdForSync) &&
+        previousUserIdForSync !== String(finalUserId || '') &&
+        (precheckedUserAccessMap.get(previousUserIdForSync) === true ||
+          Boolean(
+            affectedComplexId &&
+              getCachedClientById(affectedComplexId, previousUserIdForSync, { allowStale: true })
+          ))
+    );
+    if (canSyncPrevUser) {
       syncUserMetricsWithBookingsWithAdapter(
         previousUserIdForSync,
         previousUserPhoneForSync,
@@ -2043,6 +2167,7 @@ export async function permanentlyDeleteBookingWithAdapter(
   }
   const deletedCreatedSource: 'jogo' | 'complejo' =
     bData?.createdSource === 'jogo' ? 'jogo' : 'complejo';
+  const deletedPreviousStatus = bData?.status ? String(bData.status) : undefined;
   const deletedBookingDate = extractCanonicalBookingDate(bData);
   const deletedInvalidationRange =
     deletedBookingDate && isValidIsoDate(deletedBookingDate)
@@ -2052,18 +2177,6 @@ export async function permanentlyDeleteBookingWithAdapter(
   const targetComplexId = String(bData.complexId || '').trim();
   const complexCandidates = targetComplexId ? [targetComplexId] : [];
   const courtId = String(bData.courtId || bData.court_id || 'c_1');
-
-  if (targetComplexId) {
-    const compData = await loadComplexDataForBookingOps(targetComplexId, adapter);
-    const schedule = normalizeComplexSchedule(compData);
-    const affectedCourts = getOverlappingCourtIdsFromList(compData, courtId);
-    const calendarDates = resolveLockCalendarDatesForBooking(bData, schedule);
-    const descriptors = buildLockDescriptors(targetComplexId, affectedCourts, calendarDates);
-
-    await Promise.all(
-      descriptors.map((d) => adapter.releaseLockFieldOrRemoveBooking(d.lockKey, strId))
-    );
-  }
 
   const directOpId = `${strId}-booking`;
   let debtToRevert = 0;
@@ -2135,6 +2248,56 @@ export async function permanentlyDeleteBookingWithAdapter(
       );
     }
     throw err;
+  }
+
+  let preResolvedUserData: any = null;
+  let preResolvedUserExists = false;
+  if (!isSyntheticClientId(userId)) {
+    const strUserId = String(userId).trim();
+    const rawUserInMemory =
+      debtToRevert > 0 ? undefined : getCachedClientById(targetComplexId, strUserId, { allowStale: true });
+
+    if (rawUserInMemory) {
+      preResolvedUserData = rawUserInMemory;
+      preResolvedUserExists = true;
+    } else if (targetComplexId) {
+      const pointUser = await adapter
+        .fetchClientByIdForSync({
+          complexId: targetComplexId,
+          clientId: strUserId,
+          allowHidden: true,
+          forceRefresh: debtToRevert > 0,
+        })
+        .catch(() => null);
+      if (pointUser?.found && pointUser.client) {
+        preResolvedUserData = pointUser.client;
+        preResolvedUserExists = true;
+      }
+    }
+  }
+
+  if (
+    debtToRevert > 0 &&
+    (!preResolvedUserExists ||
+      !preResolvedUserData ||
+      !targetComplexId ||
+      !isClientAccessibleToComplex(preResolvedUserData, targetComplexId))
+  ) {
+    throw new Error(
+      'No es posible eliminar la reserva porque mantiene deuda en cuenta corriente sin una ficha local válida en el complejo activo.'
+    );
+  }
+
+  if (targetComplexId) {
+    const compData = await loadComplexDataForBookingOps(targetComplexId, adapter);
+    const schedule = normalizeComplexSchedule(compData);
+    const affectedCourts = getOverlappingCourtIdsFromList(compData, courtId);
+    const calendarDates = resolveLockCalendarDatesForBooking(bData, schedule);
+    const descriptors = buildLockDescriptors(targetComplexId, affectedCourts, calendarDates);
+
+    await Promise.all(
+      descriptors.map((d) => adapter.releaseLockFieldOrRemoveBooking(d.lockKey, strId))
+    );
   }
 
   try {
@@ -2238,42 +2401,19 @@ export async function permanentlyDeleteBookingWithAdapter(
     }
   });
 
-  let cachedUserData: any = null;
-  let userExists = false;
+  let cachedUserData: any = preResolvedUserData;
+  const userExists = preResolvedUserExists;
   let userDebtUpdateTargetId: string | null = null;
   let userDebtNextValue: number | null = null;
 
-  if (userId && String(userId) !== '0') {
-    const strUserId = String(userId);
-    const rawUserInMemory =
-      debtToRevert > 0 ? undefined : getCachedClientById(targetComplexId, strUserId, { allowStale: true });
-
-    if (rawUserInMemory) {
-      cachedUserData = rawUserInMemory;
-      userExists = true;
-    } else {
-      const pointUser = await adapter
-        .fetchClientByIdForSync({
-          complexId: targetComplexId,
-          clientId: strUserId,
-          allowHidden: true,
-          forceRefresh: debtToRevert > 0,
-        })
-        .catch(() => null);
-      if (pointUser?.found && pointUser.client) {
-        cachedUserData = pointUser.client;
-        userExists = true;
-      }
-    }
-
-    if (debtToRevert > 0 && userExists && cachedUserData) {
-      if (isClientAccessibleToComplex(cachedUserData, targetComplexId)) {
-        const currentDebt = Math.max(0, Number(cachedUserData?.debt || 0));
-        const nextDebt = Math.max(0, currentDebt - debtToRevert);
-        cachedUserData = { ...cachedUserData, debt: nextDebt };
-        userDebtUpdateTargetId = strUserId;
-        userDebtNextValue = nextDebt;
-      }
+  if (!isSyntheticClientId(userId) && debtToRevert > 0 && userExists && cachedUserData) {
+    const strUserId = String(userId).trim();
+    if (isClientAccessibleToComplex(cachedUserData, targetComplexId)) {
+      const currentDebt = Math.max(0, Number(cachedUserData?.debt || 0));
+      const nextDebt = Math.max(0, currentDebt - debtToRevert);
+      cachedUserData = { ...cachedUserData, debt: nextDebt };
+      userDebtUpdateTargetId = strUserId;
+      userDebtNextValue = nextDebt;
     }
   }
 
@@ -2348,9 +2488,10 @@ export async function permanentlyDeleteBookingWithAdapter(
             Number(bData.price ?? bData.price_total ?? 0) > 0 ||
             Number(bData.deposit ?? bData.amount_paid ?? 0) > 0;
           invalidateBookingsCache(targetComplexId, {
-            ...(deletedInvalidationRange ? { range: deletedInvalidationRange } : {}),
+            ...(deletedInvalidationRange ? { ranges: [deletedInvalidationRange] } : {}),
             bookingIds: [strId],
             createdSource: deletedCreatedSource,
+            ...(deletedPreviousStatus ? { previousStatus: deletedPreviousStatus } : {}),
             reason: 'booking_deleted',
             preserveEntityStore: true,
             preserveFullComplex: true,
@@ -2518,9 +2659,10 @@ export async function permanentlyDeleteBookingWithAdapter(
       Number(bData.price ?? bData.price_total ?? 0) > 0 ||
       Number(bData.deposit ?? bData.amount_paid ?? 0) > 0;
     invalidateBookingsCache(targetComplexId, {
-      ...(deletedInvalidationRange ? { range: deletedInvalidationRange } : {}),
+      ...(deletedInvalidationRange ? { ranges: [deletedInvalidationRange] } : {}),
       bookingIds: [strId],
       createdSource: deletedCreatedSource,
+      ...(deletedPreviousStatus ? { previousStatus: deletedPreviousStatus } : {}),
       reason: 'booking_deleted',
       preserveEntityStore: true,
       preserveFullComplex: true,
@@ -2706,6 +2848,20 @@ export async function registerBookingPaymentWithAdapter(
         remainingOpDebt = clearing.remainingOperationDebt;
       }
 
+      if (clearedDebt > 0) {
+        if (
+          !targetDebtUserId ||
+          !userSnap ||
+          !userSnap.exists ||
+          !userSnap.data ||
+          !isClientAccessibleToComplex(userSnap.data, targetComplexId)
+        ) {
+          throw new Error(
+            'No es posible modificar la deuda en cuenta corriente porque la operación no tiene una ficha local válida en el complejo activo.'
+          );
+        }
+      }
+
       const builtBookingPayMov = buildSingleMovementPayload({
         payments: rawPaymentsList,
         complexId: targetComplexId,
@@ -2757,14 +2913,25 @@ export async function registerBookingPaymentWithAdapter(
           updatedAt: adapter.serverTimestamp(),
         });
       } else {
+        const canAssociateLocalClient = Boolean(
+          bData.createdSource !== 'jogo' &&
+            !isSyntheticClientId(bookingClientId) &&
+            (canReadOpUserDebt ||
+              Boolean(
+                getCachedClientById(targetComplexId, String(bookingClientId).trim(), {
+                  allowStale: true,
+                })
+              ))
+        );
         t.setDoc(OPERATIONS_COLLECTION, opDocId, {
           id: opDocId,
           complexId: targetComplexId,
           ticketCode,
           operationType: 'court_booking',
           bookingId: strBookingId,
-          responsibleType: bData.userId && bData.userId !== '0' ? 'user' : 'anonymous',
-          userId: bData.userId && bData.userId !== '0' ? bData.userId : null,
+          responsibleType: !isSyntheticClientId(bookingClientId) ? 'user' : 'anonymous',
+          userId: !isSyntheticClientId(bookingClientId) ? String(bookingClientId).trim() : null,
+          clientId: canAssociateLocalClient ? String(bookingClientId).trim() : null,
           userName: resolvedBookingClient,
           userPhone: bData.userPhone || bData.clientPhone || '',
           contractualAmount: totalPrice,
@@ -2966,9 +3133,39 @@ export async function cancelBookingWithPolicyWithAdapter(
   alreadyProcessed?: boolean;
 }> {
   let userIdToSync: string | null = null;
+  let userAccessibleForSync = false;
   let resolvedComplexIdForCache: string = String(params.complexId || '').trim();
   let bookingDateForCache: string | null = null;
   const opDocId = `${params.bookingId}-booking`;
+
+  const precheckedUserAccess = new Map<string, boolean>();
+  let preCancelBooking: Record<string, any> | null = null;
+  try {
+    const preSnap = await adapter.fetchDoc(BOOKINGS_COLLECTION, params.bookingId);
+    if (preSnap.exists && preSnap.data) {
+      preCancelBooking = preSnap.data;
+    }
+  } catch (preErr) {
+    if (!isPermissionDeniedError(preErr)) {
+      throw preErr;
+    }
+  }
+  const preCancelComplexHint = String(preCancelBooking?.complexId || params.complexId || '').trim();
+  const preCancelOp =
+    preCancelComplexHint
+      ? await precheckOperationExistsForBooking(preCancelComplexHint, opDocId, adapter)
+      : { exists: false, opData: null };
+  const preCancelUserHint =
+    preCancelBooking?.userId || preCancelBooking?.host_id || preCancelOp.opData?.userId || null;
+  if (
+    preCancelComplexHint &&
+    preCancelBooking?.createdSource !== 'jogo' &&
+    !isSyntheticClientId(preCancelUserHint)
+  ) {
+    const strHintUid = String(preCancelUserHint).trim();
+    const ok = await precheckUserDocAccessibleForBooking(strHintUid, preCancelComplexHint, adapter);
+    precheckedUserAccess.set(strHintUid, ok);
+  }
 
   const result = await adapter.runTransaction(async (t) => {
     const [bSnap, idemSnap] = await Promise.all([
@@ -3015,16 +3212,30 @@ export async function cancelBookingWithPolicyWithAdapter(
     const directOpSnap = await t.getDoc(OPERATIONS_COLLECTION, opDocId);
     const hasOp = directOpSnap.exists && Boolean(directOpSnap.data);
 
-    const rawUserId = bData.userId || bData.host_id || (hasOp ? directOpSnap.data!.userId : null);
-    if (rawUserId && String(rawUserId) !== '0') {
-      userIdToSync = String(rawUserId);
-    }
-    const userSnap = userIdToSync ? await t.getDoc(USERS_COLLECTION, userIdToSync) : null;
-
     const targetComplexId = String(bData.complexId || params.complexId || '').trim();
     if (targetComplexId) {
       resolvedComplexIdForCache = targetComplexId;
     }
+
+    const rawUserId = bData.userId || bData.host_id || (hasOp ? directOpSnap.data!.userId : null);
+    const cleanUserIdCandidate = !isSyntheticClientId(rawUserId) ? String(rawUserId).trim() : null;
+    if (cleanUserIdCandidate) {
+      userIdToSync = cleanUserIdCandidate;
+    }
+    const canReadUser = Boolean(
+      cleanUserIdCandidate &&
+        (precheckedUserAccess.get(cleanUserIdCandidate) === true ||
+          Boolean(
+            targetComplexId &&
+              getCachedClientById(targetComplexId, cleanUserIdCandidate, { allowStale: true })
+          ))
+    );
+    userAccessibleForSync = canReadUser;
+    const userSnap =
+      canReadUser && cleanUserIdCandidate
+        ? await t.getDoc(USERS_COLLECTION, cleanUserIdCandidate)
+        : null;
+
     const courtId = String(bData.courtId || bData.court_id || 'c_1');
 
     const lockEntries: Array<{ lockKey: string; snap: BookingMutationDocSnapshot }> = [];
@@ -3041,6 +3252,23 @@ export async function cancelBookingWithPolicyWithAdapter(
       descriptors.forEach((desc, idx) => {
         lockEntries.push({ lockKey: desc.lockKey, snap: lockSnaps[idx] });
       });
+    }
+
+    const debtToExtinguishBeforeWrites =
+      hasOp && directOpSnap.data ? Math.max(0, Number(directOpSnap.data.currentAccountDebtAmount || 0)) : 0;
+    if (debtToExtinguishBeforeWrites > 0) {
+      if (
+        !cleanUserIdCandidate ||
+        !canReadUser ||
+        !userSnap ||
+        !userSnap.exists ||
+        !userSnap.data ||
+        !isClientAccessibleToComplex(userSnap.data, String(targetComplexId || params.complexId))
+      ) {
+        throw new Error(
+          'No es posible cancelar la reserva porque mantiene deuda en cuenta corriente sin una ficha local válida en el complejo activo.'
+        );
+      }
     }
 
     const contractualAmount = Number(bData.price ?? bData.price_total ?? 0);
@@ -3225,10 +3453,14 @@ export async function cancelBookingWithPolicyWithAdapter(
     }
     invalidateBookingsCache(complexToInvalidate, {
       ...(bookingDateForCache
-        ? { range: { startDate: bookingDateForCache, endDate: bookingDateForCache } }
+        ? { ranges: [{ startDate: bookingDateForCache, endDate: bookingDateForCache }] }
         : {}),
       bookingIds: [params.bookingId],
       createdSource: 'complejo',
+      ...((result as any).beforeBooking?.status
+        ? { previousStatus: String((result as any).beforeBooking.status) }
+        : {}),
+      nextStatus: 'cancelado',
       preserveEntityStore: true,
       preserveFullComplex: true,
       mutationKind: 'cancelled',
@@ -3247,13 +3479,15 @@ export async function cancelBookingWithPolicyWithAdapter(
         timeWindowMs: { startMs: nowMs - 86400000, endMs: nowMs + 86400000 },
         affectsPending: true,
         userIds:
-          userIdToSync && !isSyntheticClientId(userIdToSync) ? [userIdToSync] : [],
+          userAccessibleForSync && userIdToSync && !isSyntheticClientId(userIdToSync)
+            ? [userIdToSync]
+            : [],
         reason: 'cancel_booking_policy',
       });
     }
   }
 
-  if (userIdToSync) {
+  if (userAccessibleForSync && userIdToSync) {
     try {
       syncUserMetricsWithBookingsWithAdapter(
         userIdToSync,

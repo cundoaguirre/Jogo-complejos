@@ -31,7 +31,7 @@ import {
 import { isUserHiddenForComplex } from '../lib/crmActivityIndex';
 import { usePOSCart } from './POSCartContext';
 import { auth } from '../lib/firebase';
-import { useComplexClients } from '../lib/clients';
+import { useDirectoryClientPicker } from '../modules/users';
 
 interface POSViewProps {
   complexId?: string;
@@ -62,19 +62,31 @@ export const POSView: React.FC<POSViewProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // State: Clients
-  const {
-    clients,
-    isLoading: isClientsLoading,
-    error: clientsError,
-    retry: retryClients,
-  } = useComplexClients({
-    complexId: targetId,
-    enabled: Boolean(targetId),
-  });
+  // State: Clients (directorio paginado bajo demanda al abrir buscador)
   const [selectedClient, setSelectedClient] = useState<User | null>(null);
   const [clientSearch, setClientSearch] = useState('');
   const [isClientDropdownOpen, setIsClientDropdownOpen] = useState(false);
+  const [saleError, setSaleError] = useState<string | null>(null);
+  const {
+    clients,
+    loading: isClientsLoading,
+    loadingMore: isClientsLoadingMore,
+    hasMore: hasMoreClients,
+    error: clientsError,
+    setSearch: setDirectoryClientSearch,
+    loadMore: loadMoreClients,
+    retry: retryClients,
+    verifySelectedClientForCredit,
+  } = useDirectoryClientPicker({
+    complexId: targetId,
+    enabled: Boolean(targetId && isClientDropdownOpen),
+    onlyRegistered: true,
+    pageSize: 20,
+  });
+
+  useEffect(() => {
+    setDirectoryClientSearch(clientSearch);
+  }, [clientSearch, setDirectoryClientSearch]);
 
   // State: Payment configuration
   // Payment methods: 'efectivo' | 'transferencia' | 'tarjeta' | 'fiado'
@@ -136,15 +148,15 @@ export const POSView: React.FC<POSViewProps> = ({
     });
   }, [products, selectedCategory, searchQuery]);
 
-  // Filtered clients for quick search
+  // Filtered clients for quick search (ya viene paginado desde directorio)
   const filteredClients = useMemo(() => {
     const visibleClients = clients.filter(c => c && !isUserHiddenForComplex(c, targetId));
-    if (!clientSearch.trim()) return visibleClients.slice(0, 10);
+    if (!clientSearch.trim()) return visibleClients;
     const q = clientSearch.toLowerCase();
     return visibleClients.filter(c => 
       (c.name && c.name.toLowerCase().includes(q)) ||
       (c.phone && c.phone.includes(q))
-    ).slice(0, 10);
+    );
   }, [clients, clientSearch, targetId]);
 
   // Calculate split payment sum and remaining
@@ -206,6 +218,7 @@ export const POSView: React.FC<POSViewProps> = ({
       return;
     }
 
+    setSaleError(null);
     setIsSubmitting(true);
     const currentIdempotencyKey = saleIdempotencyKey || `pos_sale_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
     if (!saleIdempotencyKey) {
@@ -228,11 +241,29 @@ export const POSView: React.FC<POSViewProps> = ({
       }));
 
       const hasClient = Boolean(selectedClient && selectedClient.id);
-      const resolvedClientName = (hasClient && selectedClient?.name && !isGenericClientPlaceholder(selectedClient.name))
+      let resolvedClientName = (hasClient && selectedClient?.name && !isGenericClientPlaceholder(selectedClient.name))
         ? selectedClient.name.trim()
         : (hasClient ? (selectedClient?.name || 'NN') : 'NN');
       const resolvedClientId = hasClient ? String(selectedClient!.id) : null;
-      const resolvedClientPhone = selectedClient?.phone ? String(selectedClient.phone).trim() : '';
+      let resolvedClientPhone = selectedClient?.phone ? String(selectedClient.phone).trim() : '';
+
+      if (fiadoAmount > 0) {
+        const creditVerification = await verifySelectedClientForCredit(resolvedClientId);
+        if (!creditVerification.ok || !creditVerification.client) {
+          setSaleError(
+            creditVerification.message ||
+              'El cliente seleccionado no tiene una ficha local válida para imputar deuda.'
+          );
+          setIsSubmitting(false);
+          return;
+        }
+        if (creditVerification.client.name && !isGenericClientPlaceholder(creditVerification.client.name)) {
+          resolvedClientName = creditVerification.client.name.trim();
+        }
+        if (creditVerification.client.phone) {
+          resolvedClientPhone = String(creditVerification.client.phone).trim();
+        }
+      }
 
       const result = await createOperationWithInitialPayment({
         complexId: targetId,
@@ -278,7 +309,7 @@ export const POSView: React.FC<POSViewProps> = ({
       setIsMobileCartOpen(false);
     } catch (err: any) {
       console.error('Error al registrar venta POS:', err);
-      alert(`Error al procesar la venta: ${err?.message || 'Reintentá nuevamente.'}`);
+      setSaleError(`Error al procesar la venta: ${err?.message || 'Reintentá nuevamente.'}`);
     } finally {
       setIsSubmitting(false);
     }
@@ -688,6 +719,18 @@ export const POSView: React.FC<POSViewProps> = ({
                         )}
                       </button>
                     ))}
+                    {hasMoreClients && (
+                      <div className="p-1.5 text-center">
+                        <button
+                          type="button"
+                          disabled={isClientsLoadingMore}
+                          onClick={() => void loadMoreClients()}
+                          className="w-full py-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          {isClientsLoadingMore ? 'Cargando...' : 'Cargar más clientes'}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -805,6 +848,13 @@ export const POSView: React.FC<POSViewProps> = ({
               className="w-full h-8.5 px-3 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl text-xs font-medium text-gray-900 dark:text-white outline-none focus:ring-1 focus:ring-emerald-500"
             />
           </div>
+
+          {saleError && (
+            <div className="p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
+              <AlertCircle size={16} className="shrink-0" />
+              <span>{saleError}</span>
+            </div>
+          )}
 
           {/* Submit Button */}
           <button

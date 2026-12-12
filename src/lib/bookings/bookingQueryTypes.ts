@@ -51,9 +51,12 @@ export type BookingMutationImpactKind =
 export interface BookingCacheInvalidationEvent {
   complexId?: string;
   range?: BookingQueryDateRange;
+  ranges?: BookingQueryDateRange[];
   bookingIds?: string[];
   reason?: string;
   createdSource?: string;
+  previousStatus?: string;
+  nextStatus?: string;
   mutationKind?: BookingMutationImpactKind;
   affectsFinance?: boolean;
   affectsSchedule?: boolean;
@@ -152,6 +155,7 @@ export interface BookingQueryAdapter {
   limit: (limitCount: number) => QueryConstraint;
   startAfter: (snapshot: DocumentSnapshot<DocumentData>) => QueryConstraint;
   documentId?: () => unknown;
+  timestampFromMillis?: (ms: number) => unknown;
   getDoc: (reference: DocumentReference<DocumentData>) => Promise<DocumentSnapshot<DocumentData>>;
   getDocs: (queryRef: Query<DocumentData>) => Promise<QuerySnapshot<DocumentData>>;
   onSnapshot: (

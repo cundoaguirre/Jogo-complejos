@@ -2,8 +2,6 @@ import {
   collection,
   doc,
   documentId,
-  getDoc,
-  getDocs,
   limit,
   orderBy,
   query,
@@ -14,13 +12,17 @@ import {
 } from 'firebase/firestore';
 import {
   getSessionGeneration,
+  instrumentedGetDoc,
+  instrumentedGetDocs,
   isSessionGenerationCurrent,
+  readTelemetry,
   sharedInFlightCoordinator,
   sharedQueryPageStore,
 } from '../../shared/data';
 import { isUserHiddenForComplex, normalizePhoneNumber } from '../crmActivityIndex';
 import { db } from '../firebase';
 import {
+  buildComplexDebtorsDescriptor,
   buildFullComplexClientsDescriptor,
   buildPhoneLookupDescriptor,
   buildClientsPageDescriptor,
@@ -42,6 +44,8 @@ import {
   type FetchClientByIdResult,
   type FetchClientsPageParams,
   type FetchClientsPageResult,
+  type FetchComplexDebtorsParams,
+  type FetchComplexDebtorsResult,
   type FetchFullComplexClientsParams,
   type FetchFullComplexClientsResult,
   type FindClientByPhoneOptions,
@@ -93,14 +97,23 @@ export const defaultClientQueryAdapter: ClientQueryAdapter = {
       ...(afterAnchor ? [startAfter(afterAnchor)] : []),
       limit(limitCount)
     );
-    const snap = await getDocs(qRef);
+    const snap = await instrumentedGetDocs(qRef, {
+      module: 'clients',
+      operation: 'client_query_page',
+      collection: USERS_COLLECTION,
+      complexId,
+    });
     rememberDocAnchors(snap.docs);
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
   },
 
   async fetchById(clientId, signal) {
     throwIfClientQueryAborted(signal, 'fetch_by_id');
-    const snap = await getDoc(doc(db, USERS_COLLECTION, clientId));
+    const snap = await instrumentedGetDoc(doc(db, USERS_COLLECTION, clientId), {
+      module: 'clients',
+      operation: 'client_fetch_by_id',
+      collection: USERS_COLLECTION,
+    });
     if (!snap.exists()) return null;
     rememberDocAnchors([snap]);
     return { id: snap.id, ...snap.data() } as ClientRawRecord;
@@ -115,7 +128,12 @@ export const defaultClientQueryAdapter: ClientQueryAdapter = {
       where(field, '==', value),
       limit(limitCount)
     );
-    const snap = await getDocs(qRef);
+    const snap = await instrumentedGetDocs(qRef, {
+      module: 'clients',
+      operation: `client_query_by_${field}`,
+      collection: USERS_COLLECTION,
+      complexId,
+    });
     rememberDocAnchors(snap.docs);
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
   },
@@ -129,9 +147,38 @@ export const defaultClientQueryAdapter: ClientQueryAdapter = {
       where(field, '==', value),
       limit(limitCount)
     );
-    const snap = await getDocs(qRef);
+    const snap = await instrumentedGetDocs(qRef, {
+      module: 'clients',
+      operation: `client_query_by_${field}`,
+      collection: USERS_COLLECTION,
+      complexId,
+    });
     rememberDocAnchors(snap.docs);
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
+  },
+
+  async queryDebtorsPage({ complexId, afterCursor, limitCount, signal }) {
+    throwIfClientQueryAborted(signal, 'fetch_debtors', complexId);
+    const colRef = collection(db, USERS_COLLECTION);
+    const qRef = query(
+      colRef,
+      where('complexId', '==', complexId),
+      where('debt', '>', 0),
+      orderBy('debt', 'desc'),
+      ...(afterCursor ? [startAfter(afterCursor)] : []),
+      limit(limitCount)
+    );
+    const snap = await instrumentedGetDocs(qRef, {
+      module: 'clients',
+      operation: 'client_query_debtors_page',
+      collection: USERS_COLLECTION,
+      complexId,
+    });
+    rememberDocAnchors(snap.docs);
+    const records = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
+    const hasMore = snap.docs.length >= limitCount;
+    const nextCursor = hasMore ? snap.docs[snap.docs.length - 1] : null;
+    return { records, nextCursor, hasMore };
   },
 };
 
@@ -163,6 +210,13 @@ export async function fetchClientById(
       minFidelity: 'raw',
     });
     if (cached) {
+      readTelemetry.recordCacheHit({
+        module: 'clients',
+        operation: 'client_fetch_by_id',
+        collection: USERS_COLLECTION,
+        docsReturned: 1,
+        complexId: cleanComplexId,
+      });
       const hidden = isUserHiddenForComplex(cached, cleanComplexId);
       return {
         client: !allowHidden && hidden ? null : cached,
@@ -771,6 +825,192 @@ export async function fetchFullComplexClients(
         docsRead: totalDocsRead,
         pagesFetched,
       };
+    },
+  });
+}
+
+export async function fetchComplexDebtors(
+  params: FetchComplexDebtorsParams
+): Promise<FetchComplexDebtorsResult> {
+  const cleanComplexId = assertValidClientComplexId(params?.complexId, 'fetch_debtors');
+  throwIfClientQueryAborted(params?.signal, 'fetch_debtors', cleanComplexId);
+
+  const includeHidden = Boolean(params?.includeHidden);
+  const pageSize = assertValidClientPageSize(
+    params?.pageSize ?? MAX_CLIENT_PAGE_SIZE,
+    'fetch_debtors',
+    cleanComplexId
+  );
+  const ttlMs = params?.freshnessTtlMs ?? DEFAULT_CLIENT_CACHE_TTL_MS;
+  const descriptor = buildComplexDebtorsDescriptor(cleanComplexId, includeHidden);
+
+  if (!params?.forceRefresh) {
+    if (isClientsScopeCompleteInMemory(cleanComplexId, { freshnessTtlMs: ttlMs, includeHidden })) {
+      const cachedDebtors = listCachedClientsForComplex(cleanComplexId, {
+        includeHidden,
+        allowStale: false,
+        freshnessTtlMs: ttlMs,
+      })
+        .filter((c) => Number(c.debt || 0) > 0)
+        .sort((a, b) => Number(b.debt || 0) - Number(a.debt || 0));
+
+      readTelemetry.recordCacheHit({
+        module: 'clients',
+        operation: 'client_fetch_debtors',
+        collection: USERS_COLLECTION,
+        docsReturned: cachedDebtors.length,
+        complexId: cleanComplexId,
+      });
+
+      return {
+        debtors: cachedDebtors,
+        fromCache: true,
+        docsRead: 0,
+        pagesFetched: 0,
+      };
+    }
+
+    const resolved = sharedQueryPageStore.resolveEntriesStrict<ClientRawRecord>(descriptor, {
+      allowStale: false,
+      freshnessTtlMs: ttlMs,
+      minFidelity: 'raw',
+    });
+    if (
+      resolved.entry &&
+      resolved.isIntact &&
+      resolved.entry.completeness === 'complete' &&
+      sharedQueryPageStore.isFresh(resolved.entry, {
+        freshnessTtlMs: ttlMs,
+        verifyEntitiesIntact: true,
+        minFidelity: 'raw',
+      })
+    ) {
+      const safeDebtors = resolved.items
+        .filter(
+          (item) =>
+            Number(item.debt || 0) > 0 &&
+            (includeHidden
+              ? isClientAccessibleToComplex(item, cleanComplexId)
+              : isClientVisibleInComplex(item, cleanComplexId))
+        )
+        .sort((a, b) => Number(b.debt || 0) - Number(a.debt || 0));
+
+      readTelemetry.recordCacheHit({
+        module: 'clients',
+        operation: 'client_fetch_debtors',
+        collection: USERS_COLLECTION,
+        docsReturned: safeDebtors.length,
+        complexId: cleanComplexId,
+      });
+
+      return {
+        debtors: safeDebtors,
+        fromCache: true,
+        docsRead: 0,
+        pagesFetched: 0,
+      };
+    }
+  }
+
+  const adapter = params?.adapter ?? defaultClientQueryAdapter;
+  const expectedEpoch = getClientsCacheEpoch(cleanComplexId);
+  const startGen = getSessionGeneration();
+
+  return await sharedInFlightCoordinator.run({
+    key: sharedQueryPageStore.buildKey(descriptor),
+    signal: params?.signal,
+    task: async ({ signal: runSignal }) => {
+      throwIfClientQueryAborted(runSignal, 'fetch_debtors', cleanComplexId);
+      const allDebtors: ClientRawRecord[] = [];
+      let totalDocsRead = 0;
+      let pagesFetched = 0;
+
+      try {
+        if (adapter.queryDebtorsPage) {
+          let afterCursor: any = null;
+          while (pagesFetched < MAX_FULL_COMPLEX_CLIENT_PAGES) {
+            throwIfClientQueryAborted(runSignal, 'fetch_debtors', cleanComplexId);
+            const page = await adapter.queryDebtorsPage({
+              complexId: cleanComplexId,
+              afterCursor,
+              limitCount: pageSize,
+              signal: runSignal,
+            });
+            pagesFetched += 1;
+            totalDocsRead += page.records.length;
+            for (const row of page.records) {
+              if (!row?.id) continue;
+              const normalized = { ...row, id: String(row.id).trim() } as ClientRawRecord;
+              if (Number(normalized.debt || 0) <= 0) continue;
+              const allowed = includeHidden
+                ? isClientAccessibleToComplex(normalized, cleanComplexId)
+                : isClientVisibleInComplex(normalized, cleanComplexId);
+              if (allowed) {
+                allDebtors.push(normalized);
+              }
+            }
+            if (!page.hasMore || !page.nextCursor) {
+              break;
+            }
+            afterCursor = page.nextCursor;
+          }
+        } else {
+          // Fallback compatible para adapters de prueba sin queryDebtorsPage
+          const full = await fetchFullComplexClients({
+            complexId: cleanComplexId,
+            pageSize,
+            includeHidden,
+            forceRefresh: params?.forceRefresh,
+            freshnessTtlMs: ttlMs,
+            signal: runSignal,
+            adapter,
+          });
+          totalDocsRead = full.docsRead;
+          pagesFetched = full.pagesFetched;
+          for (const row of full.clients) {
+            if (Number(row.debt || 0) > 0) {
+              allDebtors.push(row);
+            }
+          }
+        }
+
+        const deduped = mergeSortedClientRecords(allDebtors).sort(
+          (a, b) => Number(b.debt || 0) - Number(a.debt || 0)
+        );
+
+        if (
+          isSessionGenerationCurrent(startGen) &&
+          getClientsCacheEpoch(cleanComplexId) === expectedEpoch
+        ) {
+          for (const d of deduped) {
+            upsertClientInCache(cleanComplexId, d, {
+              provenance: 'paged_query',
+              forceOverwrite: false,
+            });
+          }
+          sharedQueryPageStore.setCompleteResult({
+            descriptor,
+            docs: deduped,
+            completeness: 'complete',
+            coverage: { kind: 'filtered_debtors' },
+            hasMore: false,
+            nextCursor: null,
+            rawDocCount: totalDocsRead,
+            provenance: 'paged_query',
+            fidelity: 'raw',
+            representation: 'raw',
+          });
+        }
+
+        return {
+          debtors: deduped,
+          fromCache: false,
+          docsRead: totalDocsRead,
+          pagesFetched,
+        };
+      } catch (err) {
+        throw toClientQueryError(err, 'fetch_debtors', cleanComplexId);
+      }
     },
   });
 }

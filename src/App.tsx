@@ -34,8 +34,8 @@ import {
   useWeeklyBilling,
 } from './modules/billing';
 import { useCrmBookings, useUserDetailBookings, useUserDetailFinance } from './modules/crm';
-import { useCohortBookings } from './modules/analytics';
-import { computeRetentionCohorts } from './lib/analyticsCohortQueries';
+import { useCohortDirectory } from './modules/analytics';
+import { computeRetentionCohortsFromDirectory } from './lib/analyticsCohortQueries';
 import { createSaasInvitation } from './lib/invitations';
 import { calculateUserLifecycleMetrics, formatDDMMYY, parseYMD, differenceInCalendarDays, isBookingPlayed, type UserLifecycleMetrics } from './lib/userMetrics';
 import { buildCrmActivityIndex, normalizePhoneNumber, isGenericPlaceholderName, findMatchingLocalUser, isUserHiddenForComplex } from './lib/crmActivityIndex';
@@ -601,6 +601,8 @@ const UserDetailModal = ({
   } = useUserDetailBookings({
     complexId,
     complexDoc: venueProfile,
+    user: currentUser,
+    users: existingUsers,
     enabled: Boolean(currentUser && complexId && !hasProvidedBookings),
   });
 
@@ -651,18 +653,18 @@ const UserDetailModal = ({
       const targetUserKey = String(user.id || '');
       (async () => {
         try {
-          for (const rawId of candidateLookupIds) {
-            if (!isMounted || !isSessionGenerationCurrent(startGen)) return;
-            const docId = String(rawId).trim();
-            if (!docId) continue;
-            const res = await fetchClientById({
+          const cleanPhone = String(user.phone || '').trim();
+          const primaryCanonId = String(candidateLookupIds[0] || '').trim();
+          if (cleanPhone || primaryCanonId) {
+            const scopedRes = await findClientByPhone({
               complexId: targetComplexId,
-              clientId: docId,
-              allowHidden: true,
+              phone: cleanPhone,
+              canonicalId: primaryCanonId || undefined,
+              includeHidden: true,
             });
             if (!isMounted || !isSessionGenerationCurrent(startGen)) return;
-            if (res.client) {
-              const uData = res.client as Record<string, any>;
+            if (scopedRes.client) {
+              const uData = scopedRes.client as Record<string, any>;
               setCurrentUser(prev => {
                 if (!prev || String(prev.id || '') !== targetUserKey) return prev;
                 return {
@@ -680,7 +682,6 @@ const UserDetailModal = ({
                   acquisitionDate: prev.acquisitionDate || uData.acquisitionDate || uData.createdAt || prev.acquisitionDate,
                 };
               });
-              break;
             }
           }
         } catch (e) {
@@ -3341,35 +3342,23 @@ const RetentionStats = ({
   complexId?: string;
   complexDoc?: any;
 }) => {
-  const {
-    clients: users,
-    isLoading: isUsersLoading,
-    error: usersError,
-    retry: retryUsers,
-  } = useComplexClients({
-    complexId,
-    enabled: Boolean(complexId),
-  });
-
   const venueCtx = complexDoc ?? (complexId ? getCachedVenueProfile(complexId) : undefined);
 
   const {
-    bookings,
-    isLoading: isBookingsLoading,
-    isPartial: isBookingsPartial,
-    error: bookingsError,
-    retry: retryBookings,
-  } = useCohortBookings({
+    directoryDocs,
+    isLoading: isDirectoryLoading,
+    isPartial: isDirectoryPartial,
+    error: retentionError,
+    retry: retryDirectory,
+  } = useCohortDirectory({
     complexId,
     complexDoc: venueCtx,
     enabled: Boolean(complexId),
   });
 
   const cohorts = useMemo(() => {
-    return computeRetentionCohorts(users, bookings, venueCtx);
-  }, [users, bookings, venueCtx]);
-
-  const retentionError = bookingsError || usersError;
+    return computeRetentionCohortsFromDirectory(directoryDocs, venueCtx);
+  }, [directoryDocs, venueCtx]);
 
   return (
     <div 
@@ -3413,23 +3402,20 @@ const RetentionStats = ({
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  if (bookingsError) retryBookings();
-                  if (usersError) retryUsers();
-                }}
+                onClick={retryDirectory}
                 className="shrink-0 px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 cursor-pointer"
               >
                 Reintentar
               </button>
             </div>
           )}
-          {(isBookingsLoading || isBookingsPartial || isUsersLoading) && (
+          {(isDirectoryLoading || isDirectoryPartial) && (
             <div className="mb-3 flex items-center gap-2 text-xs text-gray-500">
               <Loader2 size={14} className="animate-spin text-[#129D44]" />
               <span>
-                {isBookingsPartial
-                  ? 'Cargando lotes adicionales del historial...'
-                  : 'Cargando clientes e historial de reservas...'}
+                {isDirectoryPartial
+                  ? 'Cargando lotes adicionales del directorio...'
+                  : 'Cargando cohortes de usuarios...'}
               </span>
             </div>
           )}
@@ -3446,23 +3432,28 @@ const RetentionStats = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {cohorts.map((cohort: any, i) => (
+                {cohorts.map((cohort, i) => (
                   <tr key={`cohort-row-${cohort.month || i}-${i}`} className="hover:bg-gray-50 transition-colors">
                     <td className="px-3 py-3 md:py-4 font-bold text-gray-900 whitespace-nowrap">{cohort.month}</td>
                     <td className="px-3 py-3 md:py-4 text-gray-500">{cohort.newUsers} <span className="hidden md:inline">usuarios</span></td>
-                    {[cohort.m1, cohort.m2, cohort.m3, cohort.m4].map((m, idx) => (
+                    {[
+                      { pct: cohort.m1, count: cohort.m1Count },
+                      { pct: cohort.m2, count: cohort.m2Count },
+                      { pct: cohort.m3, count: cohort.m3Count },
+                      { pct: cohort.m4, count: cohort.m4Count },
+                    ].map((cell, idx) => (
                       <td key={`cohort-cell-${i}-${idx}`} className="px-3 py-3 md:py-4">
-                        {m !== null ? (
+                        {cell.pct !== null && cell.pct !== undefined ? (
                           <>
                             <div className="flex items-center gap-1.5 md:gap-2">
                               <div className="w-8 md:w-12 bg-gray-100 rounded-full h-1.5 overflow-hidden">
-                                <div className={cn("h-full", idx === 0 ? "bg-emerald-500" : idx === 1 ? "bg-emerald-400" : idx === 2 ? "bg-emerald-300" : "bg-emerald-200")} style={{ width: `${cohort.newUsers > 0 ? (m / cohort.newUsers) * 100 : 0}%` }}></div>
+                                <div className={cn("h-full", idx === 0 ? "bg-emerald-500" : idx === 1 ? "bg-emerald-400" : idx === 2 ? "bg-emerald-300" : "bg-emerald-200")} style={{ width: `${Math.min(100, Math.max(0, Number(cell.pct) || 0))}%` }}></div>
                               </div>
                               <span className={cn("text-[10px] md:text-xs font-bold", idx === 0 ? "text-emerald-700" : idx === 1 ? "text-emerald-600" : idx === 2 ? "text-emerald-500" : "text-emerald-400")}>
-                                {cohort.newUsers > 0 ? Math.round((m / cohort.newUsers) * 100) : 0}%
+                                {Math.round(Number(cell.pct) || 0)}%
                               </span>
                             </div>
-                            <div className="text-[9px] md:text-[10px] text-gray-400 mt-0.5">{m} <span className="hidden md:inline">usuarios</span></div>
+                            <div className="text-[9px] md:text-[10px] text-gray-400 mt-0.5">{cell.count ?? 0} <span className="hidden md:inline">usuarios</span></div>
                           </>
                         ) : <span className="text-gray-300">-</span>}
                       </td>
@@ -3507,37 +3498,25 @@ const UsersView = ({
 export const ClientsView = UsersView;
 
 const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; complexDoc?: any }) => {
-  const {
-    clients: users,
-    isLoading: isUsersLoading,
-    error: usersError,
-    retry: retryUsers,
-  } = useComplexClients({
-    complexId,
-    enabled: Boolean(complexId),
-  });
-
   const venueCtx = complexDoc ?? (complexId ? getCachedVenueProfile(complexId) : undefined);
 
   const {
-    bookings,
-    isLoading: isBookingsLoading,
-    isPartial: isBookingsPartial,
-    error: bookingsError,
-    retry: retryBookings,
-  } = useCohortBookings({
+    directoryDocs,
+    isLoading: isDirectoryLoading,
+    isPartial: isDirectoryPartial,
+    error: analyticsError,
+    retry: retryDirectory,
+  } = useCohortDirectory({
     complexId,
     complexDoc: venueCtx,
     enabled: Boolean(complexId),
   });
 
   const cohortsList = useMemo(() => {
-    return computeRetentionCohorts(users, bookings, venueCtx);
-  }, [users, bookings, venueCtx]);
+    return computeRetentionCohortsFromDirectory(directoryDocs, venueCtx);
+  }, [directoryDocs, venueCtx]);
 
-  const analyticsError = bookingsError || usersError;
-
-  if (isUsersLoading && isBookingsLoading && users.length === 0 && bookings.length === 0 && !analyticsError) {
+  if (isDirectoryLoading && directoryDocs.length === 0 && !analyticsError) {
     return <div className="p-6 text-center text-gray-500">Cargando métricas...</div>;
   }
 
@@ -3546,12 +3525,12 @@ const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; com
       <div className="bg-white p-6 rounded-2xl border border-gray-100 shadow-sm">
         <div className="flex items-center justify-between gap-3 mb-6">
           <h2 className="font-bold text-lg">Cohortes de Retención</h2>
-          {(isBookingsLoading || isBookingsPartial || isUsersLoading) && (
+          {(isDirectoryLoading || isDirectoryPartial) && (
             <div className="flex items-center gap-2 text-xs text-gray-500">
               <Loader2 size={14} className="animate-spin text-[#129D44]" />
               <span>
-                {isBookingsPartial
-                  ? 'Cargando lotes adicionales del historial...'
+                {isDirectoryPartial
+                  ? 'Cargando lotes adicionales del directorio...'
                   : 'Cargando datos de retención...'}
               </span>
             </div>
@@ -3565,10 +3544,7 @@ const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; com
             </div>
             <button
               type="button"
-              onClick={() => {
-                if (bookingsError) retryBookings();
-                if (usersError) retryUsers();
-              }}
+              onClick={retryDirectory}
               className="shrink-0 px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 cursor-pointer"
             >
               Reintentar
@@ -5047,10 +5023,8 @@ export default function App() {
     };
   }, [activeComplexId, user]);
 
-  // Clientes compartidos bajo demanda y sin suscripción global de arranque a /users
-  const shouldLoadFullClientsInApp = Boolean(
-    user && activeComplexId && Boolean(agendaSettleModalTarget)
-  );
+  // Clientes compartidos en memoria (cached_only: los selectores usan useDirectoryClientPicker)
+  const shouldLoadFullClientsInApp = false;
   const {
     clients: users,
     hiddenClients,
@@ -5286,8 +5260,21 @@ export default function App() {
     setSelectedUser(derivedUser);
 
     const targetComplexId = String(activeComplexId || '').trim();
-    const lookupDocId = candidateObj?.userId || candidateObj?.canonicalId || (strId && !strId.startsWith('phone_') && !strId.startsWith('derived_') ? strId : null);
-    if ((lookupDocId || validPhone) && targetComplexId) {
+    const candidateCanonId =
+      candidateObj?.canonicalId ||
+      candidateObj?.canonicalUserId ||
+      candidateObj?.personId ||
+      candidateObj?.erpUserId ||
+      '';
+    const lookupLocalDocId =
+      !isFromJogoBooking &&
+      !candidateObj?.isDerived &&
+      strId &&
+      !strId.startsWith('phone_') &&
+      !strId.startsWith('derived_')
+        ? strId
+        : null;
+    if ((lookupLocalDocId || validPhone || candidateCanonId) && targetComplexId) {
       const startGen = getSessionGeneration();
       const applyResolvedClient = (u: Record<string, any>) => {
         if (!isSessionGenerationCurrent(startGen)) return;
@@ -5312,27 +5299,31 @@ export default function App() {
         });
       };
 
-      const lookupPromise = lookupDocId
+      const runScopedPhoneOrCanonLookup = () =>
+        validPhone || candidateCanonId
+          ? findClientByPhone({
+              complexId: targetComplexId,
+              phone: validPhone || '',
+              canonicalId: candidateCanonId ? String(candidateCanonId) : undefined,
+              includeHidden: true,
+            }).then(phoneRes => phoneRes.client)
+          : Promise.resolve(null);
+
+      const lookupPromise = lookupLocalDocId
         ? fetchClientById({
             complexId: targetComplexId,
-            clientId: String(lookupDocId),
+            clientId: String(lookupLocalDocId),
             allowHidden: true,
-          }).then(res => {
-            if (res.client) return res.client;
-            if (validPhone) {
-              return findClientByPhone({
-                complexId: targetComplexId,
-                phone: validPhone,
-                includeHidden: true,
-              }).then(phoneRes => phoneRes.client);
-            }
-            return null;
           })
-        : findClientByPhone({
-            complexId: targetComplexId,
-            phone: validPhone,
-            includeHidden: true,
-          }).then(phoneRes => phoneRes.client);
+            .then(res => (res.client ? res.client : runScopedPhoneOrCanonLookup()))
+            .catch(err => {
+              const code = String(err?.code || '').toLowerCase();
+              if (code.includes('permission-denied')) {
+                return runScopedPhoneOrCanonLookup();
+              }
+              throw err;
+            })
+        : runScopedPhoneOrCanonLookup();
 
       lookupPromise
         .then(clientDoc => {

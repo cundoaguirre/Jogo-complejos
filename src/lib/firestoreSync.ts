@@ -127,6 +127,9 @@ import {
 } from './financeQueries';
 import {
   getSessionGeneration,
+  instrumentedGetDoc,
+  instrumentedGetDocs,
+  instrumentedOnSnapshot,
   isSessionGenerationCurrent,
   registerSessionResetHandler,
 } from '../shared/data';
@@ -147,6 +150,8 @@ import {
   getClientsCacheStats,
   getHiddenClientsForComplexFromCache,
   invalidateClientsCache,
+  isClientAccessibleToComplex,
+  isSyntheticClientId,
   listCachedClientsForComplex,
   normalizeClientRegistrationInput,
   persistClientRegistrationWithAdapter,
@@ -154,6 +159,7 @@ import {
   saveClientWithAdapter,
   shouldRunClientCascade,
   subscribeToClientsCacheInvalidation,
+  upsertClientInCache,
   type ClientCascadeCheckParams,
   type ClientMutationAdapter,
   type ClientPageCursor,
@@ -271,7 +277,12 @@ async function paginateComplexCollectionByDocId(params: {
       ...(cursor ? [startAfter(cursor)] : []),
       limit(pageSize + 1),
     ];
-    const snap = await getDocs(query(colRef, ...constraints));
+    const snap = await instrumentedGetDocs(query(colRef, ...constraints), {
+      module: 'sync',
+      operation: 'paginate_complex_collection',
+      collection: collectionName,
+      complexId,
+    });
     const hasMore = snap.docs.length > pageSize;
     const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
 
@@ -599,18 +610,32 @@ export function createSharedSubscription<T>(
 
 const firestoreSyncCatalogQueryAdapter: CatalogQueryAdapter = {
   fetchComplejoDoc: async (complexId) => {
-    const snap = await getDoc(doc(db, COMPLEJOS_COLLECTION, complexId));
+    const snap = await instrumentedGetDoc(doc(db, COMPLEJOS_COLLECTION, complexId), {
+      module: 'catalogs',
+      operation: 'fetch_complejo',
+      collection: COMPLEJOS_COLLECTION,
+      complexId,
+    });
     return snap.exists() ? { id: snap.id, ...snap.data() } : null;
   },
   queryProductsByComplex: async (complexId) => {
     const q = query(collection(db, PRODUCTS_COLLECTION), where('complexId', '==', complexId));
-    const snap = await getDocs(q);
+    const snap = await instrumentedGetDocs(q, {
+      module: 'catalogs',
+      operation: 'fetch_products',
+      collection: PRODUCTS_COLLECTION,
+      complexId,
+    });
     const rows: CatalogRawRecord[] = [];
     snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
     return rows;
   },
   fetchProductById: async (productId) => {
-    const snap = await getDoc(doc(db, PRODUCTS_COLLECTION, productId));
+    const snap = await instrumentedGetDoc(doc(db, PRODUCTS_COLLECTION, productId), {
+      module: 'catalogs',
+      operation: 'fetch_product_by_id',
+      collection: PRODUCTS_COLLECTION,
+    });
     return snap.exists() ? { id: snap.id, ...snap.data() } : null;
   },
   queryCategoriesByType: async ({ complexId, catalogType }) => {
@@ -619,13 +644,22 @@ const firestoreSyncCatalogQueryAdapter: CatalogQueryAdapter = {
       where('complexId', '==', complexId),
       where('catalogType', '==', catalogType)
     );
-    const snap = await getDocs(q);
+    const snap = await instrumentedGetDocs(q, {
+      module: 'catalogs',
+      operation: `fetch_categories_${catalogType}`,
+      collection: CATEGORIES_COLLECTION,
+      complexId,
+    });
     const rows: CatalogRawRecord[] = [];
     snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
     return rows;
   },
   fetchCategoryById: async (categoryId) => {
-    const snap = await getDoc(doc(db, CATEGORIES_COLLECTION, categoryId));
+    const snap = await instrumentedGetDoc(doc(db, CATEGORIES_COLLECTION, categoryId), {
+      module: 'catalogs',
+      operation: 'fetch_category_by_id',
+      collection: CATEGORIES_COLLECTION,
+    });
     return snap.exists() ? { id: snap.id, ...snap.data() } : null;
   },
 };
@@ -633,7 +667,7 @@ const firestoreSyncCatalogQueryAdapter: CatalogQueryAdapter = {
 const firestoreSyncCatalogSubscriptionAdapter: CatalogSubscriptionAdapter = {
   subscribeComplejoDoc: (complexId, onData, onError) => {
     const compRef = doc(db, COMPLEJOS_COLLECTION, complexId);
-    return onSnapshot(
+    return instrumentedOnSnapshot(
       compRef,
       (snap) => {
         onData({
@@ -642,19 +676,32 @@ const firestoreSyncCatalogSubscriptionAdapter: CatalogSubscriptionAdapter = {
           data: snap.exists() ? snap.data() : null,
         });
       },
-      onError
+      onError,
+      {
+        module: 'catalogs',
+        operation: 'subscribe_complejo_doc',
+        collection: COMPLEJOS_COLLECTION,
+        complexId,
+        isDocumentRef: true,
+      }
     );
   },
   subscribeProducts: (complexId, onDocs, onError) => {
     const q = query(collection(db, PRODUCTS_COLLECTION), where('complexId', '==', complexId));
-    return onSnapshot(
+    return instrumentedOnSnapshot(
       q,
       (snap) => {
         const rows: CatalogRawRecord[] = [];
         snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
         onDocs(rows);
       },
-      onError
+      onError,
+      {
+        module: 'catalogs',
+        operation: 'subscribe_products',
+        collection: PRODUCTS_COLLECTION,
+        complexId,
+      }
     );
   },
   subscribeCategoriesByType: (complexId, catalogType, onDocs, onError) => {
@@ -663,18 +710,29 @@ const firestoreSyncCatalogSubscriptionAdapter: CatalogSubscriptionAdapter = {
       where('complexId', '==', complexId),
       where('catalogType', '==', catalogType)
     );
-    return onSnapshot(
+    return instrumentedOnSnapshot(
       q,
       (snap) => {
         const rows: CatalogRawRecord[] = [];
         snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
         onDocs(rows);
       },
-      onError
+      onError,
+      {
+        module: 'catalogs',
+        operation: `subscribe_categories_${catalogType}`,
+        collection: CATEGORIES_COLLECTION,
+        complexId,
+      }
     );
   },
   getComplexCounterDoc: async (complexId) => {
-    const snap = await getDoc(doc(db, COMPLEX_COUNTERS_COLLECTION, complexId));
+    const snap = await instrumentedGetDoc(doc(db, COMPLEX_COUNTERS_COLLECTION, complexId), {
+      module: 'catalogs',
+      operation: 'get_complex_counter_doc',
+      collection: COMPLEX_COUNTERS_COLLECTION,
+      complexId,
+    });
     return {
       exists: snap.exists(),
       data: snap.exists() ? snap.data() : null,
@@ -1050,6 +1108,83 @@ const firestoreSyncBookingQueryAdapter: BookingQueryAdapter = {
   onSnapshot: onSnapshot as BookingQueryAdapter['onSnapshot'],
 };
 
+async function checkUserDocAccessibleScoped(
+  complexId: string,
+  userId: string
+): Promise<boolean> {
+  const cleanComplexId = String(complexId || '').trim();
+  const cleanUserId = String(userId || '').trim();
+  if (!cleanComplexId || !cleanUserId || isSyntheticClientId(cleanUserId)) {
+    return false;
+  }
+
+  const cached = getCachedClientById(cleanComplexId, cleanUserId, { allowStale: true });
+  if (cached) {
+    return isClientAccessibleToComplex(cached, cleanComplexId);
+  }
+
+  try {
+    const qRef = query(
+      collection(db, USERS_COLLECTION),
+      where('complexId', '==', cleanComplexId),
+      where(documentId(), '==', cleanUserId),
+      limit(1)
+    );
+    const snap = await instrumentedGetDocs(qRef, {
+      module: 'clients',
+      operation: 'check_user_doc_accessible_scoped',
+      collection: USERS_COLLECTION,
+      complexId: cleanComplexId,
+    });
+    if (snap.empty) {
+      return false;
+    }
+    const first = snap.docs[0];
+    const raw = { id: first.id, ...first.data() } as ClientRawRecord;
+    if (!isClientAccessibleToComplex(raw, cleanComplexId)) {
+      return false;
+    }
+    upsertClientInCache(cleanComplexId, raw, {
+      provenance: 'point_lookup',
+      forceOverwrite: false,
+    });
+    return true;
+  } catch (err: any) {
+    const code = String(err?.code || '').toLowerCase();
+    const msg = String(err?.message || '').toLowerCase();
+    if (
+      code === 'permission-denied' ||
+      code.includes('permission-denied') ||
+      msg.includes('permission')
+    ) {
+      return false;
+    }
+    if (code === 'failed-precondition' || msg.includes('index')) {
+      try {
+        const res = await fetchClientByIdCore({
+          complexId: cleanComplexId,
+          clientId: cleanUserId,
+          allowHidden: true,
+          adapter: firestoreSyncClientQueryAdapter,
+        });
+        return res.found;
+      } catch (fallbackErr: any) {
+        const fbCode = String(fallbackErr?.code || '').toLowerCase();
+        const fbMsg = String(fallbackErr?.message || '').toLowerCase();
+        if (
+          fbCode === 'permission-denied' ||
+          fbCode.includes('permission-denied') ||
+          fbMsg.includes('permission')
+        ) {
+          return false;
+        }
+        throw fallbackErr;
+      }
+    }
+    throw err;
+  }
+}
+
 function getFirestoreSyncBookingMutationAdapter(): BookingMutationAdapter {
   return {
     queryAdapter: firestoreSyncBookingQueryAdapter,
@@ -1214,15 +1349,8 @@ function getFirestoreSyncBookingMutationAdapter(): BookingMutationAdapter {
         adapter: firestoreSyncClientQueryAdapter,
       });
     },
-    checkUserDocAccessible: async (complexId, userId) => {
-      const pointRes = await fetchClientByIdCore({
-        complexId,
-        clientId: userId,
-        allowHidden: true,
-        adapter: firestoreSyncClientQueryAdapter,
-      });
-      return pointRes.found;
-    },
+    checkUserDocAccessible: async (complexId, userId) =>
+      checkUserDocAccessibleScoped(complexId, userId),
     timestampFromMillis: (ms) => Timestamp.fromMillis(ms),
     serverTimestamp: () => serverTimestamp(),
     arrayUnion: (...els) => arrayUnion(...els),
@@ -1501,12 +1629,21 @@ const firestoreSyncClientQueryAdapter: ClientQueryAdapter = {
       ...(afterDocId ? [startAfter(doc(colRef, afterDocId))] : []),
       limit(limitCount)
     );
-    const snap = await getDocs(qRef);
+    const snap = await instrumentedGetDocs(qRef, {
+      module: 'clients',
+      operation: 'client_query_page',
+      collection: USERS_COLLECTION,
+      complexId,
+    });
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
   },
 
   async fetchById(clientId) {
-    const snap = await getDoc(doc(db, USERS_COLLECTION, clientId));
+    const snap = await instrumentedGetDoc(doc(db, USERS_COLLECTION, clientId), {
+      module: 'clients',
+      operation: 'client_fetch_by_id',
+      collection: USERS_COLLECTION,
+    });
     if (!snap.exists()) return null;
     return { id: snap.id, ...snap.data() } as ClientRawRecord;
   },
@@ -1519,7 +1656,12 @@ const firestoreSyncClientQueryAdapter: ClientQueryAdapter = {
       where(field, '==', value),
       limit(limitCount)
     );
-    const snap = await getDocs(qRef);
+    const snap = await instrumentedGetDocs(qRef, {
+      module: 'clients',
+      operation: `client_query_by_${field}`,
+      collection: USERS_COLLECTION,
+      complexId,
+    });
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
   },
 
@@ -1531,7 +1673,12 @@ const firestoreSyncClientQueryAdapter: ClientQueryAdapter = {
       where(field, '==', value),
       limit(limitCount)
     );
-    const snap = await getDocs(qRef);
+    const snap = await instrumentedGetDocs(qRef, {
+      module: 'clients',
+      operation: `client_query_by_${field}`,
+      collection: USERS_COLLECTION,
+      complexId,
+    });
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
   },
 };
@@ -2131,9 +2278,24 @@ const firestoreSyncFinanceQueryAdapter: FinanceQueryAdapter = {
   orderBy: orderBy as FinanceQueryAdapter['orderBy'],
   limit: limit as FinanceQueryAdapter['limit'],
   startAfter: startAfter as FinanceQueryAdapter['startAfter'],
-  getDoc: getDoc as FinanceQueryAdapter['getDoc'],
-  getDocs: getDocs as FinanceQueryAdapter['getDocs'],
-  onSnapshot: onSnapshot as FinanceQueryAdapter['onSnapshot'],
+  getDoc: ((ref: any) =>
+    instrumentedGetDoc(ref, {
+      module: 'finance',
+      operation: 'finance_get_doc',
+      collection: OPERATIONS_COLLECTION_NAME,
+    })) as FinanceQueryAdapter['getDoc'],
+  getDocs: ((q: any) =>
+    instrumentedGetDocs(q, {
+      module: 'finance',
+      operation: 'finance_get_docs',
+      collection: OPERATIONS_COLLECTION_NAME,
+    })) as FinanceQueryAdapter['getDocs'],
+  onSnapshot: ((q: any, onNext: any, onError?: any) =>
+    instrumentedOnSnapshot(q, onNext, onError, {
+      module: 'finance',
+      operation: 'finance_on_snapshot',
+      collection: OPERATIONS_COLLECTION_NAME,
+    })) as FinanceQueryAdapter['onSnapshot'],
   timestampFromMillis: (ms: number) => Timestamp.fromMillis(ms),
 };
 
@@ -2226,15 +2388,8 @@ function getFirestoreSyncFinanceMutationAdapter(): FinanceMutationAdapter {
     getCurrentAuthUid: () => auth.currentUser?.uid || null,
     fetchComplexTimeZone: (cId) => fetchComplexTimeZoneForSync(cId),
     getCachedComplexData: (cId) => subscribeToComplejoDoc.getCached(cId)?.data ?? null,
-    checkUserDocAccessible: async (complexId, userId) => {
-      const pointRes = await fetchClientByIdCore({
-        complexId,
-        clientId: userId,
-        allowHidden: true,
-        adapter: firestoreSyncClientQueryAdapter,
-      });
-      return pointRes.found;
-    },
+    checkUserDocAccessible: async (complexId, userId) =>
+      checkUserDocAccessibleScoped(complexId, userId),
     permanentlyDeleteBooking: (bookingId) => permanentlyDeleteBookingInFirestore(bookingId),
     handlePermissionDeniedWrite: (err, path) => handleFirestoreError(err, FirestoreOpType.WRITE, path),
     onBookingProjectionSync: async ({ complexId, bookingId, beforeBooking, afterBooking }) => {

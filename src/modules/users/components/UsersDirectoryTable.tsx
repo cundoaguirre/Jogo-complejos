@@ -78,19 +78,19 @@ export const UsersDirectoryTable: React.FC<UsersDirectoryTableProps> = ({
           DIRECTORY_GRID_COLUMNS
         )}
       >
-        <div className="text-[10px] md:text-xs font-bold text-[#535353] dark:text-slate-200 text-left">
+        <div className="text-[10px] md:text-xs font-bold text-[#999494] dark:text-slate-200 text-left">
           Usuario
         </div>
-        <div className="text-[10px] md:text-xs font-bold text-[#535353] dark:text-slate-200 text-center">
+        <div className="text-[10px] md:text-xs font-bold text-[#999494] dark:text-slate-200 text-center">
           Reservas
         </div>
-        <div className="text-[10px] md:text-xs font-bold text-[#535353] dark:text-slate-200 text-center">
+        <div className="text-[10px] md:text-xs font-bold text-[#999494] dark:text-slate-200 text-center">
           Jugados
         </div>
-        <div className="text-[10px] md:text-xs font-bold text-[#535353] dark:text-slate-200 text-center whitespace-nowrap">
+        <div className="text-[10px] md:text-xs font-bold text-[#999494] dark:text-slate-200 text-center whitespace-nowrap">
           Días sin jugar
         </div>
-        <div className="text-[10px] md:text-xs font-bold text-[#535353] dark:text-slate-200 text-center">
+        <div className="text-[10px] md:text-xs font-bold text-[#999494] dark:text-slate-200 text-center">
           Actividad
         </div>
       </div>

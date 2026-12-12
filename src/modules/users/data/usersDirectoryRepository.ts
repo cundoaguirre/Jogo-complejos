@@ -13,7 +13,10 @@ import {
 import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
 import { normalizePhoneNumber } from '../../../lib/crmActivityIndex';
 import {
+  instrumentedGetDoc,
+  instrumentedGetDocs,
   isSessionGenerationCurrent,
+  readTelemetry,
   sharedEntityStore,
   sharedInFlightCoordinator,
   sharedQueryPageStore,
@@ -26,6 +29,7 @@ import {
   type TemporalContext,
 } from '../../../shared/temporal';
 import {
+  resolveSearchQueryCandidates,
   resolveSearchQueryToken,
   buildLookupKeys,
 } from '../domain/identityResolver';
@@ -72,10 +76,18 @@ export const defaultUsersDirectoryQueryAdapter: UsersDirectoryQueryAdapter = {
   startAfter,
   documentId,
   getDoc(docRef) {
-    return getDoc(docRef);
+    return instrumentedGetDoc(docRef, {
+      module: 'users',
+      operation: 'directory_get_doc',
+      collection: USERS_DIRECTORY_COLLECTION,
+    });
   },
   getDocs(q) {
-    return getDocs(q);
+    return instrumentedGetDocs(q, {
+      module: 'users',
+      operation: 'directory_get_docs',
+      collection: USERS_DIRECTORY_COLLECTION,
+    });
   },
 };
 
@@ -93,6 +105,7 @@ function buildDirectoryQueryDescriptor(params: {
   reservasFilter: UsersCountFilter;
   juegosFilter: UsersCountFilter;
   diasFilter: UsersDaysInactiveFilter;
+  onlyRegistered?: boolean;
   todayYmd: string;
   pageSize: number;
 }): QueryIdentityDescriptor {
@@ -105,6 +118,7 @@ function buildDirectoryQueryDescriptor(params: {
       reservasFilter: params.reservasFilter,
       juegosFilter: params.juegosFilter,
       diasFilter: params.diasFilter,
+      onlyRegistered: Boolean(params.onlyRegistered),
       todayYmd: params.diasFilter === 'total' ? 'any' : params.todayYmd,
     },
     sort: [
@@ -150,7 +164,7 @@ function normalizeDirectorySnapshotDoc(snap: any): ComplexUserDirectoryDoc | nul
     address: String(raw.address || ''),
     city: String(raw.city || ''),
     preferredFoot: String(raw.preferredFoot || ''),
-    acquisitionChannel: String(raw.acquisitionChannel || 'Jogo'),
+    acquisitionChannel: String(raw.acquisitionChannel || ''),
     acquisitionDate: String(raw.acquisitionDate || ''),
     createdAtMs: Number(raw.createdAtMs || 0),
     hidden: Boolean(raw.hidden),
@@ -170,6 +184,14 @@ function normalizeDirectorySnapshotDoc(snap: any): ComplexUserDirectoryDoc | nul
         : {},
     updatedAtMs: Number(raw.updatedAtMs || 0),
     projectionVersion: Number(raw.projectionVersion || 1),
+    ...(raw.statsRegYmd !== undefined ? { statsRegYmd: raw.statsRegYmd ?? null } : {}),
+    ...(typeof raw.statsRegActive === 'boolean' ? { statsRegActive: raw.statsRegActive } : {}),
+    ...(typeof raw.membershipEligible === 'boolean'
+      ? { membershipEligible: raw.membershipEligible }
+      : {}),
+    ...(typeof raw.provenanceSource === 'string' && raw.provenanceSource
+      ? { provenanceSource: raw.provenanceSource }
+      : {}),
   };
 }
 
@@ -179,6 +201,7 @@ export async function fetchUsersDirectoryPage(params: {
   reservasFilter?: UsersCountFilter;
   juegosFilter?: UsersCountFilter;
   diasFilter?: UsersDaysInactiveFilter;
+  onlyRegistered?: boolean;
   pageSize?: number;
   cursor?: UsersDirectoryPageCursor | null;
   now?: Date;
@@ -200,6 +223,7 @@ export async function fetchUsersDirectoryPage(params: {
   const reservasFilter: UsersCountFilter = params.reservasFilter ?? 'total';
   const juegosFilter: UsersCountFilter = params.juegosFilter ?? 'total';
   const diasFilter: UsersDaysInactiveFilter = params.diasFilter ?? 'total';
+  const onlyRegistered = Boolean(params.onlyRegistered);
   const pageSize = Math.max(1, Math.min(50, Number(params.pageSize || DEFAULT_USERS_PAGE_SIZE)));
 
   const now = params.now ?? new Date();
@@ -213,6 +237,7 @@ export async function fetchUsersDirectoryPage(params: {
     reservasFilter,
     juegosFilter,
     diasFilter,
+    onlyRegistered,
     todayYmd,
     pageSize,
   });
@@ -289,6 +314,7 @@ export async function fetchUsersDirectoryPage(params: {
         typeof adapter.documentId === 'function' ? adapter.documentId() : '__name__';
 
       const searchParsed = resolveSearchQueryToken(search);
+      const searchCandidatesParsed = resolveSearchQueryCandidates(search);
       const daysRange = resolveDaysInactiveLastPlayedRange(diasFilter, todayYmd);
       const filterBucketToken = selectPrimaryFilterBucketToken(reservasFilter, juegosFilter);
 
@@ -305,6 +331,7 @@ export async function fetchUsersDirectoryPage(params: {
       const tryPushDoc = (rawDoc: ComplexUserDirectoryDoc) => {
         if (!rawDoc || seenIds.has(rawDoc.id)) return false;
         if (rawDoc.complexId !== cleanComplexId || rawDoc.hidden) return false;
+        if (onlyRegistered && rawDoc.kind !== 'registered') return false;
         const item = hydrateDirectoryDocDynamicFields(rawDoc, now, context);
         if (
           !matchesDirectoryItemFilters(item, {
@@ -363,7 +390,15 @@ export async function fetchUsersDirectoryPage(params: {
           adapter.where('hidden', '==', false),
         ];
 
-        if (searchParsed.queryToken) {
+        if (onlyRegistered) {
+          constraints.push(adapter.where('kind', '==', 'registered'));
+        }
+
+        if (searchCandidatesParsed.candidates.length > 1) {
+          constraints.push(
+            adapter.where('searchTerms', 'array-contains-any', searchCandidatesParsed.candidates)
+          );
+        } else if (searchParsed.queryToken) {
           constraints.push(adapter.where('searchTerms', 'array-contains', searchParsed.queryToken));
         } else if (filterBucketToken) {
           constraints.push(adapter.where('filterBuckets', 'array-contains', filterBucketToken));

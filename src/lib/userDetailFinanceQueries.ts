@@ -1,10 +1,12 @@
 import {
+  readTelemetry,
   sharedEntityStore,
   sharedInFlightCoordinator,
   sharedQueryPageStore,
 } from '../shared/data';
 import type { FinancialMovementDocument, OperationDocument } from '../types';
 import type { BookingQueryAdapter } from './bookings';
+import { buildPhoneQueryVariants } from './clients';
 import { normalizePhoneNumber } from './crmActivityIndex';
 import {
   DEFAULT_FINANCE_CACHE_TTL_MS,
@@ -26,7 +28,7 @@ import {
 export const USER_DETAIL_FINANCE_NAMESPACE = 'user_detail_finance';
 
 export const USER_DETAIL_FINANCE_LIMITATION_REASON =
-  'Las consultas financieras de UserDetailModal están acotadas al jugador por igualdad en identificadores, teléfono y nombre exacto dentro del complejo; no ejecutan descargas globales en tiempo real de operaciones, movimientos ni transacciones.';
+  'Las consultas financieras de UserDetailModal están acotadas al jugador por igualdad en identificadores fuertes y variantes de teléfono dentro del complejo; no ejecutan descargas globales ni asociaciones ambiguas por nombre.';
 
 export interface PlayerFinanceIdentityInput {
   id?: string | number | null;
@@ -113,30 +115,23 @@ export function extractPlayerFinanceQueryKeys(
   const normPhoneSet = new Set<string>();
   const rawPhones = [player.phone, ...(Array.isArray(extraPhones) ? extraPhones : [])];
   for (const rawP of rawPhones) {
-    const trimmed = typeof rawP === 'string' ? rawP.trim() : '';
-    if (!trimmed) continue;
-    phoneSet.add(trimmed);
-    const norm = normalizePhoneNumber(trimmed);
-    if (norm && norm.length >= 6) {
-      normPhoneSet.add(norm);
+    const info = buildPhoneQueryVariants(rawP);
+    if (info.normalized && info.normalized.length >= 6) {
+      normPhoneSet.add(info.normalized);
     }
-    if (phoneSet.size >= 4) break;
-  }
-
-  const nameSet = new Set<string>();
-  const rawName = typeof player.name === 'string' ? player.name.trim() : '';
-  if (rawName && rawName.toLowerCase() !== 'nn' && rawName.toLowerCase() !== 'consumidor final') {
-    nameSet.add(rawName);
+    for (const variant of info.variants) {
+      phoneSet.add(variant);
+    }
+    if (phoneSet.size >= 8) break;
   }
 
   const candidateIds = Array.from(idSet).sort();
-  const candidatePhones = Array.from(phoneSet).sort();
-  const candidateNames = Array.from(nameSet).sort();
+  const candidatePhones = Array.from(phoneSet).slice(0, 8).sort();
+  const candidateNames: string[] = [];
   const scopeKey = [
     `ids:${candidateIds.join(',')}`,
     `phones:${candidatePhones.join(',')}`,
     `normPhones:${Array.from(normPhoneSet).sort().join(',')}`,
-    `names:${candidateNames.join(',')}`,
   ].join('|');
 
   return { candidateIds, candidatePhones, candidateNames, scopeKey };
@@ -167,7 +162,6 @@ function recordMatchesPlayerEntity(
   }
 ): boolean {
   const idSet = new Set(keys.candidateIds);
-  const nameSet = new Set(keys.candidateNames.map((n) => n.toLowerCase()));
   const normPhones = new Set(
     keys.candidatePhones.map((p) => normalizePhoneNumber(p)).filter((p) => p.length >= 6)
   );
@@ -190,11 +184,6 @@ function recordMatchesPlayerEntity(
     if (rawPhones.has(trimmed)) return true;
     const norm = normalizePhoneNumber(trimmed);
     if (norm && normPhones.has(norm)) return true;
-  }
-
-  for (const rawName of [rec.userName, rec.clientName]) {
-    const lower = typeof rawName === 'string' ? rawName.trim().toLowerCase() : '';
-    if (lower && nameSet.has(lower)) return true;
   }
 
   return false;
@@ -223,7 +212,7 @@ function buildUserDetailTxDescriptor(complexId: string, scopeKey: string) {
  * - Nunca abre listeners globales sobre `/operations`, `/financial_movements` o `/transactions`.
  * - Reutiliza `EntityStore` + `QueryPageStore` (incluyendo caché de Finanzas o consultas previas del mismo jugador)
  *   y deduplica solicitudes concurrentes mediante `InFlightCoordinator`.
- * - Ejecuta únicamente consultas de igualdad acotadas por `(complexId, userId|clientId|userPhone|clientPhone|userName|clientName)`
+ * - Ejecuta únicamente consultas de igualdad acotadas por `(complexId, userId|clientId|userPhone|clientPhone)`
  *   más deuda pendiente compartida si aún no estaba en caché.
  */
 export async function fetchPlayerCommercialFinanceData(
@@ -233,11 +222,7 @@ export async function fetchPlayerCommercialFinanceData(
   throwIfAborted(params?.signal);
 
   const keys = extractPlayerFinanceQueryKeys(params?.player, params?.extraPhones);
-  if (
-    keys.candidateIds.length === 0 &&
-    keys.candidatePhones.length === 0 &&
-    keys.candidateNames.length === 0
-  ) {
+  if (keys.candidateIds.length === 0 && keys.candidatePhones.length === 0) {
     return {
       operations: [],
       legacyTransactions: [],
@@ -272,6 +257,13 @@ export async function fetchPlayerCommercialFinanceData(
         { allowStale: false, minFidelity: 'raw' }
       );
       if (opsStrict.isIntact && txStrict.isIntact) {
+        readTelemetry.recordCacheHit({
+          module: 'finance',
+          collection: OPERATIONS_COLLECTION_NAME,
+          operation: 'user_detail_finance_cache_hit',
+          complexId: cleanComplexId,
+          count: opsStrict.items.length + txStrict.items.length,
+        });
         return {
           operations: opsStrict.items as OperationDocument[],
           legacyTransactions: txStrict.items,
@@ -418,28 +410,6 @@ export async function fetchPlayerCommercialFinanceData(
               txCol,
               adapter.where('complexId', '==', cleanComplexId),
               adapter.where('userPhone', '==', phone)
-            )
-          );
-        }
-
-        for (const name of keys.candidateNames) {
-          opsQueries.push(
-            adapter.query(
-              opsCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('userName', '==', name)
-            ),
-            adapter.query(
-              opsCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('clientName', '==', name)
-            )
-          );
-          txQueries.push(
-            adapter.query(
-              txCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('userName', '==', name)
             )
           );
         }
