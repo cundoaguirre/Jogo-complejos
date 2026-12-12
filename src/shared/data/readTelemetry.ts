@@ -57,10 +57,13 @@ export interface TelemetryRecordMeta {
   complexId?: string;
   cacheOutcome?: TelemetryCacheOutcome;
   deduped?: boolean;
+  getDocImpl?: typeof getDoc;
+  getDocsImpl?: typeof getDocs;
 }
 
 export interface InstrumentedSnapshotMeta extends TelemetryRecordMeta {
   isDocumentRef?: boolean;
+  onSnapshotImpl?: typeof onSnapshot;
 }
 
 export function computeGetDocsBillableReads(docsReturned: number): number {
@@ -359,7 +362,8 @@ export async function instrumentedGetDoc<T = DocumentData>(
   ref: DocumentReference<T>,
   meta: TelemetryRecordMeta
 ): Promise<DocumentSnapshot<T>> {
-  const snap = await getDoc(ref);
+  const execGetDoc = meta.getDocImpl ?? getDoc;
+  const snap = await execGetDoc(ref);
   readTelemetry.recordRead({
     ...meta,
     collection: inferCollectionFromTarget(ref, meta.collection),
@@ -375,7 +379,8 @@ export async function instrumentedGetDocs<T = DocumentData>(
   q: Query<T>,
   meta: TelemetryRecordMeta
 ): Promise<QuerySnapshot<T>> {
-  const snap = await getDocs(q);
+  const execGetDocs = meta.getDocsImpl ?? getDocs;
+  const snap = await execGetDocs(q);
   const docsReturned = snap.size ?? snap.docs.length;
   readTelemetry.recordRead({
     ...meta,
@@ -408,6 +413,7 @@ export function instrumentedOnSnapshot(
 ): Unsubscribe {
   let hasReceivedInitial = false;
   const resolvedCollection = inferCollectionFromTarget(target, meta.collection);
+  const execOnSnapshot: any = meta.onSnapshotImpl ?? onSnapshot;
 
   const handleNext = (snap: any) => {
     const isDocSnap =
@@ -454,8 +460,8 @@ export function instrumentedOnSnapshot(
   };
 
   return onError
-    ? onSnapshot(target, handleNext, onError)
-    : onSnapshot(target, handleNext);
+    ? execOnSnapshot(target, handleNext, onError)
+    : execOnSnapshot(target, handleNext);
 }
 
 if (typeof window !== 'undefined' && detectDebugReadsEnabledByEnvOrUrl()) {

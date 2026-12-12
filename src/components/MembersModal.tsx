@@ -17,13 +17,12 @@ import {
 import { 
   collection, 
   doc, 
-  getDoc,
-  onSnapshot, 
   updateDoc, 
   deleteDoc, 
   serverTimestamp 
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { instrumentedGetDoc, instrumentedOnSnapshot } from '../shared/data';
 import { subscribeToComplejoDoc } from '../lib/firestoreSync';
 import { useFirebase } from './FirebaseContext';
 import { getPublicAppOrigin } from '../lib/invitations';
@@ -110,39 +109,50 @@ export const MembersModal: React.FC<MembersModalProps> = ({
 
     setLoadingMembers(true);
     const membersRef = collection(db, 'complejos', complexId, 'members');
-    const unsubMembers = onSnapshot(membersRef, (snap) => {
-      const list: ComplexMember[] = [];
-      snap.forEach((d) => {
-        const data = d.data();
-        const rawRole = (data.role || '').toString().toLowerCase().trim();
-        const role: ComplexUserRole = (rawRole === 'manager' || rawRole === 'encargado')
-          ? 'manager'
-          : (rawRole === 'staff')
-            ? 'staff'
-            : 'owner';
+    const unsubMembers = instrumentedOnSnapshot(
+      membersRef,
+      (snap) => {
+        const list: ComplexMember[] = [];
+        snap.forEach((d) => {
+          const data = d.data();
+          const rawRole = (data.role || '').toString().toLowerCase().trim();
+          const role: ComplexUserRole = (rawRole === 'manager' || rawRole === 'encargado')
+            ? 'manager'
+            : (rawRole === 'staff')
+              ? 'staff'
+              : 'owner';
 
-        list.push({
-          uid: d.id,
-          email: data.email || '',
-          displayName: data.displayName || data.email?.split('@')[0] || 'Miembro',
-          photoURL: data.photoURL || undefined,
-          role,
-          joinedAt: data.joinedAt
+          list.push({
+            uid: d.id,
+            email: data.email || '',
+            displayName: data.displayName || data.email?.split('@')[0] || 'Miembro',
+            photoURL: data.photoURL || undefined,
+            role,
+            joinedAt: data.joinedAt
+          });
         });
-      });
 
-      // Sort: Owners first, then Managers, then Staff
-      list.sort((a, b) => {
-        const order: Record<ComplexUserRole, number> = { owner: 1, manager: 2, staff: 3 };
-        return order[a.role] - order[b.role];
-      });
+        // Sort: Owners first, then Managers, then Staff
+        list.sort((a, b) => {
+          const order: Record<ComplexUserRole, number> = { owner: 1, manager: 2, staff: 3 };
+          return order[a.role] - order[b.role];
+        });
 
-      setMembers(list);
-      setLoadingMembers(false);
-    }, (err) => {
-      console.warn('[MembersModal] Error loading members:', err);
-      setLoadingMembers(false);
-    });
+        setMembers(list);
+        setLoadingMembers(false);
+      },
+      (err) => {
+        console.warn('[MembersModal] Error loading members:', err);
+        setLoadingMembers(false);
+      },
+      {
+        screen: 'profile',
+        module: 'members',
+        operation: 'subscribe_complex_members',
+        collection: 'members',
+        complexId,
+      }
+    );
 
     return () => unsubMembers();
   }, [isOpen, complexId]);
@@ -299,7 +309,13 @@ export const MembersModal: React.FC<MembersModalProps> = ({
       // 2. Clean complexId from collaborators/{targetUid}
       try {
         const colabRef = doc(db, 'collaborators', targetUid);
-        const colabSnap = await getDoc(colabRef);
+        const colabSnap = await instrumentedGetDoc(colabRef, {
+          screen: 'profile',
+          module: 'members',
+          operation: 'read_removed_member_collaborator',
+          collection: 'collaborators',
+          complexId,
+        });
         if (colabSnap.exists()) {
           const data = colabSnap.data() || {};
           const currentMemberships = Array.isArray(data.memberships) ? data.memberships : [];

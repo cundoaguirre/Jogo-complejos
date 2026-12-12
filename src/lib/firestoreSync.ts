@@ -105,6 +105,7 @@ import {
 } from './bookings';
 import {
   NON_MONETARY_PAYMENT_METHODS,
+  OPERATIONS_COLLECTION_NAME,
   cancelOperationWithSettlementWithAdapter,
   checkProductHasHistoricalSalesWithCache,
   createOperationWithInitialPaymentWithAdapter,
@@ -282,6 +283,7 @@ async function paginateComplexCollectionByDocId(params: {
       operation: 'paginate_complex_collection',
       collection: collectionName,
       complexId,
+      getDocsImpl: getDocs,
     });
     const hasMore = snap.docs.length > pageSize;
     const pageDocs = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
@@ -615,6 +617,7 @@ const firestoreSyncCatalogQueryAdapter: CatalogQueryAdapter = {
       operation: 'fetch_complejo',
       collection: COMPLEJOS_COLLECTION,
       complexId,
+      getDocImpl: getDoc,
     });
     return snap.exists() ? { id: snap.id, ...snap.data() } : null;
   },
@@ -625,6 +628,7 @@ const firestoreSyncCatalogQueryAdapter: CatalogQueryAdapter = {
       operation: 'fetch_products',
       collection: PRODUCTS_COLLECTION,
       complexId,
+      getDocsImpl: getDocs,
     });
     const rows: CatalogRawRecord[] = [];
     snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
@@ -635,6 +639,7 @@ const firestoreSyncCatalogQueryAdapter: CatalogQueryAdapter = {
       module: 'catalogs',
       operation: 'fetch_product_by_id',
       collection: PRODUCTS_COLLECTION,
+      getDocImpl: getDoc,
     });
     return snap.exists() ? { id: snap.id, ...snap.data() } : null;
   },
@@ -649,6 +654,7 @@ const firestoreSyncCatalogQueryAdapter: CatalogQueryAdapter = {
       operation: `fetch_categories_${catalogType}`,
       collection: CATEGORIES_COLLECTION,
       complexId,
+      getDocsImpl: getDocs,
     });
     const rows: CatalogRawRecord[] = [];
     snap.forEach((d) => rows.push({ id: d.id, ...d.data() }));
@@ -659,6 +665,7 @@ const firestoreSyncCatalogQueryAdapter: CatalogQueryAdapter = {
       module: 'catalogs',
       operation: 'fetch_category_by_id',
       collection: CATEGORIES_COLLECTION,
+      getDocImpl: getDoc,
     });
     return snap.exists() ? { id: snap.id, ...snap.data() } : null;
   },
@@ -683,6 +690,7 @@ const firestoreSyncCatalogSubscriptionAdapter: CatalogSubscriptionAdapter = {
         collection: COMPLEJOS_COLLECTION,
         complexId,
         isDocumentRef: true,
+        onSnapshotImpl: onSnapshot,
       }
     );
   },
@@ -701,6 +709,7 @@ const firestoreSyncCatalogSubscriptionAdapter: CatalogSubscriptionAdapter = {
         operation: 'subscribe_products',
         collection: PRODUCTS_COLLECTION,
         complexId,
+        onSnapshotImpl: onSnapshot,
       }
     );
   },
@@ -723,6 +732,7 @@ const firestoreSyncCatalogSubscriptionAdapter: CatalogSubscriptionAdapter = {
         operation: `subscribe_categories_${catalogType}`,
         collection: CATEGORIES_COLLECTION,
         complexId,
+        onSnapshotImpl: onSnapshot,
       }
     );
   },
@@ -732,6 +742,7 @@ const firestoreSyncCatalogSubscriptionAdapter: CatalogSubscriptionAdapter = {
       operation: 'get_complex_counter_doc',
       collection: COMPLEX_COUNTERS_COLLECTION,
       complexId,
+      getDocImpl: getDoc,
     });
     return {
       exists: snap.exists(),
@@ -757,7 +768,12 @@ function getFirestoreSyncCatalogMutationAdapter(): CatalogMutationAdapter {
       await updateDoc(doc(db, COMPLEJOS_COLLECTION, complexId), patch);
     },
     fetchProductDoc: async (productId) => {
-      const snap = await getDoc(doc(db, PRODUCTS_COLLECTION, productId));
+      const snap = await instrumentedGetDoc(doc(db, PRODUCTS_COLLECTION, productId), {
+        module: 'catalogs',
+        operation: 'mutation_fetch_product',
+        collection: PRODUCTS_COLLECTION,
+        getDocImpl: getDoc,
+      });
       return snap.exists() ? { id: snap.id, ...snap.data() } : null;
     },
     setProductDocMerge: async (productId, payload) => {
@@ -773,7 +789,12 @@ function getFirestoreSyncCatalogMutationAdapter(): CatalogMutationAdapter {
       await deleteDoc(doc(db, PRODUCTS_COLLECTION, productId));
     },
     fetchCategoryDoc: async (categoryId) => {
-      const snap = await getDoc(doc(db, CATEGORIES_COLLECTION, categoryId));
+      const snap = await instrumentedGetDoc(doc(db, CATEGORIES_COLLECTION, categoryId), {
+        module: 'catalogs',
+        operation: 'mutation_fetch_category',
+        collection: CATEGORIES_COLLECTION,
+        getDocImpl: getDoc,
+      });
       return snap.exists() ? { id: snap.id, ...snap.data() } : null;
     },
     setCategoryDocMerge: async (categoryId, payload) => {
@@ -804,7 +825,13 @@ function getFirestoreSyncCatalogMutationAdapter(): CatalogMutationAdapter {
         where('complexId', '==', complexId),
         where('catalogType', '==', 'expense')
       );
-      const itemsSnap = await getDocs(q);
+      const itemsSnap = await instrumentedGetDocs(q, {
+        module: 'catalogs',
+        operation: 'cascade_rename_expense_category_items',
+        collection: PRODUCTS_COLLECTION,
+        complexId,
+        getDocsImpl: getDocs,
+      });
       if (itemsSnap.empty) return [];
       const batch = writeBatch(db);
       const updatedIds: string[] = [];
@@ -839,7 +866,13 @@ function getFirestoreSyncCatalogMutationAdapter(): CatalogMutationAdapter {
             where('productId', '==', productId),
             limit(50)
           );
-          const invSnap = await getDocs(qInvMov);
+          const invSnap = await instrumentedGetDocs(qInvMov, {
+            module: 'catalogs',
+            operation: 'check_product_historical_sales_recent',
+            collection: INVENTORY_MOVEMENTS_COLLECTION,
+            complexId,
+            getDocsImpl: getDocs,
+          });
           for (const d of invSnap.docs) {
             const mType = String(d.data()?.type || '').toLowerCase();
             if (mType === 'sale' || mType === 'pos_sale') {
@@ -849,23 +882,37 @@ function getFirestoreSyncCatalogMutationAdapter(): CatalogMutationAdapter {
 
           if (invSnap.docs.length >= 50) {
             const [saleSnap, posSaleSnap] = await Promise.all([
-              getDocs(
+              instrumentedGetDocs(
                 query(
                   collection(db, INVENTORY_MOVEMENTS_COLLECTION),
                   where('complexId', '==', complexId),
                   where('productId', '==', productId),
                   where('type', '==', 'sale'),
                   limit(1)
-                )
+                ),
+                {
+                  module: 'catalogs',
+                  operation: 'check_product_historical_sales_sale',
+                  collection: INVENTORY_MOVEMENTS_COLLECTION,
+                  complexId,
+                  getDocsImpl: getDocs,
+                }
               ),
-              getDocs(
+              instrumentedGetDocs(
                 query(
                   collection(db, INVENTORY_MOVEMENTS_COLLECTION),
                   where('complexId', '==', complexId),
                   where('productId', '==', productId),
                   where('type', '==', 'pos_sale'),
                   limit(1)
-                )
+                ),
+                {
+                  module: 'catalogs',
+                  operation: 'check_product_historical_sales_pos_sale',
+                  collection: INVENTORY_MOVEMENTS_COLLECTION,
+                  complexId,
+                  getDocsImpl: getDocs,
+                }
               ),
             ]);
             if (!saleSnap.empty || !posSaleSnap.empty) {
@@ -1103,9 +1150,27 @@ const firestoreSyncBookingQueryAdapter: BookingQueryAdapter = {
   limit: limit as BookingQueryAdapter['limit'],
   startAfter: startAfter as BookingQueryAdapter['startAfter'],
   documentId: documentId as BookingQueryAdapter['documentId'],
-  getDoc: getDoc as BookingQueryAdapter['getDoc'],
-  getDocs: getDocs as BookingQueryAdapter['getDocs'],
-  onSnapshot: onSnapshot as BookingQueryAdapter['onSnapshot'],
+  getDoc: ((ref: any) =>
+    instrumentedGetDoc(ref, {
+      module: 'bookings',
+      operation: 'bookings_get_doc',
+      collection: BOOKINGS_COLLECTION,
+      getDocImpl: getDoc,
+    })) as BookingQueryAdapter['getDoc'],
+  getDocs: ((q: any) =>
+    instrumentedGetDocs(q, {
+      module: 'bookings',
+      operation: 'bookings_get_docs',
+      collection: BOOKINGS_COLLECTION,
+      getDocsImpl: getDocs,
+    })) as BookingQueryAdapter['getDocs'],
+  onSnapshot: ((q: any, onNext: any, onError?: any) =>
+    instrumentedOnSnapshot(q, onNext, onError, {
+      module: 'bookings',
+      operation: 'bookings_on_snapshot',
+      collection: BOOKINGS_COLLECTION,
+      onSnapshotImpl: onSnapshot,
+    })) as BookingQueryAdapter['onSnapshot'],
 };
 
 async function checkUserDocAccessibleScoped(
@@ -1135,6 +1200,7 @@ async function checkUserDocAccessibleScoped(
       operation: 'check_user_doc_accessible_scoped',
       collection: USERS_COLLECTION,
       complexId: cleanComplexId,
+      getDocsImpl: getDocs,
     });
     if (snap.empty) {
       return false;
@@ -1226,7 +1292,12 @@ function getFirestoreSyncBookingMutationAdapter(): BookingMutationAdapter {
       );
     },
     fetchDoc: async (colName, docId) => {
-      const s = await getDoc(doc(db, colName, docId));
+      const s = await instrumentedGetDoc(doc(db, colName, docId), {
+        module: 'bookings',
+        operation: 'mutation_fetch_doc',
+        collection: colName,
+        getDocImpl: getDoc,
+      });
       return {
         exists: s.exists(),
         id: s.id,
@@ -1249,7 +1320,12 @@ function getFirestoreSyncBookingMutationAdapter(): BookingMutationAdapter {
       if (limitCount && limitCount > 0) {
         constraints.push(limit(limitCount));
       }
-      const snap = await getDocs(query(collection(db, colName), ...constraints));
+      const snap = await instrumentedGetDocs(query(collection(db, colName), ...constraints), {
+        module: 'bookings',
+        operation: 'mutation_query_where_limit',
+        collection: colName,
+        getDocsImpl: getDocs,
+      });
       return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
     },
     releaseLockFieldOrRemoveBooking: async (lockKey, bookingId) => {
@@ -1264,7 +1340,12 @@ function getFirestoreSyncBookingMutationAdapter(): BookingMutationAdapter {
         if (lockErr?.code === 'permission-denied' || lockErr?.code === 'unavailable') {
           throw lockErr;
         }
-        const lSnap = await getDoc(lockRef);
+        const lSnap = await instrumentedGetDoc(lockRef, {
+          module: 'bookings',
+          operation: 'release_lock_fallback_read',
+          collection: BOOKING_LOCKS_COLLECTION,
+          getDocImpl: getDoc,
+        });
         if (lSnap && lSnap.exists()) {
           const bMap = { ...(lSnap.data().bookings || {}) };
           if (bMap[bookingId]) {
@@ -1565,7 +1646,7 @@ export function subscribeToSupportTickets(
   const colRef = collection(db, SUPPORT_TICKETS_COLLECTION);
   const q = query(colRef, where('complexId', '==', targetId));
 
-  return onSnapshot(
+  return instrumentedOnSnapshot(
     q,
     (snap) => {
       const list: SupportTicket[] = [];
@@ -1600,6 +1681,13 @@ export function subscribeToSupportTickets(
     (err) => {
       console.warn('[Firestore] Error escuchando support_tickets:', err);
       cb([]);
+    },
+    {
+      module: 'support',
+      operation: 'subscribe_support_tickets',
+      collection: SUPPORT_TICKETS_COLLECTION,
+      complexId: targetId,
+      onSnapshotImpl: onSnapshot,
     }
   );
 }
@@ -1634,6 +1722,7 @@ const firestoreSyncClientQueryAdapter: ClientQueryAdapter = {
       operation: 'client_query_page',
       collection: USERS_COLLECTION,
       complexId,
+      getDocsImpl: getDocs,
     });
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
   },
@@ -1643,6 +1732,7 @@ const firestoreSyncClientQueryAdapter: ClientQueryAdapter = {
       module: 'clients',
       operation: 'client_fetch_by_id',
       collection: USERS_COLLECTION,
+      getDocImpl: getDoc,
     });
     if (!snap.exists()) return null;
     return { id: snap.id, ...snap.data() } as ClientRawRecord;
@@ -1661,6 +1751,7 @@ const firestoreSyncClientQueryAdapter: ClientQueryAdapter = {
       operation: `client_query_by_${field}`,
       collection: USERS_COLLECTION,
       complexId,
+      getDocsImpl: getDocs,
     });
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
   },
@@ -1678,6 +1769,7 @@ const firestoreSyncClientQueryAdapter: ClientQueryAdapter = {
       operation: `client_query_by_${field}`,
       collection: USERS_COLLECTION,
       complexId,
+      getDocsImpl: getDocs,
     });
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as ClientRawRecord);
   },
@@ -1737,7 +1829,17 @@ function getFirestoreSyncClientMutationAdapter(): ClientMutationAdapter {
         if (queries.length === 0) return [];
 
         const byId = new Map<string, Record<string, any>>();
-        const snaps = await Promise.all(queries.map((qRef) => getDocs(qRef)));
+        const snaps = await Promise.all(
+          queries.map((qRef) =>
+            instrumentedGetDocs(qRef, {
+              module: 'clients',
+              operation: 'query_cascade_targets',
+              collection: collectionName,
+              complexId,
+              getDocsImpl: getDocs,
+            })
+          )
+        );
         let saturated = false;
         for (const s of snaps) {
           if (s.docs.length >= 200) saturated = true;
@@ -2193,7 +2295,7 @@ export function subscribeToProductMovements(
     where('productId', '==', cleanProductId)
   );
 
-  return onSnapshot(
+  return instrumentedOnSnapshot(
     q,
     (snap) => {
       const list: InventoryMovement[] = [];
@@ -2233,6 +2335,13 @@ export function subscribeToProductMovements(
     (err) => {
       console.warn('[Firestore] Error escuchando movimientos:', err);
       cb([]);
+    },
+    {
+      module: 'catalogs',
+      operation: 'subscribe_product_movements',
+      collection: INVENTORY_MOVEMENTS_COLLECTION,
+      complexId: cleanComplexId,
+      onSnapshotImpl: onSnapshot,
     }
   );
 }
@@ -2283,18 +2392,21 @@ const firestoreSyncFinanceQueryAdapter: FinanceQueryAdapter = {
       module: 'finance',
       operation: 'finance_get_doc',
       collection: OPERATIONS_COLLECTION_NAME,
+      getDocImpl: getDoc,
     })) as FinanceQueryAdapter['getDoc'],
   getDocs: ((q: any) =>
     instrumentedGetDocs(q, {
       module: 'finance',
       operation: 'finance_get_docs',
       collection: OPERATIONS_COLLECTION_NAME,
+      getDocsImpl: getDocs,
     })) as FinanceQueryAdapter['getDocs'],
   onSnapshot: ((q: any, onNext: any, onError?: any) =>
     instrumentedOnSnapshot(q, onNext, onError, {
       module: 'finance',
       operation: 'finance_on_snapshot',
       collection: OPERATIONS_COLLECTION_NAME,
+      onSnapshotImpl: onSnapshot,
     })) as FinanceQueryAdapter['onSnapshot'],
   timestampFromMillis: (ms: number) => Timestamp.fromMillis(ms),
 };
@@ -2343,7 +2455,12 @@ function getFirestoreSyncFinanceMutationAdapter(): FinanceMutationAdapter {
       );
     },
     fetchDoc: async (colName, docId) => {
-      const s = await getDoc(doc(db, colName, docId));
+      const s = await instrumentedGetDoc(doc(db, colName, docId), {
+        module: 'finance',
+        operation: 'mutation_fetch_doc',
+        collection: colName,
+        getDocImpl: getDoc,
+      });
       return {
         exists: s.exists(),
         id: s.id,
@@ -2369,7 +2486,12 @@ function getFirestoreSyncFinanceMutationAdapter(): FinanceMutationAdapter {
       if (limitCount && limitCount > 0) {
         constraints.push(limit(limitCount));
       }
-      const snap = await getDocs(query(collection(db, colName), ...constraints));
+      const snap = await instrumentedGetDocs(query(collection(db, colName), ...constraints), {
+        module: 'finance',
+        operation: 'mutation_query_where',
+        collection: colName,
+        getDocsImpl: getDocs,
+      });
       return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
     },
     deleteDocsBatch: async (items) => {

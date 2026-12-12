@@ -1,19 +1,20 @@
 import { 
   doc, 
-  getDoc, 
+  getDoc,
+  getDocs,
   setDoc, 
   updateDoc,
   collection,
   query,
   where,
   limit,
-  getDocs,
   serverTimestamp, 
   runTransaction,
   Timestamp 
 } from 'firebase/firestore';
 import { User as FirebaseUser } from 'firebase/auth';
 import { db } from './firebase';
+import { instrumentedGetDoc, instrumentedGetDocs } from '../shared/data';
 import type { SaaSInvitation, ComplexMembership, CollaboratorProfile } from '../types';
 
 export interface InvitationValidationResult {
@@ -160,7 +161,13 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
     const inviteToken = rest.slice(lastDash + 1);
 
     try {
-      const compSnap = await getDoc(doc(db, 'complejos', complexId));
+      const compSnap = await instrumentedGetDoc(doc(db, 'complejos', complexId), {
+        module: 'invitations',
+        operation: 'validate_member_invite_complex',
+        collection: 'complejos',
+        complexId,
+        getDocImpl: getDoc,
+      });
       if (!compSnap.exists()) {
         return { valid: false, reason: 'not_found' };
       }
@@ -204,7 +211,12 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
   try {
     let inviteDoc = null;
     try {
-      const directDoc = await getDoc(doc(db, 'saasInvitations', cleanToken));
+      const directDoc = await instrumentedGetDoc(doc(db, 'saasInvitations', cleanToken), {
+        module: 'invitations',
+        operation: 'validate_invite_direct',
+        collection: 'saasInvitations',
+        getDocImpl: getDoc,
+      });
       if (directDoc.exists()) {
         inviteDoc = directDoc;
       }
@@ -219,7 +231,12 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
           where('token', '==', cleanToken),
           limit(1)
         );
-        const snap = await getDocs(q);
+        const snap = await instrumentedGetDocs(q, {
+          module: 'invitations',
+          operation: 'validate_invite_by_token',
+          collection: 'saasInvitations',
+          getDocsImpl: getDocs,
+        });
         if (!snap.empty) {
           inviteDoc = snap.docs[0];
         }
@@ -273,7 +290,13 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
     let complexName = inv.complexName || 'Mi Complejo Deportivo';
     if (inv.complexId) {
       try {
-        const compSnap = await getDoc(doc(db, 'complejos', inv.complexId));
+        const compSnap = await instrumentedGetDoc(doc(db, 'complejos', inv.complexId), {
+          module: 'invitations',
+          operation: 'validate_invite_fetch_complex',
+          collection: 'complejos',
+          complexId: inv.complexId,
+          getDocImpl: getDoc,
+        });
         if (compSnap.exists()) {
           const compData = compSnap.data();
           complexName = compData.name || compData.company || complexName;
@@ -326,7 +349,13 @@ export async function claimSaasInvitation(
     const complexId = rest.slice(0, lastDash);
     const inviteToken = rest.slice(lastDash + 1);
 
-    const compSnap = await getDoc(doc(db, 'complejos', complexId));
+    const compSnap = await instrumentedGetDoc(doc(db, 'complejos', complexId), {
+      module: 'invitations',
+      operation: 'claim_member_invite_complex',
+      collection: 'complejos',
+      complexId,
+      getDocImpl: getDoc,
+    });
     if (!compSnap.exists()) {
       throw new Error('El complejo no existe.');
     }
@@ -342,7 +371,13 @@ export async function claimSaasInvitation(
     let resolvedMemberRole: 'owner' | 'manager' | 'staff' = 'staff';
     let memberAlreadyExists = false;
     try {
-      const existingMember = await getDoc(memberRef);
+      const existingMember = await instrumentedGetDoc(memberRef, {
+        module: 'invitations',
+        operation: 'claim_member_invite_existing_member',
+        collection: 'members',
+        complexId,
+        getDocImpl: getDoc,
+      });
       if (existingMember.exists()) {
         memberAlreadyExists = true;
         const existingRole = (existingMember.data()?.role || '').toString().toLowerCase().trim();
@@ -388,7 +423,13 @@ export async function claimSaasInvitation(
 
     // 2. Register membership in collaborator profile
     const colabRef = doc(db, 'collaborators', user.uid);
-    const colabSnap = await getDoc(colabRef);
+    const colabSnap = await instrumentedGetDoc(colabRef, {
+      module: 'invitations',
+      operation: 'claim_member_invite_collaborator',
+      collection: 'collaborators',
+      complexId,
+      getDocImpl: getDoc,
+    });
 
     if (!colabSnap.exists()) {
       await setDoc(colabRef, {
@@ -441,7 +482,13 @@ export async function claimSaasInvitation(
     if (memberCreateDeferred) {
       let verifiedExists = false;
       try {
-        const verifySnap = await getDoc(memberRef);
+        const verifySnap = await instrumentedGetDoc(memberRef, {
+          module: 'invitations',
+          operation: 'claim_member_invite_verify_member',
+          collection: 'members',
+          complexId,
+          getDocImpl: getDoc,
+        });
         verifiedExists = verifySnap.exists();
       } catch {
         verifiedExists = false;
@@ -473,12 +520,22 @@ export async function claimSaasInvitation(
       where('token', '==', cleanToken),
       limit(1)
     );
-    const snap = await getDocs(q);
+    const snap = await instrumentedGetDocs(q, {
+      module: 'invitations',
+      operation: 'claim_invite_lookup_by_token',
+      collection: 'saasInvitations',
+      getDocsImpl: getDocs,
+    });
     if (!snap.empty) {
       inviteDocId = snap.docs[0].id;
     } else {
       try {
-        const directDoc = await getDoc(doc(db, 'saasInvitations', cleanToken));
+        const directDoc = await instrumentedGetDoc(doc(db, 'saasInvitations', cleanToken), {
+          module: 'invitations',
+          operation: 'claim_invite_lookup_direct',
+          collection: 'saasInvitations',
+          getDocImpl: getDoc,
+        });
         if (directDoc.exists()) {
           inviteDocId = directDoc.id;
         }

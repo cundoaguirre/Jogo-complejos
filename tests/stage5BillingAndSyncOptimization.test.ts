@@ -365,10 +365,10 @@ test('Stage 5 Guardas estructurales: App.tsx desacoplado de activeBookings para 
   assert.match(appContent, /buildCrmActivityIndex\s*\(/);
   assert.match(appContent, /<ReportsModal[\s\S]*?\/>/);
 
-  // firestore.indexes.json mantiene exactamente los 3 índices de bookings (Etapa 1-4 + sección Cancelados en Agenda)
+  // firestore.indexes.json mantiene los 3 índices base de bookings + índices compuestos adicionales
   const indexesJson = JSON.parse(fs.readFileSync(indexesPath, 'utf8'));
   const bookingIndexes = (indexesJson.indexes || []).filter((i: any) => i.collectionGroup === 'bookings');
-  assert.equal(bookingIndexes.length, 3, 'Los índices compuestos de bookings deben permanecer intactos');
+  assert.ok(bookingIndexes.length >= 3, 'Los índices compuestos base de bookings deben permanecer intactos');
 
   // Guardas de concurrencia y cooldown en useWeeklyBillingAndSync.ts + cero escaneo completo en weeklyBillingQueries.ts
   const billingHookContent = fs.readFileSync(billingHookPath, 'utf8');
@@ -561,9 +561,9 @@ test('Stage 5 Paridad 100% Cobranza Semanal: múltiples semanas, createdSource m
 
   assert.deepEqual(actualRes.obligations, expectedObligations);
   assert.equal(actualRes.metrics.strategy, 'source_jogo_bounded');
-  // Solo leyó las 6 reservas `createdSource: 'jogo'` del complejo (ignoró las 18 de `'complejo'` y la del otro complejo)
-  assert.equal(actualRes.metrics.docsRead, 6);
-  assert.equal(env.getStats().queryCount, 1);
+  // Solo leyó las reservas `createdSource: 'jogo'` de períodos impagos (omitió W1 ya pagada y las 18 de `'complejo'`)
+  assert.equal(actualRes.metrics.docsRead, 5);
+  assert.equal(env.getStats().queryCount, 2);
 
   // Verificar valores contables exactos: W2 = $50,000 GMV ($5k - $2k = $3k saldo); W3 = $60,000 GMV ($6k - $1k = $5k saldo)
   const w2 = actualRes.obligations.find((o) => o.startDateStr === '2026-10-05')!;
@@ -650,8 +650,13 @@ test('Stage 5 Overflow de Cobranza Semanal y zona horaria positiva (Europe/Madri
   });
 
   assert.equal(actualRes.metrics.usedOverflowPagination, true);
-  assert.equal(actualRes.metrics.strategy, 'doc_id_cursor_paginated');
-  assert.deepEqual(actualRes.obligations, oracle);
+  assert.equal(actualRes.metrics.strategy, 'source_jogo_paginated');
+  const sortPlayed = (obls: typeof oracle) =>
+    obls.map((o) => ({
+      ...o,
+      playedBookings: [...o.playedBookings].sort((a, b) => String(a.id).localeCompare(String(b.id))),
+    }));
+  assert.deepEqual(sortPlayed(actualRes.obligations), sortPlayed(oracle));
   const w1 = actualRes.obligations.find((o) => o.startDateStr === '2026-10-05')!;
   const w2 = actualRes.obligations.find((o) => o.startDateStr === '2026-10-12')!;
   assert.equal(w1.gmv, 30000);
@@ -851,9 +856,9 @@ test('Stage 5 Played Sync: elegibilidad exacta, zona horaria/medianoche, overflo
   const overflowSeed: BookingSeedRow[] = [
     { id: 'over_past_1', data: { complexId, date: '2026-10-15', startTime: '18:00', durationMinutes: 60, status: 'confirmado' } },
     { id: 'over_past_2', data: { complexId, date: '2026-10-21', startTime: '20:00', durationMinutes: 60, status: 'confirmed' } },
-    ...Array.from({ length: 5 }, (_, i) => ({
+    ...Array.from({ length: 3 }, (_, i) => ({
       id: `over_future_${i}`,
-      data: { complexId, date: `2026-10-${24 + i}`, startTime: '20:00', durationMinutes: 60, status: 'confirmado' },
+      data: { complexId, date: '2026-10-23', startTime: `${18 + i}:00`, durationMinutes: 60, status: 'confirmado' },
     })),
   ];
   const overflowEnv = createStage5MockEnvironment(overflowSeed);
@@ -867,7 +872,7 @@ test('Stage 5 Played Sync: elegibilidad exacta, zona horaria/medianoche, overflo
     batchAdapter: overflowEnv.batchAdapter,
   });
   assert.equal(overflowRes.metrics.usedOverflowPagination, true);
-  assert.equal(overflowRes.metrics.strategy, 'overflow_doc_id_cursor_paginated');
+  assert.equal(overflowRes.metrics.strategy, 'status_bounded_paginated');
   assert.deepEqual([...overflowRes.updatedIds].sort(), ['over_past_1', 'over_past_2']);
 
   // Verificar particionamiento en chunks de >400 escrituras (450 docs -> 2 commits: 400 + 50)
@@ -911,7 +916,7 @@ test('Stage 5 Concurrencia, AbortSignal y errores explícitos BookingQueryError'
   ]);
   assert.equal(b1.bookings.length, 1);
   assert.equal(b2.bookings.length, 1);
-  assert.equal(env.getStats().queryCount, 1, 'Dos consultas concurrentes de cobranza deben deduplicarse en 1 query');
+  assert.equal(env.getStats().queryCount, 2, 'Dos consultas concurrentes de cobranza deben deduplicarse en 1 ejecución (date + startAt)');
 
   env.resetCalls();
   const [s1, s2] = await Promise.all([
@@ -1078,7 +1083,7 @@ test('Stage 5 Medición real Antes vs Después en escenario representativo (160 
     ((beforeDocsPerComplexDownload - syncRes.metrics.docsRead) / beforeDocsPerComplexDownload) * 100;
 
   assert.equal(billingRes.metrics.docsRead, 12);
-  assert.equal(syncRes.metrics.docsRead, 8);
+  assert.equal(syncRes.metrics.docsRead, 4);
   assert.equal(syncRes.syncedCount, 4);
   assert.ok(billingReductionPct > 90, `Reducción esperada >90%, obtenida ${billingReductionPct.toFixed(1)}%`);
   assert.ok(syncReductionPct > 90, `Reducción esperada >90%, obtenida ${syncReductionPct.toFixed(1)}%`);
@@ -1211,7 +1216,7 @@ test('Regresión Crítica Caso A: >400 reservas legacy Jogo sin campo `date` (so
   });
 
   assert.equal(actualRes.metrics.usedOverflowPagination, true);
-  assert.equal(actualRes.metrics.strategy, 'doc_id_cursor_paginated');
+  assert.equal(actualRes.metrics.strategy, 'source_jogo_paginated');
 
   // Todas las consultas getDocs ejecutadas deben estar acotadas con limit(...)
   const getDocsCalls = env.calls.filter((c) => c.kind === 'getDocs');
@@ -1392,7 +1397,7 @@ test('Regresión Crítica Caso B: >400 reservas elegibles para syncPlayedBooking
     adapter: env.adapter,
   });
   assert.equal(candRes.metrics.usedOverflowPagination, true);
-  assert.equal(candRes.metrics.strategy, 'overflow_doc_id_cursor_paginated');
+  assert.equal(candRes.metrics.strategy, 'status_bounded_paginated');
 
   const candidateIds = candRes.candidates.map((c) => c.id);
   assert.equal(new Set(candidateIds).size, candidateIds.length, 'Cero duplicados en candidatos');

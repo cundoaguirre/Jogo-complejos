@@ -45,6 +45,7 @@ import { shareOrDownloadTicketImage, TicketImageData } from '../lib/ticketImageG
 import { useFirebase } from './FirebaseContext';
 import { ConfirmDeleteCardModal } from './ConfirmDeleteCardModal';
 import { useDirectoryClientPicker } from '../modules/users';
+import { fetchClientById, isSyntheticClientId } from '../lib/clients';
 
 const normalizePhoneDigits = (phone?: string) => String(phone || '').replace(/\D/g, '');
 
@@ -146,6 +147,8 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
     setDirectoryPlayerSearch(playerSearchQuery);
   }, [playerSearchQuery, setDirectoryPlayerSearch]);
 
+  const [resolvedRemoteClient, setResolvedRemoteClient] = useState<User | null>(null);
+
   const users = useMemo(() => {
     const map = new Map<string, User>();
     sharedClients.forEach((c) => {
@@ -157,8 +160,15 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
         map.set(String(u.id), existing ? { ...existing, ...u } : u);
       }
     });
+    if (resolvedRemoteClient?.id) {
+      const existing = map.get(String(resolvedRemoteClient.id));
+      map.set(
+        String(resolvedRemoteClient.id),
+        existing ? { ...resolvedRemoteClient, ...existing } : resolvedRemoteClient
+      );
+    }
     return Array.from(map.values());
-  }, [sharedClients, propUsers]);
+  }, [sharedClients, propUsers, resolvedRemoteClient]);
 
   // Venue profile subscription
   const [venueProfile, setVenueProfile] = useState<any>(() =>
@@ -251,6 +261,52 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
     if (!operation) return '';
     return resolveClientPhone(operation, users, associatedBooking || (operation as any).originalDoc);
   }, [operation, users, associatedBooking]);
+
+  useEffect(() => {
+    const targetComplexId = String(effectiveComplexId || '').trim();
+    const candidateUserId = String(
+      operation?.userId || associatedBooking?.userId || associatedBooking?.host_id || ''
+    ).trim();
+
+    if (
+      !isOpen ||
+      isExpenseOrPurchase ||
+      !targetComplexId ||
+      !candidateUserId ||
+      isSyntheticClientId(candidateUserId) ||
+      resolvedName !== 'n/n'
+    ) {
+      return;
+    }
+    if (resolvedRemoteClient?.id && String(resolvedRemoteClient.id) === candidateUserId) {
+      return;
+    }
+
+    const controller = new AbortController();
+    fetchClientById({
+      complexId: targetComplexId,
+      clientId: candidateUserId,
+      allowHidden: true,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!controller.signal.aborted && res.found && res.client) {
+          setResolvedRemoteClient(res.client as unknown as User);
+        }
+      })
+      .catch(() => {});
+
+    return () => controller.abort();
+  }, [
+    isOpen,
+    isExpenseOrPurchase,
+    effectiveComplexId,
+    operation?.userId,
+    associatedBooking?.userId,
+    associatedBooking?.host_id,
+    resolvedName,
+    resolvedRemoteClient?.id,
+  ]);
 
   // Clean ticket code without '#'
   const cleanTicketCode = useMemo(() => {

@@ -262,7 +262,7 @@ export async function fetchPlayerCommercialFinanceData(
           collection: OPERATIONS_COLLECTION_NAME,
           operation: 'user_detail_finance_cache_hit',
           complexId: cleanComplexId,
-          count: opsStrict.items.length + txStrict.items.length,
+          docsReturned: opsStrict.items.length + txStrict.items.length,
         });
         return {
           operations: opsStrict.items as OperationDocument[],

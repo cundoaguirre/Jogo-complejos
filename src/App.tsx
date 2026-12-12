@@ -59,7 +59,7 @@ import {
   subscribeToBookingsCacheInvalidation,
 } from './lib/bookings';
 import { auth } from './lib/firebase';
-import { getSessionGeneration, isSessionGenerationCurrent } from './shared/data';
+import { getSessionGeneration, isSessionGenerationCurrent, readTelemetry } from './shared/data';
 import { getCachedClientById, patchClientInCache, useComplexClients } from './lib/clients';
 import { 
   getActiveComplexId,
@@ -4645,8 +4645,9 @@ export default function App() {
     }
   }, []);
 
-  // Ensure scroll is reset when activeTab changes
+  // Ensure scroll is reset and read telemetry tracks the active screen when activeTab changes
   useEffect(() => {
+    readTelemetry.setActiveScreen(activeTab);
     const mainContainer = document.getElementById('main-scroll');
     if (mainContainer) {
       mainContainer.scrollTop = 0;

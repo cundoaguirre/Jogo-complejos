@@ -896,27 +896,27 @@ test('ETAPA 2 — Verificación SSR de UI explícita e invariantes de arquitectu
   assert.match(idleHistoricalHtml, /Histórico completo bajo demanda/);
   assert.match(idleHistoricalHtml, /Cargar historial/);
 
-  // 4. firestore.indexes.json mantiene únicamente los 3 índices verificados de /bookings
+  // 4. firestore.indexes.json mantiene los 3 índices base de /bookings (más índices compuestos adicionales de etapa 9)
   const bookingIndexes = (indexesJson.indexes || []).filter(
     (idx: any) => idx.collectionGroup === 'bookings'
   );
-  assert.equal(bookingIndexes.length, 3);
-  assert.deepEqual(
-    bookingIndexes.map((idx: any) => idx.fields),
+  assert.ok(bookingIndexes.length >= 3);
+  const serializedFieldLists = new Set(bookingIndexes.map((idx: any) => JSON.stringify(idx.fields)));
+  for (const requiredFields of [
     [
-      [
-        { fieldPath: 'complexId', order: 'ASCENDING' },
-        { fieldPath: 'date', order: 'ASCENDING' },
-      ],
-      [
-        { fieldPath: 'complexId', order: 'ASCENDING' },
-        { fieldPath: 'date', order: 'DESCENDING' },
-      ],
-      [
-        { fieldPath: 'complexId', order: 'ASCENDING' },
-        { fieldPath: 'status', order: 'ASCENDING' },
-        { fieldPath: 'date', order: 'DESCENDING' },
-      ],
-    ]
-  );
+      { fieldPath: 'complexId', order: 'ASCENDING' },
+      { fieldPath: 'date', order: 'ASCENDING' },
+    ],
+    [
+      { fieldPath: 'complexId', order: 'ASCENDING' },
+      { fieldPath: 'date', order: 'DESCENDING' },
+    ],
+    [
+      { fieldPath: 'complexId', order: 'ASCENDING' },
+      { fieldPath: 'status', order: 'ASCENDING' },
+      { fieldPath: 'date', order: 'DESCENDING' },
+    ],
+  ]) {
+    assert.ok(serializedFieldLists.has(JSON.stringify(requiredFields)));
+  }
 });

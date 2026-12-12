@@ -1434,6 +1434,7 @@ export function invalidateBookingsCache(
             return (
               prevCat === 'cancelled' ||
               nextCat === 'cancelled' ||
+              (!prevCat && !nextCat && reason.includes('status')) ||
               reason.includes('cancel') ||
               reason.includes('delete') ||
               reason.includes('restore')

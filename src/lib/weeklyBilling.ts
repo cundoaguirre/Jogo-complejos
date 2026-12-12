@@ -10,7 +10,7 @@
  * - ID determinístico: obl_${complexId}_${startDateStr}_${endDateStr}
  */
 
-import { collection, doc } from 'firebase/firestore';
+import { collection, doc, onSnapshot, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db } from './firebase';
 import { SUPPORT_CONFIG } from '../config/support';
 import {
@@ -396,6 +396,7 @@ const sharedBillingConfigChannel = createBillingSharedChannel<BillingConfig>((_k
       operation: 'subscribe_billing_config',
       collection: 'settings',
       isDocumentRef: true,
+      onSnapshotImpl: onSnapshot,
     }
   );
 });
@@ -425,6 +426,7 @@ const sharedComplexPaymentObligationsChannel = createBillingSharedChannel<any[]>
       operation: 'subscribe_payment_obligations',
       collection: 'payment_obligations',
       complexId: cleanId,
+      onSnapshotImpl: onSnapshot,
     }
   );
 });
@@ -611,7 +613,20 @@ function isExplicitCommissionErpItem(item: any, key?: string): boolean {
   const track = String(item?.track || '').toLowerCase().trim();
   const type = String(item?.type || item?.obligationType || item?.kind || item?.periodType || '').toLowerCase().trim();
   const idStr = String(item?.id || item?.periodId || key || '').toLowerCase().trim();
-  return track === 'commission' || type === 'commission' || idStr.startsWith('comm_');
+  if (track && track !== 'commission') return false;
+  return (
+    track === 'commission' ||
+    type === 'commission' ||
+    idStr.startsWith('comm_') ||
+    idStr.startsWith('obl_') ||
+    item?.originalAmountDue !== undefined ||
+    item?.amountDue !== undefined ||
+    item?.monto !== undefined ||
+    item?.total !== undefined ||
+    item?.amount !== undefined ||
+    item?.remainingBalance !== undefined ||
+    item?.saldoPendiente !== undefined
+  );
 }
 
 /**

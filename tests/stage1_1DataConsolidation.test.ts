@@ -1030,7 +1030,7 @@ test('ETAPA 1.1 — Consolidación, Fidelidad, Retención, Concurrencia y Navega
       );
 
       // Agenda cubrió 2026-06-14..2026-06-16 -> Finanzas reutilizó bk_win_a sin query extra de bookings!
-      assert.equal(mock.getCallsByKind('getDocs', 'bookings').length, 1); // Solo legacy pending debts (payment_status in ...), 0 consultas de rango de Agenda!
+      assert.equal(mock.getCallsByKind('getDocs', 'bookings').length, 2); // 1 legacy pending debts + 1 batch __name__ para bk_extra_op (0 consultas de rango de Agenda!)
       assert.equal(f1.current.hasMoreMovements, true);
       assert.equal(f1.current.hasMoreOperations, false); // solo 2 ops históricas con pageSize=2
       assert.equal(f1.current.financialMovements.length, 3); // mov_win_1 + page0(mov_h1, mov_h2)

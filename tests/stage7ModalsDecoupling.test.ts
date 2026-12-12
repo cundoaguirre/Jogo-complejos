@@ -658,11 +658,11 @@ test('Stage 7 Guardas estructurales: UserDetailModal y ReportsModal desacoplados
   assert.match(reportsHookSrc, /subscribeToBookingsCacheInvalidation/);
   assert.match(reportsHookSrc, /subscribeToFinanceCacheInvalidation/);
 
-  // firestore.indexes.json intacto (3 índices compuestos en bookings)
+  // firestore.indexes.json preserva índices base de bookings (3 base + índices acotados adicionales)
   const bookingIndexes = (indexesJson.indexes || []).filter(
     (i: any) => i.collectionGroup === 'bookings'
   );
-  assert.equal(bookingIndexes.length, 3);
+  assert.ok(bookingIndexes.length >= 3);
 });
 
 // =============================================================================

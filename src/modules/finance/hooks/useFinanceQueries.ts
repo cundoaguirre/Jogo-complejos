@@ -796,7 +796,7 @@ export function useFinanceQueries({
             for (const bId of batchIds) {
               hydratedBookingIdsRef.current.add(bId);
             }
-            resolvedExtraBookings = fetchedBookings.filter(Boolean);
+            resolvedExtraBookings = fetchedBookings.bookings.filter(Boolean);
           } catch (batchErr: any) {
             if (batchErr?.name === 'AbortError') {
               throw batchErr;
@@ -983,7 +983,7 @@ export function useFinanceQueries({
                 operation: 'finance_timeline_movements_window_slice',
                 collection: 'financial_movements',
                 complexId: targetId,
-                source: 'finance_window_snapshot',
+                queryShape: 'finance_window_snapshot',
               });
               const firstItems = inWindowMatching.slice(0, pageSize);
               const tail = inWindowMatching.slice(pageSize);
@@ -1275,7 +1275,7 @@ export function useFinanceQueries({
                 operation: 'finance_timeline_operations_window_slice',
                 collection: 'operations',
                 complexId: targetId,
-                source: 'finance_window_snapshot',
+                queryShape: 'finance_window_snapshot',
               });
               const firstItems = inWindowMatching.slice(0, pageSize);
               const tail = inWindowMatching.slice(pageSize);

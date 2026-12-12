@@ -775,32 +775,28 @@ test('ETAPA 1 — INFRAESTRUCTURA MODULAR DE CONSULTAS Y CACHÉ DE /bookings', a
     const parsedIndexes = JSON.parse(fs.readFileSync(indexesPath, 'utf8'));
     assert.equal(Array.isArray(parsedIndexes.indexes), true);
     const bookingIndexes = parsedIndexes.indexes.filter((idx: any) => idx.collectionGroup === 'bookings');
-    assert.equal(bookingIndexes.length, 3);
-    assert.deepEqual(bookingIndexes[0], {
-      collectionGroup: 'bookings',
-      queryScope: 'COLLECTION',
-      fields: [
+    assert.ok(bookingIndexes.length >= 3);
+    const hasBookingIndex = (expectedFields: Array<{ fieldPath: string; order: string }>) =>
+      bookingIndexes.some((idx: any) => JSON.stringify(idx.fields) === JSON.stringify(expectedFields));
+    assert.ok(
+      hasBookingIndex([
         { fieldPath: 'complexId', order: 'ASCENDING' },
         { fieldPath: 'date', order: 'ASCENDING' },
-      ],
-    });
-    assert.deepEqual(bookingIndexes[1], {
-      collectionGroup: 'bookings',
-      queryScope: 'COLLECTION',
-      fields: [
+      ])
+    );
+    assert.ok(
+      hasBookingIndex([
         { fieldPath: 'complexId', order: 'ASCENDING' },
         { fieldPath: 'date', order: 'DESCENDING' },
-      ],
-    });
-    assert.deepEqual(bookingIndexes[2], {
-      collectionGroup: 'bookings',
-      queryScope: 'COLLECTION',
-      fields: [
+      ])
+    );
+    assert.ok(
+      hasBookingIndex([
         { fieldPath: 'complexId', order: 'ASCENDING' },
         { fieldPath: 'status', order: 'ASCENDING' },
         { fieldPath: 'date', order: 'DESCENDING' },
-      ],
-    });
+      ])
+    );
 
     // Verificar que permanentlyDeleteBookingInFirestore ya no hace fallback getDocs sin límite a bookings
     const fsSyncContent = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/firestoreSync.ts'), 'utf8');

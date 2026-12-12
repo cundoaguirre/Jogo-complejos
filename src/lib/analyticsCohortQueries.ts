@@ -448,7 +448,7 @@ export async function fetchDirectoryCohortUsers(
     if (
       existing &&
       existing.completeness === 'complete' &&
-      (existing.expectedEpoch === undefined || existing.expectedEpoch === currentEntityEpoch) &&
+      existing.epoch === currentEntityEpoch &&
       sharedQueryPageStore.isFresh(existing, { freshnessTtlMs })
     ) {
       const strictRes = sharedQueryPageStore.resolveEntriesStrict<ComplexUserDirectoryDoc>(
@@ -464,7 +464,7 @@ export async function fetchDirectoryCohortUsers(
           operation: 'fetch_analytics_cohorts_directory',
           collection: USERS_DIRECTORY_COLLECTION,
           complexId: cleanComplexId,
-          source: 'shared_query_page_store',
+          queryShape: 'shared_query_page_store',
         });
         return {
           directoryDocs: strictRes.items,

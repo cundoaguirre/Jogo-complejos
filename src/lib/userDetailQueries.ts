@@ -158,24 +158,35 @@ export function extractPlayerBookingQueryKeys(
 
   const candidateIds = Array.from(idSet).sort();
   const candidatePhoneVariants = Array.from(phoneVariantSet).slice(0, 8);
+  const playerRecord = player as PlayerBookingIdentityInput & Record<string, any>;
   const inlineSummaryBookingIds =
-    player.bookingSummaries && typeof player.bookingSummaries === 'object'
-      ? Object.keys(player.bookingSummaries).map((k) => String(k).trim()).filter(Boolean)
+    playerRecord.bookingSummaries && typeof playerRecord.bookingSummaries === 'object'
+      ? Object.keys(playerRecord.bookingSummaries).map((k) => String(k).trim()).filter(Boolean)
+      : [];
+
+  const mergedHistoricalIds = Array.isArray(player.historicalIds)
+    ? player.historicalIds.map(String)
+    : player.historicalId !== undefined && player.historicalId !== null
+      ? [String(player.historicalId)]
       : [];
 
   const lookupKeys = buildLookupKeys({
-    clientId: (player as any).clientId ?? (!isSyntheticOrEmptyId(player.id) ? String(player.id) : null),
+    clientId:
+      playerRecord.clientId !== undefined && playerRecord.clientId !== null
+        ? String(playerRecord.clientId)
+        : !isSyntheticOrEmptyId(player.id)
+          ? String(player.id)
+          : null,
     canonicalId: player.canonicalId ?? null,
-    canonicalUserId: (player as any).canonicalUserId ?? null,
-    personId: (player as any).personId ?? null,
-    erpUserId: (player as any).erpUserId ?? null,
-    historicalId: player.historicalId !== undefined && player.historicalId !== null ? String(player.historicalId) : null,
-    historicalIds: Array.isArray(player.historicalIds) ? player.historicalIds.map(String) : [],
+    canonicalUserId: playerRecord.canonicalUserId ?? null,
+    personId: playerRecord.personId ?? null,
+    erpUserId: playerRecord.erpUserId ?? null,
+    historicalIds: mergedHistoricalIds,
     normalizedPhone,
   });
 
   const scopeKey = [
-    `id:${String(player.identityKey || player.id || '').trim()}`,
+    `id:${String(playerRecord.identityKey || player.id || '').trim()}`,
     `ids:${candidateIds.join(',')}`,
     `normPhone:${normalizedPhone}`,
     `phones:${candidatePhoneVariants.join(',')}`,
@@ -292,7 +303,7 @@ export async function fetchUserDetailBookings(
         collection: BOOKINGS_COLLECTION_NAME,
         operation: 'fetch_user_detail_bookings',
         complexId: String(params?.complexId || '').trim(),
-        count: result.rawDocs.length,
+        docsReturned: result.rawDocs.length,
       });
     }
 
@@ -352,7 +363,7 @@ export async function fetchUserDetailBookings(
         collection: BOOKINGS_COLLECTION_NAME,
         operation: 'fetch_user_detail_bookings',
         complexId: cleanComplexId,
-        count: filteredRaw.length,
+        docsReturned: filteredRaw.length,
       });
       const bookings = filteredRaw.map((raw) =>
         formatBookingToMatch(raw, params.users, params.complexDoc)
@@ -388,7 +399,7 @@ export async function fetchUserDetailBookings(
           collection: BOOKINGS_COLLECTION_NAME,
           operation: 'fetch_user_detail_bookings',
           complexId: cleanComplexId,
-          count: strict.items.length,
+          docsReturned: strict.items.length,
         });
         const bookings = strict.items.map((raw) =>
           formatBookingToMatch(raw, params.users, params.complexDoc)

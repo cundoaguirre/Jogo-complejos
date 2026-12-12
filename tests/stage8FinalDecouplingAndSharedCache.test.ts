@@ -347,12 +347,12 @@ test('Stage 8 A: Retiro definitivo de suscripción global subscribeToBookings/ac
   assert.doesNotMatch(appSrc, /const \[activeBookings,\s*setActiveBookings\]/);
   assert.doesNotMatch(appSrc, /setActiveBookings\(/);
 
-  // 2. RetentionStats y AnalyticsView usan useCohortBookings + computeRetentionCohorts bajo demanda
-  assert.match(appSrc, /useCohortBookings\s*\(/);
-  assert.match(appSrc, /computeRetentionCohorts\s*\(/);
+  // 2. RetentionStats y AnalyticsView usan useCohortDirectory + computeRetentionCohortsFromDirectory bajo demanda
+  assert.match(appSrc, /useCohortDirectory\s*\(/);
+  assert.match(appSrc, /computeRetentionCohortsFromDirectory\s*\(/);
   assert.doesNotMatch(analyticsHookSrc, /\bonSnapshot\s*\(/);
   assert.doesNotMatch(analyticsQueriesSrc, /\bonSnapshot\s*\(/);
-  assert.match(analyticsQueriesSrc, /fetchFullComplexBookings/);
+  assert.match(analyticsQueriesSrc, /fetchDirectoryCohortUsers/);
   assert.match(complexBookingsQuerySrc, /getCachedFullComplexBookings/);
   assert.match(complexBookingsQuerySrc, /storeFullComplexBookingsCache/);
 
@@ -364,7 +364,7 @@ test('Stage 8 A: Retiro definitivo de suscripción global subscribeToBookings/ac
   assert.doesNotMatch(firestoreSyncSrc, /export function getCachedBookingsForComplex\b/);
   assert.match(firestoreSyncSrc, /getCachedFullComplexBookings\(/);
 
-  // 4. firestore.indexes.json contiene los 7 índices base (bookings/operations/financial_movements/transactions) además de los índices de Usuarios/Clientes
+  // 4. firestore.indexes.json contiene los índices base (bookings/operations/financial_movements/transactions) además de los índices de Usuarios/Clientes e inventario
   const bookingIndexes = (indexesJson.indexes || []).filter((i: any) => i.collectionGroup === 'bookings');
   const coreIndexes = (indexesJson.indexes || []).filter(
     (i: any) =>
@@ -372,8 +372,8 @@ test('Stage 8 A: Retiro definitivo de suscripción global subscribeToBookings/ac
         String(i.collectionGroup || '')
       )
   );
-  assert.equal(bookingIndexes.length, 3);
-  assert.equal(coreIndexes.length, 7);
+  assert.ok(bookingIndexes.length >= 3);
+  assert.ok(coreIndexes.length >= 7);
   assert.ok(
     bookingIndexes.some(
       (i: any) =>

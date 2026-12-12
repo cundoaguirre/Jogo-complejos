@@ -256,7 +256,7 @@ export async function fetchPlayerBookingsForMetricsSync(params: {
       collection: BOOKINGS_COLLECTION_NAME,
       operation: 'fetch_player_bookings_for_metrics_sync',
       complexId: cleanComplexId,
-      count: cachedFull.rawDocs.length,
+      docsReturned: cachedFull.rawDocs.length,
     });
     return cachedFull.rawDocs.filter((b) => {
       const rec = b as any;

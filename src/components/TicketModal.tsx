@@ -24,6 +24,7 @@ import {
   resolveTemporalTimeZone,
 } from '../shared/temporal';
 import { getCachedVenueProfile, resolveClientName, resolveClientPhone, subscribeToVenueProfile } from '../lib/firestoreSync';
+import { fetchClientById, isSyntheticClientId } from '../lib/clients';
 
 export const JOGO_LOGO_URL = '/assets/aistudio/Photoroom-20260208_161338_e1bc74ca.png';
 
@@ -89,33 +90,87 @@ export const TicketModal: React.FC<TicketModalProps> = ({
     return bookings.find(b => String(b.id) === cleanBId) || null;
   }, [operation, bookings]);
 
+  const [resolvedRemoteClient, setResolvedRemoteClient] = useState<User | null>(null);
+
+  const effectiveUsers = useMemo(() => {
+    if (!resolvedRemoteClient?.id) return users;
+    if (users.some((u) => String(u?.id) === String(resolvedRemoteClient.id))) {
+      return users;
+    }
+    return [...users, resolvedRemoteClient];
+  }, [users, resolvedRemoteClient]);
+
   // Client name & phone resolution
   const displayClientName = useMemo(() => {
     if (!operation) return 'NN';
-    let name = resolveClientName(operation, users, linkedBooking);
+    let name = resolveClientName(operation, effectiveUsers, linkedBooking);
     if (name && name !== 'NN') return name;
 
     if (Array.isArray(movements) && movements.length > 0) {
       for (const m of movements) {
-        const mName = resolveClientName(m, users, linkedBooking);
+        const mName = resolveClientName(m, effectiveUsers, linkedBooking);
         if (mName && mName !== 'NN') return mName;
       }
     }
     return (operation as any).userName || (operation as any).clientName || 'Consumidor final';
-  }, [operation, users, linkedBooking, movements]);
+  }, [operation, effectiveUsers, linkedBooking, movements]);
 
   const displayPhone = useMemo(() => {
     if (!operation) return '';
-    let phone = resolveClientPhone(operation, users, linkedBooking);
+    let phone = resolveClientPhone(operation, effectiveUsers, linkedBooking);
     if (phone) return phone;
     if (Array.isArray(movements) && movements.length > 0) {
       for (const m of movements) {
-        const mPhone = resolveClientPhone(m, users, linkedBooking);
+        const mPhone = resolveClientPhone(m, effectiveUsers, linkedBooking);
         if (mPhone) return mPhone;
       }
     }
     return (operation as any).userPhone || (operation as any).clientPhone || '';
-  }, [operation, users, linkedBooking, movements]);
+  }, [operation, effectiveUsers, linkedBooking, movements]);
+
+  useEffect(() => {
+    const targetComplexId = String(complexId || operation?.complexId || '').trim();
+    const candidateUserId = String(
+      operation?.userId || linkedBooking?.userId || linkedBooking?.host_id || ''
+    ).trim();
+    const hasResolvedName =
+      Boolean(displayClientName) &&
+      displayClientName !== 'NN' &&
+      displayClientName !== 'n/n' &&
+      displayClientName !== 'Consumidor final';
+
+    if (!isOpen || !targetComplexId || !candidateUserId || isSyntheticClientId(candidateUserId) || hasResolvedName) {
+      return;
+    }
+    if (resolvedRemoteClient?.id && String(resolvedRemoteClient.id) === candidateUserId) {
+      return;
+    }
+
+    const controller = new AbortController();
+    fetchClientById({
+      complexId: targetComplexId,
+      clientId: candidateUserId,
+      allowHidden: true,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!controller.signal.aborted && res.found && res.client) {
+          setResolvedRemoteClient(res.client as unknown as User);
+        }
+      })
+      .catch(() => {});
+
+    return () => controller.abort();
+  }, [
+    isOpen,
+    complexId,
+    operation?.complexId,
+    operation?.userId,
+    linkedBooking?.userId,
+    linkedBooking?.host_id,
+    displayClientName,
+    resolvedRemoteClient?.id,
+  ]);
 
   // Operation classification
   const isBooking = Boolean(

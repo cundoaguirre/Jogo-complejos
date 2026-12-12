@@ -7,7 +7,7 @@ import {
   setPersistence,
   browserLocalPersistence
 } from 'firebase/auth';
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot, setDoc, updateDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { auth, googleProvider, testConnection, db } from '../lib/firebase';
 import { subscribeToComplejoDoc } from '../lib/firestoreSync';
 import {
@@ -20,6 +20,8 @@ import type { BillingConfig } from '../lib/weeklyBilling';
 import { DEFAULT_BILLING_CONFIG, subscribeBillingConfig } from '../lib/weeklyBilling';
 import {
   getSessionGeneration,
+  instrumentedGetDoc,
+  instrumentedOnSnapshot,
   isSessionGenerationCurrent,
   resetClientSessionState,
   syncAuthenticatedSessionUid,
@@ -256,7 +258,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     setLoading(true);
     const colabRef = doc(db, 'collaborators', capturedUid);
-    const unsubColab = onSnapshot(colabRef, (colabSnap) => {
+    const unsubColab = instrumentedOnSnapshot(
+      colabRef,
+      (colabSnap) => {
       if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
         return;
       }
@@ -325,6 +329,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setActiveComplex(null);
       setActiveRole(null);
       setLoading(false);
+    }, {
+      module: 'auth',
+      operation: 'subscribe_collaborator',
+      collection: 'collaborators',
+      isDocumentRef: true,
+      onSnapshotImpl: onSnapshot,
     });
 
     return () => {
@@ -594,29 +604,41 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const memberRef = doc(db, 'complejos', cid, 'members', user.uid);
       unsubs.push(
-        onSnapshot(memberRef, (snap) => {
-          if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
-            return;
-          }
-          respondedMemberIds.add(cid);
-          if (snap.exists()) {
-            liveMemberMapRef.current[cid] = {
-              exists: true,
-              role: normalizeMemberRole(snap.data()?.role)
-            };
-          } else {
+        instrumentedOnSnapshot(
+          memberRef,
+          (snap) => {
+            if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+              return;
+            }
+            respondedMemberIds.add(cid);
+            if (snap.exists()) {
+              liveMemberMapRef.current[cid] = {
+                exists: true,
+                role: normalizeMemberRole(snap.data()?.role)
+              };
+            } else {
+              liveMemberMapRef.current[cid] = { exists: false, role: null };
+            }
+            recomputeAuthorization();
+          },
+          (err) => {
+            if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+              return;
+            }
+            console.warn(`[Auth] Real-time member snapshot error for complejo ${cid}:`, err);
+            respondedMemberIds.add(cid);
             liveMemberMapRef.current[cid] = { exists: false, role: null };
+            recomputeAuthorization();
+          },
+          {
+            module: 'auth',
+            operation: 'subscribe_member_role',
+            collection: 'members',
+            complexId: cid,
+            isDocumentRef: true,
+            onSnapshotImpl: onSnapshot,
           }
-          recomputeAuthorization();
-        }, (err) => {
-          if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
-            return;
-          }
-          console.warn(`[Auth] Real-time member snapshot error for complejo ${cid}:`, err);
-          respondedMemberIds.add(cid);
-          liveMemberMapRef.current[cid] = { exists: false, role: null };
-          recomputeAuthorization();
-        })
+        )
       );
     }
 
@@ -752,7 +774,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     setLoading(true);
     try {
-      const colabSnap = await getDoc(doc(db, 'collaborators', capturedUid));
+      const colabSnap = await instrumentedGetDoc(doc(db, 'collaborators', capturedUid), {
+        module: 'auth',
+        operation: 'reload_collaborator_data',
+        collection: 'collaborators',
+        getDocImpl: getDoc,
+      });
       if (
         !isSessionGenerationCurrent(capturedSessionGen) ||
         (auth.currentUser && auth.currentUser.uid !== capturedUid)

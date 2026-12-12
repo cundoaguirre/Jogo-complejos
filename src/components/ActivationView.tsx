@@ -3,13 +3,13 @@ import {
   collection, 
   query, 
   where, 
-  getDocs, 
   doc, 
   writeBatch, 
   serverTimestamp 
 } from 'firebase/firestore';
 import { signInWithPopup } from 'firebase/auth';
 import { db, auth, googleProvider } from '../lib/firebase';
+import { instrumentedGetDocs } from '../shared/data';
 import { useFirebase } from './FirebaseContext';
 import { 
   ShieldCheck, 
@@ -71,7 +71,12 @@ export const ActivationView: React.FC<ActivationViewProps> = ({
       // Query canonical collection complejos where activationCode == codigo.trim()
       const complexesRef = collection(db, 'complejos');
       const q = query(complexesRef, where('activationCode', '==', trimmed));
-      const snapshot = await getDocs(q);
+      const snapshot = await instrumentedGetDocs(q, {
+        screen: 'activation',
+        module: 'activation',
+        operation: 'verify_activation_code',
+        collection: 'complejos',
+      });
 
       if (snapshot.empty) {
         setStatus('not_found');

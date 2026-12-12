@@ -989,18 +989,23 @@ test('BLOQUE 2 — Consolidación de consultas, cachés, invalidaciones, Finanza
       'historyPage(0) corrió antes que pendingPartialOpsToHydrate, eliminando query redundante por operationId'
     );
 
-    // Problema C2: getDoc(bookings/bk_nonexistent_999) ocurrió solo 1 vez en carga inicial; al cambiar ventana y volver / refrescar suave NO se repite
-    const initialMissingBookingReads = mock
-      .getCalls('getDoc', 'bookings')
-      .filter((c) => c.id === 'bk_nonexistent_999');
-    assert.equal(initialMissingBookingReads.length, 1);
+    // Problema C2: lookup de bookings/bk_nonexistent_999 ocurrió solo 1 vez en carga inicial (vía fetchBookingsByIds); al refrescar suave NO se repite
+    const initialMissingBookingReads =
+      mock.getCalls('getDoc', 'bookings').filter((c) => c.id === 'bk_nonexistent_999').length +
+      mock
+        .getCalls('getDocs', 'bookings')
+        .filter((c) => c.constraintsSummary.includes('bk_nonexistent_999')).length;
+    assert.equal(initialMissingBookingReads, 1);
 
     mock.resetCalls();
     await finH.runAct(async () => {
       finH.current.refresh(false);
     });
     assert.equal(
-      mock.getCalls('getDoc', 'bookings').filter((c) => c.id === 'bk_nonexistent_999').length,
+      mock.getCalls('getDoc', 'bookings').filter((c) => c.id === 'bk_nonexistent_999').length +
+        mock
+          .getCalls('getDocs', 'bookings')
+          .filter((c) => c.constraintsSummary.includes('bk_nonexistent_999')).length,
       0,
       'ID de reserva ya verificado como inexistente no se vuelve a consultar en refresco suave'
     );

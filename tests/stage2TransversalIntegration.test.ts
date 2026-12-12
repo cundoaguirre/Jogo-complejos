@@ -836,7 +836,7 @@ test('ETAPA 2 — Integración transversal, eliminación de lecturas innecesaria
         adapter: mock.bookingAdapter,
       }),
     ]);
-    assert.equal(mock.getQueryCount('getDocs', 'bookings'), 1, 'Concurrencia en weeklyBillingQueries deduplicada por sharedInFlightCoordinator');
+    assert.equal(mock.getQueryCount('getDocs', 'bookings'), 2, 'Concurrencia en weeklyBillingQueries deduplicada por sharedInFlightCoordinator (1 ejecución de 2 streams)');
     assert.equal(resA.rawDocs.length, resB.rawDocs.length);
 
     // Sync automático parchea caché y marca rango stale sin loops de invalidación

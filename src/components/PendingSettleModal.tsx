@@ -36,6 +36,7 @@ import {
   resolveTemporalTimeZone,
 } from '../shared/temporal';
 import { useDirectoryClientPicker } from '../modules/users';
+import { fetchClientById, isSyntheticClientId } from '../lib/clients';
 
 const DEFAULT_METHODS = ['Efectivo', 'Transferencia', 'Tarjeta', 'Pendiente'];
 const STORAGE_PAYMENT_ORDER_KEY = 'jogo_payment_methods_order';
@@ -123,6 +124,7 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
   const [venueProfile, setVenueProfile] = useState<any>(() =>
     complexId ? getCachedVenueProfile(complexId) : null
   );
+  const [resolvedRemoteClient, setResolvedRemoteClient] = useState<User | null>(null);
 
   // Determine operation type upfront so subscriptions remain inactive unless needed and open
   const isBooking = Boolean(
@@ -166,8 +168,15 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
         map.set(String(u.id), existing ? { ...existing, ...u } : u);
       }
     });
+    if (resolvedRemoteClient?.id) {
+      const existing = map.get(String(resolvedRemoteClient.id));
+      map.set(
+        String(resolvedRemoteClient.id),
+        existing ? { ...existing, ...resolvedRemoteClient } : resolvedRemoteClient
+      );
+    }
     return Array.from(map.values());
-  }, [sharedClients, propUsers]);
+  }, [sharedClients, propUsers, resolvedRemoteClient]);
 
   // Drag controls for native mobile sheets
   const mainDragControls = useDragControls();
@@ -319,6 +328,67 @@ export const PendingSettleModal: React.FC<PendingSettleModalProps> = ({
       }
     }
   }, [isOpen, operation?.id, operation?.amountPending, orderedMethods, users, isExpenseOrPurchase, preselectedPlayer]);
+
+  useEffect(() => {
+    if (!isOpen || !operation || isExpenseOrPurchase) {
+      setResolvedRemoteClient(null);
+      return;
+    }
+    const targetComplexId = String(complexId || (operation as any)?.complexId || '').trim();
+    const candidateUserId = String(
+      operation?.userId || operation?.originalDoc?.userId || operation?.originalDoc?.host_id || ''
+    ).trim();
+    if (!targetComplexId || !candidateUserId || isSyntheticClientId(candidateUserId)) {
+      return;
+    }
+    const localName = resolveClientName(operation, users, operation.originalDoc);
+    const hasResolvedLocalName =
+      Boolean(localName) && localName !== 'NN' && localName !== 'n/n' && localName !== 'Consumidor final';
+    if (hasResolvedLocalName || assignedClient?.name) {
+      return;
+    }
+    if (resolvedRemoteClient?.id && String(resolvedRemoteClient.id) === candidateUserId) {
+      return;
+    }
+
+    const controller = new AbortController();
+    fetchClientById({
+      complexId: targetComplexId,
+      clientId: candidateUserId,
+      allowHidden: true,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted || !res.found || !res.client) return;
+        const remote = res.client as unknown as User;
+        setResolvedRemoteClient(remote);
+        const remoteName = resolveClientName(operation, [remote], operation.originalDoc);
+        const remotePhone = resolveClientPhone(operation, [remote], operation.originalDoc);
+        if (remoteName && remoteName !== 'NN' && remoteName !== 'n/n' && remoteName !== 'Consumidor final') {
+          setAssignedClient((prev) =>
+            prev?.name
+              ? prev
+              : {
+                  id: String(remote.id || candidateUserId),
+                  name: remoteName,
+                  phone: remotePhone || remote.phone || undefined,
+                }
+          );
+          setIsInitialLocked(true);
+        }
+      })
+      .catch(() => {});
+
+    return () => controller.abort();
+  }, [
+    isOpen,
+    isExpenseOrPurchase,
+    complexId,
+    operation,
+    users,
+    assignedClient?.name,
+    resolvedRemoteClient?.id,
+  ]);
 
   // Calculations
   const totalAssigned = useMemo(() => {

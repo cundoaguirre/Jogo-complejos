@@ -427,7 +427,7 @@ export async function fetchClosedPeriodJogoBookings(
         operation: 'fetch_weekly_billing',
         collection: 'bookings',
         complexId: cleanComplexId,
-        source: 'booking_query_cache',
+        queryShape: 'booking_query_cache',
       });
       const jogoMatches = coveredByRangeCache.bookings.filter(
         (b) => b && b.createdSource === 'jogo'
@@ -455,7 +455,7 @@ export async function fetchClosedPeriodJogoBookings(
         operation: 'fetch_weekly_billing',
         collection: 'bookings',
         complexId: cleanComplexId,
-        source: 'billing_cache',
+        queryShape: 'billing_cache',
       });
       const mapped = cachedBilling.rawDocs.map((raw) =>
         formatBookingToMatch(raw, params?.users, params?.complexDoc)

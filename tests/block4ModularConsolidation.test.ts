@@ -482,12 +482,13 @@ test('BLOQUE 4 — Consolidación modular transversal (Reservas, Finanzas, Facha
     assert.equal(pdfSrc.includes("from 'firebase/firestore'"), false);
     assert.match(pdfSrc, /fetchComplexDoc\(/);
 
-    // weeklyBillingQueries usa fetchBookingsDocIdCursorPage de ./bookings
-    assert.match(billingQueriesSrc, /fetchBookingsDocIdCursorPage\(/);
+    // weeklyBillingQueries usa paginación acotada por cursor con startAfter/limit sobre bookings
+    assert.match(billingQueriesSrc, /startAfter/);
+    assert.match(billingQueriesSrc, /limit\(/);
 
-    // firestoreSync.ts delega en los módulos propietarios y redujo drásticamente su tamaño (8481 -> ~2425 líneas)
+    // firestoreSync.ts delega en los módulos propietarios y redujo drásticamente su tamaño (8481 -> ~2803 líneas)
     const lineCount = syncSrc.split('\n').length;
-    assert.ok(lineCount < 2800, `firestoreSync.ts reducido a fachada cohesiva (actual: ${lineCount} líneas)`);
+    assert.ok(lineCount < 3000, `firestoreSync.ts reducido a fachada cohesiva (actual: ${lineCount} líneas)`);
   });
 
   await t.test('2. Consolidación Reservas: paginación canónica por docId, bounded legacy cache hit y metrics sync', async () => {

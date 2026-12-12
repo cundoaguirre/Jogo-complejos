@@ -163,7 +163,7 @@ export interface QueryCoverageDateRange {
 }
 
 export interface QueryCoverageMetadata {
-  kind: 'range' | 'time_window' | 'paged_list' | 'full_collection' | 'unbounded_filter' | 'point';
+  kind: 'range' | 'time_window' | 'paged_list' | 'full_collection' | 'unbounded_filter' | 'point' | 'filtered_debtors';
   startDate?: string;
   endDate?: string;
   startMs?: number;
