@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { X, Sparkles, CheckCircle2, ArrowRight } from 'lucide-react';
+import { APP_BRANDING } from '../lib/appBranding';
 
 interface WelcomeCelebrationModalProps {
   userName: string;
@@ -69,10 +70,17 @@ export const WelcomeCelebrationModal: React.FC<WelcomeCelebrationModalProps> = (
         </button>
 
         {/* Logo de Jogo */}
-        <div className="mx-auto w-20 h-20 rounded-2xl overflow-hidden shadow-md shadow-[#129D44]/20 mb-5 border border-gray-100">
+        <div className="mx-auto w-20 h-20 rounded-2xl overflow-hidden shadow-md shadow-[#129D44]/20 mb-5 border border-gray-100 bg-white">
           <img
-            src="/Logo-jogo-verde.jpg"
-            alt="Jogo"
+            src={APP_BRANDING.squareLogoSrc}
+            onError={(e) => {
+              const target = e.currentTarget;
+              const fallback = APP_BRANDING.squareLogoFallbacks[0];
+              if (fallback && !target.src.includes(fallback)) {
+                target.src = fallback;
+              }
+            }}
+            alt={APP_BRANDING.appName}
             className="w-full h-full object-cover"
           />
         </div>

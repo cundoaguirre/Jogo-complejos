@@ -4,6 +4,7 @@ import {
   Loader2 
 } from 'lucide-react';
 import { useFirebase } from './FirebaseContext';
+import { APP_BRANDING } from '../lib/appBranding';
 
 interface LandingAuthViewProps {
   onSignInWithGoogle: () => Promise<any>;
@@ -73,21 +74,38 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
 
       {/* CAPA 2: Contenido interactivo (z-20) */}
       <div className="relative z-20 min-h-[100dvh] w-full flex flex-col justify-between overflow-x-hidden">
-        {/* Zona superior/media: Logo oficial de Jogo en blanco, grande y centrado */}
-        <div className="flex-1 flex justify-center items-center px-6">
-          <img
-            src="/assets/aistudio/Photoroom-20261027_123311_8fbc6431.png"
-            onError={(e) => {
-              const target = e.currentTarget;
-              if (!target.src.includes('jogo-logo-white.png')) {
-                target.src = '/assets/jogo-logo-white.png';
-              } else if (!target.src.includes('logo-white.png')) {
-                target.src = '/logo-white.png';
-              }
-            }}
-            alt="Jogo"
-            className="w-[220px] sm:w-[240px] h-auto object-contain select-none pointer-events-none drop-shadow-md"
-          />
+        {/* Zona superior/media: Logo dependiente del entorno */}
+        <div className="flex-1 flex flex-col justify-center items-center px-6">
+          {APP_BRANDING.loginLogoHasWhiteCard ? (
+            <div className="bg-white rounded-[28px] p-5 sm:p-6 shadow-xl flex items-center justify-center border border-white/80">
+              <img
+                src={APP_BRANDING.loginLogoSrc}
+                onError={(e) => {
+                  const target = e.currentTarget;
+                  const fallback = APP_BRANDING.loginLogoFallbacks[0];
+                  if (fallback && !target.src.includes(fallback)) {
+                    target.src = fallback;
+                  }
+                }}
+                alt="Jogo"
+                className="w-[164px] sm:w-[184px] h-auto object-contain select-none pointer-events-none"
+              />
+            </div>
+          ) : (
+            <img
+              src={APP_BRANDING.loginLogoSrc}
+              onError={(e) => {
+                const target = e.currentTarget;
+                if (!target.src.includes('jogo-logo-white.png')) {
+                  target.src = '/assets/jogo-logo-white.png';
+                } else if (!target.src.includes('logo-white.png')) {
+                  target.src = '/logo-white.png';
+                }
+              }}
+              alt={APP_BRANDING.appName}
+              className="w-[220px] sm:w-[240px] h-auto object-contain select-none pointer-events-none drop-shadow-md"
+            />
+          )}
         </div>
 
         {/* Tarjeta Inferior Blanca */}
@@ -97,10 +115,12 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
         >
           {/* Cabecera de la tarjeta */}
           <h2 className="text-[19px] sm:text-[20px] font-bold !text-[#707070] text-left leading-[1.15] tracking-[-0.015em]">
-            Inicia sesión
+            {APP_BRANDING.isStaging ? 'Inicia sesión en Jogo Test' : 'Inicia sesión'}
           </h2>
-          <p className="text-[12.5px] sm:text-[13.5px] font-normal !text-[#9E9E9E] text-left mt-[2px] whitespace-nowrap leading-[1.25]">
-            Accede a tu cuenta para continuar
+          <p className="text-[12.5px] sm:text-[13.5px] font-normal !text-[#9E9E9E] text-left mt-[2px] leading-[1.25]">
+            {APP_BRANDING.isStaging
+              ? 'Acceso exclusivo para cuentas Google habilitadas'
+              : 'Accede a tu cuenta para continuar'}
           </p>
 
           {/* Banner de error de autenticación si ocurriese */}

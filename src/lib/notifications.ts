@@ -1,12 +1,28 @@
 import { getMessaging, getToken, onMessage, isSupported } from 'firebase/messaging';
 import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
-import { db, app } from './firebase';
-
-const VAPID_KEY = 'BE3J8LZglBVz5jSV3i-SvzARqRfUP2P9VEOMGR4gBBa_UhEJpu4SXCETPZ9ptmm007ZGXpWowrhN1TJpi3rBMiw';
+import {
+  db,
+  app,
+  FIREBASE_ENVIRONMENT,
+  FIREBASE_PROJECT_ID,
+  FIREBASE_VAPID_KEY,
+} from './firebase';
 
 export async function requestNotificationPermissionAndGetToken(complexId: string): Promise<string | null> {
   try {
     if (typeof window === 'undefined') return null;
+
+    if (app.options.projectId !== FIREBASE_PROJECT_ID) {
+      console.warn('[FCM] Abortando registro de notificaciones por discrepancia de proyecto Firebase.');
+      return null;
+    }
+
+    if (!FIREBASE_VAPID_KEY) {
+      console.info(
+        `[FCM] Notificaciones Push omitidas en entorno ${FIREBASE_ENVIRONMENT}: VITE_FIREBASE_VAPID_KEY no configurada.`
+      );
+      return null;
+    }
 
     const supported = await isSupported();
     if (!supported) {
@@ -22,12 +38,12 @@ export async function requestNotificationPermissionAndGetToken(complexId: string
       return null;
     }
 
-    // Registrar el service worker si no está activo
+    // Registrar el service worker correspondiente al entorno compilado
     const registration = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
     const messaging = getMessaging(app);
 
     const token = await getToken(messaging, {
-      vapidKey: VAPID_KEY,
+      vapidKey: FIREBASE_VAPID_KEY,
       serviceWorkerRegistration: registration
     });
 
@@ -55,6 +71,7 @@ export async function requestNotificationPermissionAndGetToken(complexId: string
 export async function initForegroundNotificationListener(onNotificationReceived?: (payload: any) => void) {
   try {
     if (typeof window === 'undefined') return;
+    if (!FIREBASE_VAPID_KEY || app.options.projectId !== FIREBASE_PROJECT_ID) return;
 
     const supported = await isSupported();
     if (!supported) return;

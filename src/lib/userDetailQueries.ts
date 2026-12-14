@@ -9,6 +9,7 @@ import type { Match, User } from '../types';
 import {
   BOOKINGS_COLLECTION_NAME,
   BOOKING_QUERY_NAMESPACES,
+  BookingQueryError,
   DEFAULT_BOOKING_CACHE_TTL_MS,
   DEFAULT_FULL_COMPLEX_BOOKINGS_FAST_LIMIT,
   DEFAULT_FULL_COMPLEX_BOOKINGS_PAGE_SIZE,
@@ -20,6 +21,7 @@ import {
   getCachedFullComplexBookings,
   getComplexCacheEpoch,
   toBookingQueryError,
+  type BookingPageCursor,
   type BookingQueryAdapter,
   type BookingRawRecord,
 } from './bookings';
@@ -30,6 +32,8 @@ export const DEFAULT_USER_DETAIL_BOOKINGS_FAST_LIMIT = DEFAULT_FULL_COMPLEX_BOOK
 export const DEFAULT_USER_DETAIL_BOOKINGS_PAGE_SIZE = DEFAULT_FULL_COMPLEX_BOOKINGS_PAGE_SIZE;
 
 const USERS_DIRECTORY_COLLECTION = 'complex_user_directory';
+const MAX_USER_DETAIL_FIELD_PAGES = 25;
+const MAX_DIRECTORY_LOOKUP_CHUNKS = 3;
 
 export type UserDetailBookingsFetchStrategy =
   | 'user_detail_cache'
@@ -232,11 +236,36 @@ function recordMatchesPlayerBookingKeys(
 
   if (Array.isArray(raw.players)) {
     for (const p of raw.players) {
-      if (!p || typeof p !== 'object') continue;
-      const pId = String(p.id || p.userId || '').trim();
-      if (pId && idSet.has(pId)) return true;
-      const pPhone = normalizePhoneNumber(p.phone || '');
-      if (pPhone && keys.normalizedPhone && pPhone === keys.normalizedPhone) return true;
+      if (!p) continue;
+      if (typeof p === 'string') {
+        const cleanStr = p.trim();
+        if (!cleanStr) continue;
+        if (idSet.has(cleanStr) || variantSet.has(cleanStr)) return true;
+        const pNorm = normalizePhoneNumber(cleanStr);
+        if (pNorm && keys.normalizedPhone && pNorm === keys.normalizedPhone) return true;
+        continue;
+      }
+      if (typeof p !== 'object') continue;
+      const pIds = [
+        p.id,
+        p.userId,
+        p.canonicalId,
+        p.canonicalUserId,
+        p.personId,
+        p.erpUserId,
+        p.clientId,
+      ]
+        .filter((v) => v !== undefined && v !== null)
+        .map((v) => String(v).trim())
+        .filter(Boolean);
+      if (pIds.some((id) => idSet.has(id))) return true;
+      for (const rawPlayerPhone of [p.phone, p.userPhone, p.clientPhone, p.normalizedPhone]) {
+        const trimmedPhone = typeof rawPlayerPhone === 'string' ? rawPlayerPhone.trim() : '';
+        if (!trimmedPhone) continue;
+        if (variantSet.has(trimmedPhone)) return true;
+        const pPhone = normalizePhoneNumber(trimmedPhone);
+        if (pPhone && keys.normalizedPhone && pPhone === keys.normalizedPhone) return true;
+      }
     }
   }
 
@@ -327,7 +356,14 @@ export async function fetchUserDetailBookings(
 
   const ttlMs = params.freshnessTtlMs ?? DEFAULT_BOOKING_CACHE_TTL_MS;
   const keys = extractPlayerBookingQueryKeys(params.player);
-  const queryLimit = Math.max(20, Math.min(500, Number(params.fastLimit ?? DEFAULT_USER_DETAIL_BOOKINGS_FAST_LIMIT)));
+  const firstPageLimit = Math.max(
+    20,
+    Math.min(500, Number(params.fastLimit ?? DEFAULT_USER_DETAIL_BOOKINGS_FAST_LIMIT))
+  );
+  const overflowPageSize = Math.max(
+    10,
+    Math.min(500, Number(params.pageSize ?? DEFAULT_USER_DETAIL_BOOKINGS_PAGE_SIZE))
+  );
 
   if (
     keys.candidateIds.length === 0 &&
@@ -430,13 +466,14 @@ export async function fetchUserDetailBookings(
       rawDocs: BookingRawRecord[];
       docsRead: number;
       queriesExecuted: number;
+      usedOverflowPagination: boolean;
     }>({
       scope: adapter,
       key: dedupeKey,
       signal: params.signal,
       forceNew: params.forceRefresh,
       abortMessage: 'Consulta de reservas del jugador cancelada.',
-      task: async () => {
+      task: async (ctx) => {
         const requestStartedAtMs = Date.now();
         const startEpoch = getComplexCacheEpoch(cleanComplexId);
         const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
@@ -447,65 +484,113 @@ export async function fetchUserDetailBookings(
         const rawById = new Map<string, BookingRawRecord>();
         let docsRead = 0;
         let queriesExecuted = 0;
+        let usedOverflowPagination = false;
+        let hitPageCap = false;
 
         const bookingsCol = adapter.collection(adapter.db, BOOKINGS_COLLECTION_NAME);
-        const queries: Array<ReturnType<BookingQueryAdapter['query']>> = [];
+        const docIdField = (
+          typeof adapter.documentId === 'function' ? adapter.documentId() : '__name__'
+        ) as any;
 
+        const paginateFieldQuery = async (fieldName: string, fieldValue: string) => {
+          let cursor: BookingPageCursor | null = null;
+          let pages = 0;
+
+          while (pages < MAX_USER_DETAIL_FIELD_PAGES) {
+            if (!ctx.hasActiveWaiters() || ctx.signal.aborted) {
+              throw Object.assign(new Error('Consulta de reservas del jugador cancelada.'), {
+                name: 'AbortError',
+              });
+            }
+
+            pages += 1;
+            const currentLimit = pages === 1 ? firstPageLimit : overflowPageSize;
+            const orderedQuery = adapter.query(
+              bookingsCol,
+              adapter.where('complexId', '==', cleanComplexId),
+              adapter.where(fieldName, '==', fieldValue),
+              adapter.orderBy(docIdField, 'asc'),
+              ...(cursor ? [adapter.startAfter(cursor)] : []),
+              adapter.limit(currentLimit + 1)
+            );
+
+            let snap: any;
+            try {
+              snap = await adapter.getDocs(orderedQuery);
+              queriesExecuted += 1;
+            } catch (orderedErr: any) {
+              if (orderedErr?.name === 'AbortError') throw orderedErr;
+              const errCode = String(orderedErr?.code || '').toLowerCase();
+              if (errCode === 'permission-denied' || errCode === 'unauthenticated') {
+                throw orderedErr;
+              }
+              if (pages === 1) {
+                const fallbackQuery = adapter.query(
+                  bookingsCol,
+                  adapter.where('complexId', '==', cleanComplexId),
+                  adapter.where(fieldName, '==', fieldValue),
+                  adapter.limit(currentLimit)
+                );
+                snap = await adapter.getDocs(fallbackQuery);
+                queriesExecuted += 1;
+                const fbDocs = Array.isArray(snap?.docs) ? snap.docs : [];
+                docsRead += collectScopedBookingDocs(fbDocs, cleanComplexId, rawById);
+                break;
+              }
+              throw orderedErr;
+            }
+
+            const snapDocs: any[] = Array.isArray(snap?.docs) ? snap.docs : [];
+            const hasMore = snapDocs.length > currentLimit;
+            const pageSnaps = hasMore ? snapDocs.slice(0, currentLimit) : snapDocs;
+            docsRead += snapDocs.length;
+            collectScopedBookingDocs(pageSnaps, cleanComplexId, rawById);
+
+            if (pages > 1) {
+              usedOverflowPagination = true;
+            }
+
+            if (!hasMore || pageSnaps.length === 0) {
+              cursor = null;
+              break;
+            }
+
+            if (pages >= MAX_USER_DETAIL_FIELD_PAGES) {
+              hitPageCap = true;
+              break;
+            }
+
+            const nextCursor = pageSnaps[pageSnaps.length - 1] as BookingPageCursor;
+            if (cursor && String(nextCursor.id) === String(cursor.id)) {
+              throw new BookingQueryError(
+                `El cursor de paginación (${fieldName}) no avanzó al consultar reservas del jugador.`,
+                {
+                  code: 'failed-precondition',
+                  operation: 'fetch_user_detail_bookings',
+                  complexId: cleanComplexId,
+                }
+              );
+            }
+            cursor = nextCursor;
+          }
+        };
+
+        const fieldQueryTasks: Array<Promise<void>> = [];
         for (const uid of keys.candidateIds) {
-          queries.push(
-            adapter.query(
-              bookingsCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('userId', '==', uid),
-              adapter.limit(queryLimit)
-            ),
-            adapter.query(
-              bookingsCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('host_id', '==', uid),
-              adapter.limit(queryLimit)
-            ),
-            adapter.query(
-              bookingsCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('canonicalId', '==', uid),
-              adapter.limit(queryLimit)
-            ),
-            adapter.query(
-              bookingsCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('canonicalUserId', '==', uid),
-              adapter.limit(queryLimit)
-            ),
-            adapter.query(
-              bookingsCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('historicalId', '==', uid),
-              adapter.limit(queryLimit)
-            )
+          fieldQueryTasks.push(
+            paginateFieldQuery('userId', uid),
+            paginateFieldQuery('host_id', uid),
+            paginateFieldQuery('canonicalId', uid),
+            paginateFieldQuery('canonicalUserId', uid),
+            paginateFieldQuery('historicalId', uid)
           );
         }
 
         for (const phone of keys.candidatePhoneVariants) {
-          queries.push(
-            adapter.query(
-              bookingsCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('userPhone', '==', phone),
-              adapter.limit(queryLimit)
-            ),
-            adapter.query(
-              bookingsCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('clientPhone', '==', phone),
-              adapter.limit(queryLimit)
-            ),
-            adapter.query(
-              bookingsCol,
-              adapter.where('complexId', '==', cleanComplexId),
-              adapter.where('host_phone', '==', phone),
-              adapter.limit(queryLimit)
-            )
+          fieldQueryTasks.push(
+            paginateFieldQuery('userPhone', phone),
+            paginateFieldQuery('clientPhone', phone),
+            paginateFieldQuery('host_phone', phone)
           );
         }
 
@@ -545,41 +630,45 @@ export async function fetchUserDetailBookings(
           ? (async () => {
               try {
                 const dirCol = dirAdapter.collection(dirAdapter.db, USERS_DIRECTORY_COLLECTION);
-                const dirQ = dirAdapter.query(
-                  dirCol,
-                  dirAdapter.where('complexId', '==', cleanComplexId),
-                  dirAdapter.where('lookupKeys', 'array-contains-any', keys.lookupKeys.slice(0, 10)),
-                  dirAdapter.limit(5)
-                );
-                const dirSnap = await dirAdapter.getDocs(dirQ);
-                queriesExecuted += 1;
-                docsRead += dirSnap.docs.length;
-                const foundIds: string[] = [];
-                for (const d of dirSnap.docs) {
-                  const data = typeof d.data === 'function' ? d.data() : undefined;
-                  if (!data || String(data.complexId ?? '').trim() !== cleanComplexId) continue;
-                  if (data.bookingSummaries && typeof data.bookingSummaries === 'object') {
-                    for (const bId of Object.keys(data.bookingSummaries)) {
-                      if (bId) foundIds.push(String(bId).trim());
+                const lookupChunks: string[][] = [];
+                for (let i = 0; i < keys.lookupKeys.length; i += 10) {
+                  lookupChunks.push(keys.lookupKeys.slice(i, i + 10));
+                  if (lookupChunks.length >= MAX_DIRECTORY_LOOKUP_CHUNKS) break;
+                }
+                const foundIds = new Set<string>();
+                for (const chunk of lookupChunks) {
+                  if (!ctx.hasActiveWaiters() || ctx.signal.aborted) break;
+                  const dirQ = dirAdapter.query(
+                    dirCol,
+                    dirAdapter.where('complexId', '==', cleanComplexId),
+                    dirAdapter.where('lookupKeys', 'array-contains-any', chunk),
+                    dirAdapter.limit(15)
+                  );
+                  const dirSnap = await dirAdapter.getDocs(dirQ);
+                  queriesExecuted += 1;
+                  docsRead += dirSnap.docs.length;
+                  for (const d of dirSnap.docs) {
+                    const data = typeof d.data === 'function' ? d.data() : undefined;
+                    if (!data || String(data.complexId ?? '').trim() !== cleanComplexId) continue;
+                    if (data.bookingSummaries && typeof data.bookingSummaries === 'object') {
+                      for (const bId of Object.keys(data.bookingSummaries)) {
+                        if (bId) foundIds.add(String(bId).trim());
+                      }
                     }
                   }
                 }
-                return foundIds;
+                return Array.from(foundIds);
               } catch {
                 return [];
               }
             })()
           : Promise.resolve([]);
 
-        const [snaps, fetchedSummaryIds] = await Promise.all([
-          Promise.all(queries.map((q) => adapter.getDocs(q))),
+        const [, fetchedSummaryIds] = await Promise.all([
+          Promise.all(fieldQueryTasks),
           dirSummaryPromise,
         ]);
 
-        queriesExecuted += queries.length;
-        for (const snap of snaps) {
-          docsRead += collectScopedBookingDocs(snap.docs, cleanComplexId, rawById);
-        }
         for (const bId of fetchedSummaryIds) {
           summaryBookingIdSet.add(bId);
         }
@@ -602,7 +691,7 @@ export async function fetchUserDetailBookings(
         }
 
         const rawDocs = Array.from(rawById.values());
-        if (getComplexCacheEpoch(cleanComplexId) === startEpoch) {
+        if (!hitPageCap && getComplexCacheEpoch(cleanComplexId) === startEpoch) {
           sharedQueryPageStore.setCompleteResult({
             descriptor,
             docs: rawDocs,
@@ -620,6 +709,7 @@ export async function fetchUserDetailBookings(
           rawDocs,
           docsRead,
           queriesExecuted,
+          usedOverflowPagination,
         };
       },
     });
@@ -639,7 +729,7 @@ export async function fetchUserDetailBookings(
         bookingCount: bookings.length,
         fromCache: false,
         strategy: 'player_bounded_queries',
-        usedOverflowPagination: false,
+        usedOverflowPagination: payload.usedOverflowPagination,
       },
     };
   } catch (err: any) {

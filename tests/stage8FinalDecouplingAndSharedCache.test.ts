@@ -18,6 +18,7 @@ import {
 } from '../src/lib/bookings';
 import {
   computeRetentionCohorts,
+  computeRetentionCohortsFromDirectory,
   fetchAnalyticsCohortBookings,
 } from '../src/lib/analyticsCohortQueries';
 import { fetchCrmComplexBookings } from '../src/lib/crmQueries';
@@ -1010,3 +1011,62 @@ test('Stage 8 D: Benchmark reproducible Etapa 0 vs Etapa 8 (flujo Agenda -> CRM 
 
   unsubAgenda();
 });
+
+test('Stage 8 B3: Cohortes distinguen meses futuros (null -> "-") de 0% real en meses ya transcurridos', () => {
+  const complexDoc = { timeZone: 'America/Argentina/Buenos_Aires' };
+  const refNow = new Date('2026-12-12T15:00:00Z'); // Diciembre 2026 en AR
+
+  const cohortsLegacy = computeRetentionCohorts(
+    [
+      { id: 'u_nov', name: 'Nov', email: '', phone: '1111111111', acquisitionDate: '2026-11-05' } as any,
+      { id: 'u_oct', name: 'Oct', email: '', phone: '1122222222', acquisitionDate: '2026-10-05' } as any,
+    ],
+    [
+      { id: 'b_oct_1', userId: 'u_oct', date: '2026-11-10', status: 'jugado' } as any,
+      // Sin actividad en 2026-12 -> M2 de Oct es 0% real, mientras M3/M4 son futuros (null)
+    ],
+    complexDoc,
+    refNow
+  );
+
+  const novCohort = cohortsLegacy.find((c) => c.monthKey === '2026-11');
+  const octCohort = cohortsLegacy.find((c) => c.monthKey === '2026-10');
+  assert.ok(novCohort);
+  assert.ok(octCohort);
+  assert.equal(novCohort.m1, 0);
+  assert.equal(novCohort.m2, null);
+  assert.equal(novCohort.m3, null);
+  assert.equal(novCohort.m4, null);
+  assert.equal(octCohort.m1, 100);
+  assert.equal(octCohort.m2, 0);
+  assert.equal(octCohort.m3, null);
+  assert.equal(octCohort.m4, null);
+
+  const cohortsDir = computeRetentionCohortsFromDirectory(
+    [
+      {
+        id: 'd_nov',
+        complexId: 'c1',
+        identityKey: 'client:u_nov',
+        kind: 'registered',
+        clientId: 'u_nov',
+        statsRegYmd: '2026-11-05',
+        bookingSummaries: {},
+      } as any,
+      {
+        id: 'd_oct',
+        complexId: 'c1',
+        identityKey: 'client:u_oct',
+        kind: 'registered',
+        clientId: 'u_oct',
+        statsRegYmd: '2026-10-05',
+        bookingSummaries: { b_oct_1: { d: '2026-11-10', endMs: Date.parse('2026-11-10T20:00:00Z'), c: 0, s: 'complejo', g: 0 } },
+      } as any,
+    ],
+    complexDoc,
+    refNow
+  );
+
+  assert.deepEqual(cohortsDir, cohortsLegacy);
+});
+

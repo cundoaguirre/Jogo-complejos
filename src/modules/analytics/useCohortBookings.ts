@@ -401,7 +401,7 @@ export function useCohortDirectory({
           scopedComplexId: targetId,
           directoryDocs: res.directoryDocs,
           hasLoaded: true,
-          completeness: 'complete',
+          completeness: res.metrics.completeness,
           metrics: res.metrics,
         });
         setError(null);

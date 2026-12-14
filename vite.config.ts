@@ -1,23 +1,394 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import fs from 'fs';
 import path from 'path';
-import {defineConfig, loadEnv} from 'vite';
+import {fileURLToPath} from 'url';
+import {defineConfig, loadEnv, type Plugin} from 'vite';
+import {
+  buildFirebaseMessagingSwScript,
+  PRODUCTION_FIREBASE_PROJECT_ID,
+  PRODUCTION_FIRESTORE_DATABASE_ID,
+  PRODUCTION_MESSAGING_SENDER_ID,
+  resolveFirebaseEnvironment,
+  STAGING_FIREBASE_PROJECT_ID,
+  STAGING_FIRESTORE_DATABASE_ID,
+  type ProductionAppletConfig,
+  type ResolvedFirebaseEnvironment,
+} from './src/lib/firebaseEnvironment';
 
-export default defineConfig(({mode}) => {
-  const env = loadEnv(mode, '.', '');
+const CONFIG_ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PROD_APPLET_CONFIG_ABS_PATH = path.resolve(CONFIG_ROOT_DIR, 'firebase-applet-config.json');
+const VIRTUAL_PROD_CONFIG_STUB_ID = '\0jogo-staging-no-prod-firebase-config';
+const STAGING_ASSETS_DIR = path.resolve(CONFIG_ROOT_DIR, 'staging-assets');
+const STAGING_ICON_FILES = [
+  'jogo-staging-192.png',
+  'jogo-staging-512.png',
+  'jogo-staging-maskable-512.png',
+  'jogo-staging-apple-touch-icon.png',
+] as const;
+
+const STAGING_THEME_COLOR = '#FFFFFF';
+const STAGING_BACKGROUND_COLOR = '#FFFFFF';
+const STAGING_APP_TITLE = 'Jogo Test';
+const STAGING_APP_SHORT_NAME = 'Jogo Test';
+const STAGING_APP_DESCRIPTION =
+  'Jogo Test - Entorno de pruebas de gestión de canchas y matchmaking deportivo';
+
+const STAGING_MANIFEST = {
+  id: '/?env=staging',
+  name: STAGING_APP_TITLE,
+  short_name: STAGING_APP_SHORT_NAME,
+  description: STAGING_APP_DESCRIPTION,
+  start_url: '/',
+  scope: '/',
+  display: 'standalone',
+  background_color: STAGING_BACKGROUND_COLOR,
+  theme_color: STAGING_THEME_COLOR,
+  icons: [
+    {
+      src: '/jogo-staging-192.png',
+      sizes: '192x192',
+      type: 'image/png',
+      purpose: 'any',
+    },
+    {
+      src: '/jogo-staging-512.png',
+      sizes: '512x512',
+      type: 'image/png',
+      purpose: 'any',
+    },
+    {
+      src: '/jogo-staging-maskable-512.png',
+      sizes: '512x512',
+      type: 'image/png',
+      purpose: 'maskable',
+    },
+  ],
+};
+
+function transformStagingHtml(html: string): string {
+  const transformed = html
+    .replace(/<title>[\s\S]*?<\/title>/i, `<title>${STAGING_APP_TITLE}</title>`)
+    .replace(
+      /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
+      `<meta name="description" content="${STAGING_APP_DESCRIPTION}" />`
+    )
+    .replace(
+      /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:title" content="${STAGING_APP_TITLE}" />`
+    )
+    .replace(
+      /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i,
+      `<meta property="og:description" content="${STAGING_APP_DESCRIPTION}" />`
+    )
+    .replace(
+      /<link\s+rel="icon"[^>]*\/?>/i,
+      '<link rel="icon" type="image/png" href="/jogo-staging-192.png" />'
+    )
+    .replace(
+      /<link\s+rel="apple-touch-icon"[^>]*\/?>/i,
+      '<link rel="apple-touch-icon" href="/jogo-staging-apple-touch-icon.png" />'
+    )
+    .replace(
+      /<meta\s+name="theme-color"\s+content="[^"]*"\s*\/?>/i,
+      [
+        `<meta name="theme-color" content="${STAGING_THEME_COLOR}" />`,
+        `    <meta name="application-name" content="${STAGING_APP_TITLE}" />`,
+        '    <meta name="apple-mobile-web-app-capable" content="yes" />',
+        '    <meta name="apple-mobile-web-app-status-bar-style" content="default" />',
+        `    <meta name="apple-mobile-web-app-title" content="${STAGING_APP_SHORT_NAME}" />`,
+      ].join('\n')
+    );
+
+  if (
+    !transformed.includes(`<title>${STAGING_APP_TITLE}</title>`) ||
+    !transformed.includes(`content="${STAGING_APP_SHORT_NAME}"`) ||
+    !transformed.includes('/jogo-staging-192.png') ||
+    !transformed.includes('/jogo-staging-apple-touch-icon.png') ||
+    !transformed.includes(`content="${STAGING_THEME_COLOR}"`) ||
+    transformed.includes('/Logo-jogo-verde.jpg')
+  ) {
+    throw new Error(
+      '[FirebaseIsolation] Falló la diferenciación visual de index.html para staging.'
+    );
+  }
+
+  return transformed;
+}
+
+function collectCodeFiles(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectCodeFiles(fullPath));
+    } else if (/\.(?:js|mjs|html)$/i.test(entry.name)) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function isProductionConfigImport(source: string, importer?: string): boolean {
+  const cleanSource = source.split('?')[0];
+  if (
+    cleanSource === '../../firebase-applet-config.json' ||
+    cleanSource === 'firebase-applet-config.json' ||
+    cleanSource.endsWith('/firebase-applet-config.json') ||
+    cleanSource.endsWith('\\firebase-applet-config.json')
+  ) {
+    return true;
+  }
+  if (importer && (cleanSource.startsWith('.') || path.isAbsolute(cleanSource))) {
+    const cleanImporter = importer.split('?')[0];
+    const resolvedPath = path.isAbsolute(cleanSource)
+      ? path.resolve(cleanSource)
+      : path.resolve(path.dirname(cleanImporter), cleanSource);
+    return resolvedPath === PROD_APPLET_CONFIG_ABS_PATH;
+  }
+  return false;
+}
+
+function createFirebaseEnvironmentIsolationPlugin(
+  resolved: ResolvedFirebaseEnvironment,
+  outDirAbsolute: string,
+  productionConfig: ProductionAppletConfig | null
+): Plugin {
+  const isStaging = resolved.environment === 'staging';
+  const stagingSwBranding = {
+    defaultTitle: STAGING_APP_TITLE,
+    iconPath: '/jogo-staging-192.png',
+    badgePath: '/jogo-staging-192.png',
+  };
+
   return {
-    plugins: [react(), tailwindcss()],
+    name: 'jogo-firebase-environment-isolation',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (!isStaging) return null;
+      if (isProductionConfigImport(source, importer)) {
+        return VIRTUAL_PROD_CONFIG_STUB_ID;
+      }
+      return null;
+    },
+    load(id) {
+      if (!isStaging) return null;
+      if (id === VIRTUAL_PROD_CONFIG_STUB_ID || isProductionConfigImport(id)) {
+        return 'export default null;';
+      }
+      return null;
+    },
+    transformIndexHtml(html) {
+      if (!isStaging) return html;
+      return transformStagingHtml(html);
+    },
+    configureServer(server) {
+      if (!isStaging) return;
+      const swContent = buildFirebaseMessagingSwScript(resolved.firebaseConfig, stagingSwBranding);
+      const stagingManifestJson = JSON.stringify(STAGING_MANIFEST, null, 2) + '\n';
+
+      server.middlewares.use('/firebase-messaging-sw.js', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(swContent);
+      });
+
+      server.middlewares.use('/manifest.json', (_req, res) => {
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(stagingManifestJson);
+      });
+
+      for (const iconFile of STAGING_ICON_FILES) {
+        server.middlewares.use(`/${iconFile}`, (_req, res, next) => {
+          const iconPath = path.join(STAGING_ASSETS_DIR, iconFile);
+          if (!fs.existsSync(iconPath)) {
+            next();
+            return;
+          }
+          res.setHeader('Content-Type', 'image/png');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(fs.readFileSync(iconPath));
+        });
+      }
+    },
+    closeBundle() {
+      if (!isStaging) return;
+
+      // Copiar íconos diferenciados exclusivos de Staging hacia dist-staging
+      for (const iconFile of STAGING_ICON_FILES) {
+        const sourceIconPath = path.join(STAGING_ASSETS_DIR, iconFile);
+        if (!fs.existsSync(sourceIconPath)) {
+          throw new Error(
+            `[FirebaseIsolation] Falta el ícono PWA de staging requerido: ${path.relative(
+              CONFIG_ROOT_DIR,
+              sourceIconPath
+            )}`
+          );
+        }
+        fs.copyFileSync(sourceIconPath, path.join(outDirAbsolute, iconFile));
+      }
+
+      // Sobrescribir la copia de public/manifest.json con identidad visual exclusiva de Staging
+      const manifestPath = path.join(outDirAbsolute, 'manifest.json');
+      const stagingManifestJson = JSON.stringify(STAGING_MANIFEST, null, 2) + '\n';
+      fs.writeFileSync(manifestPath, stagingManifestJson, 'utf8');
+
+      // Sobrescribir la copia de public/firebase-messaging-sw.js con la configuración e ícono de staging
+      const swPath = path.join(outDirAbsolute, 'firebase-messaging-sw.js');
+      const swContent = buildFirebaseMessagingSwScript(resolved.firebaseConfig, stagingSwBranding);
+      fs.writeFileSync(swPath, swContent, 'utf8');
+
+      // Condición negativa: prohibido cualquier identificador o credencial productiva en archivos emitidos
+      const forbiddenProdValues = Array.from(
+        new Set(
+          [
+            PRODUCTION_FIREBASE_PROJECT_ID,
+            PRODUCTION_FIRESTORE_DATABASE_ID,
+            PRODUCTION_MESSAGING_SENDER_ID,
+            productionConfig?.projectId,
+            productionConfig?.firestoreDatabaseId,
+            productionConfig?.apiKey,
+            productionConfig?.appId,
+            productionConfig?.authDomain,
+            productionConfig?.storageBucket,
+            productionConfig?.messagingSenderId,
+            productionConfig?.oAuthClientId,
+            productionConfig?.measurementId,
+            productionConfig?.recaptchaSiteKey,
+          ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        )
+      );
+
+      const emittedCodeFiles = collectCodeFiles(outDirAbsolute);
+      let foundStagingAppBundle = false;
+
+      for (const filePath of emittedCodeFiles) {
+        const content = fs.readFileSync(filePath, 'utf8');
+        for (const forbidden of forbiddenProdValues) {
+          if (content.includes(forbidden)) {
+            throw new Error(
+              `[FirebaseIsolation] Fuga detectada en artefacto staging (${path.relative(
+                process.cwd(),
+                filePath
+              )}): contiene configuración o credenciales productivas.`
+            );
+          }
+        }
+
+        const isAppJsAsset =
+          filePath.startsWith(path.join(outDirAbsolute, 'assets') + path.sep) &&
+          /\.m?js$/i.test(filePath);
+        if (
+          isAppJsAsset &&
+          content.includes(STAGING_FIREBASE_PROJECT_ID) &&
+          content.includes(resolved.firebaseConfig.appId) &&
+          content.includes(resolved.firebaseConfig.apiKey) &&
+          content.includes(resolved.firebaseConfig.authDomain) &&
+          content.includes(resolved.firebaseConfig.messagingSenderId) &&
+          content.includes(STAGING_FIRESTORE_DATABASE_ID)
+        ) {
+          foundStagingAppBundle = true;
+        }
+      }
+
+      // Condición positiva: el bundle principal, SW, HTML y manifest deben corresponder exclusivamente a Staging
+      if (
+        !swContent.includes(STAGING_FIREBASE_PROJECT_ID) ||
+        !swContent.includes(resolved.firebaseConfig.appId) ||
+        !swContent.includes(resolved.firebaseConfig.apiKey) ||
+        !swContent.includes(resolved.firebaseConfig.authDomain) ||
+        !swContent.includes(resolved.firebaseConfig.messagingSenderId) ||
+        !swContent.includes(STAGING_APP_TITLE) ||
+        !swContent.includes('/jogo-staging-192.png')
+      ) {
+        throw new Error(
+          '[FirebaseIsolation] Validación positiva fallida: firebase-messaging-sw.js no contiene la configuración o identidad visual staging esperada.'
+        );
+      }
+
+      const emittedIndexHtml = fs.readFileSync(path.join(outDirAbsolute, 'index.html'), 'utf8');
+      if (
+        !emittedIndexHtml.includes(`<title>${STAGING_APP_TITLE}</title>`) ||
+        !emittedIndexHtml.includes('/jogo-staging-192.png') ||
+        !emittedIndexHtml.includes('/jogo-staging-apple-touch-icon.png') ||
+        emittedIndexHtml.includes('/Logo-jogo-verde.jpg')
+      ) {
+        throw new Error(
+          '[FirebaseIsolation] Validación positiva fallida: dist-staging/index.html no posee la identidad diferenciada de Staging.'
+        );
+      }
+
+      const emittedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+        name?: string;
+        short_name?: string;
+        theme_color?: string;
+        icons?: Array<{src: string}>;
+      };
+      if (
+        emittedManifest.name !== STAGING_APP_TITLE ||
+        emittedManifest.short_name !== STAGING_APP_SHORT_NAME ||
+        emittedManifest.theme_color !== STAGING_THEME_COLOR ||
+        !Array.isArray(emittedManifest.icons) ||
+        emittedManifest.icons.some((icon) => !fs.existsSync(path.join(outDirAbsolute, icon.src.replace(/^\//, ''))))
+      ) {
+        throw new Error(
+          '[FirebaseIsolation] Validación positiva fallida: dist-staging/manifest.json no posee la identidad o íconos esperados para Staging.'
+        );
+      }
+
+      if (!foundStagingAppBundle) {
+        throw new Error(
+          '[FirebaseIsolation] Validación positiva fallida: el bundle principal de staging no contiene la configuración completa de jogo-complejos-staging.'
+        );
+      }
+    },
+  };
+}
+
+export default defineConfig(({mode, command}) => {
+  const env = loadEnv(mode, '.', '');
+  const prodConfigPath = path.resolve(CONFIG_ROOT_DIR, 'firebase-applet-config.json');
+  const productionConfig = fs.existsSync(prodConfigPath)
+    ? (JSON.parse(fs.readFileSync(prodConfigPath, 'utf8')) as ProductionAppletConfig)
+    : null;
+
+  const resolvedFirebase = resolveFirebaseEnvironment({
+    mode,
+    env,
+    productionConfig,
+  });
+
+  const outDirName = resolvedFirebase.environment === 'staging' ? 'dist-staging' : 'dist';
+  const outDirAbsolute = path.resolve(CONFIG_ROOT_DIR, outDirName);
+
+  if (command === 'build' && resolvedFirebase.environment === 'staging') {
+    fs.rmSync(outDirAbsolute, {recursive: true, force: true});
+  }
+
+  return {
+    plugins: [
+      react(),
+      tailwindcss(),
+      createFirebaseEnvironmentIsolationPlugin(resolvedFirebase, outDirAbsolute, productionConfig),
+    ],
+    build: {
+      outDir: outDirName,
+      emptyOutDir: true,
+    },
     define: {
       'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
+      __JOGO_FIREBASE_BUILD_ENV__: JSON.stringify(resolvedFirebase.environment),
     },
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, './src'),
+        '@': path.resolve(CONFIG_ROOT_DIR, './src'),
       },
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
+      // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
     },
   };

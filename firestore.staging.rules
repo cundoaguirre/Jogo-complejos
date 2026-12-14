@@ -1,0 +1,1043 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ========================================================================
+    // JOGO TEST (STAGING ONLY) — FIRESTORE SECURITY RULES
+    // Proyecto destino exclusivo: jogo-complejos-staging (base: (default))
+    // Independiente de Producción (crm-jogo-76af9) y del ERP.
+    // ========================================================================
+
+    // Default deny safety net for unspecified paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Core Identity & Staging Environment Authorization Helpers
+    // ------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedGoogleUser() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() > 0 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Única fuente de verdad para acceso a Jogo Staging:
+    // staging_testers/{uid} con enabled == true y verificación de correo/UID.
+    // Sin correos hardcodeados, sin contraseñas maestras y sin bypasses.
+    function isAuthorizedStagingTester() {
+      let testerPath = /databases/$(database)/documents/staging_testers/$(request.auth.uid);
+      return isVerifiedGoogleUser() &&
+        exists(testerPath) &&
+        get(testerPath).data.enabled == true &&
+        (
+          !('uid' in get(testerPath).data) ||
+          get(testerPath).data.uid == request.auth.uid
+        ) &&
+        (
+          !('email' in get(testerPath).data) ||
+          get(testerPath).data.email == null ||
+          get(testerPath).data.email == '' ||
+          (
+            request.auth.token.email is string &&
+            get(testerPath).data.email.lower() == request.auth.token.email.lower()
+          )
+        );
+    }
+
+    // Administrador de Staging (gestiona lista de testers sin tocar código)
+    function isStagingAdmin() {
+      let testerPath = /databases/$(database)/documents/staging_testers/$(request.auth.uid);
+      return isAuthorizedStagingTester() &&
+        'role' in get(testerPath).data &&
+        get(testerPath).data.role == 'admin';
+    }
+
+    function isValidStagingTesterWrite(data, testerUid) {
+      return data.keys().hasAll(['uid', 'email', 'enabled', 'role']) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'enabled',
+          'role',
+          'displayName',
+          'notes',
+          'createdAt',
+          'updatedAt',
+          'revokedAt',
+          'updatedByUid'
+        ]) &&
+        data.uid is string &&
+        data.uid == testerUid &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 320 &&
+        data.enabled is bool &&
+        data.role in ['tester', 'admin'] &&
+        (!('displayName' in data) || data.displayName == null || (data.displayName is string && data.displayName.size() <= 160)) &&
+        (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500)) &&
+        (!('updatedByUid' in data) || data.updatedByUid == null || (data.updatedByUid is string && data.updatedByUid == request.auth.uid));
+    }
+
+    // ------------------------------------------------------------------------
+    // Staging Commercial Independence
+    // En Staging NO se aplican bloqueos por trial vencido, pausa o deuda.
+    // ------------------------------------------------------------------------
+    function isDocCommerciallyActive(docData) {
+      return docData != null;
+    }
+
+    function isComplexCommerciallyActive(complexId) {
+      let complexPath = /databases/$(database)/documents/complejos/$(complexId);
+      return exists(complexPath);
+    }
+
+    // ------------------------------------------------------------------------
+    // Role-based Helpers backed by complejos/{complexId}/members/{uid}
+    // ------------------------------------------------------------------------
+    function isComplexOwner(complexId) {
+      let compPath = /databases/$(database)/documents/complejos/$(complexId);
+      let memPath = /databases/$(database)/documents/complejos/$(complexId)/members/$(request.auth.uid);
+      return isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          complexId is string &&
+          complexId.size() > 0 &&
+          (
+            (exists(compPath) && 'ownerUid' in get(compPath).data && get(compPath).data.ownerUid == request.auth.uid) ||
+            (exists(memPath) && 'role' in get(memPath).data && get(memPath).data.role == 'owner')
+          )
+        )
+      );
+    }
+
+    function isComplexManagerOrOwner(complexId) {
+      let memPath = /databases/$(database)/documents/complejos/$(complexId)/members/$(request.auth.uid);
+      return isComplexOwner(complexId) || (
+        isAuthorizedStagingTester() &&
+        complexId is string &&
+        complexId.size() > 0 &&
+        exists(memPath) &&
+        'role' in get(memPath).data &&
+        get(memPath).data.role == 'manager'
+      );
+    }
+
+    function isActiveComplexMember(complexId) {
+      let compPath = /databases/$(database)/documents/complejos/$(complexId);
+      let memPath = /databases/$(database)/documents/complejos/$(complexId)/members/$(request.auth.uid);
+      return isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          complexId is string &&
+          complexId.size() > 0 &&
+          (
+            (exists(compPath) && 'ownerUid' in get(compPath).data && get(compPath).data.ownerUid == request.auth.uid) ||
+            exists(memPath)
+          )
+        )
+      );
+    }
+
+    function hasComplexAccess(complexId) {
+      return isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          complexId is string &&
+          complexId.size() > 0 &&
+          isActiveComplexMember(complexId) &&
+          isComplexCommerciallyActive(complexId)
+        )
+      );
+    }
+
+    function getDocComplexId(data) {
+      return ('complexId' in data && data.complexId is string && data.complexId.size() > 0)
+        ? data.complexId
+        : null;
+    }
+
+    function canAccessDocComplex(data) {
+      let cId = getDocComplexId(data);
+      return isAuthorizedStagingTester() && cId != null && hasComplexAccess(cId);
+    }
+
+    function getUserDocComplexId(data) {
+      return ('complexId' in data && data.complexId is string && data.complexId.size() > 0)
+        ? data.complexId
+        : null;
+    }
+
+    function canAccessUserDoc(data) {
+      let cId = getUserDocComplexId(data);
+      return isAuthorizedStagingTester() && cId != null && hasComplexAccess(cId);
+    }
+
+    function hasImmutableUserOrigin(newData, oldData) {
+      let oldCId = getUserDocComplexId(oldData);
+      let newCId = getUserDocComplexId(newData);
+      return oldCId != null && newCId == oldCId;
+    }
+
+    // ------------------------------------------------------------------------
+    // Staging Sandbox & Invitation Helpers (Always gated by isAuthorizedStagingTester)
+    // ------------------------------------------------------------------------
+    function isInviteNotExpired(invData) {
+      return !('expiresAt' in invData) ||
+        invData.expiresAt == null ||
+        (invData.expiresAt is timestamp && request.time < invData.expiresAt);
+    }
+
+    function getInviteExpectedRole(invData) {
+      return ('role' in invData && invData.role is string && invData.role.size() > 0)
+        ? invData.role
+        : 'owner';
+    }
+
+    function isTargetComplexUnownedOrOwnedBy(complexId, userId) {
+      let compPath = /databases/$(database)/documents/complejos/$(complexId);
+      return !exists(compPath) ||
+        !('ownerUid' in get(compPath).data) ||
+        get(compPath).data.ownerUid == null ||
+        get(compPath).data.ownerUid == '' ||
+        get(compPath).data.ownerUid == userId;
+    }
+
+    // Permite al tester autorizado vincular su propio complejo sandbox creado atómicamente en Staging
+    function isStagingOwnerSandboxCollaboratorCreate(userId) {
+      let targetCid = request.resource.data.activeComplexId;
+      let compAfter = /databases/$(database)/documents/complejos/$(targetCid);
+      return isAuthorizedStagingTester() &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == userId &&
+        targetCid is string &&
+        targetCid.size() > 0 &&
+        existsAfter(compAfter) &&
+        getAfter(compAfter).data.ownerUid == request.auth.uid &&
+        request.resource.data.complexIds == [targetCid] &&
+        request.resource.data.memberships is list &&
+        request.resource.data.memberships.size() == 1 &&
+        request.resource.data.memberships[0] is map &&
+        request.resource.data.memberships[0].complexId == targetCid &&
+        request.resource.data.memberships[0].role == 'owner';
+    }
+
+    function isStagingOwnerSandboxCollaboratorUpdate(userId) {
+      let targetCid = request.resource.data.activeComplexId;
+      let compAfter = /databases/$(database)/documents/complejos/$(targetCid);
+      let existingIds = ('complexIds' in resource.data && resource.data.complexIds is list) ? resource.data.complexIds : [];
+      let newIds = request.resource.data.complexIds;
+      let oldMem = ('memberships' in resource.data && resource.data.memberships is list) ? resource.data.memberships : [];
+      let newMem = request.resource.data.memberships;
+      return isAuthorizedStagingTester() &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == resource.data.uid &&
+        targetCid is string &&
+        targetCid.size() > 0 &&
+        existsAfter(compAfter) &&
+        getAfter(compAfter).data.ownerUid == request.auth.uid &&
+        newIds is list &&
+        targetCid in newIds &&
+        newIds.hasAll(existingIds) &&
+        newIds.hasOnly(existingIds.concat([targetCid])) &&
+        newMem is list &&
+        (
+          newMem == oldMem ||
+          (
+            newMem.size() == oldMem.size() + 1 &&
+            newMem == oldMem.concat([newMem[oldMem.size()]]) &&
+            newMem[oldMem.size()] is map &&
+            newMem[oldMem.size()].complexId == targetCid &&
+            newMem[oldMem.size()].role == 'owner'
+          )
+        ) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'uid',
+          'email',
+          'name',
+          'memberships',
+          'complexIds',
+          'activeComplexId',
+          'updatedAt'
+        ]);
+    }
+
+    function isLegitimateCollaboratorClaimCreate(userId) {
+      let token = request.resource.data.claimedInvitationToken;
+      let invitePath = /databases/$(database)/documents/saasInvitations/$(token);
+      let invData = get(invitePath).data;
+      let targetCid = invData.complexId;
+      let expectedRole = getInviteExpectedRole(invData);
+      return isAuthorizedStagingTester() &&
+        request.auth.uid == userId &&
+        'claimedInvitationToken' in request.resource.data &&
+        request.resource.data.claimedInvitationToken is string &&
+        request.resource.data.claimedInvitationToken.size() > 0 &&
+        exists(invitePath) &&
+        invData.status == 'pending' &&
+        isInviteNotExpired(invData) &&
+        getAfter(invitePath).data.status == 'claimed' &&
+        getAfter(invitePath).data.claimedByUid == request.auth.uid &&
+        request.resource.data.uid == request.auth.uid &&
+        targetCid is string &&
+        targetCid.size() > 0 &&
+        (expectedRole != 'owner' || isTargetComplexUnownedOrOwnedBy(targetCid, userId)) &&
+        request.resource.data.complexIds == [targetCid] &&
+        request.resource.data.activeComplexId == targetCid &&
+        request.resource.data.memberships is list &&
+        request.resource.data.memberships.size() == 1 &&
+        request.resource.data.memberships[0] is map &&
+        request.resource.data.memberships[0].complexId == targetCid &&
+        request.resource.data.memberships[0].role == expectedRole;
+    }
+
+    function isCollaboratorSelfUpdate(userId) {
+      let oldIds = ('complexIds' in resource.data && resource.data.complexIds is list) ? resource.data.complexIds : [];
+      let newIds = ('complexIds' in request.resource.data && request.resource.data.complexIds is list) ? request.resource.data.complexIds : [];
+      let oldMem = ('memberships' in resource.data && resource.data.memberships is list) ? resource.data.memberships : [];
+      let newMem = ('memberships' in request.resource.data && request.resource.data.memberships is list) ? request.resource.data.memberships : [];
+      return isAuthorizedStagingTester() &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == resource.data.uid &&
+        oldIds.hasAll(newIds) &&
+        oldMem.hasAll(newMem) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'claimedInvitationToken',
+          'claimedMemberInviteToken',
+          'claimedMemberComplexId'
+        ]) &&
+        (
+          !('activeComplexId' in request.resource.data) ||
+          request.resource.data.activeComplexId == '' ||
+          request.resource.data.activeComplexId in newIds
+        );
+    }
+
+    function isLegitimateCollaboratorClaimUpdate(userId) {
+      let token = request.resource.data.claimedInvitationToken;
+      let invitePath = /databases/$(database)/documents/saasInvitations/$(token);
+      let invData = get(invitePath).data;
+      let targetCid = invData.complexId;
+      let expectedRole = getInviteExpectedRole(invData);
+      let existingIds = ('complexIds' in resource.data && resource.data.complexIds is list) ? resource.data.complexIds : [];
+      let newIds = request.resource.data.complexIds;
+      let oldMem = ('memberships' in resource.data && resource.data.memberships is list) ? resource.data.memberships : [];
+      let newMem = request.resource.data.memberships;
+      return isAuthorizedStagingTester() &&
+        request.auth.uid == userId &&
+        'claimedInvitationToken' in request.resource.data &&
+        request.resource.data.claimedInvitationToken is string &&
+        request.resource.data.claimedInvitationToken.size() > 0 &&
+        exists(invitePath) &&
+        invData.status == 'pending' &&
+        isInviteNotExpired(invData) &&
+        getAfter(invitePath).data.status == 'claimed' &&
+        getAfter(invitePath).data.claimedByUid == request.auth.uid &&
+        request.resource.data.uid == resource.data.uid &&
+        targetCid is string &&
+        targetCid.size() > 0 &&
+        (expectedRole != 'owner' || isTargetComplexUnownedOrOwnedBy(targetCid, userId)) &&
+        newIds is list &&
+        targetCid in newIds &&
+        newIds.hasAll(existingIds) &&
+        newIds.hasOnly(existingIds.concat([targetCid])) &&
+        request.resource.data.activeComplexId == targetCid &&
+        newMem is list &&
+        (
+          newMem == oldMem ||
+          (
+            newMem.size() == oldMem.size() + 1 &&
+            newMem == oldMem.concat([newMem[oldMem.size()]]) &&
+            newMem[oldMem.size()] is map &&
+            newMem[oldMem.size()].complexId == targetCid &&
+            newMem[oldMem.size()].role == expectedRole
+          )
+        ) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'memberships',
+          'complexIds',
+          'activeComplexId',
+          'claimedInvitationToken',
+          'updatedAt'
+        ]);
+    }
+
+    function isMemberInviteAuthorizedForComplex(userId, targetCid, inviteToken) {
+      let compPath = /databases/$(database)/documents/complejos/$(targetCid);
+      let memPath = /databases/$(database)/documents/complejos/$(targetCid)/members/$(userId);
+      return isAuthorizedStagingTester() &&
+        targetCid is string &&
+        targetCid.size() > 0 &&
+        inviteToken is string &&
+        inviteToken.size() > 0 &&
+        exists(compPath) &&
+        isDocCommerciallyActive(get(compPath).data) &&
+        'memberInviteEnabled' in get(compPath).data &&
+        get(compPath).data.memberInviteEnabled == true &&
+        'memberInviteToken' in get(compPath).data &&
+        get(compPath).data.memberInviteToken is string &&
+        get(compPath).data.memberInviteToken.size() > 0 &&
+        get(compPath).data.memberInviteToken == inviteToken &&
+        (
+          ('ownerUid' in get(compPath).data && get(compPath).data.ownerUid == userId) ||
+          exists(memPath)
+        );
+    }
+
+    function getMemberInviteExpectedRole(userId, targetCid) {
+      let compPath = /databases/$(database)/documents/complejos/$(targetCid);
+      let memPath = /databases/$(database)/documents/complejos/$(targetCid)/members/$(userId);
+      return (
+        ('ownerUid' in get(compPath).data && get(compPath).data.ownerUid == userId) ||
+        (exists(memPath) && 'role' in get(memPath).data && get(memPath).data.role == 'owner')
+      ) ? 'owner' : (
+        (exists(memPath) && 'role' in get(memPath).data && get(memPath).data.role in ['manager', 'staff'])
+          ? get(memPath).data.role
+          : 'staff'
+      );
+    }
+
+    function isLegitimateMemberInviteClaimCreate(userId) {
+      let targetCid = request.resource.data.claimedMemberComplexId;
+      let inviteToken = request.resource.data.claimedMemberInviteToken;
+      let expectedRole = getMemberInviteExpectedRole(userId, targetCid);
+      return isAuthorizedStagingTester() &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == request.auth.uid &&
+        'claimedMemberInviteToken' in request.resource.data &&
+        'claimedMemberComplexId' in request.resource.data &&
+        isMemberInviteAuthorizedForComplex(userId, targetCid, inviteToken) &&
+        request.resource.data.complexIds == [targetCid] &&
+        request.resource.data.activeComplexId == targetCid &&
+        request.resource.data.memberships is list &&
+        request.resource.data.memberships.size() == 1 &&
+        request.resource.data.memberships[0] is map &&
+        request.resource.data.memberships[0].complexId == targetCid &&
+        request.resource.data.memberships[0].role == expectedRole;
+    }
+
+    function isLegitimateMemberInviteClaimUpdate(userId) {
+      let targetCid = request.resource.data.claimedMemberComplexId;
+      let inviteToken = request.resource.data.claimedMemberInviteToken;
+      let expectedRole = getMemberInviteExpectedRole(userId, targetCid);
+      let existingIds = ('complexIds' in resource.data && resource.data.complexIds is list) ? resource.data.complexIds : [];
+      let newIds = request.resource.data.complexIds;
+      let oldMem = ('memberships' in resource.data && resource.data.memberships is list) ? resource.data.memberships : [];
+      let newMem = request.resource.data.memberships;
+      return isAuthorizedStagingTester() &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == resource.data.uid &&
+        'claimedMemberInviteToken' in request.resource.data &&
+        'claimedMemberComplexId' in request.resource.data &&
+        isMemberInviteAuthorizedForComplex(userId, targetCid, inviteToken) &&
+        newIds is list &&
+        targetCid in newIds &&
+        newIds.hasAll(existingIds) &&
+        newIds.hasOnly(existingIds.concat([targetCid])) &&
+        request.resource.data.activeComplexId == targetCid &&
+        newMem is list &&
+        (
+          newMem == oldMem ||
+          (
+            newMem.size() == oldMem.size() + 1 &&
+            newMem == oldMem.concat([newMem[oldMem.size()]]) &&
+            newMem[oldMem.size()] is map &&
+            newMem[oldMem.size()].complexId == targetCid &&
+            newMem[oldMem.size()].role == expectedRole
+          )
+        ) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'uid',
+          'email',
+          'name',
+          'memberships',
+          'complexIds',
+          'activeComplexId',
+          'claimedMemberInviteToken',
+          'claimedMemberComplexId',
+          'updatedAt'
+        ]);
+    }
+
+    function isCollaboratorOperationalUpdate(complexId) {
+      let touchesInvite = request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        'memberInviteEnabled',
+        'memberInviteToken'
+      ]);
+      let touchesOnlyDeletedPlayerKeys = request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+        'deletedPlayerKeys',
+        'updatedAt'
+      ]) && (!('deletedPlayerKeys' in request.resource.data) || request.resource.data.deletedPlayerKeys is list);
+      return hasComplexAccess(complexId) &&
+        (
+          touchesOnlyDeletedPlayerKeys ||
+          (isActiveComplexMember(complexId) && (touchesInvite ? isComplexOwner(complexId) : isComplexManagerOrOwner(complexId)))
+        ) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'ownerUid',
+          'ownerEmail',
+          'id'
+        ]);
+    }
+
+    function isLegitimateComplexClaimUpdate(complexId) {
+      let token = request.resource.data.claimedInvitationToken;
+      let invitePath = /databases/$(database)/documents/saasInvitations/$(token);
+      let invData = get(invitePath).data;
+      let ownerUnchanged = (
+        (!('ownerUid' in request.resource.data) && !('ownerUid' in resource.data)) ||
+        (
+          'ownerUid' in resource.data &&
+          'ownerUid' in request.resource.data &&
+          request.resource.data.ownerUid == resource.data.ownerUid &&
+          (!('ownerEmail' in resource.data) ? !('ownerEmail' in request.resource.data) : ('ownerEmail' in request.resource.data && request.resource.data.ownerEmail == resource.data.ownerEmail))
+        )
+      );
+      let ownerInitialClaim = (
+        (!('ownerUid' in resource.data) || resource.data.ownerUid == null || resource.data.ownerUid == '') &&
+        (!('role' in invData) || invData.role == 'owner') &&
+        'ownerUid' in request.resource.data &&
+        request.resource.data.ownerUid == request.auth.uid
+      );
+      return isAuthorizedStagingTester() &&
+        'claimedInvitationToken' in request.resource.data &&
+        request.resource.data.claimedInvitationToken is string &&
+        request.resource.data.claimedInvitationToken.size() > 0 &&
+        exists(invitePath) &&
+        invData.complexId == complexId &&
+        invData.status == 'pending' &&
+        isInviteNotExpired(invData) &&
+        getAfter(invitePath).data.status == 'claimed' &&
+        getAfter(invitePath).data.claimedByUid == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'updatedAt',
+          'claimedInvitationToken',
+          'isActivated',
+          'ownerUid',
+          'ownerEmail',
+          'clientStatus',
+          'trialStartedAt',
+          'trialEndsAt'
+        ]) &&
+        (ownerUnchanged || ownerInitialClaim);
+    }
+
+    // ========================================================================
+    // STAGING TESTERS ALLOWLIST (Control de Acceso del Entorno)
+    // ========================================================================
+    match /staging_testers/{testerUid} {
+      // Un usuario autenticado con Google puede consultar SOLO su propio doc
+      // para verificar si está habilitado en Staging; nunca los de otros.
+      allow get: if isVerifiedGoogleUser() && (request.auth.uid == testerUid || isStagingAdmin());
+      allow list: if isStagingAdmin();
+      allow create: if isStagingAdmin() &&
+        isValidId(testerUid) &&
+        isValidStagingTesterWrite(request.resource.data, testerUid);
+      allow update: if isStagingAdmin() &&
+        isValidId(testerUid) &&
+        isValidStagingTesterWrite(request.resource.data, testerUid) &&
+        !(testerUid == request.auth.uid && request.resource.data.enabled == false) &&
+        !(testerUid == request.auth.uid && request.resource.data.role != 'admin');
+      allow delete: if isStagingAdmin() && testerUid != request.auth.uid;
+    }
+
+    // Test connection doc — cerrado a no autorizados
+    match /test/connection {
+      allow read: if isAuthorizedStagingTester();
+    }
+
+    // ------------------------------------------------------------------------
+    // Collaborators Collection (User Profiles & Memberships)
+    // ------------------------------------------------------------------------
+    match /collaborators/{userId} {
+      allow read: if isAuthorizedStagingTester() && (request.auth.uid == userId || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        isStagingOwnerSandboxCollaboratorCreate(userId) ||
+        isLegitimateCollaboratorClaimCreate(userId) ||
+        isLegitimateMemberInviteClaimCreate(userId)
+      );
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        isStagingOwnerSandboxCollaboratorUpdate(userId) ||
+        isCollaboratorSelfUpdate(userId) ||
+        isLegitimateCollaboratorClaimUpdate(userId) ||
+        isLegitimateMemberInviteClaimUpdate(userId)
+      );
+      allow delete: if isAuthorizedStagingTester() && (isStagingAdmin() || request.auth.uid == userId);
+    }
+
+    // ------------------------------------------------------------------------
+    // SaaS Invitations (Bloqueado por completo a usuarios no autorizados)
+    // ------------------------------------------------------------------------
+    match /saasInvitations/{token} {
+      allow get, list: if isAuthorizedStagingTester();
+      allow create: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          'complexId' in request.resource.data &&
+          request.resource.data.complexId is string &&
+          request.resource.data.complexId.size() > 0 &&
+          isComplexOwner(request.resource.data.complexId) &&
+          request.resource.data.status == 'pending' &&
+          request.resource.data.token == token
+        )
+      );
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          resource.data.status == 'pending' &&
+          isInviteNotExpired(resource.data) &&
+          request.resource.data.status == 'claimed' &&
+          request.resource.data.claimedByUid == request.auth.uid &&
+          request.resource.data.claimedAt == request.time &&
+          (!('claimedByEmail' in request.resource.data) || request.resource.data.claimedByEmail is string) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status',
+            'claimedByUid',
+            'claimedByEmail',
+            'claimedAt'
+          ]) &&
+          request.resource.data.complexId == resource.data.complexId &&
+          request.resource.data.token == resource.data.token
+        )
+      );
+      allow delete: if isStagingAdmin();
+    }
+
+    // ------------------------------------------------------------------------
+    // Complejos Collection (Cerrado a no autorizados; sandbox libre para testers)
+    // ------------------------------------------------------------------------
+    match /complejos/{complexId} {
+      allow get, list: if isAuthorizedStagingTester();
+      allow create: if isAuthorizedStagingTester() &&
+        isValidId(complexId) &&
+        (
+          isStagingAdmin() ||
+          (
+            request.resource.data.ownerUid == request.auth.uid &&
+            request.resource.data.isActivated == true
+          )
+        );
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        isCollaboratorOperationalUpdate(complexId) ||
+        isLegitimateComplexClaimUpdate(complexId)
+      );
+      allow delete: if isAuthorizedStagingTester() && (isStagingAdmin() || isComplexOwner(complexId));
+
+      match /members/{memberUid} {
+        allow get: if isAuthorizedStagingTester() && (request.auth.uid == memberUid || hasComplexAccess(complexId) || isStagingAdmin());
+        allow list: if isAuthorizedStagingTester() && (hasComplexAccess(complexId) || isStagingAdmin());
+        allow create: if isAuthorizedStagingTester() && (
+          isStagingAdmin() ||
+          isComplexOwner(complexId) ||
+          (
+            request.auth.uid == memberUid &&
+            request.resource.data.uid == request.auth.uid &&
+            existsAfter(/databases/$(database)/documents/complejos/$(complexId)) &&
+            getAfter(/databases/$(database)/documents/complejos/$(complexId)).data.ownerUid == request.auth.uid &&
+            request.resource.data.role == 'owner'
+          ) ||
+          (
+            request.auth.uid == memberUid &&
+            request.resource.data.uid == request.auth.uid &&
+            exists(/databases/$(database)/documents/complejos/$(complexId)) &&
+            'memberInviteEnabled' in get(/databases/$(database)/documents/complejos/$(complexId)).data &&
+            get(/databases/$(database)/documents/complejos/$(complexId)).data.memberInviteEnabled == true &&
+            'memberInviteToken' in get(/databases/$(database)/documents/complejos/$(complexId)).data &&
+            get(/databases/$(database)/documents/complejos/$(complexId)).data.memberInviteToken is string &&
+            get(/databases/$(database)/documents/complejos/$(complexId)).data.memberInviteToken.size() > 0 &&
+            'inviteToken' in request.resource.data &&
+            request.resource.data.inviteToken is string &&
+            request.resource.data.inviteToken.size() > 0 &&
+            get(/databases/$(database)/documents/complejos/$(complexId)).data.memberInviteToken == request.resource.data.inviteToken &&
+            request.resource.data.role == 'staff' &&
+            request.resource.data.keys().hasAll(['uid', 'role', 'inviteToken']) &&
+            request.resource.data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'inviteToken', 'joinedAt'])
+          ) ||
+          (
+            request.auth.uid == memberUid &&
+            request.resource.data.uid == request.auth.uid &&
+            'inviteToken' in request.resource.data &&
+            request.resource.data.inviteToken is string &&
+            request.resource.data.inviteToken.size() > 0 &&
+            exists(/databases/$(database)/documents/saasInvitations/$(request.resource.data.inviteToken)) &&
+            get(/databases/$(database)/documents/saasInvitations/$(request.resource.data.inviteToken)).data.complexId == complexId &&
+            get(/databases/$(database)/documents/saasInvitations/$(request.resource.data.inviteToken)).data.status == 'pending' &&
+            isInviteNotExpired(get(/databases/$(database)/documents/saasInvitations/$(request.resource.data.inviteToken)).data) &&
+            getAfter(/databases/$(database)/documents/saasInvitations/$(request.resource.data.inviteToken)).data.status == 'claimed' &&
+            getAfter(/databases/$(database)/documents/saasInvitations/$(request.resource.data.inviteToken)).data.claimedByUid == request.auth.uid &&
+            request.resource.data.keys().hasAll(['uid', 'role', 'inviteToken']) &&
+            request.resource.data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'inviteToken', 'joinedAt']) &&
+            (
+              (
+                getInviteExpectedRole(get(/databases/$(database)/documents/saasInvitations/$(request.resource.data.inviteToken)).data) == 'owner' &&
+                isTargetComplexUnownedOrOwnedBy(complexId, request.auth.uid) &&
+                request.resource.data.role == 'owner'
+              ) ||
+              (
+                getInviteExpectedRole(get(/databases/$(database)/documents/saasInvitations/$(request.resource.data.inviteToken)).data) != 'owner' &&
+                request.resource.data.role in ['manager', 'staff']
+              )
+            )
+          )
+        );
+        allow update, delete: if isAuthorizedStagingTester() && (isStagingAdmin() || isComplexOwner(complexId));
+      }
+
+      match /fcm_tokens/{tokenId} {
+        allow read, write: if isAuthorizedStagingTester() && (isStagingAdmin() || hasComplexAccess(complexId));
+      }
+
+      match /payment_obligations/{obligationId} {
+        allow read: if isAuthorizedStagingTester() && (isStagingAdmin() || hasComplexAccess(complexId));
+        allow write: if isStagingAdmin();
+
+        match /transactions/{txId} {
+          allow read: if isAuthorizedStagingTester() && (isStagingAdmin() || hasComplexAccess(complexId));
+          allow write: if isStagingAdmin();
+        }
+      }
+
+      match /payments/{paymentId} {
+        allow read, write: if false;
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // Operational Collections (Gated strictly by isAuthorizedStagingTester + hasComplexAccess)
+    // ------------------------------------------------------------------------
+    match /bookings/{bookingId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (getDocComplexId(resource.data) != null && isComplexManagerOrOwner(getDocComplexId(resource.data)))
+      );
+    }
+
+    match /matches/{matchId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (getDocComplexId(resource.data) != null && isComplexManagerOrOwner(getDocComplexId(resource.data)))
+      );
+    }
+
+    match /turnos/{turnoId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (getDocComplexId(resource.data) != null && isComplexManagerOrOwner(getDocComplexId(resource.data)))
+      );
+    }
+
+    match /users/{userId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessUserDoc(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessUserDoc(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessUserDoc(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessUserDoc(resource.data) &&
+          canAccessUserDoc(request.resource.data) &&
+          hasImmutableUserOrigin(request.resource.data, resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (canAccessUserDoc(resource.data) || isStagingAdmin());
+    }
+
+    match /complex_user_directory/{docId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+    }
+
+    match /complex_user_stats_buckets/{docId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+    }
+
+    match /complex_user_stats_members/{docId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+    }
+
+    match /products/{productId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+    }
+
+    match /inventory_movements/{movementId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isStagingAdmin();
+      allow delete: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+    }
+
+    match /batches/{batchId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+    }
+
+    match /complex_counters/{complexId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || isStagingAdmin() || hasComplexAccess(complexId));
+      allow list: if isStagingAdmin();
+      allow create, update: if isAuthorizedStagingTester() && (isStagingAdmin() || hasComplexAccess(complexId));
+      allow delete: if isStagingAdmin();
+    }
+
+    match /idempotency_keys/{key} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || isStagingAdmin() || canAccessDocComplex(resource.data));
+      allow list: if isStagingAdmin();
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+    }
+
+    match /operations/{operationId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (getDocComplexId(resource.data) != null && isComplexManagerOrOwner(getDocComplexId(resource.data)))
+      );
+    }
+
+    match /financial_movements/{movementId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (getDocComplexId(resource.data) != null && isComplexManagerOrOwner(getDocComplexId(resource.data)))
+      );
+    }
+
+    match /transactions/{transactionId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow list: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (getDocComplexId(resource.data) != null && isComplexManagerOrOwner(getDocComplexId(resource.data)))
+      );
+    }
+
+    match /booking_locks/{lockId} {
+      allow get: if isAuthorizedStagingTester() && (resource == null || isStagingAdmin() || canAccessDocComplex(resource.data));
+      allow list: if isStagingAdmin();
+      allow create: if isAuthorizedStagingTester() && (canAccessDocComplex(request.resource.data) || isStagingAdmin());
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        (
+          canAccessDocComplex(resource.data) &&
+          canAccessDocComplex(request.resource.data) &&
+          getDocComplexId(request.resource.data) == getDocComplexId(resource.data)
+        )
+      );
+      allow delete: if isAuthorizedStagingTester() && (canAccessDocComplex(resource.data) || isStagingAdmin());
+    }
+
+    match /support_tickets/{ticketId} {
+      allow read: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        canAccessDocComplex(resource.data) ||
+        resource.data.createdByUid == request.auth.uid
+      );
+      allow create: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        canAccessDocComplex(request.resource.data) ||
+        !('complexId' in request.resource.data) ||
+        request.resource.data.complexId == null ||
+        request.resource.data.complexId == ''
+      );
+      allow update: if isAuthorizedStagingTester() && (
+        isStagingAdmin() ||
+        canAccessDocComplex(resource.data) ||
+        resource.data.createdByUid == request.auth.uid
+      );
+      allow delete: if isStagingAdmin();
+    }
+
+    match /settings/{docId} {
+      allow read: if isAuthorizedStagingTester();
+      allow write: if isStagingAdmin();
+    }
+
+    match /payment_obligations/{obligationId} {
+      allow read: if isAuthorizedStagingTester() && (isStagingAdmin() || canAccessDocComplex(resource.data));
+      allow write: if isStagingAdmin();
+    }
+
+    // ------------------------------------------------------------------------
+    // Colecciones exclusivas de ERP/Producción — aisladas / bloqueadas en Staging
+    // ------------------------------------------------------------------------
+    match /admins/{adminId} {
+      allow read, write: if false;
+      match /{document=**} {
+        allow read, write: if false;
+      }
+    }
+
+    match /crm_users/{crmUserId} {
+      allow read, write: if false;
+    }
+
+    match /activities/{activityId} {
+      allow read, write: if false;
+    }
+
+    match /business_payments/{paymentId} {
+      allow read, write: if false;
+    }
+
+    match /jogo_crm/{clientId} {
+      allow read, write: if false;
+    }
+
+    match /funnel_analytics/{docId} {
+      allow read, write: if false;
+    }
+
+    match /payment_transactions/{txId} {
+      allow read, write: if false;
+    }
+  }
+}

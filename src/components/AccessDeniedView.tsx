@@ -1,6 +1,7 @@
-import React from 'react';
-import { ArrowLeft, MessageCircle, Mail, AlertTriangle, ShieldAlert, CreditCard, FileDown, Lock } from 'lucide-react';
+import React, { useState } from 'react';
+import { ArrowLeft, MessageCircle, Mail, AlertTriangle, ShieldAlert, CreditCard, FileDown, Lock, Copy, Check } from 'lucide-react';
 import { useFirebase } from './FirebaseContext';
+import { APP_BRANDING } from '../lib/appBranding';
 import type { BillingConfig, WeeklyPaymentObligation } from '../lib/weeklyBilling';
 import { formatDDMM, formatCurrencyARS, downloadWeeklyBillingPdf, getPaymentWhatsAppUrl } from '../lib/weeklyBilling';
 
@@ -49,7 +50,155 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
   complexName = 'Mi Complejo',
   onOpenPayModal
 }) => {
-  const { user, logout, signInWithGoogle, billingConfig: contextBillingConfig } = useFirebase();
+  const {
+    user,
+    logout,
+    signInWithGoogle,
+    billingConfig: contextBillingConfig,
+    environmentAccessDeniedReason,
+  } = useFirebase();
+  const [uidCopied, setUidCopied] = useState(false);
+
+  if (APP_BRANDING.isStaging) {
+    const reasonTitle =
+      environmentAccessDeniedReason === 'revoked'
+        ? 'Tu acceso fue revocado'
+        : environmentAccessDeniedReason === 'email_mismatch'
+          ? 'Correo no coincidente'
+          : environmentAccessDeniedReason === 'email_unverified'
+            ? 'Correo sin verificar'
+            : 'Cuenta no habilitada en Jogo Test';
+
+    const reasonDescription =
+      environmentAccessDeniedReason === 'revoked'
+        ? 'Esta cuenta tenía acceso a Staging, pero fue deshabilitada por un administrador de Jogo Test.'
+        : environmentAccessDeniedReason === 'email_mismatch'
+          ? 'El correo autenticado en Google no coincide con la habilitación registrada en Staging.'
+          : environmentAccessDeniedReason === 'email_unverified'
+            ? 'Necesitás una cuenta Google con correo electrónico verificado para operar en Staging.'
+            : 'Solo las cuentas Google previamente autorizadas pueden operar en el entorno Jogo Test.';
+
+    const handleCopyUid = () => {
+      if (!user?.uid) return;
+      try {
+        navigator.clipboard?.writeText(user.uid);
+        setUidCopied(true);
+        setTimeout(() => setUidCopied(false), 2000);
+      } catch {}
+    };
+
+    return (
+      <div className="min-h-screen w-full bg-white text-gray-900 flex flex-col justify-between selection:bg-[#129D44] selection:text-white">
+        <header className="w-full max-w-xl mx-auto px-6 pt-6 sm:pt-8 flex items-center justify-between">
+          <button
+            type="button"
+            onClick={logout}
+            aria-label="Cerrar sesión"
+            className="p-2 -ml-2 rounded-full text-gray-700 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-6 h-6" />
+          </button>
+
+          <div className="bg-white border border-gray-200 rounded-2xl p-1.5 shadow-xs flex items-center justify-center">
+            <img
+              src={APP_BRANDING.headerIconSrc}
+              onError={(e) => {
+                const target = e.currentTarget;
+                const fallback = APP_BRANDING.headerIconFallbacks[0];
+                if (fallback && !target.src.includes(fallback)) {
+                  target.src = fallback;
+                }
+              }}
+              alt="Jogo"
+              className="w-8 h-8 rounded-lg object-contain"
+            />
+          </div>
+        </header>
+
+        <main className="w-full max-w-md mx-auto px-6 py-8 flex-1 flex flex-col items-center justify-center text-center">
+          <div className="w-20 h-20 rounded-full bg-[#DE5B5B]/10 flex items-center justify-center text-[#DE5B5B] mb-5">
+            <Lock className="w-9 h-9 stroke-[2.2]" />
+          </div>
+
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-gray-900 tracking-tight mb-2">
+            {reasonTitle}
+          </h1>
+          <p className="text-sm text-gray-600 leading-relaxed mb-6">
+            {reasonDescription}
+          </p>
+
+          <div className="w-full space-y-3 mb-6 text-left bg-gray-50/80 p-4 rounded-2xl border border-gray-100">
+            {user?.email && (
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                  Cuenta Google actual
+                </div>
+                <div className="text-xs font-semibold text-gray-800 break-all mt-0.5">
+                  {user.email}
+                </div>
+              </div>
+            )}
+            {user?.uid && (
+              <div className="pt-2 border-t border-gray-200/70">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                  UID para habilitación en Staging
+                </div>
+                <div className="mt-1 flex items-center justify-between gap-2 bg-white border border-gray-200 rounded-xl px-2.5 py-1.5">
+                  <code className="text-[11px] font-mono text-gray-700 truncate">
+                    {user.uid}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={handleCopyUid}
+                    className="shrink-0 inline-flex items-center gap-1 text-[11px] font-semibold text-[#129D44] hover:underline cursor-pointer"
+                  >
+                    {uidCopied ? <Check size={13} /> : <Copy size={13} />}
+                    <span>{uidCopied ? 'Copiado' : 'Copiar'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+            <p className="text-[11px] text-gray-500 leading-relaxed pt-1">
+              El acceso a Jogo Test se gestiona de forma independiente de Producción y no realiza consultas ni lecturas sin autorización previa.
+            </p>
+          </div>
+
+          <div className="w-full space-y-2.5">
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await logout();
+                  await signInWithGoogle();
+                } catch (err) {
+                  console.error('Error switching Google account in Staging:', err);
+                }
+              }}
+              className="w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm flex items-center justify-center gap-3 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99]"
+            >
+              <div className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0 shadow-xs">
+                <GoogleIcon />
+              </div>
+              <span>Probar con otra cuenta Google</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={logout}
+              className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 transition-colors cursor-pointer"
+            >
+              Cerrar sesión
+            </button>
+          </div>
+        </main>
+
+        <footer className="w-full text-center py-5 text-[11px] text-gray-400">
+          {APP_BRANDING.appName} — Entorno de pruebas aislado
+        </footer>
+      </div>
+    );
+  }
+
   const billingConfig = propBillingConfig || contextBillingConfig;
   const effectiveBillingConfig = billingConfig;
 

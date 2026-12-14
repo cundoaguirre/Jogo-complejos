@@ -126,14 +126,20 @@ export interface RetentionCohortRow {
   monthKey: string;
   month: string;
   newUsers: number;
-  m1: number;
-  m2: number;
-  m3: number;
+  m1: number | null;
+  m2: number | null;
+  m3: number | null;
   m4?: number | null;
-  m1Count?: number;
-  m2Count?: number;
-  m3Count?: number;
+  m1Count?: number | null;
+  m2Count?: number | null;
+  m3Count?: number | null;
   m4Count?: number | null;
+}
+
+function resolveCurrentMonthKeyInTimeZone(tz: string, now?: Date): string {
+  const nowRef = now instanceof Date && Number.isFinite(now.getTime()) ? now : new Date();
+  const todayYmd = extractCalendarYmdInTimeZone(nowRef, tz);
+  return todayYmd ? todayYmd.slice(0, 7) : nowRef.toISOString().slice(0, 7);
 }
 
 /**
@@ -142,13 +148,16 @@ export interface RetentionCohortRow {
  * - Soporta usuarios con `created_at` / `acquisitionDate` / `createdAt`.
  * - Soporta reservas canónicas y reservas legacy sin campo `date` (`operationalDate`, `startAt`, `start_time`, `startTime`).
  * - Evalúa `YYYY-MM` en la zona horaria canónica del complejo (`TemporalContext`).
+ * - Devuelve `null` para meses futuros aún no transcurridos y `0` para retención 0% real.
  */
 export function computeRetentionCohorts(
   userList: ReadonlyArray<User>,
   bookingList: ReadonlyArray<Match>,
-  temporalContext?: TemporalContext
+  temporalContext?: TemporalContext,
+  now: Date = new Date()
 ): RetentionCohortRow[] {
   const tz = resolveTemporalTimeZone(temporalContext);
+  const currentMonthKey = resolveCurrentMonthKeyInTimeZone(tz, now);
   const monthNames = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
   const cohortsMap: Record<
     string,
@@ -218,18 +227,33 @@ export function computeRetentionCohorts(
       if (months.includes(m4Key)) m4Count++;
     });
 
+    const resolveCell = (targetMonthKey: string, count: number) => {
+      if (currentMonthKey && targetMonthKey > currentMonthKey) {
+        return { pct: null, count: null };
+      }
+      return {
+        pct: c.newUsers > 0 ? Math.round((count / c.newUsers) * 100) : 0,
+        count,
+      };
+    };
+
+    const m1Cell = resolveCell(m1Key, m1Count);
+    const m2Cell = resolveCell(m2Key, m2Count);
+    const m3Cell = resolveCell(m3Key, m3Count);
+    const m4Cell = resolveCell(m4Key, m4Count);
+
     return {
       monthKey: c.monthKey,
       month: c.month,
       newUsers: c.newUsers,
-      m1: c.newUsers > 0 ? Math.round((m1Count / c.newUsers) * 100) : 0,
-      m2: c.newUsers > 0 ? Math.round((m2Count / c.newUsers) * 100) : 0,
-      m3: c.newUsers > 0 ? Math.round((m3Count / c.newUsers) * 100) : 0,
-      m4: c.newUsers > 0 ? Math.round((m4Count / c.newUsers) * 100) : 0,
-      m1Count,
-      m2Count,
-      m3Count,
-      m4Count,
+      m1: m1Cell.pct,
+      m2: m2Cell.pct,
+      m3: m3Cell.pct,
+      m4: m4Cell.pct,
+      m1Count: m1Cell.count,
+      m2Count: m2Cell.count,
+      m3Count: m3Cell.count,
+      m4Count: m4Cell.count,
     };
   });
 
@@ -242,12 +266,15 @@ export function computeRetentionCohorts(
  * - Contabiliza usuarios válidos pertenecientes al complejo (`registered` y `derived`, excluyendo ocultos).
  * - Usa fecha de alta canónica (`statsRegYmd` / `acquisitionDate` / `createdAtMs` / `firstPlayedYmd`).
  * - Extrae actividad mensual desde `bookingSummaries` en la zona horaria canónica del complejo.
+ * - Devuelve `null` para meses futuros aún no transcurridos y `0` para retención 0% real.
  */
 export function computeRetentionCohortsFromDirectory(
   directoryDocs: ReadonlyArray<ComplexUserDirectoryDoc>,
-  temporalContext?: TemporalContext
+  temporalContext?: TemporalContext,
+  now: Date = new Date()
 ): RetentionCohortRow[] {
   const tz = resolveTemporalTimeZone(temporalContext);
+  const currentMonthKey = resolveCurrentMonthKeyInTimeZone(tz, now);
   const monthNames = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
   const cohortsMap: Record<
     string,
@@ -332,18 +359,33 @@ export function computeRetentionCohortsFromDirectory(
       if (months.has(m4Key)) m4Count += 1;
     }
 
+    const resolveCell = (targetMonthKey: string, count: number) => {
+      if (currentMonthKey && targetMonthKey > currentMonthKey) {
+        return { pct: null, count: null };
+      }
+      return {
+        pct: c.newUsers > 0 ? Math.round((count / c.newUsers) * 100) : 0,
+        count,
+      };
+    };
+
+    const m1Cell = resolveCell(m1Key, m1Count);
+    const m2Cell = resolveCell(m2Key, m2Count);
+    const m3Cell = resolveCell(m3Key, m3Count);
+    const m4Cell = resolveCell(m4Key, m4Count);
+
     return {
       monthKey: c.monthKey,
       month: c.month,
       newUsers: c.newUsers,
-      m1: c.newUsers > 0 ? Math.round((m1Count / c.newUsers) * 100) : 0,
-      m2: c.newUsers > 0 ? Math.round((m2Count / c.newUsers) * 100) : 0,
-      m3: c.newUsers > 0 ? Math.round((m3Count / c.newUsers) * 100) : 0,
-      m4: c.newUsers > 0 ? Math.round((m4Count / c.newUsers) * 100) : 0,
-      m1Count,
-      m2Count,
-      m3Count,
-      m4Count,
+      m1: m1Cell.pct,
+      m2: m2Cell.pct,
+      m3: m3Cell.pct,
+      m4: m4Cell.pct,
+      m1Count: m1Cell.count,
+      m2Count: m2Cell.count,
+      m3Count: m3Cell.count,
+      m4Count: m4Cell.count,
     };
   });
 
@@ -595,6 +637,8 @@ export async function fetchDirectoryCohortUsers(
         });
       }
 
+      const completeness: AnalyticsBookingsCompleteness = cursor ? 'partial' : 'complete';
+
       return {
         directoryDocs,
         metrics: {
@@ -602,7 +646,7 @@ export async function fetchDirectoryCohortUsers(
           pagesFetched,
           userCount: directoryDocs.length,
           fromCache: false,
-          completeness: 'complete',
+          completeness,
           usedOverflowPagination: pagesFetched > 1,
         },
       };

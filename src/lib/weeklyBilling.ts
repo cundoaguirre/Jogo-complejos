@@ -11,7 +11,7 @@
  */
 
 import { collection, doc, onSnapshot, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { db } from './firebase';
+import { db, FIREBASE_ENVIRONMENT } from './firebase';
 import { SUPPORT_CONFIG } from '../config/support';
 import {
   addDaysToYmd,
@@ -1297,8 +1297,26 @@ export function evaluateBillingNoticeState(
   complexDoc: any,
   obligations: WeeklyPaymentObligation[],
   now: Date = new Date(),
-  subcollectionObligations: any[] = []
+  subcollectionObligations: any[] = [],
+  environment: 'staging' | 'production' = FIREBASE_ENVIRONMENT
 ): BillingNoticeState {
+  if (environment === 'staging') {
+    return {
+      type: null,
+      noticeTrack: null,
+      obligation: null,
+      trialDaysRemaining: null,
+      isBlockedByDebt: false,
+      blockingObligation: null,
+      totalDebt: 0,
+      totalOverdueDebt: 0,
+      unpaidObligations: [],
+      overdueObligations: [],
+      subscriptionObligations: [],
+      commissionObligations: [],
+    };
+  }
+
   const commissionObligations = (obligations || []).filter(o => o.track !== 'subscription');
   const subscriptionObligations = extractSubscriptionObligations(
     complexId,

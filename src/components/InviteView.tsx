@@ -9,6 +9,7 @@ import {
 import { signInWithPopup, signInWithRedirect, getRedirectResult } from 'firebase/auth';
 import { auth, googleProvider } from '../lib/firebase';
 import { useFirebase } from './FirebaseContext';
+import { APP_BRANDING } from '../lib/appBranding';
 import { validateSaasInvitation, claimSaasInvitation, InvitationValidationResult } from '../lib/invitations';
 
 interface InviteViewProps {
@@ -44,7 +45,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
   onSuccess,
   onNavigateHome
 }) => {
-  const { user, reloadCollaboratorData, logout } = useFirebase();
+  const { user, environmentAccessStatus, reloadCollaboratorData, logout } = useFirebase();
 
   const [loading, setLoading] = useState(true);
   const [validation, setValidation] = useState<InvitationValidationResult | null>(null);
@@ -55,8 +56,17 @@ export const InviteView: React.FC<InviteViewProps> = ({
   const [claimSuccess, setClaimSuccess] = useState<boolean>(false);
   const [legalModal, setLegalModal] = useState<'terms' | 'privacy' | null>(null);
 
-  // Validate invitation token and fetch complex name on load
+  const isStagingAwaitingAuth =
+    APP_BRANDING.isStaging && (!user || environmentAccessStatus !== 'authorized');
+
+  // Validate invitation token and fetch complex name on load (never read Firestore in Staging without authorization)
   useEffect(() => {
+    if (isStagingAwaitingAuth) {
+      setLoading(false);
+      setValidation(null);
+      return;
+    }
+
     let isMounted = true;
     const checkToken = async () => {
       setLoading(true);
@@ -82,7 +92,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [token]);
+  }, [token, isStagingAwaitingAuth]);
 
   // Handle return from signInWithRedirect (mobile/PWA browsers where popups are blocked)
   useEffect(() => {
@@ -91,6 +101,9 @@ export const InviteView: React.FC<InviteViewProps> = ({
       try {
         const res = await getRedirectResult(auth);
         if (!active || !res?.user) return;
+        if (APP_BRANDING.isStaging && environmentAccessStatus !== 'authorized') {
+          return;
+        }
         setIsClaiming(true);
         const claimResult = await claimSaasInvitation(token, res.user, validation?.documentId);
         if (!active) return;
@@ -112,7 +125,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
     return () => {
       active = false;
     };
-  }, [token]);
+  }, [token, environmentAccessStatus]);
 
   // Handle Google Login & Claim flow
   const handleAction = async () => {
@@ -165,9 +178,17 @@ export const InviteView: React.FC<InviteViewProps> = ({
       } finally {
         setIsSigningIn(false);
       }
+
+      // In Staging, pause here so FirebaseContext verifies staging_testers before any claim attempt
+      if (APP_BRANDING.isStaging) {
+        return;
+      }
     }
 
     if (!targetUser) return;
+    if (APP_BRANDING.isStaging && environmentAccessStatus !== 'authorized') {
+      return;
+    }
 
     // 2. Claim invitation with current user
     setIsClaiming(true);
@@ -262,21 +283,38 @@ export const InviteView: React.FC<InviteViewProps> = ({
           <ArrowLeft size={24} strokeWidth={2.2} className="text-white" />
         </button>
 
-        {/* Zona superior: Logo oficial de Jogo en blanco (125px, centrado) */}
+        {/* Zona superior: Logo dependiente del entorno */}
         <div className="pt-[56px] pb-[18px] flex justify-center items-center w-full">
-          <img
-            src="/assets/aistudio/Photoroom-20261027_123311_8fbc6431.png"
-            onError={(e) => {
-              const target = e.currentTarget;
-              if (!target.src.includes('jogo-logo-white.png')) {
-                target.src = '/assets/jogo-logo-white.png';
-              } else if (!target.src.includes('logo-white.png')) {
-                target.src = '/logo-white.png';
-              }
-            }}
-            alt="Jogo"
-            className="w-[125px] h-auto object-contain mx-auto select-none pointer-events-none drop-shadow-xs"
-          />
+          {APP_BRANDING.loginLogoHasWhiteCard ? (
+            <div className="bg-white rounded-2xl p-3.5 shadow-lg flex items-center justify-center">
+              <img
+                src={APP_BRANDING.loginLogoSrc}
+                onError={(e) => {
+                  const target = e.currentTarget;
+                  const fallback = APP_BRANDING.loginLogoFallbacks[0];
+                  if (fallback && !target.src.includes(fallback)) {
+                    target.src = fallback;
+                  }
+                }}
+                alt="Jogo"
+                className="w-[104px] h-auto object-contain mx-auto select-none pointer-events-none"
+              />
+            </div>
+          ) : (
+            <img
+              src={APP_BRANDING.loginLogoSrc}
+              onError={(e) => {
+                const target = e.currentTarget;
+                if (!target.src.includes('jogo-logo-white.png')) {
+                  target.src = '/assets/jogo-logo-white.png';
+                } else if (!target.src.includes('logo-white.png')) {
+                  target.src = '/logo-white.png';
+                }
+              }}
+              alt={APP_BRANDING.appName}
+              className="w-[125px] h-auto object-contain mx-auto select-none pointer-events-none drop-shadow-xs"
+            />
+          )}
         </div>
 
         {/* Bloque Central de Textos (gap uniforme de 18px entre elementos y mayor separación con la tarjeta inferior) */}
@@ -313,7 +351,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
           {/* Bloque 3: Línea de bienvenida con nombre dinámico del complejo */}
           {!(validation?.isMemberInvite || token.startsWith('member-')) && (
             <p translate="no" className="notranslate text-[19px] sm:text-[20px] leading-[1.2] tracking-[-0.015em] font-normal text-white">
-              <span>Bienvenido a Jogo, </span><span className="font-extrabold text-white">{displayComplexName}.</span>
+              <span>{`Bienvenido a ${APP_BRANDING.appName}, `}</span>
+              <span className="font-extrabold text-white">{displayComplexName || (APP_BRANDING.isStaging ? 'tu entorno de pruebas' : '')}.</span>
             </p>
           )}
 
@@ -394,7 +433,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
                   onClick={onNavigateHome}
                   className="w-full mt-[16px] h-[48px] sm:h-[52px] rounded-full bg-gray-900 hover:bg-black text-white font-semibold text-sm transition-colors cursor-pointer shadow-xs"
                 >
-                  Ir al inicio de Jogo
+                  {`Ir al inicio de ${APP_BRANDING.appName}`}
                 </button>
               ) : (
                 <div className="w-full">

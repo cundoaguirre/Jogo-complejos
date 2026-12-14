@@ -1651,3 +1651,68 @@ test('Stage 7 Medición reproducible de lecturas (12 escenarios): UserDetailModa
     escenario12_cambioSedeB: { docsEnSedeB: sc12.bookings.length, fromCache: sc12.metrics.fromCache },
   });
 });
+
+test('Stage 7 UserDetailModal acotado: pagina campo individual >fastLimit sin truncar y resuelve players[] por canonicalId/teléfono string', async () => {
+  resetStage7State();
+
+  const playerBookings: SeedDoc[] = Array.from({ length: 55 }, (_, i) => ({
+    id: `pb_${String(i).padStart(3, '0')}`,
+    data: {
+      complexId: 'comp_player_pag',
+      userId: 'u_frequent',
+      date: '2026-10-10',
+      startTime: '19:00',
+      status: 'jugado',
+      price: 15000,
+    },
+  }));
+  const env = createStage7MockEnvironment({ bookings: playerBookings });
+
+  const boundedRes = await fetchUserDetailBookings({
+    complexId: 'comp_player_pag',
+    player: { id: 'u_frequent', canonicalId: 'canon_freq' },
+    fastLimit: 25,
+    pageSize: 20,
+    adapter: env.bookingAdapter,
+  });
+
+  assert.equal(boundedRes.metrics.strategy, 'player_bounded_queries');
+  assert.equal(boundedRes.metrics.usedOverflowPagination, true);
+  assert.equal(boundedRes.bookings.length, 55);
+  assert.equal(new Set(boundedRes.bookings.map((b) => b.id)).size, 55);
+
+  // Con caché FULL_COMPLEX cálida, recordMatchesPlayerBookingKeys debe detectar canonicalId y strings en players[]
+  resetStage7State();
+  storeCrmComplexBookingsCache({
+    complexId: 'comp_player_cache',
+    rawDocs: [
+      {
+        id: 'bk_guest_canon',
+        complexId: 'comp_player_cache',
+        userId: 'host_a',
+        date: '2026-10-11',
+        status: 'jugado',
+        players: [{ canonicalId: 'canon_target', name: 'Compañero' }],
+      },
+      {
+        id: 'bk_guest_str_phone',
+        complexId: 'comp_player_cache',
+        userId: 'host_b',
+        date: '2026-10-12',
+        status: 'jugado',
+        players: ['+54 9 11 5555-8888'],
+      },
+    ],
+  });
+  const cachedPlayerRes = await fetchUserDetailBookings({
+    complexId: 'comp_player_cache',
+    player: { id: 'u_target', canonicalId: 'canon_target', phone: '1155558888' },
+    adapter: env.bookingAdapter,
+  });
+  assert.equal(cachedPlayerRes.metrics.fromCache, true);
+  assert.deepEqual(
+    cachedPlayerRes.bookings.map((b) => b.id).sort(),
+    ['bk_guest_canon', 'bk_guest_str_phone']
+  );
+});
+

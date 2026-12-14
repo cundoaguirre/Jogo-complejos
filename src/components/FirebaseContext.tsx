@@ -8,13 +8,19 @@ import {
   browserLocalPersistence
 } from 'firebase/auth';
 import { doc, getDoc, onSnapshot, setDoc, updateDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
-import { auth, googleProvider, testConnection, db } from '../lib/firebase';
+import { auth, googleProvider, testConnection, db, FIREBASE_ENVIRONMENT } from '../lib/firebase';
 import { subscribeToComplejoDoc } from '../lib/firestoreSync';
 import {
   parseTrialExpiration,
   isComplexCommerciallyAuthorized,
   isAiStudioOrLocalOrigin
 } from '../lib/invitations';
+import {
+  subscribeEnvironmentAccess,
+  type EnvironmentAccessDeniedReason,
+  type EnvironmentAccessStatus,
+} from '../lib/environmentAccess';
+import { ensureStagingSandboxComplex } from '../lib/stagingSandbox';
 import type { ComplexMembership, CollaboratorProfile, ComplexClientStatus, ComplexUserRole } from '../types';
 import type { BillingConfig } from '../lib/weeklyBilling';
 import { DEFAULT_BILLING_CONFIG, subscribeBillingConfig } from '../lib/weeklyBilling';
@@ -38,6 +44,9 @@ interface FirebaseContextType {
   user: FirebaseUser | null;
   loading: boolean;
   isAdmin: boolean;
+  environmentAccessStatus: EnvironmentAccessStatus;
+  environmentAccessDeniedReason: EnvironmentAccessDeniedReason;
+  isEnvironmentAdmin: boolean;
   hasAccess: boolean;
   authorizedComplexes: AuthorizedComplexItem[];
   activeComplexId: string | null;
@@ -61,6 +70,9 @@ const FirebaseContext = createContext<FirebaseContextType>({
   user: null,
   loading: true,
   isAdmin: false,
+  environmentAccessStatus: 'idle',
+  environmentAccessDeniedReason: null,
+  isEnvironmentAdmin: false,
   hasAccess: false,
   authorizedComplexes: [],
   activeComplexId: null,
@@ -111,6 +123,9 @@ const SUPER_ADMIN_EMAILS = [
 export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<FirebaseUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const [environmentAccessStatus, setEnvironmentAccessStatus] = useState<EnvironmentAccessStatus>('idle');
+  const [environmentAccessDeniedReason, setEnvironmentAccessDeniedReason] = useState<EnvironmentAccessDeniedReason>(null);
+  const [isEnvironmentAdmin, setIsEnvironmentAdmin] = useState(false);
   const [hasAccess, setHasAccess] = useState(false);
   const [authorizedComplexes, setAuthorizedComplexes] = useState<AuthorizedComplexItem[]>([]);
   const [activeComplexId, setActiveComplexIdState] = useState<string | null>(null);
@@ -129,11 +144,16 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const revokedCleanupAttemptedRef = useRef<Set<string>>(new Set());
   const provisionedOwnerRefs = useRef<Set<string>>(new Set());
   const syncedPublicUrlRefs = useRef<Set<string>>(new Set());
+  const sandboxBootstrapAttemptedRef = useRef<Set<string>>(new Set());
   const lastAuthUidRef = useRef<string | null>(null);
 
   const isOwner = activeRole === 'owner';
   const isManager = activeRole === 'manager';
   const isStaff = activeRole === 'staff';
+  const isEnvironmentAuthorized =
+    FIREBASE_ENVIRONMENT !== 'staging'
+      ? Boolean(user)
+      : Boolean(user && environmentAccessStatus === 'authorized');
 
   const clearContextRefs = useCallback(() => {
     if (expirationTimerRef.current) {
@@ -148,15 +168,16 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     revokedCleanupAttemptedRef.current.clear();
     provisionedOwnerRefs.current.clear();
     syncedPublicUrlRefs.current.clear();
+    sandboxBootstrapAttemptedRef.current.clear();
   }, []);
 
   const clearAuthError = useCallback(() => {
     setAuthError(null);
   }, []);
 
-  // Subscribe in real-time to ERP billing config (settings/billing_config) only when authenticated
+  // Subscribe in real-time to ERP billing config (settings/billing_config) only when authorized
   useEffect(() => {
-    if (!user) {
+    if (!isEnvironmentAuthorized) {
       setBillingConfig(DEFAULT_BILLING_CONFIG);
       return;
     }
@@ -170,7 +191,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       disposed = true;
       unsubBilling();
     };
-  }, [user]);
+  }, [isEnvironmentAuthorized]);
 
   // Configure explicit browserLocalPersistence
   useEffect(() => {
@@ -183,9 +204,11 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, []);
 
-  // Test Firestore connection on boot
+  // Test Firestore connection on boot (solo en Producción; en Staging se bloquean lecturas anónimas)
   useEffect(() => {
-    testConnection();
+    if (FIREBASE_ENVIRONMENT !== 'staging') {
+      testConnection();
+    }
   }, []);
 
   // Automatically persist the real public Vercel origin on complejos/{activeComplexId} when opened by owner
@@ -209,7 +232,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
   }, [isOwner, activeComplexId, activeComplex]);
 
-  // 1. Auth State Observer:
+  // 1. Auth State Observer (Identidad):
   // Listens to Firebase Authentication changes and isolates state across logout / account switches
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
@@ -229,6 +252,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setActiveComplexIdState(null);
         setActiveComplex(null);
         setActiveRole(null);
+        setIsEnvironmentAdmin(false);
+        setEnvironmentAccessDeniedReason(null);
         try {
           localStorage.removeItem('activeComplexId');
         } catch (e) {}
@@ -236,19 +261,81 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       setUser(currentUser);
       if (!currentUser) {
+        setEnvironmentAccessStatus('idle');
+        setEnvironmentAccessDeniedReason(null);
+        setIsEnvironmentAdmin(false);
         setBillingConfig(DEFAULT_BILLING_CONFIG);
         setLoading(false);
+      } else if (FIREBASE_ENVIRONMENT === 'staging') {
+        setEnvironmentAccessStatus('checking');
+        setEnvironmentAccessDeniedReason(null);
+        setLoading(true);
+      } else {
+        setEnvironmentAccessStatus('authorized');
+        setEnvironmentAccessDeniedReason(null);
       }
     });
 
     return () => unsubscribe();
   }, [clearContextRefs]);
 
-  // 2. Real-Time Collaborator Listener:
-  // Listens to collaborators/{user.uid} with onSnapshot (never stale getDoc cache)
+  // 1B. Environment Authorization Observer (Staging Allowlist Gate pre-datos):
+  // En Staging escucha EXCLUSIVAMENTE staging_testers/{uid} antes de abrir listeners operativos.
+  // Si el usuario no está autorizado o es revocado en tiempo real, limpia caché y corta listeners.
   useEffect(() => {
     if (!user) {
-      // Do not prematurely set loading(false) here while waiting for initial auth state
+      return;
+    }
+    if (FIREBASE_ENVIRONMENT !== 'staging') {
+      setEnvironmentAccessStatus('authorized');
+      setEnvironmentAccessDeniedReason(null);
+      setIsEnvironmentAdmin(false);
+      return;
+    }
+
+    const capturedSessionGen = getSessionGeneration();
+    let disposed = false;
+    setEnvironmentAccessStatus('checking');
+    setLoading(true);
+
+    const unsubEnv = subscribeEnvironmentAccess(user, (evaluation) => {
+      if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) {
+        return;
+      }
+
+      setEnvironmentAccessStatus(evaluation.status);
+      setEnvironmentAccessDeniedReason(evaluation.reason);
+      setIsEnvironmentAdmin(evaluation.isEnvironmentAdmin);
+
+      if (evaluation.status === 'denied') {
+        resetClientSessionState('manual_reset');
+        clearContextRefs();
+        setCollaboratorData(null);
+        setMemberships([]);
+        setAuthorizedComplexes([]);
+        setHasAccess(false);
+        setActiveComplexIdState(null);
+        setActiveComplex(null);
+        setActiveRole(null);
+        setBillingConfig(DEFAULT_BILLING_CONFIG);
+        try {
+          localStorage.removeItem('activeComplexId');
+        } catch (e) {}
+        setLoading(false);
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unsubEnv();
+    };
+  }, [user, clearContextRefs]);
+
+  // 2. Real-Time Collaborator Listener:
+  // Solo se suscribe cuando la identidad Y la autorización del entorno están confirmadas.
+  useEffect(() => {
+    if (!isEnvironmentAuthorized || !user) {
+      // Do not prematurely set loading(false) here while waiting for initial auth / env check
       return;
     }
 
@@ -283,6 +370,22 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         try {
           localStorage.removeItem('activeComplexId');
         } catch (e) {}
+
+        const isInviteRoute = typeof window !== 'undefined' && window.location.pathname.startsWith('/invite/');
+        if (
+          FIREBASE_ENVIRONMENT === 'staging' &&
+          !isInviteRoute &&
+          !sandboxBootstrapAttemptedRef.current.has(capturedUid)
+        ) {
+          sandboxBootstrapAttemptedRef.current.add(capturedUid);
+          ensureStagingSandboxComplex(user).catch((err) => {
+            if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) return;
+            console.warn('[StagingSandbox] Error provisioning sandbox complex:', err);
+            setLoading(false);
+          });
+          return;
+        }
+
         setLoading(false);
         return;
       }
@@ -309,6 +412,22 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         try {
           localStorage.removeItem('activeComplexId');
         } catch (e) {}
+
+        const isInviteRoute = typeof window !== 'undefined' && window.location.pathname.startsWith('/invite/');
+        if (
+          FIREBASE_ENVIRONMENT === 'staging' &&
+          !isInviteRoute &&
+          !sandboxBootstrapAttemptedRef.current.has(capturedUid)
+        ) {
+          sandboxBootstrapAttemptedRef.current.add(capturedUid);
+          ensureStagingSandboxComplex(user).catch((err) => {
+            if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) return;
+            console.warn('[StagingSandbox] Error provisioning sandbox complex (empty memberships):', err);
+            setLoading(false);
+          });
+          return;
+        }
+
         setLoading(false);
       }
     }, (err) => {
@@ -341,7 +460,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       disposed = true;
       unsubColab();
     };
-  }, [user]);
+  }, [isEnvironmentAuthorized, user]);
 
   const cleanupRevokedMemberships = useCallback((uid: string, revokedIds: string[], currentMemberships: ComplexMembership[]) => {
     if (!uid || revokedIds.length === 0) return;
@@ -382,7 +501,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // NEVER grants hasAccess=true until confirming that complejos/{cid}/members/{user.uid} exists
   // (unless complexData.ownerUid === user.uid) AND commercial status is valid.
   useEffect(() => {
-    if (!user || memberships.length === 0) {
+    if (!isEnvironmentAuthorized || !user || memberships.length === 0) {
       if (expirationTimerRef.current) {
         clearTimeout(expirationTimerRef.current);
         expirationTimerRef.current = null;
@@ -566,6 +685,18 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           id => respondedComplexIds.has(id) && respondedMemberIds.has(id)
         );
         if (allResponded && !isInviteRoute) {
+          if (
+            FIREBASE_ENVIRONMENT === 'staging' &&
+            !sandboxBootstrapAttemptedRef.current.has(`${user.uid}:fallback`)
+          ) {
+            sandboxBootstrapAttemptedRef.current.add(`${user.uid}:fallback`);
+            ensureStagingSandboxComplex(user).catch((err) => {
+              if (disposed || !isSessionGenerationCurrent(capturedSessionGen)) return;
+              console.warn('[StagingSandbox] Fallback sandbox provisioning error:', err);
+              setLoading(false);
+            });
+            return;
+          }
           console.log('[Auth] Real-time: All complex & member checks completed, none authorized. Setting hasAccess=false.');
           setAuthorizedComplexes([]);
           setHasAccess(false);
@@ -650,7 +781,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       unsubs.forEach(u => u());
     };
-  }, [user, memberships, cleanupRevokedMemberships]);
+  }, [isEnvironmentAuthorized, user, memberships, cleanupRevokedMemberships]);
 
   /**
    * Switch active complex among the authorized complexes.
@@ -739,6 +870,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       resetClientSessionState('logout');
       clearContextRefs();
       setUser(null);
+      setEnvironmentAccessStatus('idle');
+      setEnvironmentAccessDeniedReason(null);
+      setIsEnvironmentAdmin(false);
       setCollaboratorData(null);
       setMemberships([]);
       setAuthorizedComplexes([]);
@@ -818,7 +952,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [user]);
 
   const userEmail = user?.email?.toLowerCase() || '';
-  const isAdmin = Boolean(user && SUPER_ADMIN_EMAILS.includes(userEmail));
+  const isAdmin =
+    FIREBASE_ENVIRONMENT === 'staging'
+      ? isEnvironmentAdmin
+      : Boolean(user && SUPER_ADMIN_EMAILS.includes(userEmail));
 
   const activeComplexName = activeComplex?.name || 
     activeComplex?.company || 
@@ -830,7 +967,10 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       value={{ 
         user, 
         loading, 
-        isAdmin, 
+        isAdmin,
+        environmentAccessStatus,
+        environmentAccessDeniedReason,
+        isEnvironmentAdmin,
         hasAccess,
         authorizedComplexes,
         activeComplexId,

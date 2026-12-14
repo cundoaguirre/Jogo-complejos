@@ -22,7 +22,9 @@ import { WelcomeCelebrationModal } from './components/WelcomeCelebrationModal';
 import { BillingNoticeModal } from './components/BillingNoticeModal';
 import { PayBalanceModal } from './components/PayBalanceModal';
 import { MembersModal } from './components/MembersModal';
+import { StagingTestersModal } from './components/StagingTestersModal';
 import { DemandHeatmapModal } from './components/DemandHeatmapModal';
+import { APP_BRANDING } from './lib/appBranding';
 import { 
   evaluateBillingNoticeState, 
   subscribeComplexPaymentObligations,
@@ -210,7 +212,9 @@ const Sidebar = ({
   collaboratorData,
   onLogout,
   isOwner,
-  onOpenMembers
+  onOpenMembers,
+  isStagingAdmin,
+  onOpenStagingTesters
 }: { 
   active: NavTabId | string, 
   onNavigate: (tab: NavTabId) => void, 
@@ -225,7 +229,9 @@ const Sidebar = ({
   collaboratorData?: any,
   onLogout?: () => void,
   isOwner?: boolean,
-  onOpenMembers?: () => void
+  onOpenMembers?: () => void,
+  isStagingAdmin?: boolean,
+  onOpenStagingTesters?: () => void
 }) => {
   // Context-sensitive menu items
   const getMenuItems = () => {
@@ -277,17 +283,34 @@ const Sidebar = ({
         isOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
       )}>
         <div className="p-6 border-b border-slate-800 flex justify-between items-center">
-          <img
-            src="/assets/jogo-logo-white.png"
-            onError={(e) => {
-              const target = e.currentTarget;
-              if (!target.src.includes('logo-white.png')) {
-                target.src = '/logo-white.png';
-              }
-            }}
-            alt="Jogo"
-            className="h-7 w-auto object-contain select-none pointer-events-none"
-          />
+          {APP_BRANDING.isStaging ? (
+            <div className="bg-white rounded-xl px-2.5 py-1.5 flex items-center justify-center shadow-xs">
+              <img
+                src={APP_BRANDING.sidebarLogoSrc}
+                onError={(e) => {
+                  const target = e.currentTarget;
+                  const fallback = APP_BRANDING.sidebarLogoFallbacks[0];
+                  if (fallback && !target.src.includes(fallback)) {
+                    target.src = fallback;
+                  }
+                }}
+                alt="Jogo"
+                className="h-7 w-auto object-contain select-none pointer-events-none"
+              />
+            </div>
+          ) : (
+            <img
+              src={APP_BRANDING.sidebarLogoSrc}
+              onError={(e) => {
+                const target = e.currentTarget;
+                if (!target.src.includes('logo-white.png')) {
+                  target.src = '/logo-white.png';
+                }
+              }}
+              alt={APP_BRANDING.appName}
+              className="h-7 w-auto object-contain select-none pointer-events-none"
+            />
+          )}
           <button 
             type="button" 
             onClick={(e) => {
@@ -394,6 +417,28 @@ const Sidebar = ({
                   <Users size={16} />
                 </div>
                 <span>Miembros</span>
+              </div>
+              <ChevronRight size={16} className="text-slate-400" />
+            </button>
+          )}
+
+          {/* Gestión de Testers exclusivos de Staging (solo Admins de Jogo Test) */}
+          {APP_BRANDING.isStaging && isStagingAdmin && onOpenStagingTesters && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenStagingTesters();
+                onClose();
+              }}
+              className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl transition-all bg-slate-800/90 hover:bg-slate-700/80 text-white border border-slate-700/60 text-xs font-semibold cursor-pointer active:scale-[0.98]"
+            >
+              <div className="flex items-center gap-2.5">
+                <div className="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
+                  <ShieldCheck size={16} />
+                </div>
+                <span>Testers Staging</span>
               </div>
               <ChevronRight size={16} className="text-slate-400" />
             </button>
@@ -3567,9 +3612,9 @@ const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; com
                 <tr key={`cohort-table-row-${row.month || i}-${i}`}>
                   <td className="text-left p-3 font-medium">{row.month}</td>
                   <td className="p-3 text-gray-500">{row.newUsers}</td>
-                  <td className="p-3 bg-emerald-50/30 font-bold text-emerald-600">{row.m1 ? `${row.m1}%` : '-'}</td>
-                  <td className="p-3 bg-emerald-50/30 font-bold text-emerald-600">{row.m2 ? `${row.m2}%` : '-'}</td>
-                  <td className="p-3 bg-emerald-50/30 font-bold text-emerald-600">{row.m3 ? `${row.m3}%` : '-'}</td>
+                  <td className="p-3 bg-emerald-50/30 font-bold text-emerald-600">{row.m1 !== null && row.m1 !== undefined ? `${row.m1}%` : '-'}</td>
+                  <td className="p-3 bg-emerald-50/30 font-bold text-emerald-600">{row.m2 !== null && row.m2 !== undefined ? `${row.m2}%` : '-'}</td>
+                  <td className="p-3 bg-emerald-50/30 font-bold text-emerald-600">{row.m3 !== null && row.m3 !== undefined ? `${row.m3}%` : '-'}</td>
                 </tr>
               ))}
             </tbody>
@@ -4626,6 +4671,7 @@ export default function App() {
   const activeNoticeKeyRef = useRef<string | null>(null);
   const [isPayModalOpen, setIsPayModalOpen] = useState(false);
   const [isMembersModalOpen, setIsMembersModalOpen] = useState(false);
+  const [isStagingTestersOpen, setIsStagingTestersOpen] = useState(false);
   const [welcomeCelebration, setWelcomeCelebration] = useState<{ userName: string; complexName: string } | null>(null);
 
   // Unified navigation controller ensuring exact sync and widget reset
@@ -4660,6 +4706,7 @@ export default function App() {
   // ---------------------------------------------------------------------------
   const closeTopmostLayer = useCallback(() => {
     // Nivel 3: Modales secundarios (capa superior)
+    if (isStagingTestersOpen) { setIsStagingTestersOpen(false); return true; }
     if (isMembersModalOpen) { setIsMembersModalOpen(false); return true; }
     if (deleteModalBooking) { setDeleteModalBooking(null); return true; }
     if (cancelModalBooking) { setCancelModalBooking(null); return true; }
@@ -4694,7 +4741,7 @@ export default function App() {
     // Nivel 0: Todo cerrado y en Finanzas => Permite salir normalmente de la app
     return false;
   }, [
-    isMembersModalOpen, deleteModalBooking, cancelModalBooking, selectedUser, selectedMatch,
+    isStagingTestersOpen, isMembersModalOpen, deleteModalBooking, cancelModalBooking, selectedUser, selectedMatch,
     agendaTicketModalOp, agendaSettleModalTarget, isCreateMatchOpen,
     isCreateUserOpen, isNotificationsOpen, isSidebarOpen, showReportsModal, showDemandStats,
     showGlobalSupportModal, showPersonalInfoModal, isNoticeModalOpen,
@@ -4702,7 +4749,7 @@ export default function App() {
   ]);
 
   const hasOpenLayer = Boolean(
-    isMembersModalOpen || deleteModalBooking || cancelModalBooking || selectedUser || selectedMatch ||
+    isStagingTestersOpen || isMembersModalOpen || deleteModalBooking || cancelModalBooking || selectedUser || selectedMatch ||
     agendaTicketModalOp || agendaSettleModalTarget || isCreateMatchOpen ||
     isCreateUserOpen || isNotificationsOpen || isSidebarOpen || showReportsModal || showDemandStats ||
     showGlobalSupportModal || showPersonalInfoModal || isNoticeModalOpen ||
@@ -4736,6 +4783,8 @@ export default function App() {
     user, 
     loading,
     isAdmin, 
+    environmentAccessStatus,
+    isEnvironmentAdmin,
     hasAccess,
     authorizedComplexes,
     signInWithGoogle, 
@@ -4918,9 +4967,11 @@ export default function App() {
 
   const [subcollectionObligations, setSubcollectionObligations] = useState<any[]>([]);
 
+  const isEnvironmentAuthorized = !APP_BRANDING.isStaging || environmentAccessStatus === 'authorized';
+
   // Sincronización en tiempo real estrictamente ligada al complejo asignado del operador autenticado
   useEffect(() => {
-    if (!activeComplexId || !user) {
+    if (!activeComplexId || !user || !isEnvironmentAuthorized) {
       setCourts([]);
       setSubcollectionObligations([]);
       return;
@@ -4930,15 +4981,18 @@ export default function App() {
       setCourts(firestoreCourts);
     });
 
-    const unsubObligations = subscribeComplexPaymentObligations(activeComplexId, (items) => {
-      setSubcollectionObligations(items);
-    });
+    // En Staging (Jogo Test) no existen bloqueos ni obligaciones comerciales del ERP
+    const unsubObligations = APP_BRANDING.isStaging
+      ? () => {}
+      : subscribeComplexPaymentObligations(activeComplexId, (items) => {
+          setSubcollectionObligations(items);
+        });
 
     return () => {
       unsubCourts();
       unsubObligations();
     };
-  }, [activeComplexId, user]);
+  }, [activeComplexId, user, isEnvironmentAuthorized]);
 
   // Aislamiento de estado UI/React en App al cerrar sesión o cambiar de cuenta autenticada
   const lastUiSessionUidRef = useRef<string>(user?.uid || '');
@@ -4961,6 +5015,7 @@ export default function App() {
     setIsNoticeModalOpen(false);
     setIsPayModalOpen(false);
     setIsMembersModalOpen(false);
+    setIsStagingTestersOpen(false);
     setForegroundNotification(null);
     setWelcomeCelebration(null);
     setActivationSuccessBanner(null);
@@ -4983,7 +5038,7 @@ export default function App() {
   const [foregroundNotification, setForegroundNotification] = useState<{ title: string; body: string } | null>(null);
 
   useEffect(() => {
-    if (!activeComplexId || !user) return;
+    if (!activeComplexId || !user || !isEnvironmentAuthorized) return;
 
     // Solicitar permiso de notificaciones y guardar token en Firestore
     requestNotificationPermissionAndGetToken(activeComplexId).catch((err) => {
@@ -4993,7 +5048,7 @@ export default function App() {
     // Configurar listener para notificaciones en primer plano con feedback sonoro y visual
     let unsubscribeForeground: (() => void) | undefined;
     initForegroundNotificationListener((payload) => {
-      const title = payload?.notification?.title || payload?.data?.title || 'Jogo';
+      const title = payload?.notification?.title || payload?.data?.title || APP_BRANDING.appName;
       const body = payload?.notification?.body || payload?.data?.body || 'Nueva actualización en tu complejo';
 
       setForegroundNotification({ title, body });
@@ -5022,7 +5077,7 @@ export default function App() {
     return () => {
       if (unsubscribeForeground) unsubscribeForeground();
     };
-  }, [activeComplexId, user]);
+  }, [activeComplexId, user, isEnvironmentAuthorized]);
 
   // Clientes compartidos en memoria (cached_only: los selectores usan useDirectoryClientPicker)
   const shouldLoadFullClientsInApp = false;
@@ -5030,8 +5085,8 @@ export default function App() {
     clients: users,
     hiddenClients,
   } = useComplexClients({
-    complexId: user ? activeComplexId : '',
-    enabled: Boolean(user && activeComplexId),
+    complexId: user && isEnvironmentAuthorized ? activeComplexId : '',
+    enabled: Boolean(user && activeComplexId && isEnvironmentAuthorized),
     mode: shouldLoadFullClientsInApp ? 'full' : 'cached_only',
   });
 
@@ -5042,7 +5097,7 @@ export default function App() {
     error: crmBookingsError,
     retry: retryCrmBookings,
   } = useCrmBookings({
-    complexId: user ? activeComplexId : '',
+    complexId: user && isEnvironmentAuthorized ? activeComplexId : '',
     complexDoc: activeComplex,
     enabled: false,
   });
@@ -5056,22 +5111,22 @@ export default function App() {
 
   // Cálculo desacoplado de obligaciones semanales (Carril B: Turnos de Jogo) sin depender de activeBookings global
   const { obligations: weeklyObligations } = useWeeklyBilling({
-    complexId: user ? activeComplexId : '',
-    complexDoc: activeComplex,
+    complexId: !APP_BRANDING.isStaging && user && isEnvironmentAuthorized ? activeComplexId : '',
+    complexDoc: APP_BRANDING.isStaging ? null : activeComplex,
     subcollectionObligations,
     users,
   });
 
   // Sincronización automática desacoplada de estado 'jugado' en /bookings mediante consultas acotadas
   usePlayedBookingsSync({
-    complexId: user ? activeComplexId : '',
+    complexId: user && isEnvironmentAuthorized ? activeComplexId : '',
     complexDoc: activeComplex,
-    enabled: Boolean(user && activeComplexId && activeComplex),
+    enabled: Boolean(user && activeComplexId && activeComplex && isEnvironmentAuthorized),
   });
 
   // Evaluar estado de aviso (Prueba, Carril A: Plan Jogo, Carril B: Turnos de Jogo) y pausa de cuenta
   const billingNoticeState = useMemo<BillingNoticeState>(() => {
-    if (!activeComplexId || !activeComplex) {
+    if (APP_BRANDING.isStaging || !activeComplexId || !activeComplex) {
       return {
         type: null,
         noticeTrack: null,
@@ -5439,6 +5494,15 @@ export default function App() {
     );
   }
 
+  // Gate estricto de entorno Staging previo a rutas protegidas o invitaciones
+  if (APP_BRANDING.isStaging && user && environmentAccessStatus !== 'authorized') {
+    return (
+      <AccessDeniedView
+        isDarkMode={isDarkMode}
+      />
+    );
+  }
+
   // 1. Ruta /invite/{token} para primera vinculación segura
   if (inviteToken) {
     return (
@@ -5490,8 +5554,8 @@ export default function App() {
     );
   }
 
-  // CASO E: Cuenta en pausa (Plan Jogo vencido tras 3 días de gracia o bloqueo manual del ERP)
-  if (billingNoticeState.isBlockedByDebt) {
+  // CASO E: Cuenta en pausa (Plan Jogo vencido tras 3 días de gracia o bloqueo manual del ERP — nunca aplica en Staging)
+  if (!APP_BRANDING.isStaging && billingNoticeState.isBlockedByDebt) {
     return (
       <>
         <AccessDeniedView
@@ -5532,7 +5596,7 @@ export default function App() {
           ? "bg-[#F4F5F7] dark:bg-slate-950"
           : "bg-white dark:bg-slate-950"
       )}>
-      {isOwner && (
+      {(isOwner || (APP_BRANDING.isStaging && isEnvironmentAdmin)) && (
         <Sidebar 
           active={activeTab} 
           onNavigate={handleNavigate}
@@ -5547,6 +5611,8 @@ export default function App() {
           onLogout={logout}
           isOwner={isOwner}
           onOpenMembers={() => setIsMembersModalOpen(true)}
+          isStagingAdmin={isEnvironmentAdmin}
+          onOpenStagingTesters={() => setIsStagingTestersOpen(true)}
           onOpenActivation={() => {
             window.history.pushState({}, '', '/activar');
             setCurrentPath('/activar');
@@ -5574,7 +5640,7 @@ export default function App() {
             />
           )}
           <div className={cn("flex items-center gap-3 sm:gap-3.5 min-w-0", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') && "pointer-events-auto")}>
-            {isOwner && (
+            {(isOwner || (APP_BRANDING.isStaging && isEnvironmentAdmin)) && (
               <button 
                 type="button" 
                 onClick={() => setSidebarOpen(true)} 
@@ -5591,20 +5657,37 @@ export default function App() {
                 <Menu size={(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') ? 24 : activeTab === 'profile' ? 30 : 32} strokeWidth={2.5} />
               </button>
             )}
-            {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') && (
-              <div className="w-8 h-8 md:w-9 md:h-9 rounded-[6px] bg-[#129D44] flex items-center justify-center px-1.5 shrink-0 select-none">
-                <img
-                  src="/assets/jogo-logo-white.png"
-                  onError={(e) => {
-                    const target = e.currentTarget;
-                    if (!target.src.includes('logo-white.png')) {
-                      target.src = '/logo-white.png';
-                    }
-                  }}
-                  alt="Jogo"
-                  className="w-full h-auto object-contain pointer-events-none"
-                />
-              </div>
+            {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || APP_BRANDING.isStaging) && (
+              APP_BRANDING.isStaging ? (
+                <div className="w-8 h-8 md:w-9 md:h-9 rounded-[6px] bg-white border border-slate-200 dark:border-slate-700 flex items-center justify-center p-0.5 shrink-0 select-none shadow-xs">
+                  <img
+                    src={APP_BRANDING.headerIconSrc}
+                    onError={(e) => {
+                      const target = e.currentTarget;
+                      const fallback = APP_BRANDING.headerIconFallbacks[0];
+                      if (fallback && !target.src.includes(fallback)) {
+                        target.src = fallback;
+                      }
+                    }}
+                    alt="Jogo"
+                    className="w-full h-full object-contain rounded-[4px] pointer-events-none"
+                  />
+                </div>
+              ) : (
+                <div className="w-8 h-8 md:w-9 md:h-9 rounded-[6px] bg-[#129D44] flex items-center justify-center px-1.5 shrink-0 select-none">
+                  <img
+                    src={APP_BRANDING.headerIconSrc}
+                    onError={(e) => {
+                      const target = e.currentTarget;
+                      if (!target.src.includes('logo-white.png')) {
+                        target.src = '/logo-white.png';
+                      }
+                    }}
+                    alt={APP_BRANDING.appName}
+                    className="w-full h-auto object-contain pointer-events-none"
+                  />
+                </div>
+              )
             )}
             <div className="flex flex-col min-w-0">
               {activeTab !== 'schedule' && (
@@ -6030,43 +6113,47 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Modal de Aviso (Plan Jogo / Turnos de Jogo / Fin de Prueba Gratuita) */}
-      <BillingNoticeModal
-        isOpen={isNoticeModalOpen}
-        onClose={() => {
-          if (activeNoticeKey) {
-            setDismissedNoticeKey(activeNoticeKey);
-          }
-          setIsNoticeModalOpen(false);
-        }}
-        noticeType={billingNoticeState.type}
-        noticeTrack={billingNoticeState.noticeTrack}
-        obligation={billingNoticeState.obligation}
-        unpaidObligations={billingNoticeState.unpaidObligations}
-        totalDebt={billingNoticeState.totalDebt}
-        totalOverdueDebt={billingNoticeState.totalOverdueDebt}
-        trialDaysRemaining={billingNoticeState.trialDaysRemaining}
-        billingConfig={billingConfig}
-        complexId={activeComplexId}
-        complexName={activeComplexName}
-        onOpenPayModal={() => {
-          if (billingNoticeState.obligation) {
-            setPayTargetObligation(billingNoticeState.obligation);
-            setIsPayModalOpen(true);
-          }
-        }}
-      />
+      {/* Modal de Aviso (Plan Jogo / Turnos de Jogo / Fin de Prueba Gratuita — deshabilitado en Staging) */}
+      {!APP_BRANDING.isStaging && (
+        <>
+          <BillingNoticeModal
+            isOpen={isNoticeModalOpen}
+            onClose={() => {
+              if (activeNoticeKey) {
+                setDismissedNoticeKey(activeNoticeKey);
+              }
+              setIsNoticeModalOpen(false);
+            }}
+            noticeType={billingNoticeState.type}
+            noticeTrack={billingNoticeState.noticeTrack}
+            obligation={billingNoticeState.obligation}
+            unpaidObligations={billingNoticeState.unpaidObligations}
+            totalDebt={billingNoticeState.totalDebt}
+            totalOverdueDebt={billingNoticeState.totalOverdueDebt}
+            trialDaysRemaining={billingNoticeState.trialDaysRemaining}
+            billingConfig={billingConfig}
+            complexId={activeComplexId}
+            complexName={activeComplexName}
+            onOpenPayModal={() => {
+              if (billingNoticeState.obligation) {
+                setPayTargetObligation(billingNoticeState.obligation);
+                setIsPayModalOpen(true);
+              }
+            }}
+          />
 
-      {/* Modal Regularizá tu saldo */}
-      <PayBalanceModal
-        isOpen={isPayModalOpen}
-        onClose={() => setIsPayModalOpen(false)}
-        obligation={payTargetObligation || billingNoticeState.obligation}
-        unpaidObligations={billingNoticeState.unpaidObligations}
-        totalDebt={billingNoticeState.totalDebt}
-        billingConfig={billingConfig}
-        complexName={activeComplexName}
-      />
+          {/* Modal Regularizá tu saldo */}
+          <PayBalanceModal
+            isOpen={isPayModalOpen}
+            onClose={() => setIsPayModalOpen(false)}
+            obligation={payTargetObligation || billingNoticeState.obligation}
+            unpaidObligations={billingNoticeState.unpaidObligations}
+            totalDebt={billingNoticeState.totalDebt}
+            billingConfig={billingConfig}
+            complexName={activeComplexName}
+          />
+        </>
+      )}
 
       {/* Modal de Gestión de Miembros y Enlaces */}
       <MembersModal
@@ -6077,6 +6164,14 @@ export default function App() {
         isOwner={isOwner}
         currentUserId={user?.uid}
       />
+
+      {/* Modal de Gestión de Testers autorizados (exclusivo de Jogo Test) */}
+      {APP_BRANDING.isStaging && isEnvironmentAdmin && (
+        <StagingTestersModal
+          isOpen={isStagingTestersOpen}
+          onClose={() => setIsStagingTestersOpen(false)}
+        />
+      )}
 
       {/* Modal de Bienvenida y Celebración */}
       {welcomeCelebration && (

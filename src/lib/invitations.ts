@@ -13,7 +13,7 @@ import {
   Timestamp 
 } from 'firebase/firestore';
 import { User as FirebaseUser } from 'firebase/auth';
-import { db } from './firebase';
+import { db, FIREBASE_ENVIRONMENT } from './firebase';
 import { instrumentedGetDoc, instrumentedGetDocs } from '../shared/data';
 import type { SaaSInvitation, ComplexMembership, CollaboratorProfile } from '../types';
 
@@ -125,8 +125,15 @@ export function parseTrialExpiration(val: any): number | null {
  * paused -> false (DENIED)
  * inactive -> false (DENIED)
  */
-export function isComplexCommerciallyAuthorized(complexData: any, nowMs: number = Date.now()): boolean {
+export function isComplexCommerciallyAuthorized(
+  complexData: any,
+  nowMs: number = Date.now(),
+  environment: 'staging' | 'production' = FIREBASE_ENVIRONMENT
+): boolean {
   if (!complexData) return false;
+  if (environment === 'staging') {
+    return true;
+  }
   const rawStatus = (complexData.clientStatus || '').toString().toLowerCase().trim();
   if (rawStatus === 'active') {
     return true;
