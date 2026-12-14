@@ -307,7 +307,7 @@ export async function saveVenueProfileWithAdapter(
   });
   const nowIso = new Date().toISOString();
 
-  const payload = {
+  const payload: Record<string, any> = {
     name: profile.name || '',
     company: profile.name || profile.company || '',
     phone: profile.phone || '',
@@ -333,6 +333,16 @@ export async function saveVenueProfileWithAdapter(
     hoursUpdatedAt: nowIso,
     updatedAt: nowIso,
   };
+
+  if (typeof profile.city === 'string') payload.city = profile.city;
+  if (typeof profile.locality === 'string') payload.locality = profile.locality;
+  if (typeof profile.province === 'string') payload.province = profile.province;
+  if (typeof profile.country === 'string') payload.country = profile.country;
+  if (typeof profile.countryCode === 'string') payload.countryCode = profile.countryCode;
+  if (profile.coordinates && typeof profile.coordinates.lat === 'number' && typeof profile.coordinates.lng === 'number') {
+    payload.coordinates = { lat: profile.coordinates.lat, lng: profile.coordinates.lng };
+  }
+  if (profile.locationSource) payload.locationSource = profile.locationSource;
 
   bumpCatalogsCacheEpoch(targetId, ['complejos']);
   await adapter.setComplejoMerge(targetId, payload);

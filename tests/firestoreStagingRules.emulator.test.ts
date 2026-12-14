@@ -196,3 +196,122 @@ test('Staging Rules: revocación (enabled: false) bloquea de inmediato lecturas 
     })
   );
 });
+
+test('Staging Rules: tester autorizado puede ejecutar onboarding autónomo atómico preservando sandbox previo', async () => {
+  const { runTransaction, serverTimestamp, Timestamp } = await import('firebase/firestore');
+
+  await seedDocs([
+    [
+      'staging_testers/uid-tester',
+      { uid: 'uid-tester', email: 'tester@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'complejos/staging-sandbox-uid-tester',
+      {
+        id: 'staging-sandbox-uid-tester',
+        name: 'Complejo Test · Tester',
+        ownerUid: 'uid-tester',
+        isActivated: true,
+        clientStatus: 'active',
+      },
+    ],
+    [
+      'complejos/staging-sandbox-uid-tester/members/uid-tester',
+      { uid: 'uid-tester', role: 'owner' },
+    ],
+    [
+      'collaborators/uid-tester',
+      {
+        uid: 'uid-tester',
+        email: 'tester@example.com',
+        name: 'Tester',
+        activeComplexId: 'staging-sandbox-uid-tester',
+        complexIds: ['staging-sandbox-uid-tester'],
+        memberships: [
+          {
+            complexId: 'staging-sandbox-uid-tester',
+            complexName: 'Complejo Test · Tester',
+            role: 'owner',
+          },
+        ],
+      },
+    ],
+  ]);
+
+  const testerDb = testEnv
+    .authenticatedContext('uid-tester', {
+      email: 'tester@example.com',
+      email_verified: true,
+    })
+    .firestore();
+
+  const trialEnd = Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+  await assertSucceeds(
+    runTransaction(testerDb, async (tx) => {
+      tx.set(doc(testerDb, 'complejos/comp-self-staging'), {
+        id: 'comp-self-staging',
+        name: 'Complejo Onboarding Staging',
+        address: 'Av. Colón 900',
+        timeZone: 'America/Argentina/Cordoba',
+        ownerUid: 'uid-tester',
+        ownerEmail: 'tester@example.com',
+        ownerPhone: '+5493515551122',
+        isActivated: true,
+        clientStatus: 'trial',
+        onboardingSource: 'self_service',
+        trialStartedAt: serverTimestamp(),
+        trialEndsAt: trialEnd,
+      });
+      tx.set(doc(testerDb, 'complejos/comp-self-staging/members/uid-tester'), {
+        uid: 'uid-tester',
+        role: 'owner',
+        joinedAt: serverTimestamp(),
+      });
+      tx.update(doc(testerDb, 'collaborators/uid-tester'), {
+        uid: 'uid-tester',
+        email: 'tester@example.com',
+        name: 'Tester',
+        activeComplexId: 'comp-self-staging',
+        complexIds: ['staging-sandbox-uid-tester', 'comp-self-staging'],
+        memberships: [
+          {
+            complexId: 'staging-sandbox-uid-tester',
+            complexName: 'Complejo Test · Tester',
+            role: 'owner',
+          },
+          {
+            complexId: 'comp-self-staging',
+            complexName: 'Complejo Onboarding Staging',
+            role: 'owner',
+          },
+        ],
+        selfServiceOnboardingConsumed: true,
+        selfServiceComplexId: 'comp-self-staging',
+        updatedAt: serverTimestamp(),
+      });
+    })
+  );
+
+  // Outsider no autorizado no puede crear complejos ni onboarding
+  const outsiderDb = testEnv
+    .authenticatedContext('uid-outsider', {
+      email: 'outsider@example.com',
+      email_verified: true,
+    })
+    .firestore();
+
+  await assertFails(
+    setDoc(doc(outsiderDb, 'complejos/comp-outsider'), {
+      id: 'comp-outsider',
+      name: 'No autorizado',
+      ownerUid: 'uid-outsider',
+      isActivated: true,
+      clientStatus: 'trial',
+      onboardingSource: 'self_service',
+      trialStartedAt: serverTimestamp(),
+      trialEndsAt: trialEnd,
+    })
+  );
+});
+

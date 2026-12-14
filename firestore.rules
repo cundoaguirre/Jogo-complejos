@@ -222,7 +222,9 @@ service cloud.firestore {
         !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           'claimedInvitationToken',
           'claimedMemberInviteToken',
-          'claimedMemberComplexId'
+          'claimedMemberComplexId',
+          'selfServiceOnboardingConsumed',
+          'selfServiceComplexId'
         ]) &&
         // Canonical activeComplexId must be empty or in the surviving complexIds:
         (
@@ -378,6 +380,113 @@ service cloud.firestore {
     }
 
     // ------------------------------------------------------------------------
+    // Self-Service Autonomous Complex Onboarding (7-Day Trial, Single-Use)
+    // ------------------------------------------------------------------------
+    function isValidSelfServiceComplexCreate(complexId) {
+      let memAfter = /databases/$(database)/documents/complejos/$(complexId)/members/$(request.auth.uid);
+      let colabAfter = /databases/$(database)/documents/collaborators/$(request.auth.uid);
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        complexId is string &&
+        complexId.size() > 0 &&
+        complexId.size() <= 128 &&
+        request.resource.data.id == complexId &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        'ownerEmail' in request.resource.data &&
+        request.resource.data.ownerEmail == request.auth.token.email &&
+        'name' in request.resource.data &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() >= 2 &&
+        'address' in request.resource.data &&
+        request.resource.data.address is string &&
+        request.resource.data.address.size() >= 3 &&
+        'timeZone' in request.resource.data &&
+        request.resource.data.timeZone is string &&
+        request.resource.data.timeZone.size() > 0 &&
+        'ownerPhone' in request.resource.data &&
+        request.resource.data.ownerPhone is string &&
+        request.resource.data.ownerPhone.size() >= 7 &&
+        request.resource.data.isActivated == true &&
+        (!('activatedAt' in request.resource.data) || request.resource.data.activatedAt == null) &&
+        request.resource.data.clientStatus == 'trial' &&
+        request.resource.data.onboardingSource == 'self_service' &&
+        request.resource.data.trialStartedAt == request.time &&
+        'trialEndsAt' in request.resource.data &&
+        request.resource.data.trialEndsAt is timestamp &&
+        request.resource.data.trialEndsAt > request.time &&
+        request.resource.data.trialEndsAt <= request.time + duration.value(7, 'd') + duration.value(15, 'm') &&
+        existsAfter(memAfter) &&
+        getAfter(memAfter).data.role == 'owner' &&
+        existsAfter(colabAfter) &&
+        getAfter(colabAfter).data.selfServiceOnboardingConsumed == true &&
+        getAfter(colabAfter).data.selfServiceComplexId == complexId;
+    }
+
+    function isLegitimateSelfServiceOnboardingCollaboratorCreate(userId) {
+      let targetCid = request.resource.data.selfServiceComplexId;
+      let compAfter = /databases/$(database)/documents/complejos/$(targetCid);
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == userId &&
+        request.resource.data.selfServiceOnboardingConsumed == true &&
+        targetCid is string &&
+        targetCid.size() > 0 &&
+        existsAfter(compAfter) &&
+        getAfter(compAfter).data.ownerUid == userId &&
+        getAfter(compAfter).data.onboardingSource == 'self_service' &&
+        request.resource.data.activeComplexId == targetCid &&
+        request.resource.data.complexIds == [targetCid] &&
+        request.resource.data.memberships is list &&
+        request.resource.data.memberships.size() == 1 &&
+        request.resource.data.memberships[0] is map &&
+        request.resource.data.memberships[0].complexId == targetCid &&
+        request.resource.data.memberships[0].role == 'owner';
+    }
+
+    function isLegitimateSelfServiceOnboardingCollaboratorUpdate(userId) {
+      let targetCid = request.resource.data.selfServiceComplexId;
+      let compAfter = /databases/$(database)/documents/complejos/$(targetCid);
+      let existingIds = ('complexIds' in resource.data && resource.data.complexIds is list) ? resource.data.complexIds : [];
+      let newIds = request.resource.data.complexIds;
+      let oldMem = ('memberships' in resource.data && resource.data.memberships is list) ? resource.data.memberships : [];
+      let newMem = request.resource.data.memberships;
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.uid == userId &&
+        request.resource.data.uid == resource.data.uid &&
+        (!('selfServiceOnboardingConsumed' in resource.data) || resource.data.selfServiceOnboardingConsumed != true) &&
+        request.resource.data.selfServiceOnboardingConsumed == true &&
+        targetCid is string &&
+        targetCid.size() > 0 &&
+        existsAfter(compAfter) &&
+        getAfter(compAfter).data.ownerUid == userId &&
+        getAfter(compAfter).data.onboardingSource == 'self_service' &&
+        request.resource.data.activeComplexId == targetCid &&
+        newIds is list &&
+        targetCid in newIds &&
+        newIds.hasAll(existingIds) &&
+        newIds.hasOnly(existingIds.concat([targetCid])) &&
+        newMem is list &&
+        newMem.size() == oldMem.size() + 1 &&
+        newMem == oldMem.concat([newMem[oldMem.size()]]) &&
+        newMem[oldMem.size()] is map &&
+        newMem[oldMem.size()].complexId == targetCid &&
+        newMem[oldMem.size()].role == 'owner' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'uid',
+          'email',
+          'name',
+          'memberships',
+          'complexIds',
+          'activeComplexId',
+          'selfServiceOnboardingConsumed',
+          'selfServiceComplexId',
+          'updatedAt'
+        ]);
+    }
+
+    // ------------------------------------------------------------------------
     // Complex Update Helpers (Operational vs Claim Updates)
     // ------------------------------------------------------------------------
     function isCollaboratorOperationalUpdate(complexId) {
@@ -494,8 +603,8 @@ service cloud.firestore {
     // ------------------------------------------------------------------------
     match /collaborators/{userId} {
       allow read: if isSignedIn() && (request.auth.uid == userId || isSuperAdmin());
-      allow create: if isSuperAdmin() || isLegitimateCollaboratorClaimCreate(userId) || isLegitimateMemberInviteClaimCreate(userId);
-      allow update: if isSuperAdmin() || isCollaboratorSelfUpdate(userId) || isLegitimateCollaboratorClaimUpdate(userId) || isLegitimateMemberInviteClaimUpdate(userId);
+      allow create: if isSuperAdmin() || isLegitimateSelfServiceOnboardingCollaboratorCreate(userId) || isLegitimateCollaboratorClaimCreate(userId) || isLegitimateMemberInviteClaimCreate(userId);
+      allow update: if isSuperAdmin() || isCollaboratorSelfUpdate(userId) || isLegitimateSelfServiceOnboardingCollaboratorUpdate(userId) || isLegitimateCollaboratorClaimUpdate(userId) || isLegitimateMemberInviteClaimUpdate(userId);
       allow delete: if isSuperAdmin() || (isSignedIn() && request.auth.uid == userId);
     }
 
@@ -547,7 +656,8 @@ service cloud.firestore {
     match /complejos/{complexId} {
       allow get: if true;
       allow list: if isSignedIn();
-      allow create, delete: if isSuperAdmin();
+      allow create: if isSuperAdmin() || isValidSelfServiceComplexCreate(complexId);
+      allow delete: if isSuperAdmin();
       allow update: if isSignedIn() && (
         isSuperAdmin() ||
         isCollaboratorOperationalUpdate(complexId) ||
@@ -563,9 +673,9 @@ service cloud.firestore {
           (
             request.auth.uid == memberUid &&
             request.resource.data.uid == request.auth.uid &&
-            exists(/databases/$(database)/documents/complejos/$(complexId)) &&
-            'ownerUid' in get(/databases/$(database)/documents/complejos/$(complexId)).data &&
-            get(/databases/$(database)/documents/complejos/$(complexId)).data.ownerUid == request.auth.uid &&
+            existsAfter(/databases/$(database)/documents/complejos/$(complexId)) &&
+            'ownerUid' in getAfter(/databases/$(database)/documents/complejos/$(complexId)).data &&
+            getAfter(/databases/$(database)/documents/complejos/$(complexId)).data.ownerUid == request.auth.uid &&
             request.resource.data.role == 'owner'
           ) ||
           (

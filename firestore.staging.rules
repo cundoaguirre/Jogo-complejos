@@ -267,6 +267,8 @@ service cloud.firestore {
           'memberships',
           'complexIds',
           'activeComplexId',
+          'selfServiceOnboardingConsumed',
+          'selfServiceComplexId',
           'updatedAt'
         ]);
     }
@@ -625,7 +627,18 @@ service cloud.firestore {
           isStagingAdmin() ||
           (
             request.resource.data.ownerUid == request.auth.uid &&
-            request.resource.data.isActivated == true
+            request.resource.data.isActivated == true &&
+            (
+              !('onboardingSource' in request.resource.data) ||
+              request.resource.data.onboardingSource != 'self_service' ||
+              (
+                request.resource.data.clientStatus == 'trial' &&
+                request.resource.data.trialStartedAt == request.time &&
+                request.resource.data.trialEndsAt is timestamp &&
+                request.resource.data.trialEndsAt > request.time &&
+                request.resource.data.trialEndsAt <= request.time + duration.value(7, 'd') + duration.value(15, 'm')
+              )
+            )
           )
         );
       allow update: if isAuthorizedStagingTester() && (

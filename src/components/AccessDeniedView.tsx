@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { ArrowLeft, MessageCircle, Mail, AlertTriangle, ShieldAlert, CreditCard, FileDown, Lock, Copy, Check } from 'lucide-react';
+import { ArrowLeft, MessageCircle, Mail, AlertTriangle, ShieldAlert, CreditCard, FileDown, Lock, Copy, Check, Building2, Clock } from 'lucide-react';
 import { useFirebase } from './FirebaseContext';
 import { APP_BRANDING } from '../lib/appBranding';
+import { hasAccountAssociatedComplex } from '../lib/authEntryResolution';
 import type { BillingConfig, WeeklyPaymentObligation } from '../lib/weeklyBilling';
 import { formatDDMM, formatCurrencyARS, downloadWeeklyBillingPdf, getPaymentWhatsAppUrl } from '../lib/weeklyBilling';
 
@@ -37,6 +38,8 @@ interface AccessDeniedViewProps {
   billingConfig?: BillingConfig;
   complexName?: string;
   onOpenPayModal?: () => void;
+  onStartOnboarding?: () => void;
+  onExitToLanding?: () => void;
 }
 
 export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
@@ -48,7 +51,9 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
   totalDebt,
   billingConfig: propBillingConfig,
   complexName = 'Mi Complejo',
-  onOpenPayModal
+  onOpenPayModal,
+  onStartOnboarding,
+  onExitToLanding
 }) => {
   const {
     user,
@@ -56,6 +61,8 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
     signInWithGoogle,
     billingConfig: contextBillingConfig,
     environmentAccessDeniedReason,
+    expiredTrialComplex,
+    collaboratorData,
   } = useFirebase();
   const [uidCopied, setUidCopied] = useState(false);
 
@@ -92,7 +99,10 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
         <header className="w-full max-w-xl mx-auto px-6 pt-6 sm:pt-8 flex items-center justify-between">
           <button
             type="button"
-            onClick={logout}
+            onClick={() => {
+              onExitToLanding?.();
+              void logout();
+            }}
             aria-label="Cerrar sesión"
             className="p-2 -ml-2 rounded-full text-gray-700 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
           >
@@ -184,7 +194,10 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
 
             <button
               type="button"
-              onClick={logout}
+              onClick={() => {
+                onExitToLanding?.();
+                void logout();
+              }}
               className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 transition-colors cursor-pointer"
             >
               Cerrar sesión
@@ -410,6 +423,108 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
     );
   }
 
+  // CASO PRUEBA GRATUITA DE 7 DÍAS FINALIZADA (Producción)
+  if (expiredTrialComplex) {
+    const trialWaUrl = rawNumber
+      ? `https://wa.me/${rawNumber}?text=${encodeURIComponent(`Hola equipo Jogo, finalizó la prueba gratuita de 7 días de "${expiredTrialComplex.complexName}" y quiero activar mi plan.`)}`
+      : `https://wa.me/?text=${encodeURIComponent(`Hola equipo Jogo, finalizó la prueba gratuita de 7 días de "${expiredTrialComplex.complexName}" y quiero activar mi plan.`)}`;
+
+    return (
+      <div className="min-h-screen w-full bg-white text-gray-900 flex flex-col justify-between selection:bg-[#129D44] selection:text-white">
+        <header className="w-full max-w-xl mx-auto px-6 pt-6 sm:pt-8 flex items-center justify-start">
+          <button
+            type="button"
+            onClick={logout}
+            aria-label="Volver al inicio"
+            className="p-2 -ml-2 rounded-full text-gray-700 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-6 h-6" />
+          </button>
+        </header>
+
+        <main className="w-full max-w-md mx-auto px-6 py-6 sm:py-10 flex-1 flex flex-col items-center justify-center text-center">
+          <div className="w-20 h-20 rounded-full bg-amber-500/10 flex items-center justify-center text-amber-600 mb-6">
+            <Clock className="w-10 h-10 stroke-[2.2]" />
+          </div>
+
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-gray-900 tracking-tight mb-3">
+            Tu prueba gratuita de 7 días finalizó
+          </h1>
+
+          <p className="text-sm text-gray-600 leading-relaxed mb-6">
+            Los datos, canchas y reservas de{' '}
+            <span className="font-bold text-gray-900">{expiredTrialComplex.complexName}</span>{' '}
+            están guardados de forma segura. Activá tu plan para seguir gestionando tu complejo sin interrupciones.
+          </p>
+
+          <div className="w-full space-y-3 mb-4">
+            <a
+              href={trialWaUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-2.5 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer"
+            >
+              <MessageCircle className="w-5 h-5" />
+              <span>Activar mi complejo por WhatsApp</span>
+            </a>
+
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await logout();
+                  await signInWithGoogle();
+                } catch (err) {
+                  console.error('Error switching account:', err);
+                }
+              }}
+              className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
+            >
+              <GoogleIcon />
+              <span>Ingresar con otra cuenta Google</span>
+            </button>
+          </div>
+
+          {user?.email && (
+            <p className="mt-2 text-xs text-gray-400">
+              Ingresaste como <span className="font-medium text-gray-600">{user.email}</span>
+            </p>
+          )}
+        </main>
+
+        <footer className="w-full max-w-md mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-6 text-xs text-gray-500 border-t border-gray-100">
+          <a
+            href={trialWaUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#129D44] font-medium transition-colors cursor-pointer"
+          >
+            <MessageCircle className="w-4 h-4 text-[#129D44]" />
+            <span>Contactar por WhatsApp</span>
+          </a>
+          <span className="hidden sm:inline text-gray-300">•</span>
+          <a
+            href={mailtoUrl}
+            className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#129D44] font-medium transition-colors cursor-pointer"
+          >
+            <Mail className="w-4 h-4 text-gray-400" />
+            <span>{officialEmail}</span>
+          </a>
+        </footer>
+      </div>
+    );
+  }
+
+  const canSelfOnboard = Boolean(
+    onStartOnboarding &&
+      !hasAccountAssociatedComplex({
+        hasAccess: false,
+        activeComplexId: null,
+        collaboratorData,
+        expiredTrialComplex,
+      })
+  );
+
   // CASO OFICIAL: "Todavía no tenés acceso" (Fondo blanco puro, flecha atrás, triángulo coral, bullets y botón verde)
   return (
     <div className="min-h-screen w-full bg-white text-gray-900 flex flex-col justify-between selection:bg-[#129D44] selection:text-white">
@@ -451,29 +566,46 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
           <div className="flex items-start gap-3">
             <div className="w-2.5 h-2.5 rounded-full bg-[#129D44] shrink-0 mt-1.5" />
             <p className="text-sm text-gray-700 leading-snug">
-              Si querés empezar a usar Jogo en tu complejo, contactanos para darte de alta.
+              Si querés empezar a usar Jogo en tu complejo, podés crearlo ahora con 7 días de prueba gratuita.
             </p>
           </div>
         </div>
 
-        {/* Botón verde oficial redondeado con ícono de Google */}
-        <button
-          type="button"
-          onClick={async () => {
-            try {
-              await logout();
-              await signInWithGoogle();
-            } catch (err) {
-              console.error('Error signing in with Google:', err);
+        <div className="w-full space-y-3">
+          {canSelfOnboard && (
+            <button
+              type="button"
+              onClick={onStartOnboarding}
+              className="w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-2.5 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99]"
+            >
+              <Building2 className="w-5 h-5" />
+              <span>Crear mi complejo (7 días gratis)</span>
+            </button>
+          )}
+
+          {/* Botón redondeado con ícono de Google */}
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await logout();
+                await signInWithGoogle();
+              } catch (err) {
+                console.error('Error signing in with Google:', err);
+              }
+            }}
+            className={
+              canSelfOnboard
+                ? 'w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs sm:text-sm border border-gray-200 flex items-center justify-center gap-2.5 transition-all cursor-pointer'
+                : 'w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-3 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99]'
             }
-          }}
-          className="w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-3 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99]"
-        >
-          <div className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0 shadow-xs">
-            <GoogleIcon />
-          </div>
-          <span>Inicia sesión con Google</span>
-        </button>
+          >
+            <div className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0 shadow-xs">
+              <GoogleIcon />
+            </div>
+            <span>{canSelfOnboard ? 'Probar con otra cuenta Google' : 'Inicia sesión con Google'}</span>
+          </button>
+        </div>
 
         {/* Indicador de email conectado actualmente */}
         {user?.email && (

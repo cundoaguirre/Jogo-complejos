@@ -1,4 +1,4 @@
-import React, { Component, useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { Component, Suspense, lazy, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { motion, AnimatePresence, useMotionValue, useTransform, useSpring } from 'motion/react';
 import { 
   LayoutDashboard, Users, Calendar, TrendingUp, TrendingDown, DollarSign, CalendarCheck, Percent, Clock, 
@@ -25,6 +25,13 @@ import { MembersModal } from './components/MembersModal';
 import { StagingTestersModal } from './components/StagingTestersModal';
 import { DemandHeatmapModal } from './components/DemandHeatmapModal';
 import { APP_BRANDING } from './lib/appBranding';
+import { resolvePostAuthEntryRoute, type AuthEntryIntent } from './lib/authEntryResolution';
+import {
+  clearOnboardingDraft,
+  hasPendingOnboardingAuthSubmission,
+} from './lib/onboardingDraftStorage';
+
+const OnboardingComplexView = lazy(() => import('./components/OnboardingComplexView'));
 import { 
   evaluateBillingNoticeState, 
   subscribeComplexPaymentObligations,
@@ -60,7 +67,7 @@ import {
   fetchBookingById,
   subscribeToBookingsCacheInvalidation,
 } from './lib/bookings';
-import { auth } from './lib/firebase';
+import { auth, FIREBASE_ENVIRONMENT } from './lib/firebase';
 import { getSessionGeneration, isSessionGenerationCurrent, readTelemetry } from './shared/data';
 import { getCachedClientById, patchClientInCache, useComplexClients } from './lib/clients';
 import { 
@@ -214,7 +221,11 @@ const Sidebar = ({
   isOwner,
   onOpenMembers,
   isStagingAdmin,
-  onOpenStagingTesters
+  onOpenStagingTesters,
+  authorizedComplexes,
+  activeComplexId,
+  onSelectComplex,
+  onStartOnboarding
 }: { 
   active: NavTabId | string, 
   onNavigate: (tab: NavTabId) => void, 
@@ -231,7 +242,11 @@ const Sidebar = ({
   isOwner?: boolean,
   onOpenMembers?: () => void,
   isStagingAdmin?: boolean,
-  onOpenStagingTesters?: () => void
+  onOpenStagingTesters?: () => void,
+  authorizedComplexes?: Array<{ complexId: string; complexName: string; role: string }>,
+  activeComplexId?: string | null,
+  onSelectComplex?: (complexId: string) => void,
+  onStartOnboarding?: () => void
 }) => {
   // Context-sensitive menu items
   const getMenuItems = () => {
@@ -419,6 +434,52 @@ const Sidebar = ({
                 <span>Miembros</span>
               </div>
               <ChevronRight size={16} className="text-slate-400" />
+            </button>
+          )}
+
+          {/* Selector de complejo en menú lateral cuando el usuario tiene múltiples complejos */}
+          {authorizedComplexes && authorizedComplexes.length > 1 && onSelectComplex && (
+            <div className="bg-slate-800/90 border border-slate-700/60 rounded-xl p-2.5 space-y-1.5">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Complejo activo
+              </div>
+              <select
+                value={activeComplexId || ''}
+                onChange={(e) => {
+                  onSelectComplex(e.target.value);
+                  onClose();
+                }}
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-xs font-semibold text-white outline-none focus:border-emerald-500 cursor-pointer"
+                aria-label="Cambiar complejo activo"
+              >
+                {authorizedComplexes.map((c, idx) => (
+                  <option key={`${c.complexId}-${idx}`} value={c.complexId} className="bg-slate-900 text-white">
+                    {c.complexName}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {/* Acceso directo a alta autónoma en Staging para pruebas de punta a punta */}
+          {APP_BRANDING.isStaging && onStartOnboarding && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onStartOnboarding();
+                onClose();
+              }}
+              className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl transition-all bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 text-xs font-semibold cursor-pointer active:scale-[0.98]"
+            >
+              <div className="flex items-center gap-2.5">
+                <div className="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
+                  <Building2 size={16} />
+                </div>
+                <span>Crear complejo (Onboarding)</span>
+              </div>
+              <ChevronRight size={16} className="text-emerald-400" />
             </button>
           )}
 
@@ -2584,6 +2645,7 @@ const ExposureStatsModal = ({
   onClose: () => void;
   isDarkMode?: boolean;
 }) => {
+  const { activeComplex } = useFirebase();
   const [period, setPeriod] = useState<'hoy' | '7d' | '14d' | '30d' | '60d' | '90d'>('30d');
   const [activeMetric, setActiveMetric] = useState<'impresiones' | 'visitas' | 'clic_reservas' | 'reservas'>('impresiones');
   const [selectedDayId, setSelectedDayId] = useState<string>('ju');
@@ -2658,7 +2720,7 @@ const ExposureStatsModal = ({
 
     const daysCount = period === 'hoy' ? 1 : period === '7d' ? 7 : period === '14d' ? 14 : period === '30d' ? 30 : period === '60d' ? 60 : 90;
     const chartData: any[] = [];
-    const todayYmd = getTodayYmdInTimeZone(DEFAULT_COMPLEX_TIMEZONE);
+    const todayYmd = getTodayYmdInTimeZone(resolveTemporalTimeZone(activeComplex));
 
     if (period === 'hoy') {
       for (let h = 8; h <= 23; h++) {
@@ -2733,7 +2795,7 @@ const ExposureStatsModal = ({
       daysActivity
     });
     setIsLoading(false);
-  }, [period, isOpen]);
+  }, [period, isOpen, activeComplex]);
 
   if (!isOpen) return null;
 
@@ -4672,7 +4734,12 @@ export default function App() {
   const [isPayModalOpen, setIsPayModalOpen] = useState(false);
   const [isMembersModalOpen, setIsMembersModalOpen] = useState(false);
   const [isStagingTestersOpen, setIsStagingTestersOpen] = useState(false);
-  const [welcomeCelebration, setWelcomeCelebration] = useState<{ userName: string; complexName: string } | null>(null);
+  const [welcomeCelebration, setWelcomeCelebration] = useState<{
+    userName: string;
+    complexName: string;
+    mode?: 'invite' | 'onboarding';
+    trialDays?: number;
+  } | null>(null);
 
   // Unified navigation controller ensuring exact sync and widget reset
   const handleNavigate = useCallback((tabId: NavTabId | string) => {
@@ -4786,7 +4853,10 @@ export default function App() {
     environmentAccessStatus,
     isEnvironmentAdmin,
     hasAccess,
+    expiredTrialComplex,
     authorizedComplexes,
+    authError,
+    clearAuthError,
     signInWithGoogle, 
     logout, 
     activeComplexId, 
@@ -4798,7 +4868,8 @@ export default function App() {
     isOwner,
     isManager,
     isStaff,
-    setActiveComplexId 
+    setActiveComplexId,
+    reloadCollaboratorData
   } = useFirebase();
 
   // Router & URL parameters evaluation
@@ -4817,6 +4888,7 @@ export default function App() {
   });
 
   const [activationSuccessBanner, setActivationSuccessBanner] = useState<string | null>(null);
+  const [authEntryIntent, setAuthEntryIntent] = useState<AuthEntryIntent>(null);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -4837,6 +4909,118 @@ export default function App() {
   } else if (searchParams.get('token') || searchParams.get('invite')) {
     inviteToken = (searchParams.get('token') || searchParams.get('invite') || '').trim();
   }
+
+  const isOnboardingRoute =
+    currentPath.startsWith('/onboarding') || searchParams.get('onboarding') === '1';
+
+  const navigateToHome = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/');
+    }
+    setCurrentPath('/');
+    setSearchParams(new URLSearchParams());
+  }, []);
+
+  const navigateToOnboarding = useCallback(() => {
+    setAuthEntryIntent('register');
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/onboarding');
+    }
+    setCurrentPath('/onboarding');
+    setSearchParams(new URLSearchParams());
+  }, []);
+
+  const handleStartRegister = useCallback(() => {
+    clearAuthError();
+    setAuthEntryIntent('register');
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/onboarding');
+    }
+    setCurrentPath('/onboarding');
+    setSearchParams(new URLSearchParams());
+  }, [clearAuthError]);
+
+  const handleLoginWithGoogle = useCallback(async () => {
+    clearOnboardingDraft();
+    setAuthEntryIntent('login');
+    if (isOnboardingRoute) {
+      navigateToHome();
+    }
+    const signedInUser = await signInWithGoogle();
+    if (!signedInUser) {
+      setAuthEntryIntent(null);
+    }
+    return signedInUser;
+  }, [isOnboardingRoute, navigateToHome, signInWithGoogle]);
+
+  const hasPendingOnboardingSubmission =
+    Boolean(user) && isOnboardingRoute && hasPendingOnboardingAuthSubmission();
+
+  const postAuthEntryDestination = useMemo(
+    () =>
+      resolvePostAuthEntryRoute({
+        environment: FIREBASE_ENVIRONMENT,
+        isAuthenticated: Boolean(user),
+        environmentAccessStatus,
+        loading,
+        hasAccess,
+        activeComplexId,
+        collaboratorData,
+        expiredTrialComplex: expiredTrialComplex ? { id: expiredTrialComplex.complexId } : null,
+        entryIntent: authEntryIntent,
+        isOnboardingRoute,
+        hasPendingOnboardingSubmission,
+      }),
+    [
+      user,
+      environmentAccessStatus,
+      loading,
+      hasAccess,
+      activeComplexId,
+      collaboratorData,
+      expiredTrialComplex,
+      authEntryIntent,
+      isOnboardingRoute,
+      hasPendingOnboardingSubmission,
+    ]
+  );
+
+  useEffect(() => {
+    if (!user) return;
+    if (postAuthEntryDestination === 'loading') return;
+
+    if (postAuthEntryDestination === 'staging_denied') {
+      if (authEntryIntent !== null) {
+        setAuthEntryIntent(null);
+      }
+      return;
+    }
+
+    if (postAuthEntryDestination === 'onboarding') {
+      if (!isOnboardingRoute) {
+        if (typeof window !== 'undefined') {
+          window.history.pushState({}, '', '/onboarding');
+        }
+        setCurrentPath('/onboarding');
+        setSearchParams(new URLSearchParams());
+      }
+      return;
+    }
+
+    if (postAuthEntryDestination === 'app' || postAuthEntryDestination === 'access_denied') {
+      if (isOnboardingRoute) {
+        navigateToHome();
+      }
+      if (authEntryIntent === 'register' && postAuthEntryDestination === 'app') {
+        setActivationSuccessBanner(
+          'Tu cuenta ya tiene un complejo asociado. Ingresaste con tu acceso actual.'
+        );
+      }
+      if (authEntryIntent !== null) {
+        setAuthEntryIntent(null);
+      }
+    }
+  }, [user, postAuthEntryDestination, isOnboardingRoute, authEntryIntent, navigateToHome]);
 
   // Analytics States
   const [showRetentionStats, setShowRetentionStats] = useState(false);
@@ -5019,6 +5203,7 @@ export default function App() {
     setForegroundNotification(null);
     setWelcomeCelebration(null);
     setActivationSuccessBanner(null);
+    setAuthEntryIntent(null);
     setShowReportsModal(false);
     setShowDemandStats(false);
     setShowGlobalSupportModal(false);
@@ -5486,7 +5671,7 @@ export default function App() {
   };
 
   // 1. Pantalla de carga mientras se verifica el estado de autenticación de Firebase
-  if (loading) {
+  if (loading && !(isOnboardingRoute && !user)) {
     return (
       <div className="fixed inset-0 z-[100] w-full h-[100dvh] bg-[#129D44] flex items-center justify-center select-none">
         <div className="w-8 h-8 border-3 border-white/25 border-t-white rounded-full animate-spin" />
@@ -5499,6 +5684,11 @@ export default function App() {
     return (
       <AccessDeniedView
         isDarkMode={isDarkMode}
+        onExitToLanding={() => {
+          clearOnboardingDraft();
+          setAuthEntryIntent(null);
+          navigateToHome();
+        }}
       />
     );
   }
@@ -5533,10 +5723,60 @@ export default function App() {
     );
   }
 
-  // 2. Si el usuario no está autenticado con Google => Renderizar Landing / Login View
+  // 2A. Flujo de alta autónoma (Mi complejo -> Mis datos -> Bienvenida -> Continuar con Google)
+  if (postAuthEntryDestination === 'onboarding') {
+    return (
+      <Suspense
+        fallback={
+          <div className="fixed inset-0 z-[100] w-full h-[100dvh] bg-[#129D44] flex items-center justify-center select-none">
+            <div className="w-8 h-8 border-3 border-white/25 border-t-white rounded-full animate-spin" />
+          </div>
+        }
+      >
+        <OnboardingComplexView
+          user={user}
+          environment={FIREBASE_ENVIRONMENT}
+          environmentAccessStatus={environmentAccessStatus}
+          authLoading={loading}
+          authError={authError}
+          collaboratorData={collaboratorData}
+          expiredTrialComplex={expiredTrialComplex ? { id: expiredTrialComplex.complexId } : null}
+          hasExistingAccess={Boolean(hasAccess && activeComplexId)}
+          onAuthenticateWithGoogle={signInWithGoogle}
+          onLogout={logout}
+          onClearAuthError={clearAuthError}
+          onCancel={() => {
+            clearOnboardingDraft();
+            setAuthEntryIntent(null);
+            navigateToHome();
+          }}
+          onSuccess={async (result) => {
+            try {
+              localStorage.setItem('activeComplexId', result.complexId);
+            } catch {}
+            clearOnboardingDraft();
+            setAuthEntryIntent(null);
+            await reloadCollaboratorData(result.complexId);
+            navigateToHome();
+            setActiveTab('schedule');
+            setWelcomeCelebration({
+              userName: user?.displayName || user?.email?.split('@')[0] || 'Propietario',
+              complexName: result.complexName || 'tu complejo',
+              mode: 'onboarding',
+              trialDays: 7,
+            });
+          }}
+        />
+      </Suspense>
+    );
+  }
+
+  // 2B. Si el usuario no está autenticado con Google => Renderizar Landing / Login View
   if (!user) {
     return (
       <LandingAuthView
+        onStartRegister={handleStartRegister}
+        onLoginWithGoogle={handleLoginWithGoogle}
         onSignInWithGoogle={signInWithGoogle}
         isDarkMode={isDarkMode}
         onToggleDarkMode={toggleDarkMode}
@@ -5544,12 +5784,17 @@ export default function App() {
     );
   }
 
-  // 3. Usuario autenticado pero SIN ACCESO autorizada (sin memberships válidas o complex con clientStatus inactive/paused)
-  // CASO 4: Pantalla genérica "No tenés acceso a Jogo actualmente." (sin ActivationView ni códigos)
+  // 3. Usuario autenticado pero SIN ACCESO autorizada (sin memberships válidas, prueba finalizada o complex con clientStatus inactive/paused)
   if (!hasAccess || !activeComplexId) {
     return (
       <AccessDeniedView
         isDarkMode={isDarkMode}
+        onStartOnboarding={navigateToOnboarding}
+        onExitToLanding={() => {
+          clearOnboardingDraft();
+          setAuthEntryIntent(null);
+          navigateToHome();
+        }}
       />
     );
   }
@@ -5613,6 +5858,10 @@ export default function App() {
           onOpenMembers={() => setIsMembersModalOpen(true)}
           isStagingAdmin={isEnvironmentAdmin}
           onOpenStagingTesters={() => setIsStagingTestersOpen(true)}
+          authorizedComplexes={authorizedComplexes}
+          activeComplexId={activeComplexId}
+          onSelectComplex={setActiveComplexId}
+          onStartOnboarding={navigateToOnboarding}
           onOpenActivation={() => {
             window.history.pushState({}, '', '/activar');
             setCurrentPath('/activar');
@@ -6178,6 +6427,8 @@ export default function App() {
         <WelcomeCelebrationModal
           userName={welcomeCelebration.userName}
           complexName={welcomeCelebration.complexName}
+          mode={welcomeCelebration.mode}
+          trialDays={welcomeCelebration.trialDays}
           onClose={() => setWelcomeCelebration(null)}
         />
       )}

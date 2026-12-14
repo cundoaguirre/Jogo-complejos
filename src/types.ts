@@ -363,13 +363,28 @@ export interface ComplexMember {
   joinedAt: any;
 }
 
+export interface ComplexCoordinates {
+  lat: number;
+  lng: number;
+}
+
+export type ComplexLocationSource = 'gps' | 'map' | 'manual';
+
 export interface CanonicalComplejo {
   id: string;
   name: string;
   company?: string;
   clientStatus: ComplexClientStatus;
   phone?: string;
+  email?: string;
   address?: string;
+  city?: string;
+  locality?: string;
+  province?: string;
+  country?: string;
+  countryCode?: string;
+  coordinates?: ComplexCoordinates | null;
+  locationSource?: ComplexLocationSource;
   instagram?: string;
   description?: string;
   courts?: any[];
@@ -382,6 +397,14 @@ export interface CanonicalComplejo {
   isActivated?: boolean;
   ownerUid?: string;
   ownerEmail?: string;
+  ownerName?: string;
+  ownerPhone?: string;
+  onboardingSource?: 'self_service' | 'erp_invite' | 'staging_sandbox' | string;
+  onboardingCompletedAt?: any;
+  trialStartedAt?: any;
+  trialEndsAt?: any;
+  trialStartDate?: any;
+  trialEndDate?: any;
   memberInviteEnabled?: boolean;
   memberInviteToken?: string;
   activatedAt?: any;
@@ -420,6 +443,8 @@ export interface CollaboratorProfile {
   activeComplexId: string;
   complexIds?: string[];
   memberships: ComplexMembership[];
+  selfServiceOnboardingConsumed?: boolean;
+  selfServiceComplexId?: string;
   createdAt?: any;
   updatedAt?: any;
 }

@@ -5,14 +5,20 @@ import { APP_BRANDING } from '../lib/appBranding';
 interface WelcomeCelebrationModalProps {
   userName: string;
   complexName: string;
+  mode?: 'invite' | 'onboarding';
+  trialDays?: number;
   onClose: () => void;
 }
 
 export const WelcomeCelebrationModal: React.FC<WelcomeCelebrationModalProps> = ({
   userName,
   complexName,
+  mode = 'invite',
+  trialDays = 7,
   onClose
 }) => {
+  const isOnboarding = mode === 'onboarding';
+
   // Reproducción de sonido de éxito con fallback
   useEffect(() => {
     let isCancelled = false;
@@ -88,35 +94,68 @@ export const WelcomeCelebrationModal: React.FC<WelcomeCelebrationModalProps> = (
         {/* Badge de éxito */}
         <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 text-[#129D44] text-xs font-bold mb-3 border border-emerald-100">
           <Sparkles className="w-3.5 h-3.5 fill-[#129D44]" />
-          <span>¡Complejo Vinculado con Éxito!</span>
+          <span>{isOnboarding ? '¡Tu complejo ya es parte de Jogo!' : '¡Complejo Vinculado con Éxito!'}</span>
         </div>
 
         {/* Título de bienvenida */}
         <h2 className="text-2xl sm:text-3xl font-black text-gray-900 tracking-tight leading-tight mb-2">
-          ¡Bienvenido, {userName}!
+          {isOnboarding ? '¡Bienvenido!' : `¡Bienvenido, ${userName}!`}
         </h2>
 
-        {/* Subtítulo con nombre del complejo */}
-        <p className="text-sm text-gray-600 mb-6 leading-relaxed">
-          Ya sos el administrador oficial de{' '}
-          <span className="font-bold text-gray-900">{complexName}</span>. Tu cuenta está lista para gestionar turnos, ventas y canchas.
-        </p>
+        {/* Subtítulo */}
+        {isOnboarding ? (
+          <>
+            <p className="text-sm text-gray-700 font-medium mb-2 leading-relaxed">
+              Acabás de dar un paso importante hacia una gestión más organizada y profesional para{' '}
+              <span className="font-bold text-gray-900">{complexName}</span>.
+            </p>
+            <p className="text-xs sm:text-sm text-gray-600 mb-5 leading-relaxed">
+              Tenés <span className="font-bold text-[#129D44]">{trialDays} días gratuitos</span> para descubrir todo lo que Jogo puede hacer por tu complejo.
+            </p>
+          </>
+        ) : (
+          <p className="text-sm text-gray-600 mb-6 leading-relaxed">
+            Ya sos el administrador oficial de{' '}
+            <span className="font-bold text-gray-900">{complexName}</span>. Tu cuenta está lista para gestionar turnos, ventas y canchas.
+          </p>
+        )}
 
-        {/* Mini lista de confirmación de funcionalidades listas */}
-        <div className="bg-gray-50 rounded-2xl p-4 text-left space-y-2.5 mb-6 border border-gray-100 text-xs sm:text-sm text-gray-700">
-          <div className="flex items-center gap-2.5">
-            <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
-            <span>Canchas y grilla de horarios disponibles</span>
+        {/* Lista de capacidades */}
+        {isOnboarding ? (
+          <div className="bg-gray-50 rounded-2xl p-4 text-left space-y-2.5 mb-6 border border-gray-100 text-xs sm:text-sm text-gray-700">
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
+              <span>Organizar reservas</span>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
+              <span>Gestionar finanzas</span>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
+              <span>Administrar clientes y equipo</span>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
+              <span>Seguir la actividad del complejo</span>
+            </div>
           </div>
-          <div className="flex items-center gap-2.5">
-            <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
-            <span>Punto de venta y caja en tiempo real</span>
+        ) : (
+          <div className="bg-gray-50 rounded-2xl p-4 text-left space-y-2.5 mb-6 border border-gray-100 text-xs sm:text-sm text-gray-700">
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
+              <span>Canchas y grilla de horarios disponibles</span>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
+              <span>Punto de venta y caja en tiempo real</span>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
+              <span>Sincronización multi-dispositivo activa</span>
+            </div>
           </div>
-          <div className="flex items-center gap-2.5">
-            <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
-            <span>Sincronización multi-dispositivo activa</span>
-          </div>
-        </div>
+        )}
 
         {/* Botón principal */}
         <button

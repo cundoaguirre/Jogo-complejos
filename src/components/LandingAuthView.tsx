@@ -1,19 +1,21 @@
 import React, { useState } from 'react';
-import { 
-  AlertCircle, 
-  Loader2 
+import {
+  AlertCircle,
+  Loader2,
 } from 'lucide-react';
 import { useFirebase } from './FirebaseContext';
 import { APP_BRANDING } from '../lib/appBranding';
 
 interface LandingAuthViewProps {
-  onSignInWithGoogle: () => Promise<any>;
+  onStartRegister?: () => void;
+  onLoginWithGoogle?: () => Promise<any>;
+  onSignInWithGoogle?: () => Promise<any>;
   isDarkMode?: boolean;
   onToggleDarkMode?: () => void;
 }
 
 const GoogleIcon: React.FC = () => (
-  <svg className="w-[19px] h-[19px] shrink-0" viewBox="0 0 24 24">
+  <svg className="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" aria-hidden="true">
     <path
       fill="#4285F4"
       d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-9.17z"
@@ -34,20 +36,32 @@ const GoogleIcon: React.FC = () => (
 );
 
 export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
-  onSignInWithGoogle
+  onStartRegister,
+  onLoginWithGoogle,
+  onSignInWithGoogle,
 }) => {
   const { authError, clearAuthError } = useFirebase();
-  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
 
-  const handleProceedGoogle = async () => {
-    setIsSigningIn(true);
+  const handleRegister = () => {
+    if (isLoggingIn) return;
+    clearAuthError();
+    onStartRegister?.();
+  };
+
+  const handleLoginWithGoogle = async () => {
+    if (isLoggingIn) return;
+    setIsLoggingIn(true);
     clearAuthError();
     try {
-      await onSignInWithGoogle();
+      const handler = onLoginWithGoogle || onSignInWithGoogle;
+      if (handler) {
+        await handler();
+      }
     } catch (err) {
-      console.warn('[LandingAuth] Proceed error:', err);
+      console.warn('[LandingAuth] login error:', err);
     } finally {
-      setIsSigningIn(false);
+      setIsLoggingIn(false);
     }
   };
 
@@ -67,15 +81,15 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
       />
 
       {/* CAPA 1: Superposición verde #019F3A al 86% de fuerza (14% transparencia) (z-10) */}
-      <div 
+      <div
         className="absolute inset-0 w-full h-full pointer-events-none z-10"
         style={{ backgroundColor: 'rgba(1, 159, 58, 0.86)' }}
       />
 
       {/* CAPA 2: Contenido interactivo (z-20) */}
-      <div className="relative z-20 min-h-[100dvh] w-full flex flex-col justify-between overflow-x-hidden">
+      <div className="relative z-20 min-h-[100dvh] w-full flex flex-col justify-between sm:justify-center sm:py-8 overflow-x-hidden">
         {/* Zona superior/media: Logo dependiente del entorno */}
-        <div className="flex-1 flex flex-col justify-center items-center px-6">
+        <div className="flex-1 sm:flex-none flex flex-col justify-center items-center px-6 py-6 sm:pb-8 sm:pt-0">
           {APP_BRANDING.loginLogoHasWhiteCard ? (
             <div className="bg-white rounded-[28px] p-5 sm:p-6 shadow-xl flex items-center justify-center border border-white/80">
               <img
@@ -88,7 +102,7 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
                   }
                 }}
                 alt="Jogo"
-                className="w-[164px] sm:w-[184px] h-auto object-contain select-none pointer-events-none"
+                className="w-[156px] sm:w-[180px] h-auto object-contain select-none pointer-events-none"
               />
             </div>
           ) : (
@@ -103,68 +117,74 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
                 }
               }}
               alt={APP_BRANDING.appName}
-              className="w-[220px] sm:w-[240px] h-auto object-contain select-none pointer-events-none drop-shadow-md"
+              className="w-[210px] sm:w-[236px] h-auto object-contain select-none pointer-events-none drop-shadow-md"
             />
           )}
         </div>
 
-        {/* Tarjeta Inferior Blanca */}
-        <div 
-          className="rounded-t-[34px] !bg-[#FFFFFF] w-full pt-[24px] pb-[36px] sm:pb-[42px] px-[32px] sm:px-[36px] max-w-[460px] mx-auto relative z-20 shadow-none text-left"
+        {/* Tarjeta Inferior Blanca con únicamente dos botones apilados verticalmente */}
+        <div
+          className="rounded-t-[32px] sm:rounded-[30px] !bg-[#FFFFFF] w-full pt-7 pb-9 sm:p-8 px-7 max-w-[440px] mx-auto relative z-20 shadow-2xl shadow-black/15"
           style={{ backgroundColor: '#FFFFFF' }}
         >
-          {/* Cabecera de la tarjeta */}
-          <h2 className="text-[19px] sm:text-[20px] font-bold !text-[#707070] text-left leading-[1.15] tracking-[-0.015em]">
-            {APP_BRANDING.isStaging ? 'Inicia sesión en Jogo Test' : 'Inicia sesión'}
-          </h2>
-          <p className="text-[12.5px] sm:text-[13.5px] font-normal !text-[#9E9E9E] text-left mt-[2px] leading-[1.25]">
-            {APP_BRANDING.isStaging
-              ? 'Acceso exclusivo para cuentas Google habilitadas'
-              : 'Accede a tu cuenta para continuar'}
-          </p>
-
-          {/* Banner de error de autenticación si ocurriese */}
           {authError && (
-            <div className="mt-3.5 w-full p-3 bg-red-50 border border-red-200 rounded-2xl text-red-600 text-xs flex items-center justify-between gap-2 text-left">
-              <div className="flex items-center gap-2">
+            <div
+              role="alert"
+              className="mb-4 w-full p-3 bg-red-50 border border-red-200 rounded-2xl text-red-700 text-xs flex items-center justify-between gap-2 text-left"
+            >
+              <div className="flex items-center gap-2 min-w-0">
                 <AlertCircle size={15} className="shrink-0 text-red-500" />
-                <span className="flex-1 font-medium">
-                  {authError === 'popup-closed' 
-                    ? 'La ventana de inicio de sesión fue cerrada.' 
+                <span className="flex-1 font-medium leading-snug">
+                  {authError === 'popup-closed'
+                    ? 'La ventana de Google fue cerrada antes de completar el ingreso.'
                     : authError}
                 </span>
               </div>
               <button
                 type="button"
                 onClick={clearAuthError}
-                className="text-[10.5px] text-red-500 hover:text-red-700 underline cursor-pointer shrink-0 ml-1"
+                className="text-[11px] font-semibold text-red-600 hover:text-red-800 underline cursor-pointer shrink-0 ml-1"
               >
                 Cerrar
               </button>
             </div>
           )}
 
-          {/* Botón de Iniciar sesión con Google */}
-          <div className="w-full mt-[16px]">
+          <div className="flex flex-col gap-3 w-full">
+            {/* Primer botón: Registrarme (abre el primer formulario sin iniciar Google Auth) */}
             <button
               type="button"
-              disabled={isSigningIn}
-              onClick={handleProceedGoogle}
-              style={{ backgroundColor: '#FFFFFF' }}
-              className="rounded-full w-full h-[48px] sm:h-[52px] !bg-[#FFFFFF] border border-[#E4E4E4] flex items-center justify-center gap-[10px] cursor-pointer hover:bg-gray-50 active:scale-[0.99] transition-all disabled:opacity-50"
+              data-entry-action="register"
+              disabled={isLoggingIn}
+              onClick={handleRegister}
+              className="rounded-full w-full min-h-[50px] sm:min-h-[52px] px-5 bg-[#129D44] hover:bg-[#0F8639] active:scale-[0.99] text-white flex items-center justify-center shadow-md shadow-[#129D44]/25 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              {isSigningIn ? (
+              <span className="text-[15px] sm:text-[15.5px] font-bold whitespace-nowrap">
+                Registrarme
+              </span>
+            </button>
+
+            {/* Segundo botón: Iniciar sesión con Google (conserva autenticación para usuarios existentes) */}
+            <button
+              type="button"
+              data-entry-action="login"
+              disabled={isLoggingIn}
+              onClick={() => void handleLoginWithGoogle()}
+              style={{ backgroundColor: '#FFFFFF' }}
+              className="rounded-full w-full min-h-[50px] sm:min-h-[52px] px-5 !bg-[#FFFFFF] border border-[#D5DAE2] hover:bg-[#F8FAFC] active:scale-[0.99] flex items-center justify-center gap-2.5 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              {isLoggingIn ? (
                 <>
-                  <Loader2 size={18} className="animate-spin text-gray-500" />
-                  <span className="text-[14.5px] sm:text-[15px] font-semibold text-gray-700">
+                  <Loader2 size={18} className="animate-spin text-gray-500 shrink-0" />
+                  <span className="text-[15px] sm:text-[15.5px] font-semibold text-gray-700 whitespace-nowrap">
                     Iniciando sesión...
                   </span>
                 </>
               ) : (
                 <>
                   <GoogleIcon />
-                  <span className="text-[14.5px] sm:text-[15px] font-normal !text-[#1A1A1A]">
-                    <span>Inicia sesión con </span><span className="font-bold !text-[#1A1A1A]">Google</span>
+                  <span className="text-[15px] sm:text-[15.5px] font-semibold !text-[#1A1A1A] whitespace-nowrap">
+                    Iniciar sesión con Google
                   </span>
                 </>
               )}

@@ -40,6 +40,12 @@ export interface AuthorizedComplexItem {
   clientStatus: ComplexClientStatus;
 }
 
+export interface ExpiredTrialComplexInfo {
+  complexId: string;
+  complexName: string;
+  trialEndsAt: any;
+}
+
 interface FirebaseContextType {
   user: FirebaseUser | null;
   loading: boolean;
@@ -48,6 +54,7 @@ interface FirebaseContextType {
   environmentAccessDeniedReason: EnvironmentAccessDeniedReason;
   isEnvironmentAdmin: boolean;
   hasAccess: boolean;
+  expiredTrialComplex: ExpiredTrialComplexInfo | null;
   authorizedComplexes: AuthorizedComplexItem[];
   activeComplexId: string | null;
   activeComplexName: string;
@@ -74,6 +81,7 @@ const FirebaseContext = createContext<FirebaseContextType>({
   environmentAccessDeniedReason: null,
   isEnvironmentAdmin: false,
   hasAccess: false,
+  expiredTrialComplex: null,
   authorizedComplexes: [],
   activeComplexId: null,
   activeComplexName: 'Complejo Deportivo',
@@ -127,6 +135,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [environmentAccessDeniedReason, setEnvironmentAccessDeniedReason] = useState<EnvironmentAccessDeniedReason>(null);
   const [isEnvironmentAdmin, setIsEnvironmentAdmin] = useState(false);
   const [hasAccess, setHasAccess] = useState(false);
+  const [expiredTrialComplex, setExpiredTrialComplex] = useState<ExpiredTrialComplexInfo | null>(null);
   const [authorizedComplexes, setAuthorizedComplexes] = useState<AuthorizedComplexItem[]>([]);
   const [activeComplexId, setActiveComplexIdState] = useState<string | null>(null);
   const activeComplexIdRef = useRef<string | null>(null);
@@ -249,6 +258,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setMemberships([]);
         setAuthorizedComplexes([]);
         setHasAccess(false);
+        setExpiredTrialComplex(null);
         setActiveComplexIdState(null);
         setActiveComplex(null);
         setActiveRole(null);
@@ -314,6 +324,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setMemberships([]);
         setAuthorizedComplexes([]);
         setHasAccess(false);
+        setExpiredTrialComplex(null);
         setActiveComplexIdState(null);
         setActiveComplex(null);
         setActiveRole(null);
@@ -363,6 +374,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         liveMemberMapRef.current = {};
         setAuthorizedComplexes([]);
         setHasAccess(false);
+        setExpiredTrialComplex(null);
         activeComplexIdRef.current = null;
         setActiveComplexIdState(null);
         setActiveComplex(null);
@@ -372,9 +384,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         } catch (e) {}
 
         const isInviteRoute = typeof window !== 'undefined' && window.location.pathname.startsWith('/invite/');
+        const isOnboardingRoute =
+          typeof window !== 'undefined' &&
+          (window.location.pathname.startsWith('/onboarding') ||
+            new URLSearchParams(window.location.search).get('onboarding') === '1');
         if (
           FIREBASE_ENVIRONMENT === 'staging' &&
           !isInviteRoute &&
+          !isOnboardingRoute &&
           !sandboxBootstrapAttemptedRef.current.has(capturedUid)
         ) {
           sandboxBootstrapAttemptedRef.current.add(capturedUid);
@@ -405,6 +422,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         liveMemberMapRef.current = {};
         setAuthorizedComplexes([]);
         setHasAccess(false);
+        setExpiredTrialComplex(null);
         activeComplexIdRef.current = null;
         setActiveComplexIdState(null);
         setActiveComplex(null);
@@ -414,9 +432,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         } catch (e) {}
 
         const isInviteRoute = typeof window !== 'undefined' && window.location.pathname.startsWith('/invite/');
+        const isOnboardingRoute =
+          typeof window !== 'undefined' &&
+          (window.location.pathname.startsWith('/onboarding') ||
+            new URLSearchParams(window.location.search).get('onboarding') === '1');
         if (
           FIREBASE_ENVIRONMENT === 'staging' &&
           !isInviteRoute &&
+          !isOnboardingRoute &&
           !sandboxBootstrapAttemptedRef.current.has(capturedUid)
         ) {
           sandboxBootstrapAttemptedRef.current.add(capturedUid);
@@ -443,6 +466,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setMemberships([]);
       setAuthorizedComplexes([]);
       setHasAccess(false);
+      setExpiredTrialComplex(null);
       activeComplexIdRef.current = null;
       setActiveComplexIdState(null);
       setActiveComplex(null);
@@ -508,6 +532,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       setAuthorizedComplexes([]);
       setHasAccess(false);
+      setExpiredTrialComplex(null);
       activeComplexIdRef.current = null;
       setActiveComplexIdState(null);
       setActiveComplex(null);
@@ -551,6 +576,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       const authorized: AuthorizedComplexItem[] = [];
+      const expiredTrials: ExpiredTrialComplexInfo[] = [];
       const seenAuthorizedCids = new Set<string>();
       const revokedComplexIds: string[] = [];
       const nowMs = Date.now();
@@ -624,11 +650,22 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             }
           }
         } else {
+          if (rawStatus === 'trial') {
+            expiredTrials.push({
+              complexId: cid,
+              complexName: cData.name || cData.company || m.complexName || 'Mi Complejo',
+              trialEndsAt: cData.trialEndsAt || cData.trialEndDate || null,
+            });
+          }
           console.log(`[Auth] Real-time: Complex ${cid} clientStatus is "${rawStatus}" (authorized: false). Access disallowed.`);
         }
       }
 
       const isInviteRoute = typeof window !== 'undefined' && window.location.pathname.startsWith('/invite/');
+      const isOnboardingRoute =
+        typeof window !== 'undefined' &&
+        (window.location.pathname.startsWith('/onboarding') ||
+          new URLSearchParams(window.location.search).get('onboarding') === '1');
       if (revokedComplexIds.length > 0 && !isInviteRoute) {
         cleanupRevokedMemberships(user.uid, revokedComplexIds, memberships);
       }
@@ -676,6 +713,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         setAuthorizedComplexes(authorized);
+        setExpiredTrialComplex(null);
         setActiveRole(chosenRole);
         setHasAccess(true);
         setActiveComplexIdState(chosenId);
@@ -684,7 +722,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const allResponded = complexIds.every(
           id => respondedComplexIds.has(id) && respondedMemberIds.has(id)
         );
-        if (allResponded && !isInviteRoute) {
+        if (allResponded && !isInviteRoute && !isOnboardingRoute) {
           if (
             FIREBASE_ENVIRONMENT === 'staging' &&
             !sandboxBootstrapAttemptedRef.current.has(`${user.uid}:fallback`)
@@ -699,6 +737,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           }
           console.log('[Auth] Real-time: All complex & member checks completed, none authorized. Setting hasAccess=false.');
           setAuthorizedComplexes([]);
+          setExpiredTrialComplex(expiredTrials[0] || null);
           setHasAccess(false);
           activeComplexIdRef.current = null;
           setActiveComplexIdState(null);
@@ -709,6 +748,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           } catch (e) {}
           setLoading(false);
         } else if (allResponded) {
+          setExpiredTrialComplex(expiredTrials[0] || null);
           setLoading(false);
         }
       }
@@ -877,6 +917,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setMemberships([]);
       setAuthorizedComplexes([]);
       setHasAccess(false);
+      setExpiredTrialComplex(null);
       setActiveComplexIdState(null);
       setActiveComplex(null);
       setActiveRole(null);
@@ -972,6 +1013,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         environmentAccessDeniedReason,
         isEnvironmentAdmin,
         hasAccess,
+        expiredTrialComplex,
         authorizedComplexes,
         activeComplexId,
         activeComplexName,

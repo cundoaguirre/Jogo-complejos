@@ -1089,5 +1089,128 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
     await assertFails(getDoc(doc(pausedDb, 'complex_user_stats_buckets', 'bkt_paused')));
     await assertFails(setDoc(doc(pausedDb, 'complex_user_directory', 'dir_paused_new'), { complexId: 'comp_paused', name: 'X' }));
   });
+
+  await t.test('16. Onboarding autónomo en Producción: alta atómica con prueba de 7 días, un solo uso por cuenta y bloqueo de manipulación', async () => {
+    const validEnd = Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const abusiveEnd = Timestamp.fromMillis(Date.now() + 30 * 24 * 60 * 60 * 1000);
+
+    const newOwnerDb = testEnv
+      .authenticatedContext('uid_self_1', {
+        email: 'nuevo@complejo.com',
+        email_verified: true,
+      })
+      .firestore();
+
+    // Rechaza intento de crear complejo directamente con clientStatus 'active' o trial > 7 días
+    await assertFails(
+      runTransaction(newOwnerDb, async (tx) => {
+        tx.set(doc(newOwnerDb, 'complejos/comp_bad_trial'), {
+          id: 'comp_bad_trial',
+          name: 'Complejo Abusivo',
+          address: 'Calle 123',
+          timeZone: 'America/Argentina/Buenos_Aires',
+          ownerUid: 'uid_self_1',
+          ownerEmail: 'nuevo@complejo.com',
+          ownerPhone: '+5491155551111',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: abusiveEnd,
+        });
+        tx.set(doc(newOwnerDb, 'complejos/comp_bad_trial/members/uid_self_1'), {
+          uid: 'uid_self_1',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+        tx.set(doc(newOwnerDb, 'collaborators/uid_self_1'), {
+          uid: 'uid_self_1',
+          activeComplexId: 'comp_bad_trial',
+          complexIds: ['comp_bad_trial'],
+          memberships: [{ complexId: 'comp_bad_trial', complexName: 'Complejo Abusivo', role: 'owner' }],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_bad_trial',
+        });
+      })
+    );
+
+    // Alta atómica legítima de 7 días funciona
+    await assertSucceeds(
+      runTransaction(newOwnerDb, async (tx) => {
+        tx.set(doc(newOwnerDb, 'complejos/comp_self_1'), {
+          id: 'comp_self_1',
+          name: 'Complejo Autónomo',
+          address: 'Av. Corrientes 1234',
+          timeZone: 'America/Argentina/Buenos_Aires',
+          ownerUid: 'uid_self_1',
+          ownerEmail: 'nuevo@complejo.com',
+          ownerPhone: '+5491155551111',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(newOwnerDb, 'complejos/comp_self_1/members/uid_self_1'), {
+          uid: 'uid_self_1',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+        tx.set(doc(newOwnerDb, 'collaborators/uid_self_1'), {
+          uid: 'uid_self_1',
+          email: 'nuevo@complejo.com',
+          name: 'Nuevo Owner',
+          activeComplexId: 'comp_self_1',
+          complexIds: ['comp_self_1'],
+          memberships: [{ complexId: 'comp_self_1', complexName: 'Complejo Autónomo', role: 'owner' }],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_self_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // Segundo intento de onboarding por la misma cuenta es bloqueado
+    await assertFails(
+      runTransaction(newOwnerDb, async (tx) => {
+        tx.set(doc(newOwnerDb, 'complejos/comp_self_2'), {
+          id: 'comp_self_2',
+          name: 'Segundo Complejo',
+          address: 'Calle Falsa 123',
+          timeZone: 'America/Argentina/Buenos_Aires',
+          ownerUid: 'uid_self_1',
+          ownerEmail: 'nuevo@complejo.com',
+          ownerPhone: '+5491155551111',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(newOwnerDb, 'complejos/comp_self_2/members/uid_self_1'), {
+          uid: 'uid_self_1',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+        tx.update(doc(newOwnerDb, 'collaborators/uid_self_1'), {
+          uid: 'uid_self_1',
+          activeComplexId: 'comp_self_2',
+          complexIds: ['comp_self_1', 'comp_self_2'],
+          memberships: [
+            { complexId: 'comp_self_1', complexName: 'Complejo Autónomo', role: 'owner' },
+            { complexId: 'comp_self_2', complexName: 'Segundo Complejo', role: 'owner' },
+          ],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_self_2',
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
+  });
 });
+
 
