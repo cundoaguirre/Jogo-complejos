@@ -2,17 +2,23 @@ import React, { useState } from 'react';
 import {
   AlertCircle,
   Loader2,
+  Mail,
 } from 'lucide-react';
 import { useFirebase } from './FirebaseContext';
 import { APP_BRANDING } from '../lib/appBranding';
+import { EmailPasswordLoginForm } from './auth/EmailPasswordLoginForm';
+import { PasswordResetForm } from './auth/PasswordResetForm';
 
 interface LandingAuthViewProps {
   onStartRegister?: () => void;
   onLoginWithGoogle?: () => Promise<any>;
   onSignInWithGoogle?: () => Promise<any>;
+  onBeforeEmailLogin?: () => void;
   isDarkMode?: boolean;
   onToggleDarkMode?: () => void;
 }
+
+type LandingEntryMode = 'options' | 'email_login' | 'password_reset';
 
 const GoogleIcon: React.FC = () => (
   <svg className="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" aria-hidden="true">
@@ -39,9 +45,12 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
   onStartRegister,
   onLoginWithGoogle,
   onSignInWithGoogle,
+  onBeforeEmailLogin,
 }) => {
   const { authError, clearAuthError } = useFirebase();
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [entryMode, setEntryMode] = useState<LandingEntryMode>('options');
+  const [recoveryEmail, setRecoveryEmail] = useState('');
 
   const handleRegister = () => {
     if (isLoggingIn) return;
@@ -122,7 +131,7 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
           )}
         </div>
 
-        {/* Tarjeta Inferior Blanca con únicamente dos botones apilados verticalmente */}
+        {/* Tarjeta Inferior Blanca con opciones de registro y login */}
         <div
           className="rounded-t-[32px] sm:rounded-[30px] !bg-[#FFFFFF] w-full pt-7 pb-9 sm:p-8 px-7 max-w-[440px] mx-auto relative z-20 shadow-2xl shadow-black/15"
           style={{ backgroundColor: '#FFFFFF' }}
@@ -150,46 +159,91 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
             </div>
           )}
 
-          <div className="flex flex-col gap-3 w-full">
-            {/* Primer botón: Registrarme (abre el primer formulario sin iniciar Google Auth) */}
-            <button
-              type="button"
-              data-entry-action="register"
-              disabled={isLoggingIn}
-              onClick={handleRegister}
-              className="rounded-full w-full min-h-[50px] sm:min-h-[52px] px-5 bg-[#129D44] hover:bg-[#0F8639] active:scale-[0.99] text-white flex items-center justify-center shadow-md shadow-[#129D44]/25 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-            >
-              <span className="text-[15px] sm:text-[15.5px] font-bold whitespace-nowrap">
-                Registrarme
-              </span>
-            </button>
+          {entryMode === 'options' && (
+            <div className="flex flex-col gap-3 w-full">
+              {/* Primer botón: Registrarme (abre el primer formulario sin iniciar Auth) */}
+              <button
+                type="button"
+                data-entry-action="register"
+                disabled={isLoggingIn}
+                onClick={handleRegister}
+                className="rounded-full w-full min-h-[50px] sm:min-h-[52px] px-5 bg-[#129D44] hover:bg-[#0F8639] active:scale-[0.99] text-white flex items-center justify-center shadow-md shadow-[#129D44]/25 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                <span className="text-[15px] sm:text-[15.5px] font-bold whitespace-nowrap">
+                  Registrarme
+                </span>
+              </button>
 
-            {/* Segundo botón: Iniciar sesión con Google (conserva autenticación para usuarios existentes) */}
-            <button
-              type="button"
-              data-entry-action="login"
-              disabled={isLoggingIn}
-              onClick={() => void handleLoginWithGoogle()}
-              style={{ backgroundColor: '#FFFFFF' }}
-              className="rounded-full w-full min-h-[50px] sm:min-h-[52px] px-5 !bg-[#FFFFFF] border border-[#D5DAE2] hover:bg-[#F8FAFC] active:scale-[0.99] flex items-center justify-center gap-2.5 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-            >
-              {isLoggingIn ? (
-                <>
-                  <Loader2 size={18} className="animate-spin text-gray-500 shrink-0" />
-                  <span className="text-[15px] sm:text-[15.5px] font-semibold text-gray-700 whitespace-nowrap">
-                    Iniciando sesión...
-                  </span>
-                </>
-              ) : (
-                <>
-                  <GoogleIcon />
-                  <span className="text-[15px] sm:text-[15.5px] font-semibold !text-[#1A1A1A] whitespace-nowrap">
-                    Iniciar sesión con Google
-                  </span>
-                </>
-              )}
-            </button>
-          </div>
+              {/* Segundo botón: Iniciar sesión con Google */}
+              <button
+                type="button"
+                data-entry-action="login"
+                disabled={isLoggingIn}
+                onClick={() => void handleLoginWithGoogle()}
+                style={{ backgroundColor: '#FFFFFF' }}
+                className="rounded-full w-full min-h-[50px] sm:min-h-[52px] px-5 !bg-[#FFFFFF] border border-[#D5DAE2] hover:bg-[#F8FAFC] active:scale-[0.99] flex items-center justify-center gap-2.5 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                {isLoggingIn ? (
+                  <>
+                    <Loader2 size={18} className="animate-spin text-gray-500 shrink-0" />
+                    <span className="text-[15px] sm:text-[15.5px] font-semibold text-gray-700 whitespace-nowrap">
+                      Iniciando sesión...
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <GoogleIcon />
+                    <span className="text-[15px] sm:text-[15.5px] font-semibold !text-[#1A1A1A] whitespace-nowrap">
+                      Iniciar sesión con Google
+                    </span>
+                  </>
+                )}
+              </button>
+
+              {/* Tercer botón: Iniciar sesión con correo y contraseña */}
+              <button
+                type="button"
+                data-entry-action="email-login"
+                disabled={isLoggingIn}
+                onClick={() => {
+                  clearAuthError();
+                  setEntryMode('email_login');
+                }}
+                style={{ backgroundColor: '#FFFFFF' }}
+                className="rounded-full w-full min-h-[48px] sm:min-h-[50px] px-5 !bg-[#FFFFFF] border border-[#E5E7EB] hover:bg-[#F8FAFC] active:scale-[0.99] flex items-center justify-center gap-2.5 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                <Mail size={17} className="text-[#4B5563] shrink-0" />
+                <span className="text-[14.5px] sm:text-[15px] font-semibold !text-[#1A1A1A] whitespace-nowrap">
+                  Iniciar sesión con correo y contraseña
+                </span>
+              </button>
+            </div>
+          )}
+
+          {entryMode === 'email_login' && (
+            <EmailPasswordLoginForm
+              initialEmail={recoveryEmail}
+              onClearGlobalError={clearAuthError}
+              onBack={() => setEntryMode('options')}
+              onForgotPassword={(typedEmail) => {
+                setRecoveryEmail(typedEmail);
+                setEntryMode('password_reset');
+              }}
+              onSuccess={() => {
+                onBeforeEmailLogin?.();
+              }}
+            />
+          )}
+
+          {entryMode === 'password_reset' && (
+            <PasswordResetForm
+              initialEmail={recoveryEmail}
+              onBackToLogin={(typedEmail) => {
+                setRecoveryEmail(typedEmail);
+                setEntryMode('email_login');
+              }}
+            />
+          )}
         </div>
       </div>
     </div>

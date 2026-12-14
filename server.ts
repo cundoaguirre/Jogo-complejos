@@ -1,8 +1,13 @@
+import http from 'http';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
+import { createServer as createViteServer, loadEnv } from 'vite';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import Database from 'better-sqlite3';
+import {
+  REQUIRED_STAGING_FIREBASE_ENV_KEYS,
+  resolveFirebaseEnvironment,
+} from './src/lib/firebaseEnvironment';
 
 const db = new Database('jogo_venue.db');
 
@@ -155,9 +160,108 @@ if (venueCount.count === 0) {
   );
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderStagingRequiredHtml(errorMessage: string): string {
+  const requiredList = ['VITE_APP_ENV=staging', ...REQUIRED_STAGING_FIREBASE_ENV_KEYS]
+    .map((item) => `<li><code>${escapeHtml(item)}</code></li>`)
+    .join('');
+
+  return `<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Jogo Test — Staging requerido (fail-closed)</title>
+    <style>
+      body { font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 32px 16px; }
+      main { max-width: 680px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 28px; box-shadow: 0 4px 20px rgba(15, 23, 42, 0.06); }
+      .badge { display: inline-block; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; padding: 4px 10px; border-radius: 6px; }
+      h1 { font-size: 22px; margin: 14px 0 10px; }
+      p { line-height: 1.55; color: #334155; }
+      pre { background: #0f172a; color: #f8fafc; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 13px; white-space: pre-wrap; }
+      ul { line-height: 1.7; padding-left: 20px; }
+      code { background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <span class="badge">Preview aislado (fail-closed)</span>
+      <h1>Jogo Test — Configuración de Firebase Staging requerida</h1>
+      <p>
+        El entorno Preview está aislado de Producción y bloqueó el inicio de la aplicación porque faltan
+        las credenciales web de Firebase Staging (<code>jogo-complejos-staging</code>, base <code>(default)</code>).
+      </p>
+      <pre>${escapeHtml(errorMessage)}</pre>
+      <p><strong>Variables requeridas</strong> (configurar en Secrets/entorno del Preview o en <code>.env.staging</code> usando <code>.env.staging.example</code>):</p>
+      <ul>${requiredList}</ul>
+    </main>
+  </body>
+</html>`;
+}
+
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const httpServer = http.createServer(app);
+  const PORT =
+    process.env.JOGO_TEST_PORT !== undefined && process.env.JOGO_TEST_PORT !== ''
+      ? Number(process.env.JOGO_TEST_PORT)
+      : process.env.NODE_ENV === 'production' &&
+          process.env.PORT !== undefined &&
+          process.env.PORT !== ''
+        ? Number(process.env.PORT)
+        : 3000;
+
+  let resolvedPreviewEnv: ReturnType<typeof resolveFirebaseEnvironment> | null = null;
+  if (process.env.NODE_ENV !== 'production') {
+    const stagingEnv = loadEnv('staging', process.cwd(), '');
+    try {
+      resolvedPreviewEnv = resolveFirebaseEnvironment({
+        mode: 'staging',
+        command: 'serve',
+        env: stagingEnv,
+      });
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      console.error(
+        '[Preview] Modo fail-closed activado: faltan credenciales o configuración de Staging. Vite y la app no se iniciarán para evitar cualquier conexión a Producción.'
+      );
+      console.error(errorMessage);
+
+      const lockoutHtml = renderStagingRequiredHtml(errorMessage);
+      app.use('/api', (_req, res) => {
+        res.status(503).json({
+          error: 'Preview bloqueado en modo fail-closed: falta configurar Firebase Staging.',
+          details: errorMessage,
+          requiredVariables: ['VITE_APP_ENV', ...REQUIRED_STAGING_FIREBASE_ENV_KEYS],
+        });
+      });
+      app.use((req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        if (req.path === '/') {
+          res.status(200).type('html').send(lockoutHtml);
+          return;
+        }
+        res.status(503).type('text/plain').send(errorMessage);
+      });
+
+      httpServer.listen(PORT, '0.0.0.0', () => {
+        const address = httpServer.address();
+        const boundPort = typeof address === 'object' && address ? address.port : PORT;
+        console.log(
+          `[Preview] Servidor de bloqueo fail-closed escuchando en http://localhost:${boundPort} (sin Vite, sin Firebase, sin Producción)`
+        );
+      });
+      return;
+    }
+  }
 
   app.use(express.json());
 
@@ -1204,13 +1308,20 @@ async function startServer() {
     }
   });
 
-  // Vite middleware
-  if (process.env.NODE_ENV !== 'production') {
+  // Vite middleware (AI Studio Preview / desarrollo: Staging obligatorio, sin fallback a Producción)
+  if (process.env.NODE_ENV !== 'production' && resolvedPreviewEnv) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      mode: 'staging',
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
+    console.log(
+      `[Preview] Vite iniciado en modo "staging" aislado (projectId=${resolvedPreviewEnv.projectId}, databaseId=${resolvedPreviewEnv.firestoreDatabaseId})`
+    );
   } else {
     app.use(express.static('dist'));
     app.get('*', (req, res) => {
@@ -1218,12 +1329,26 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://localhost:${PORT}`);
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    const address = httpServer.address();
+    const boundPort = typeof address === 'object' && address ? address.port : PORT;
+    console.log(`Server running on http://localhost:${boundPort}`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  const message = err instanceof Error ? err.message : String(err);
+  console.error(
+    '[Preview] Error crítico al iniciar en modo Staging aislado. Arranque abortado para evitar conexión a Producción:'
+  );
+  console.error(message);
+  try {
+    db.close();
+  } catch {
+    // ignore close errors during abort
+  }
+  process.exit(1);
+});
 
 // Graceful shutdown
 process.on('SIGINT', () => { db.close(); process.exit(); });

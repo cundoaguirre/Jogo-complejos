@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { ArrowLeft, MessageCircle, Mail, AlertTriangle, ShieldAlert, CreditCard, FileDown, Lock, Copy, Check, Building2, Clock } from 'lucide-react';
+import { ArrowLeft, MessageCircle, Mail, AlertTriangle, ShieldAlert, CreditCard, FileDown, Lock, Copy, Check, Building2, Clock, MailCheck } from 'lucide-react';
 import { useFirebase } from './FirebaseContext';
 import { APP_BRANDING } from '../lib/appBranding';
 import { hasAccountAssociatedComplex } from '../lib/authEntryResolution';
 import type { BillingConfig, WeeklyPaymentObligation } from '../lib/weeklyBilling';
 import { formatDDMM, formatCurrencyARS, downloadWeeklyBillingPdf, getPaymentWhatsAppUrl } from '../lib/weeklyBilling';
+import { EmailVerificationPendingCard } from './auth/EmailVerificationPendingCard';
 
 const GoogleIcon: React.FC = () => (
   <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
@@ -59,6 +60,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
     user,
     logout,
     signInWithGoogle,
+    refreshCurrentUser,
     billingConfig: contextBillingConfig,
     environmentAccessDeniedReason,
     expiredTrialComplex,
@@ -67,23 +69,24 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
   const [uidCopied, setUidCopied] = useState(false);
 
   if (APP_BRANDING.isStaging) {
+    const isUnverifiedEmail = environmentAccessDeniedReason === 'email_unverified';
     const reasonTitle =
       environmentAccessDeniedReason === 'revoked'
         ? 'Tu acceso fue revocado'
         : environmentAccessDeniedReason === 'email_mismatch'
           ? 'Correo no coincidente'
-          : environmentAccessDeniedReason === 'email_unverified'
-            ? 'Correo sin verificar'
+          : isUnverifiedEmail
+            ? 'Verificá tu correo electrónico'
             : 'Cuenta no habilitada en Jogo Test';
 
     const reasonDescription =
       environmentAccessDeniedReason === 'revoked'
         ? 'Esta cuenta tenía acceso a Staging, pero fue deshabilitada por un administrador de Jogo Test.'
         : environmentAccessDeniedReason === 'email_mismatch'
-          ? 'El correo autenticado en Google no coincide con la habilitación registrada en Staging.'
-          : environmentAccessDeniedReason === 'email_unverified'
-            ? 'Necesitás una cuenta Google con correo electrónico verificado para operar en Staging.'
-            : 'Solo las cuentas Google previamente autorizadas pueden operar en el entorno Jogo Test.';
+          ? 'El correo autenticado no coincide con la habilitación registrada en Staging.'
+          : isUnverifiedEmail
+            ? 'Para continuar en Staging necesitás confirmar tu dirección de correo electrónico.'
+            : 'Solo las cuentas previamente autorizadas pueden operar en el entorno Jogo Test.';
 
     const handleCopyUid = () => {
       if (!user?.uid) return;
@@ -137,72 +140,105 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
             {reasonDescription}
           </p>
 
-          <div className="w-full space-y-3 mb-6 text-left bg-gray-50/80 p-4 rounded-2xl border border-gray-100">
-            {user?.email && (
-              <div>
-                <div className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
-                  Cuenta Google actual
-                </div>
-                <div className="text-xs font-semibold text-gray-800 break-all mt-0.5">
-                  {user.email}
-                </div>
-              </div>
-            )}
-            {user?.uid && (
-              <div className="pt-2 border-t border-gray-200/70">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
-                  UID para habilitación en Staging
-                </div>
-                <div className="mt-1 flex items-center justify-between gap-2 bg-white border border-gray-200 rounded-xl px-2.5 py-1.5">
-                  <code className="text-[11px] font-mono text-gray-700 truncate">
-                    {user.uid}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={handleCopyUid}
-                    className="shrink-0 inline-flex items-center gap-1 text-[11px] font-semibold text-[#129D44] hover:underline cursor-pointer"
-                  >
-                    {uidCopied ? <Check size={13} /> : <Copy size={13} />}
-                    <span>{uidCopied ? 'Copiado' : 'Copiar'}</span>
-                  </button>
-                </div>
-              </div>
-            )}
-            <p className="text-[11px] text-gray-500 leading-relaxed pt-1">
-              El acceso a Jogo Test se gestiona de forma independiente de Producción y no realiza consultas ni lecturas sin autorización previa.
-            </p>
-          </div>
-
-          <div className="w-full space-y-2.5">
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  await logout();
-                  await signInWithGoogle();
-                } catch (err) {
-                  console.error('Error switching Google account in Staging:', err);
-                }
-              }}
-              className="w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm flex items-center justify-center gap-3 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99]"
-            >
-              <div className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0 shadow-xs">
+          {isUnverifiedEmail && user?.email ? (
+            <div className="w-full space-y-3 mb-4">
+              <EmailVerificationPendingCard
+                email={user.email}
+                context="access_denied"
+                isStaging={true}
+                onCheckVerification={refreshCurrentUser}
+                secondaryActionLabel="Cerrar sesión"
+                onSecondaryAction={() => {
+                  onExitToLanding?.();
+                  void logout();
+                }}
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await logout();
+                    await signInWithGoogle('access_denied');
+                  } catch (err) {
+                    console.error('Error switching Google account in Staging:', err);
+                  }
+                }}
+                className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
+              >
                 <GoogleIcon />
+                <span>Probar con otra cuenta Google</span>
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="w-full space-y-3 mb-6 text-left bg-gray-50/80 p-4 rounded-2xl border border-gray-100">
+                {user?.email && (
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                      Cuenta actual
+                    </div>
+                    <div className="text-xs font-semibold text-gray-800 break-all mt-0.5">
+                      {user.email}
+                    </div>
+                  </div>
+                )}
+                {user?.uid && (
+                  <div className="pt-2 border-t border-gray-200/70">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                      UID para habilitación en Staging
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-2 bg-white border border-gray-200 rounded-xl px-2.5 py-1.5">
+                      <code className="text-[11px] font-mono text-gray-700 truncate">
+                        {user.uid}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={handleCopyUid}
+                        className="shrink-0 inline-flex items-center gap-1 text-[11px] font-semibold text-[#129D44] hover:underline cursor-pointer"
+                      >
+                        {uidCopied ? <Check size={13} /> : <Copy size={13} />}
+                        <span>{uidCopied ? 'Copiado' : 'Copiar'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <p className="text-[11px] text-gray-500 leading-relaxed pt-1">
+                  El acceso a Jogo Test se gestiona de forma independiente de Producción y no realiza consultas ni lecturas sin autorización previa.
+                </p>
               </div>
-              <span>Probar con otra cuenta Google</span>
-            </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                onExitToLanding?.();
-                void logout();
-              }}
-              className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 transition-colors cursor-pointer"
-            >
-              Cerrar sesión
-            </button>
-          </div>
+              <div className="w-full space-y-2.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await logout();
+                      await signInWithGoogle('access_denied');
+                    } catch (err) {
+                      console.error('Error switching Google account in Staging:', err);
+                    }
+                  }}
+                  className="w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm flex items-center justify-center gap-3 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99]"
+                >
+                  <div className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0 shadow-xs">
+                    <GoogleIcon />
+                  </div>
+                  <span>Probar con otra cuenta Google</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onExitToLanding?.();
+                    void logout();
+                  }}
+                  className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 transition-colors cursor-pointer"
+                >
+                  Cerrar sesión
+                </button>
+              </div>
+            </>
+          )}
         </main>
 
         <footer className="w-full text-center py-5 text-[11px] text-gray-400">
@@ -524,6 +560,72 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
         expiredTrialComplex,
       })
   );
+
+  // CASO PRODUCCIÓN CON CORREO SIN VERIFICAR
+  if (user && user.emailVerified !== true) {
+    return (
+      <div className="min-h-screen w-full bg-white text-gray-900 flex flex-col justify-between selection:bg-[#129D44] selection:text-white">
+        <header className="w-full max-w-xl mx-auto px-6 pt-6 sm:pt-8 flex items-center justify-start">
+          <button
+            type="button"
+            onClick={() => {
+              onExitToLanding?.();
+              void logout();
+            }}
+            aria-label="Volver al inicio"
+            className="p-2 -ml-2 rounded-full text-gray-700 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-6 h-6" />
+          </button>
+        </header>
+
+        <main className="w-full max-w-md mx-auto px-6 py-6 sm:py-10 flex-1 flex flex-col items-center justify-center text-center">
+          <div className="w-20 h-20 rounded-full bg-emerald-500/10 flex items-center justify-center text-[#129D44] mb-5">
+            <MailCheck className="w-9 h-9 stroke-[2.2]" />
+          </div>
+
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-gray-900 tracking-tight mb-2">
+            Confirmá tu correo para continuar
+          </h1>
+          <p className="text-sm text-gray-600 leading-relaxed mb-6">
+            Tu cuenta ya fue creada, pero necesitás verificar tu dirección de correo electrónico antes de operar o crear tu complejo.
+          </p>
+
+          <EmailVerificationPendingCard
+            email={user.email || ''}
+            context="access_denied"
+            isStaging={false}
+            onCheckVerification={refreshCurrentUser}
+            secondaryActionLabel="Volver al inicio"
+            onSecondaryAction={() => {
+              onExitToLanding?.();
+              void logout();
+            }}
+          />
+        </main>
+
+        <footer className="w-full max-w-md mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-6 text-xs text-gray-500 border-t border-gray-100">
+          <a
+            href={waContactUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#129D44] font-medium transition-colors cursor-pointer"
+          >
+            <MessageCircle className="w-4 h-4 text-[#129D44]" />
+            <span>Contactar por WhatsApp</span>
+          </a>
+          <span className="hidden sm:inline text-gray-300">•</span>
+          <a
+            href={mailtoUrl}
+            className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#129D44] font-medium transition-colors cursor-pointer"
+          >
+            <Mail className="w-4 h-4 text-gray-400" />
+            <span>{officialEmail}</span>
+          </a>
+        </footer>
+      </div>
+    );
+  }
 
   // CASO OFICIAL: "Todavía no tenés acceso" (Fondo blanco puro, flecha atrás, triángulo coral, bullets y botón verde)
   return (

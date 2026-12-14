@@ -11,7 +11,7 @@
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist dist-staging",
     "lint": "tsc --noEmit",
-    "test:env": "npx tsx --test tests/firebaseEnvironmentSeparation.test.ts",
+    "test:env": "npx tsx --test tests/firebaseEnvironmentSeparation.test.ts tests/previewStagingIsolation.test.ts",
     "test:rules": "firebase -c firebase.emulator.json -P demo-jogo-rules emulators:exec --only firestore \"npx tsx --test tests/firestoreRules.emulator.test.ts\""
   },
   "dependencies": {

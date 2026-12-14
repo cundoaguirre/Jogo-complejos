@@ -34,11 +34,13 @@ import {
   createSelfServiceComplexOnboarding,
   validateComplexOnboardingStep1,
   validateComplexOnboardingStep2,
-  verifyGoogleIdentityMatchesDeclaredEmail,
+  verifyOnboardingIdentityMatchesDeclaredEmail,
   type ComplexOnboardingInput,
   type CreateSelfServiceComplexResult,
   type OnboardingValidationErrors,
 } from '../lib/complexOnboarding';
+import { refreshEmailVerificationStatus } from '../lib/authService';
+import { classifyUserAuthProvider } from '../lib/authValidation';
 import {
   clearOnboardingDraft,
   loadOnboardingDraft,
@@ -48,6 +50,8 @@ import {
 import { hasAccountAssociatedComplex } from '../lib/authEntryResolution';
 import type { EnvironmentAccessStatus } from '../lib/environmentAccess';
 import type { CollaboratorProfile, ComplexLocationSource } from '../types';
+import { EmailPasswordRegisterSection } from './auth/EmailPasswordRegisterSection';
+import { EmailVerificationPendingCard } from './auth/EmailVerificationPendingCard';
 
 const OnboardingLocationMap = lazy(() => import('./OnboardingLocationMap'));
 
@@ -82,6 +86,7 @@ interface OnboardingComplexViewProps {
   expiredTrialComplex?: { id: string } | { complexId: string } | null;
   hasExistingAccess?: boolean;
   onAuthenticateWithGoogle: () => Promise<FirebaseUser | null>;
+  onRefreshAuthUser?: () => Promise<FirebaseUser | null>;
   onLogout: () => Promise<void>;
   onClearAuthError?: () => void;
   onCancel: () => void;
@@ -104,6 +109,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   expiredTrialComplex = null,
   hasExistingAccess = false,
   onAuthenticateWithGoogle,
+  onRefreshAuthUser,
   onLogout,
   onClearAuthError,
   onCancel,
@@ -149,7 +155,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   );
   const [ownerPhone, setOwnerPhone] = useState(() => initialDraft?.ownerPhone || '');
 
-  // Estado de validación, persistencia de intento Google y envío transaccional
+  // Estado de validación, persistencia de intento Auth y envío transaccional
   const [fieldErrors, setFieldErrors] = useState<OnboardingValidationErrors>({});
   const [submitError, setSubmitError] = useState<string | null>(
     () => initialDraft?.lastAuthError || null
@@ -157,6 +163,19 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   const [pendingGoogleAuthSubmit, setPendingGoogleAuthSubmit] = useState<boolean>(
     () => initialDraft?.pendingGoogleAuthSubmit || false
   );
+  const [selectedAuthMethod, setSelectedAuthMethod] = useState<'google' | 'email_password'>(
+    () => initialDraft?.authMethod || 'google'
+  );
+  const [showEmailRegisterSection, setShowEmailRegisterSection] = useState<boolean>(
+    () => initialDraft?.authMethod === 'email_password' && !initialDraft?.pendingEmailVerification
+  );
+  const [pendingEmailVerification, setPendingEmailVerification] = useState<boolean>(
+    () => Boolean(initialDraft?.pendingEmailVerification)
+  );
+  const [verificationEmailMeta, setVerificationEmailMeta] = useState<{
+    sent: boolean;
+    error: string | null;
+  }>({ sent: true, error: null });
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const geocodeTimerRef = useRef<number | null>(null);
@@ -183,6 +202,8 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       ownerEmail,
       ownerPhone,
       pendingGoogleAuthSubmit,
+      authMethod: selectedAuthMethod,
+      pendingEmailVerification,
       lastAuthError: submitError,
       updatedAtMs: Date.now(),
     });
@@ -203,6 +224,8 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     ownerEmail,
     ownerPhone,
     pendingGoogleAuthSubmit,
+    selectedAuthMethod,
+    pendingEmailVerification,
     submitError,
   ]);
 
@@ -429,10 +452,19 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   };
 
   const finalizeAuthenticatedRegistration = useCallback(
-    async (authenticatedUser: FirebaseUser) => {
+    async (
+      authenticatedUser: FirebaseUser,
+      authMethodOverride?: 'google' | 'email_password'
+    ) => {
       if (completionLockRef.current) return;
       completionLockRef.current = true;
       setIsSubmitting(true);
+
+      const effectiveMethod: 'google' | 'email_password' =
+        authMethodOverride ||
+        (classifyUserAuthProvider(authenticatedUser) === 'password'
+          ? 'email_password'
+          : selectedAuthMethod);
 
       try {
         const input = buildInputObject();
@@ -452,15 +484,27 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         }
 
         // 1. Verificar correo verificado y correspondencia exacta con el correo declarado
-        const identityCheck = verifyGoogleIdentityMatchesDeclaredEmail(
+        const identityCheck = verifyOnboardingIdentityMatchesDeclaredEmail(
           authenticatedUser,
-          input.ownerEmail
+          input.ownerEmail,
+          effectiveMethod
         );
         if (!identityCheck.ok) {
+          if (
+            identityCheck.code === 'email_unverified' &&
+            effectiveMethod === 'email_password'
+          ) {
+            setSelectedAuthMethod('email_password');
+            setPendingEmailVerification(true);
+            setShowEmailRegisterSection(false);
+            setPendingGoogleAuthSubmit(true);
+            return;
+          }
           const msg =
             identityCheck.message ||
-            'Tu cuenta Google no coincide con el correo electrónico declarado.';
+            'Tu cuenta no coincide con el correo electrónico declarado o aún no está verificada.';
           setPendingGoogleAuthSubmit(false);
+          setPendingEmailVerification(false);
           setSubmitError(msg);
           await onLogout();
           return;
@@ -483,6 +527,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
           })
         ) {
           setPendingGoogleAuthSubmit(false);
+          setPendingEmailVerification(false);
           clearOnboardingDraft();
           setSubmitError(
             'Esta cuenta ya tiene un complejo asociado o realizó el alta autónoma con prueba gratuita.'
@@ -494,9 +539,11 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         const result = await createSelfServiceComplexOnboarding(
           authenticatedUser,
           input,
-          environment
+          environment,
+          effectiveMethod
         );
         setPendingGoogleAuthSubmit(false);
+        setPendingEmailVerification(false);
         clearOnboardingDraft();
         await onSuccess(result);
       } catch (err: any) {
@@ -525,22 +572,51 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       hasExistingAccess,
       onLogout,
       onSuccess,
+      selectedAuthMethod,
     ]
   );
 
-  // Efecto reactivo que completa el alta cuando Google Auth termina (incluye recargas/redirecciones)
+  const handleRefreshVerification = useCallback(async (): Promise<FirebaseUser | null> => {
+    if (onRefreshAuthUser) {
+      return onRefreshAuthUser();
+    }
+    const outcome = await refreshEmailVerificationStatus(user);
+    if (outcome.status === 'verified' || outcome.status === 'pending') {
+      return outcome.user;
+    }
+    return user;
+  }, [onRefreshAuthUser, user]);
+
+  // Si un redirect de Google falla al volver sin usuario, desbloquear estado pendiente
+  useEffect(() => {
+    if (pendingGoogleAuthSubmit && !user && !authLoading && authError) {
+      setPendingGoogleAuthSubmit(false);
+    }
+  }, [pendingGoogleAuthSubmit, user, authLoading, authError]);
+
+  // Efecto reactivo que completa el alta cuando Auth + verificación terminan (incluye recargas/redirecciones)
   useEffect(() => {
     if (!pendingGoogleAuthSubmit) return;
     if (!user) return;
     if (authLoading) return;
+
+    const inferredMethod =
+      classifyUserAuthProvider(user) === 'password' ? 'email_password' : selectedAuthMethod;
+
+    if (inferredMethod === 'email_password' && user.emailVerified !== true) {
+      setPendingEmailVerification(true);
+      return;
+    }
+
     if (environment === 'staging' && environmentAccessStatus !== 'authorized') return;
-    void finalizeAuthenticatedRegistration(user);
+    void finalizeAuthenticatedRegistration(user, inferredMethod);
   }, [
     pendingGoogleAuthSubmit,
     user,
     authLoading,
     environment,
     environmentAccessStatus,
+    selectedAuthMethod,
     finalizeAuthenticatedRegistration,
   ]);
 
@@ -548,6 +624,9 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     if (isSubmitting || pendingGoogleAuthSubmit) return;
     setSubmitError(null);
     onClearAuthError?.();
+    setSelectedAuthMethod('google');
+    setShowEmailRegisterSection(false);
+    setPendingEmailVerification(false);
 
     const input = buildInputObject();
     const s1 = validateComplexOnboardingStep1(input);
@@ -584,7 +663,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     setPendingGoogleAuthSubmit(true);
     const signedInUser = await onAuthenticateWithGoogle();
     if (!signedInUser) {
-      // Cancelación o cierre del popup: conservamos todos los datos para reintentar
+      // Cancelación, redirección o cierre del popup: conservamos todos los datos para reintentar o continuar tras volver
       setPendingGoogleAuthSubmit(false);
     }
   };
@@ -1182,7 +1261,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                   Siete días gratuitos incluidos
                 </div>
                 <p className="text-xs text-emerald-950/80 dark:text-emerald-100/80 mt-0.5 leading-relaxed">
-                  Tu período de prueba gratuita de 7 días comenzará recién cuando completes tu alta verificando tu cuenta con Google ({ownerEmail.trim()}).
+                  Tu período de prueba gratuita de 7 días comenzará recién cuando completes tu alta verificando tu cuenta ({ownerEmail.trim()}).
                 </p>
               </div>
 
@@ -1209,29 +1288,126 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                 </div>
               )}
 
-              <div className="pt-1">
-                <button
-                  type="button"
-                  data-onboarding-submit="google"
-                  disabled={isSubmitting || pendingGoogleAuthSubmit}
-                  onClick={() => void handleContinueWithGoogleClick()}
-                  className="w-full min-h-[52px] px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-3 shadow-lg shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed"
-                >
-                  {isSubmitting || pendingGoogleAuthSubmit ? (
-                    <>
-                      <Loader2 className="w-5 h-5 animate-spin shrink-0" />
-                      <span>Verificando cuenta y creando complejo...</span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0 shadow-xs">
-                        <GoogleIcon />
-                      </span>
-                      <span>Continuar con Google</span>
-                    </>
-                  )}
-                </button>
-              </div>
+              {user && user.emailVerified !== true ? (
+                <EmailVerificationPendingCard
+                  email={user.email || ownerEmail}
+                  initialEmailSent={verificationEmailMeta.sent}
+                  initialVerificationError={verificationEmailMeta.error}
+                  context="onboarding"
+                  isStaging={environment === 'staging'}
+                  onCheckVerification={handleRefreshVerification}
+                  onVerified={(verifiedUser) => {
+                    setPendingEmailVerification(false);
+                    setSelectedAuthMethod('email_password');
+                    if (verifiedUser.email) {
+                      setOwnerEmail(verifiedUser.email);
+                    }
+                    void finalizeAuthenticatedRegistration(verifiedUser, 'email_password');
+                  }}
+                  onSecondaryAction={async () => {
+                    setPendingEmailVerification(false);
+                    setPendingGoogleAuthSubmit(false);
+                    setShowEmailRegisterSection(true);
+                    await onLogout();
+                  }}
+                />
+              ) : showEmailRegisterSection ? (
+                <EmailPasswordRegisterSection
+                  declaredEmail={ownerEmail}
+                  ownerName={ownerName}
+                  disabled={isSubmitting}
+                  onSyncDeclaredEmail={(nextEmail) => {
+                    setOwnerEmail(nextEmail);
+                    setFieldErrors((p) => ({ ...p, ownerEmail: undefined }));
+                  }}
+                  onEditOwnerData={() => {
+                    setSubmitError(null);
+                    setStep(2);
+                  }}
+                  onBeforeCreateAccount={() => {
+                    setSubmitError(null);
+                    onClearAuthError?.();
+                    setSelectedAuthMethod('email_password');
+                    setPendingGoogleAuthSubmit(true);
+                  }}
+                  onRegisteredPendingVerification={({
+                    user: registeredUser,
+                    verificationEmailSent,
+                    verificationError,
+                  }) => {
+                    setVerificationEmailMeta({
+                      sent: verificationEmailSent,
+                      error: verificationError || null,
+                    });
+                    if (registeredUser.email) {
+                      setOwnerEmail(registeredUser.email);
+                    }
+                    setPendingEmailVerification(true);
+                    setShowEmailRegisterSection(false);
+                    setPendingGoogleAuthSubmit(true);
+                  }}
+                  onSignedInExistingUser={(signedUser) => {
+                    if (signedUser.email) {
+                      setOwnerEmail(signedUser.email);
+                    }
+                    if (signedUser.emailVerified !== true) {
+                      setPendingEmailVerification(true);
+                      setShowEmailRegisterSection(false);
+                      setPendingGoogleAuthSubmit(true);
+                    } else {
+                      setPendingEmailVerification(false);
+                      setShowEmailRegisterSection(false);
+                      setPendingGoogleAuthSubmit(true);
+                      void finalizeAuthenticatedRegistration(signedUser, 'email_password');
+                    }
+                  }}
+                  onCancelSection={() => {
+                    setSelectedAuthMethod('google');
+                    setShowEmailRegisterSection(false);
+                    setPendingGoogleAuthSubmit(false);
+                  }}
+                />
+              ) : (
+                <div className="pt-1 space-y-2.5">
+                  <button
+                    type="button"
+                    data-onboarding-submit="google"
+                    disabled={isSubmitting || pendingGoogleAuthSubmit}
+                    onClick={() => void handleContinueWithGoogleClick()}
+                    className="w-full min-h-[52px] px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-3 shadow-lg shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed"
+                  >
+                    {isSubmitting || pendingGoogleAuthSubmit ? (
+                      <>
+                        <Loader2 className="w-5 h-5 animate-spin shrink-0" />
+                        <span>Verificando cuenta y creando complejo...</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0 shadow-xs">
+                          <GoogleIcon />
+                        </span>
+                        <span>Continuar con Google</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-onboarding-submit="email-password-open"
+                    disabled={isSubmitting || pendingGoogleAuthSubmit}
+                    onClick={() => {
+                      setSubmitError(null);
+                      onClearAuthError?.();
+                      setSelectedAuthMethod('email_password');
+                      setShowEmailRegisterSection(true);
+                    }}
+                    className="w-full min-h-[48px] px-6 rounded-full bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-semibold text-sm border border-slate-200 dark:border-slate-700 flex items-center justify-center gap-2.5 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  >
+                    <Mail className="w-4 h-4 text-slate-500 dark:text-slate-300 shrink-0" />
+                    <span>Continuar con correo y contraseña</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

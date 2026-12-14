@@ -4858,6 +4858,7 @@ export default function App() {
     authError,
     clearAuthError,
     signInWithGoogle, 
+    refreshCurrentUser,
     logout, 
     activeComplexId, 
     activeComplexName,
@@ -4946,12 +4947,20 @@ export default function App() {
     if (isOnboardingRoute) {
       navigateToHome();
     }
-    const signedInUser = await signInWithGoogle();
+    const signedInUser = await signInWithGoogle('landing');
     if (!signedInUser) {
       setAuthEntryIntent(null);
     }
     return signedInUser;
   }, [isOnboardingRoute, navigateToHome, signInWithGoogle]);
+
+  const handleBeforeEmailLogin = useCallback(() => {
+    clearOnboardingDraft();
+    setAuthEntryIntent('login');
+    if (isOnboardingRoute) {
+      navigateToHome();
+    }
+  }, [isOnboardingRoute, navigateToHome]);
 
   const hasPendingOnboardingSubmission =
     Boolean(user) && isOnboardingRoute && hasPendingOnboardingAuthSubmission();
@@ -5742,7 +5751,8 @@ export default function App() {
           collaboratorData={collaboratorData}
           expiredTrialComplex={expiredTrialComplex ? { id: expiredTrialComplex.complexId } : null}
           hasExistingAccess={Boolean(hasAccess && activeComplexId)}
-          onAuthenticateWithGoogle={signInWithGoogle}
+          onAuthenticateWithGoogle={() => signInWithGoogle('onboarding')}
+          onRefreshAuthUser={refreshCurrentUser}
           onLogout={logout}
           onClearAuthError={clearAuthError}
           onCancel={() => {
@@ -5778,6 +5788,7 @@ export default function App() {
         onStartRegister={handleStartRegister}
         onLoginWithGoogle={handleLoginWithGoogle}
         onSignInWithGoogle={signInWithGoogle}
+        onBeforeEmailLogin={handleBeforeEmailLogin}
         isDarkMode={isDarkMode}
         onToggleDarkMode={toggleDarkMode}
       />

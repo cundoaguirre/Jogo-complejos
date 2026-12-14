@@ -148,29 +148,65 @@ function resolveStagingFirebaseConfig(): ResolvedFirebaseEnvironment {
   };
 }
 
-const isStagingBuild: boolean =
-  typeof __JOGO_FIREBASE_BUILD_ENV__ !== 'undefined'
-    ? __JOGO_FIREBASE_BUILD_ENV__ === 'staging'
-    : staticMode === 'staging' || (staticAppEnv === 'staging' && staticMode !== 'production');
+const staticIsDev: boolean = hasMetaEnv ? Boolean((import.meta as any).env.DEV) : false;
+const buildEnv: string | undefined =
+  typeof __JOGO_FIREBASE_BUILD_ENV__ !== 'undefined' ? __JOGO_FIREBASE_BUILD_ENV__ : undefined;
 
-const resolvedFirebase: ResolvedFirebaseEnvironment = isStagingBuild
-  ? resolveStagingFirebaseConfig()
-  : resolveFirebaseEnvironment({
-      mode: typeof staticMode === 'string' ? staticMode : undefined,
-      env: {
-        MODE: staticMode,
-        VITE_APP_ENV: staticAppEnv,
-        VITE_FIREBASE_API_KEY: staticApiKey,
-        VITE_FIREBASE_AUTH_DOMAIN: staticAuthDomain,
-        VITE_FIREBASE_PROJECT_ID: staticProjectId,
-        VITE_FIREBASE_STORAGE_BUCKET: staticStorageBucket,
-        VITE_FIREBASE_MESSAGING_SENDER_ID: staticMessagingSenderId,
-        VITE_FIREBASE_APP_ID: staticAppId,
-        VITE_FIREBASE_DATABASE_ID: staticDatabaseId,
-        VITE_FIREBASE_VAPID_KEY: staticVapidKey,
+const isNodeTestRunner: boolean =
+  !hasMetaEnv &&
+  buildEnv === undefined &&
+  typeof window === 'undefined' &&
+  typeof process !== 'undefined' &&
+  (Boolean(process.env?.NODE_TEST_CONTEXT) ||
+    (Array.isArray(process.execArgv) && process.execArgv.includes('--test')));
+
+if (
+  staticIsDev &&
+  (buildEnv === 'production' || staticMode === 'production' || staticAppEnv === 'production')
+) {
+  throw new Error(
+    '[FirebaseEnv] Bloqueado en cliente: el entorno de desarrollo / Preview no puede conectarse a Producción; requiere Staging obligatorio ("jogo-complejos-staging").'
+  );
+}
+
+const isStagingBuild: boolean =
+  buildEnv !== undefined
+    ? buildEnv === 'staging'
+    : staticMode !== 'production' || staticAppEnv === 'staging';
+
+const resolvedFirebase: ResolvedFirebaseEnvironment = isNodeTestRunner
+  ? {
+      environment: 'staging',
+      projectId: 'jogo-complejos-staging',
+      firestoreDatabaseId: '(default)',
+      firebaseConfig: {
+        apiKey: 'node-test-only-inert-staging-key',
+        authDomain: 'jogo-complejos-staging.firebaseapp.com',
+        projectId: 'jogo-complejos-staging',
+        storageBucket: 'jogo-complejos-staging.firebasestorage.app',
+        messagingSenderId: '143294753141',
+        appId: '1:143294753141:web:nodetestinertstub001',
       },
-      productionConfig: productionAppletConfig as ProductionAppletConfig | null,
-    });
+    }
+  : isStagingBuild
+    ? resolveStagingFirebaseConfig()
+    : resolveFirebaseEnvironment({
+        mode: typeof staticMode === 'string' ? staticMode : undefined,
+        command: staticIsDev ? 'serve' : 'build',
+        env: {
+          MODE: staticMode,
+          VITE_APP_ENV: staticAppEnv,
+          VITE_FIREBASE_API_KEY: staticApiKey,
+          VITE_FIREBASE_AUTH_DOMAIN: staticAuthDomain,
+          VITE_FIREBASE_PROJECT_ID: staticProjectId,
+          VITE_FIREBASE_STORAGE_BUCKET: staticStorageBucket,
+          VITE_FIREBASE_MESSAGING_SENDER_ID: staticMessagingSenderId,
+          VITE_FIREBASE_APP_ID: staticAppId,
+          VITE_FIREBASE_DATABASE_ID: staticDatabaseId,
+          VITE_FIREBASE_VAPID_KEY: staticVapidKey,
+        },
+        productionConfig: productionAppletConfig as ProductionAppletConfig | null,
+      });
 
 export const FIREBASE_ENVIRONMENT = resolvedFirebase.environment;
 export const FIREBASE_PROJECT_ID = resolvedFirebase.projectId;

@@ -188,6 +188,13 @@ function createFirebaseEnvironmentIsolationPlugin(
       const swContent = buildFirebaseMessagingSwScript(resolved.firebaseConfig, stagingSwBranding);
       const stagingManifestJson = JSON.stringify(STAGING_MANIFEST, null, 2) + '\n';
 
+      server.middlewares.use('/firebase-applet-config.json', (_req, res) => {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end('null');
+      });
+
       server.middlewares.use('/firebase-messaging-sw.js', (_req, res) => {
         res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
@@ -348,7 +355,8 @@ function createFirebaseEnvironmentIsolationPlugin(
 }
 
 export default defineConfig(({mode, command}) => {
-  const env = loadEnv(mode, '.', '');
+  const effectiveEnvMode = command === 'serve' && mode !== 'production' ? 'staging' : mode;
+  const env = loadEnv(effectiveEnvMode, CONFIG_ROOT_DIR, '');
   const prodConfigPath = path.resolve(CONFIG_ROOT_DIR, 'firebase-applet-config.json');
   const productionConfig = fs.existsSync(prodConfigPath)
     ? (JSON.parse(fs.readFileSync(prodConfigPath, 'utf8')) as ProductionAppletConfig)
@@ -356,6 +364,7 @@ export default defineConfig(({mode, command}) => {
 
   const resolvedFirebase = resolveFirebaseEnvironment({
     mode,
+    command,
     env,
     productionConfig,
   });

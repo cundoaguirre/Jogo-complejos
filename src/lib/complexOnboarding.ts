@@ -147,43 +147,59 @@ export function validateComplexOnboardingInput(
  * y coincida exactamente con el correo personal declarado en el Formulario 2.
  * Nunca asocia identidades únicamente por coincidencia de cadenas sin verificación.
  */
-export function verifyGoogleIdentityMatchesDeclaredEmail(
+export function verifyOnboardingIdentityMatchesDeclaredEmail(
   user: Pick<FirebaseUser, 'uid' | 'email' | 'emailVerified'> | null | undefined,
-  declaredEmail: string
+  declaredEmail: string,
+  authMethod: 'google' | 'email_password' = 'google'
 ): OnboardingIdentityVerificationResult {
   if (!user || !user.uid) {
     return {
       ok: false,
       code: 'unauthenticated',
-      message: 'Debés completar la autenticación con Google para crear tu complejo.',
+      message:
+        authMethod === 'email_password'
+          ? 'Debés crear o iniciar sesión con tu cuenta y verificar tu correo para crear tu complejo.'
+          : 'Debés completar la autenticación con Google para crear tu complejo.',
     };
   }
 
-  const googleEmail = String(user.email || '').trim();
-  if (!googleEmail || user.emailVerified !== true) {
+  const authEmail = String(user.email || '').trim();
+  if (!authEmail || user.emailVerified !== true) {
     return {
       ok: false,
       code: 'email_unverified',
       message:
-        'Tu cuenta Google debe tener el correo electrónico verificado para completar el registro.',
+        authMethod === 'email_password'
+          ? 'Tu correo electrónico aún no está verificado. Confirmá el enlace que enviamos a tu casilla para continuar.'
+          : 'Tu cuenta Google debe tener el correo electrónico verificado para completar el registro.',
     };
   }
 
   const normalizedDeclared = String(declaredEmail || '').trim().toLowerCase();
-  const normalizedGoogle = googleEmail.toLowerCase();
+  const normalizedAuth = authEmail.toLowerCase();
 
-  if (!normalizedDeclared || normalizedDeclared !== normalizedGoogle) {
+  if (!normalizedDeclared || normalizedDeclared !== normalizedAuth) {
     return {
       ok: false,
       code: 'email_mismatch',
-      message: `Ingresaste con ${googleEmail}, pero declaraste ${String(declaredEmail || '').trim()} en tus datos. Elegí esa misma cuenta de Google o editá tu correo para continuar.`,
+      message:
+        authMethod === 'email_password'
+          ? `Autenticaste ${authEmail}, pero declaraste ${String(declaredEmail || '').trim()} en tus datos. Usá el mismo correo o editá tus datos para continuar.`
+          : `Ingresaste con ${authEmail}, pero declaraste ${String(declaredEmail || '').trim()} en tus datos. Elegí esa misma cuenta de Google o editá tu correo para continuar.`,
     };
   }
 
   return {
     ok: true,
-    verifiedEmail: googleEmail,
+    verifiedEmail: authEmail,
   };
+}
+
+export function verifyGoogleIdentityMatchesDeclaredEmail(
+  user: Pick<FirebaseUser, 'uid' | 'email' | 'emailVerified'> | null | undefined,
+  declaredEmail: string
+): OnboardingIdentityVerificationResult {
+  return verifyOnboardingIdentityMatchesDeclaredEmail(user, declaredEmail, 'google');
 }
 
 export function buildSelfServiceTrialWindow(nowMs: number = Date.now()): {
@@ -320,12 +336,17 @@ export function buildSelfServiceComplexPayloads(params: {
 export async function createSelfServiceComplexOnboarding(
   user: Pick<FirebaseUser, 'uid' | 'email' | 'emailVerified' | 'displayName' | 'photoURL'>,
   input: ComplexOnboardingInput,
-  environment: 'staging' | 'production' = FIREBASE_ENVIRONMENT
+  environment: 'staging' | 'production' = FIREBASE_ENVIRONMENT,
+  authMethod: 'google' | 'email_password' = 'google'
 ): Promise<CreateSelfServiceComplexResult> {
-  const identityCheck = verifyGoogleIdentityMatchesDeclaredEmail(user, input.ownerEmail);
+  const identityCheck = verifyOnboardingIdentityMatchesDeclaredEmail(
+    user,
+    input.ownerEmail,
+    authMethod
+  );
   if (!identityCheck.ok) {
     throw new Error(
-      identityCheck.message || 'Debés autenticar y verificar tu cuenta Google para crear tu complejo.'
+      identityCheck.message || 'Debés autenticar y verificar tu cuenta para crear tu complejo.'
     );
   }
 

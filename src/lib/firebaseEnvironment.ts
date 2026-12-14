@@ -45,6 +45,7 @@ export interface ResolvedFirebaseEnvironment {
 
 export interface ResolveFirebaseEnvironmentInput {
   mode?: string;
+  command?: string;
   env?: Record<string, string | boolean | undefined>;
   productionConfig?: ProductionAppletConfig | null;
 }
@@ -77,10 +78,27 @@ function isPlaceholderValue(value: string): boolean {
 
 export function resolveTargetFirebaseEnvironment(
   mode?: string,
-  env?: Record<string, string | boolean | undefined>
+  env?: Record<string, string | boolean | undefined>,
+  command?: string
 ): FirebaseAppEnvironment {
   const normalizedMode = String(mode || '').trim().toLowerCase();
+  const normalizedCommand = String(command || '').trim().toLowerCase();
   const explicitAppEnv = readTrimmedEnv(env, 'VITE_APP_ENV').toLowerCase();
+  const envProjectId = readTrimmedEnv(env, 'VITE_FIREBASE_PROJECT_ID');
+
+  if (normalizedCommand === 'serve') {
+    if (normalizedMode === 'production' || explicitAppEnv === 'production') {
+      throw new Error(
+        '[FirebaseEnv] Bloqueado: el servidor de desarrollo / Preview (command="serve") no puede conectarse a Producción; debe usar Staging ("jogo-complejos-staging").'
+      );
+    }
+    if (explicitAppEnv && explicitAppEnv !== 'staging') {
+      throw new Error(
+        `[FirebaseEnv] Contradicción de entorno en Preview/desarrollo: VITE_APP_ENV="${explicitAppEnv}" no es válido; se requiere "staging".`
+      );
+    }
+    return 'staging';
+  }
 
   if (normalizedMode === 'staging') {
     if (explicitAppEnv && explicitAppEnv !== 'staging') {
@@ -100,20 +118,34 @@ export function resolveTargetFirebaseEnvironment(
     return 'staging';
   }
 
-  const envProjectId = readTrimmedEnv(env, 'VITE_FIREBASE_PROJECT_ID');
-  if (normalizedMode === 'production' && envProjectId === STAGING_FIREBASE_PROJECT_ID) {
+  if (normalizedMode === 'production') {
+    if (explicitAppEnv && explicitAppEnv !== 'production') {
+      throw new Error(
+        `[FirebaseEnv] Contradicción de entorno: mode="production" pero VITE_APP_ENV="${explicitAppEnv}".`
+      );
+    }
+    if (envProjectId === STAGING_FIREBASE_PROJECT_ID) {
+      throw new Error(
+        '[FirebaseEnv] Contradicción de entorno: variables de staging detectadas durante compilación de producción.'
+      );
+    }
+    return 'production';
+  }
+
+  if (explicitAppEnv === 'production') {
     throw new Error(
-      '[FirebaseEnv] Contradicción de entorno: variables de staging detectadas durante compilación de producción.'
+      '[FirebaseEnv] Bloqueado: Producción solo puede activarse explícitamente en compilación (mode="production"); desarrollo y Preview requieren Staging obligatorio.'
     );
   }
 
-  return 'production';
+  // Fail-closed: cualquier modo de desarrollo o ambiguo (ej. "development" o vacío) resuelve a Staging, nunca a Producción.
+  return 'staging';
 }
 
 export function resolveFirebaseEnvironment(
   input: ResolveFirebaseEnvironmentInput
 ): ResolvedFirebaseEnvironment {
-  const targetEnv = resolveTargetFirebaseEnvironment(input.mode, input.env);
+  const targetEnv = resolveTargetFirebaseEnvironment(input.mode, input.env, input.command);
 
   if (targetEnv === 'staging') {
     const missingOrPlaceholderKeys: string[] = [];
@@ -126,7 +158,7 @@ export function resolveFirebaseEnvironment(
 
     if (missingOrPlaceholderKeys.length > 0) {
       throw new Error(
-        `[FirebaseEnv] Configuración incompleta de staging. Faltan o tienen placeholders las variables obligatorias: ${missingOrPlaceholderKeys.join(', ')}.`
+        `[FirebaseEnv] Configuración incompleta de staging. Faltan o tienen placeholders las variables obligatorias: ${missingOrPlaceholderKeys.join(', ')}. Configuralas en .env.staging o en las variables de entorno del Preview (ver .env.staging.example).`
       );
     }
 

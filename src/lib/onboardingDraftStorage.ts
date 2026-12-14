@@ -20,6 +20,8 @@ export interface OnboardingDraftState {
   ownerEmail: string;
   ownerPhone: string;
   pendingGoogleAuthSubmit: boolean;
+  authMethod?: 'google' | 'email_password';
+  pendingEmailVerification?: boolean;
   lastAuthError: string | null;
   updatedAtMs: number;
 }
@@ -83,6 +85,9 @@ export function sanitizeOnboardingDraft(
       ? candidate.locationSource
       : 'manual';
 
+  const authMethod: 'google' | 'email_password' =
+    candidate.authMethod === 'email_password' ? 'email_password' : 'google';
+
   return {
     version: 2,
     step,
@@ -101,6 +106,8 @@ export function sanitizeOnboardingDraft(
     ownerEmail: typeof candidate.ownerEmail === 'string' ? candidate.ownerEmail : '',
     ownerPhone: typeof candidate.ownerPhone === 'string' ? candidate.ownerPhone : '',
     pendingGoogleAuthSubmit: Boolean(candidate.pendingGoogleAuthSubmit),
+    authMethod,
+    pendingEmailVerification: Boolean(candidate.pendingEmailVerification),
     lastAuthError:
       typeof candidate.lastAuthError === 'string' && candidate.lastAuthError.trim()
         ? candidate.lastAuthError

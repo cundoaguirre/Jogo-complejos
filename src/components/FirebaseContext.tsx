@@ -2,13 +2,19 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import { 
   User as FirebaseUser, 
   onAuthStateChanged, 
-  signInWithPopup, 
-  signOut,
   setPersistence,
   browserLocalPersistence
 } from 'firebase/auth';
 import { doc, getDoc, onSnapshot, setDoc, updateDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
-import { auth, googleProvider, testConnection, db, FIREBASE_ENVIRONMENT } from '../lib/firebase';
+import { auth, testConnection, db, FIREBASE_ENVIRONMENT } from '../lib/firebase';
+import {
+  consumeGoogleRedirectResult,
+  refreshEmailVerificationStatus,
+  signInWithGoogleWithFallback,
+  signOutCurrentUser,
+  type GoogleAuthEntrySource,
+} from '../lib/authService';
+import { clearOnboardingDraft } from '../lib/onboardingDraftStorage';
 import { subscribeToComplejoDoc } from '../lib/firestoreSync';
 import {
   parseTrialExpiration,
@@ -67,7 +73,8 @@ interface FirebaseContextType {
   isManager: boolean;
   isStaff: boolean;
   clearAuthError: () => void;
-  signInWithGoogle: () => Promise<FirebaseUser | null>;
+  signInWithGoogle: (source?: GoogleAuthEntrySource) => Promise<FirebaseUser | null>;
+  refreshCurrentUser: () => Promise<FirebaseUser | null>;
   logout: () => Promise<void>;
   setActiveComplexId: (complexId: string) => void;
   reloadCollaboratorData: (preferredComplexId?: string) => Promise<void>;
@@ -95,6 +102,7 @@ const FirebaseContext = createContext<FirebaseContextType>({
   isStaff: false,
   clearAuthError: () => {},
   signInWithGoogle: async () => null,
+  refreshCurrentUser: async () => null,
   logout: async () => {},
   setActiveComplexId: () => {},
   reloadCollaboratorData: async () => {},
@@ -148,6 +156,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const liveMemberMapRef = useRef<Record<string, { exists: boolean; role: ComplexUserRole | null }>>({});
   const [billingConfig, setBillingConfig] = useState<BillingConfig>(DEFAULT_BILLING_CONFIG);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authRefreshVersion, setAuthRefreshVersion] = useState(0);
   const [activeRole, setActiveRole] = useState<ComplexUserRole | null>(null);
   const expirationTimerRef = useRef<NodeJS.Timeout | null>(null);
   const revokedCleanupAttemptedRef = useRef<Set<string>>(new Set());
@@ -202,7 +211,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   }, [isEnvironmentAuthorized]);
 
-  // Configure explicit browserLocalPersistence
+  // Configure explicit browserLocalPersistence and process any pending Google redirect return
   useEffect(() => {
     try {
       setPersistence(auth, browserLocalPersistence).catch((err) => {
@@ -211,6 +220,26 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch (e) {
       console.warn('[Auth] Exception setting persistence:', e);
     }
+
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/invite/')) {
+      return;
+    }
+
+    let cancelled = false;
+    void consumeGoogleRedirectResult().then((outcome) => {
+      if (cancelled) return;
+      if (outcome.status === 'signed_in') {
+        setUser(outcome.user);
+        setAuthError(null);
+      } else if (outcome.status === 'error') {
+        setAuthError(outcome.error.message);
+        setLoading(false);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Test Firestore connection on boot (solo en Producción; en Staging se bloquean lecturas anónimas)
@@ -340,7 +369,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       disposed = true;
       unsubEnv();
     };
-  }, [user, clearContextRefs]);
+  }, [user, authRefreshVersion, clearContextRefs]);
 
   // 2. Real-Time Collaborator Listener:
   // Solo se suscribe cuando la identidad Y la autorización del entorno están confirmadas.
@@ -866,38 +895,46 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [authorizedComplexes, user]);
 
-  const signInWithGoogle = async (): Promise<FirebaseUser | null> => {
+  const signInWithGoogle = useCallback(async (
+    source: GoogleAuthEntrySource = 'landing'
+  ): Promise<FirebaseUser | null> => {
     try {
       setLoading(true);
       setAuthError(null);
-      googleProvider.setCustomParameters({
-        prompt: 'select_account'
-      });
-      const result = await signInWithPopup(auth, googleProvider);
-      setUser(result.user);
-      return result.user;
-    } catch (error: any) {
-      const errorCode = error?.code || 'auth/unknown';
-      const errorMessage = error?.message || 'Error desconocido';
-
-      // Registro diagnóstico del error real de Firebase sin datos sensibles (sin tokens ni credenciales)
-      console.error('[Auth Diagnostic] Fallo en signInWithGoogle:', {
-        code: errorCode,
-        message: errorMessage,
-        name: error?.name,
-        origin: typeof window !== 'undefined' ? window.location.origin : null,
-        hostname: typeof window !== 'undefined' ? window.location.hostname : null
-      });
-
-      if (errorCode === 'auth/popup-closed-by-user') {
-        setAuthError('La ventana de autenticación fue cerrada antes de completar el inicio de sesión (auth/popup-closed-by-user).');
-      } else {
-        setAuthError(errorMessage ? `${errorMessage} (${errorCode})` : `Error al iniciar sesión con Google (${errorCode}).`);
+      const outcome = await signInWithGoogleWithFallback(source);
+      if (outcome.status === 'signed_in') {
+        setUser(outcome.user);
+        return outcome.user;
       }
+      if (outcome.status === 'redirecting') {
+        return null;
+      }
+      setAuthError(outcome.error.message);
+      setLoading(false);
+      return null;
+    } catch (error: any) {
+      console.error('[Auth Diagnostic] Fallo inesperado en signInWithGoogle:', {
+        code: error?.code || 'auth/unknown',
+        origin: typeof window !== 'undefined' ? window.location.origin : null,
+      });
+      setAuthError('No pudimos completar el inicio de sesión con Google. Intentá nuevamente.');
       setLoading(false);
       return null;
     }
-  };
+  }, []);
+
+  const refreshCurrentUser = useCallback(async (): Promise<FirebaseUser | null> => {
+    const outcome = await refreshEmailVerificationStatus(auth.currentUser || user);
+    if (outcome.status === 'verified' || outcome.status === 'pending') {
+      setUser(outcome.user);
+      setAuthRefreshVersion((v) => v + 1);
+      return outcome.user;
+    }
+    if (outcome.status === 'error') {
+      setAuthError(outcome.error.message);
+    }
+    return auth.currentUser || user || null;
+  }, [user]);
 
   const logout = async () => {
     try {
@@ -905,6 +942,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         try {
           localStorage.removeItem('activeComplexId');
         } catch {}
+      }
+      const isOnOnboardingRoute =
+        typeof window !== 'undefined' &&
+        (window.location.pathname.startsWith('/onboarding') ||
+          new URLSearchParams(window.location.search).get('onboarding') === '1');
+      if (!isOnOnboardingRoute) {
+        clearOnboardingDraft();
       }
       lastAuthUidRef.current = null;
       resetClientSessionState('logout');
@@ -923,7 +967,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setActiveRole(null);
       setBillingConfig(DEFAULT_BILLING_CONFIG);
       setAuthError(null);
-      await signOut(auth);
+      await signOutCurrentUser();
     } catch (error) {
       console.error('[Auth] Error signing out:', error);
     }
@@ -1027,6 +1071,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         isStaff,
         clearAuthError,
         signInWithGoogle, 
+        refreshCurrentUser,
         logout,
         setActiveComplexId,
         reloadCollaboratorData

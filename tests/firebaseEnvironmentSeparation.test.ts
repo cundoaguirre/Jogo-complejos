@@ -514,8 +514,8 @@ test('12. Identidad PWA de Staging diferenciada (título, íconos y SW) sin alte
   const configFn = viteConfigModule.default as (env: { mode: string; command: string }) => any;
   const prodHtml = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
 
-  // Producción mantiene título e íconos originales intactos
-  const prodViteCfg = configFn({ mode: 'production', command: 'serve' });
+  // Producción mantiene título e íconos originales intactos (solo permitido en build explícito)
+  const prodViteCfg = configFn({ mode: 'production', command: 'build' });
   const prodPlugin = prodViteCfg.plugins.find(
     (p: any) => p && p.name === 'jogo-firebase-environment-isolation'
   );

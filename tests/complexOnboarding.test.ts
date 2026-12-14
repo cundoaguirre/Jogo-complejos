@@ -284,7 +284,9 @@ test('5. Prueba gratuita de 7 días autoriza días 1–6 y bloquea al vencerse e
     'comp-trial',
     trialComplex,
     [],
-    new Date(startMs + 2 * 24 * 60 * 60 * 1000)
+    new Date(startMs + 2 * 24 * 60 * 60 * 1000),
+    [],
+    'production'
   );
   assert.equal(noticeEarly.type, null);
   assert.equal(noticeEarly.isBlockedByDebt, false);
@@ -294,7 +296,9 @@ test('5. Prueba gratuita de 7 días autoriza días 1–6 y bloquea al vencerse e
     'comp-trial',
     trialComplex,
     [],
-    new Date(startMs + 5 * 24 * 60 * 60 * 1000)
+    new Date(startMs + 5 * 24 * 60 * 60 * 1000),
+    [],
+    'production'
   );
   assert.equal(noticeLate.type, 'trial');
   assert.equal(noticeLate.trialDaysRemaining, 2);
