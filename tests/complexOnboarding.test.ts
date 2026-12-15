@@ -13,10 +13,12 @@ import {
   ONBOARDING_TRIAL_DAYS,
   ONBOARDING_TRIAL_DURATION_MS,
   buildSelfServiceComplexPayloads,
+  resolveAuthoritativeServerNowMs,
   validateComplexOnboardingInput,
   validateComplexOnboardingStep1,
   validateComplexOnboardingStep2,
   verifyGoogleIdentityMatchesDeclaredEmail,
+  verifyOnboardingIdentityMatchesDeclaredEmail,
 } from '../src/lib/complexOnboarding';
 import { isComplexCommerciallyAuthorized } from '../src/lib/invitations';
 import { evaluateBillingNoticeState } from '../src/lib/weeklyBilling';
@@ -326,4 +328,109 @@ test('6. Auditoría estática de reglas, bienvenida aprobada y alcance Fase 1 si
   assert.equal(welcomeSrc.includes('Administrar clientes y equipo'), true);
   assert.equal(welcomeSrc.includes('Seguir la actividad del complejo'), true);
   assert.equal(welcomeSrc.includes('días gratuitos'), true);
+});
+
+test('7. Prueba de 7 días resuelve hora autoritativa del servidor aunque el reloj del dispositivo esté adelantado o atrasado', async () => {
+  const realServerUtcMs = Date.UTC(2026, 7, 10, 18, 30, 0);
+  const serverDateHeader = new Date(realServerUtcMs).toUTCString();
+
+  // Caso A: reloj del dispositivo adelantado +3 días, cabecera HTTP Date autoritativa
+  const fastClockMs = realServerUtcMs + 3 * 24 * 60 * 60 * 1000;
+  const resolvedFast = await resolveAuthoritativeServerNowMs({
+    origin: 'https://jogo.app',
+    fallbackNowMs: () => fastClockMs,
+    fetchImpl: (async () =>
+      new Response(null, {
+        status: 200,
+        headers: { Date: serverDateHeader },
+      })) as typeof fetch,
+  });
+  assert.equal(resolvedFast.source, 'http_date');
+  assert.equal(resolvedFast.nowMs, realServerUtcMs);
+
+  // Caso B: reloj del dispositivo atrasado -2 días, falla HTTP HEAD y usa issuedAtTime del token Auth
+  const slowClockMs = realServerUtcMs - 2 * 24 * 60 * 60 * 1000;
+  const resolvedAuthFallback = await resolveAuthoritativeServerNowMs({
+    origin: 'https://jogo.app',
+    fallbackNowMs: () => slowClockMs,
+    fetchImpl: (async () => {
+      throw new Error('network error');
+    }) as typeof fetch,
+    user: {
+      uid: 'uid-clock-skew',
+      getIdTokenResult: async () => ({
+        issuedAtTime: new Date(realServerUtcMs).toUTCString(),
+      }),
+    },
+  });
+  assert.equal(resolvedAuthFallback.source, 'auth_token');
+  assert.equal(resolvedAuthFallback.nowMs, realServerUtcMs);
+
+  // Al construir payloads con la hora del servidor, trialEndsAt es exactamente realServerUtcMs + 7d
+  const built = buildSelfServiceComplexPayloads({
+    complexId: 'comp-server-time',
+    user: { uid: 'uid-clock', email: 'clock@complejo.com', displayName: 'Owner', photoURL: null },
+    input: {
+      name: 'Complejo Hora Real',
+      country: 'Argentina',
+      province: 'Córdoba',
+      locality: 'Córdoba',
+      address: 'Av. Vélez Sarsfield 200',
+      locationSource: 'manual',
+      timeZone: 'America/Argentina/Cordoba',
+      ownerName: 'Owner Clock',
+      ownerEmail: 'clock@complejo.com',
+      ownerPhone: '+54 9 351 555-1234',
+    },
+    nowMs: resolvedFast.nowMs,
+  });
+  assert.equal(built.trialWindow.trialEndsAtMs, realServerUtcMs + ONBOARDING_TRIAL_DURATION_MS);
+});
+
+test('8. Normalización consistente de ownerEmail (minúsculas/trim) en identidad, payloads y reglas Firestore', () => {
+  const identity = verifyOnboardingIdentityMatchesDeclaredEmail(
+    { uid: 'u-case', email: '  Owner.Case@Gmail.COM ', emailVerified: true },
+    'owner.case@gmail.com',
+    'email_password'
+  );
+  assert.equal(identity.ok, true);
+  assert.equal(identity.verifiedEmail, 'owner.case@gmail.com');
+
+  const built = buildSelfServiceComplexPayloads({
+    complexId: 'comp-case-email',
+    user: {
+      uid: 'u-case',
+      email: '  Owner.Case@Gmail.COM ',
+      displayName: 'Owner Case',
+      photoURL: null,
+    },
+    input: {
+      name: 'Complejo Case',
+      country: 'Argentina',
+      province: 'Córdoba',
+      locality: 'Córdoba',
+      address: 'Calle 100',
+      locationSource: 'manual',
+      timeZone: 'America/Argentina/Cordoba',
+      ownerName: 'Owner Case',
+      ownerEmail: '  OWNER.CASE@GMAIL.COM  ',
+      ownerPhone: '+54 9 351 555-7777',
+    },
+    nowMs: Date.UTC(2026, 7, 10, 12, 0, 0),
+  });
+
+  assert.equal(built.complexPayload.ownerEmail, 'owner.case@gmail.com');
+  assert.equal(built.complexPayload.email, 'owner.case@gmail.com');
+  assert.equal(built.memberPayload.email, 'owner.case@gmail.com');
+  assert.equal(built.collaboratorBase.email, 'owner.case@gmail.com');
+
+  const prodRules = fs.readFileSync(path.join(ROOT_DIR, 'firestore.rules'), 'utf8');
+  assert.equal(
+    prodRules.includes('request.resource.data.ownerEmail.lower() == request.auth.token.email.lower()'),
+    true
+  );
+  assert.equal(
+    prodRules.includes("request.resource.data.trialEndsAt >= request.time + duration.value(7, 'd') - duration.value(15, 'm')"),
+    true
+  );
 });

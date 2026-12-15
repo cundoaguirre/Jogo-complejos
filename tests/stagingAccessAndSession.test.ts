@@ -18,6 +18,20 @@ import {
   sharedQueryPageStore,
   syncAuthenticatedSessionUid,
 } from '../src/shared/data';
+import {
+  ensureStagingSandboxComplex,
+  isAuthActionRoute,
+  isStagingSandboxAutoProvisionRoute,
+  shouldAutoProvisionStagingSandbox,
+  type StagingSandboxTxLike,
+} from '../src/lib/stagingSandbox';
+import { resolvePostAuthEntryRoute } from '../src/lib/authEntryResolution';
+import {
+  applyEmailVerificationActionCode,
+  confirmPasswordResetAction,
+  resetAuthActionCacheForTests,
+  verifyPasswordResetActionCode,
+} from '../src/lib/authService';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 
@@ -334,3 +348,257 @@ test('8. Auditoría estática de firestore.staging.rules y gating previo en clie
   const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'App.tsx'), 'utf8');
   assert.equal(appSrc.includes("APP_BRANDING.isStaging && user && environmentAccessStatus !== 'authorized'"), true);
 });
+
+function createSandboxAdapterSpy() {
+  const store = new Map<string, Record<string, any>>();
+  let txCount = 0;
+  const writes: Array<{ kind: 'set' | 'update'; path: string }> = [];
+
+  const firestore = {
+    docRef: (...segments: string[]) => ({ path: segments.join('/') }),
+    runTransaction: async <T>(fn: (tx: StagingSandboxTxLike) => Promise<T>): Promise<T> => {
+      txCount += 1;
+      const tx: StagingSandboxTxLike = {
+        get: async (ref: { path: string }) => ({
+          exists: () => store.has(ref.path),
+          data: () => store.get(ref.path),
+        }),
+        set: (ref: { path: string }, data: Record<string, any>) => {
+          writes.push({ kind: 'set', path: ref.path });
+          store.set(ref.path, data);
+        },
+        update: (ref: { path: string }, data: Record<string, any>) => {
+          writes.push({ kind: 'update', path: ref.path });
+          store.set(ref.path, { ...(store.get(ref.path) || {}), ...data });
+        },
+      };
+      return fn(tx);
+    },
+    serverTimestamp: () => 'SERVER_TIMESTAMP',
+  };
+
+  return {
+    firestore,
+    store,
+    getTxCount: () => txCount,
+    getWrites: () => writes,
+  };
+}
+
+test('9. /auth/action y /__/auth/action no disparan provisión automática de sandbox ni escriben en Firestore', async () => {
+  const mockUser = {
+    uid: 'uid-auth-action-tester',
+    email: 'tester@complejo.com',
+    displayName: 'Tester Action',
+    photoURL: null,
+  };
+
+  const excludedRoutes = [
+    { pathname: '/auth/action', search: '' },
+    { pathname: '/auth/action/', search: '' },
+    { pathname: '/Auth/Action', search: '?mode=verifyEmail&oobCode=CODE-1' },
+    { pathname: '/__/auth/action', search: '' },
+    { pathname: '/__/auth/action/', search: '' },
+    { pathname: '/__/auth/action', search: '?mode=resetPassword&oobCode=CODE-2' },
+    { pathname: '/invite/token-xyz', search: '' },
+    { pathname: '/onboarding', search: '' },
+    { pathname: '/', search: '?onboarding=1' },
+  ];
+
+  for (const route of excludedRoutes) {
+    assert.equal(
+      isStagingSandboxAutoProvisionRoute(route.pathname, route.search),
+      false,
+      `Ruta excluida debe bloquear auto-provisión: ${route.pathname}${route.search}`
+    );
+    assert.equal(
+      shouldAutoProvisionStagingSandbox({
+        environment: 'staging',
+        pathname: route.pathname,
+        search: route.search,
+      }),
+      false
+    );
+
+    const spy = createSandboxAdapterSpy();
+    const res = await ensureStagingSandboxComplex(mockUser, {
+      pathname: route.pathname,
+      search: route.search,
+      firestore: spy.firestore,
+    });
+    assert.equal(res.created, false);
+    assert.equal(spy.getTxCount(), 0, `No debe iniciar transacción en ${route.pathname}${route.search}`);
+    assert.equal(spy.getWrites().length, 0);
+  }
+});
+
+test('10. Verificar correo y recuperar contraseña (en /auth/action, /__/auth/action o raíz) no crean sandbox', async () => {
+  resetAuthActionCacheForTests();
+  const mockUser = {
+    uid: 'uid-verify-reset-01',
+    email: 'owner@complejo.com',
+    displayName: 'Owner Test',
+    photoURL: null,
+  };
+
+  // A. Verificación de correo en /auth/action, /__/auth/action y /?mode=verifyEmail
+  for (const route of [
+    { pathname: '/auth/action', search: '?mode=verifyEmail&oobCode=VERIFY-ABC' },
+    { pathname: '/__/auth/action', search: '?mode=verifyEmail&oobCode=VERIFY-ABC' },
+    { pathname: '/', search: '?mode=verifyEmail&oobCode=VERIFY-ABC' },
+  ]) {
+    assert.equal(isAuthActionRoute(route.pathname, route.search), true);
+    assert.equal(
+      shouldAutoProvisionStagingSandbox({
+        environment: 'staging',
+        pathname: route.pathname,
+        search: route.search,
+      }),
+      false
+    );
+
+    const spy = createSandboxAdapterSpy();
+    const sandboxRes = await ensureStagingSandboxComplex(mockUser, {
+      pathname: route.pathname,
+      search: route.search,
+      firestore: spy.firestore,
+    });
+    assert.equal(sandboxRes.created, false);
+    assert.equal(spy.getTxCount(), 0);
+  }
+
+  const verifyOutcome = await applyEmailVerificationActionCode('VERIFY-ABC', {
+    auth: { currentUser: mockUser as any } as any,
+    applyActionCodeFn: (async () => {}) as any,
+    reloadFn: (async () => {}) as any,
+  });
+  assert.deepEqual(verifyOutcome, { status: 'verified' });
+
+  // Tras replaceState a '/auth/action' sin query, sigue excluido de sandbox
+  assert.equal(
+    shouldAutoProvisionStagingSandbox({
+      environment: 'staging',
+      pathname: '/auth/action',
+      search: '',
+    }),
+    false
+  );
+
+  // B. Recuperación de contraseña en /auth/action, /__/auth/action y /?mode=resetPassword
+  for (const route of [
+    { pathname: '/auth/action', search: '?mode=resetPassword&oobCode=RESET-XYZ' },
+    { pathname: '/__/auth/action', search: '?mode=resetPassword&oobCode=RESET-XYZ' },
+    { pathname: '/', search: '?mode=resetPassword&oobCode=RESET-XYZ' },
+    { pathname: '/', search: '?mode=resetPassword' },
+  ]) {
+    assert.equal(isAuthActionRoute(route.pathname, route.search), true);
+    assert.equal(
+      shouldAutoProvisionStagingSandbox({
+        environment: 'staging',
+        pathname: route.pathname,
+        search: route.search,
+      }),
+      false
+    );
+
+    const spy = createSandboxAdapterSpy();
+    const sandboxRes = await ensureStagingSandboxComplex(mockUser, {
+      pathname: route.pathname,
+      search: route.search,
+      firestore: spy.firestore,
+    });
+    assert.equal(sandboxRes.created, false);
+    assert.equal(spy.getTxCount(), 0);
+  }
+
+  const resetCheck = await verifyPasswordResetActionCode('RESET-XYZ', {
+    auth: {} as any,
+    verifyPasswordResetCodeFn: (async () => 'owner@complejo.com') as any,
+  });
+  assert.deepEqual(resetCheck, { status: 'valid', email: 'owner@complejo.com' });
+
+  const resetConfirm = await confirmPasswordResetAction(
+    { oobCode: 'RESET-XYZ', password: 'Password123', confirmPassword: 'Password123' },
+    {
+      auth: {} as any,
+      confirmPasswordResetFn: (async () => {}) as any,
+    }
+  );
+  assert.deepEqual(resetConfirm, { status: 'confirmed' });
+});
+
+test('11. Rutas normales en Staging conservan provisión de sandbox, Producción nunca la habilita y onboarding self-service sigue intacto', async () => {
+  const mockUser = {
+    uid: 'uid-normal-tester',
+    email: 'normal@complejo.com',
+    displayName: 'Tester Normal',
+    photoURL: null,
+  };
+
+  for (const route of [
+    { pathname: '/', search: '' },
+    { pathname: '/', search: '?tab=schedule' },
+    { pathname: '/agenda', search: '' },
+    { pathname: '/', search: '?mode=other' },
+  ]) {
+    assert.equal(isAuthActionRoute(route.pathname, route.search), false);
+    assert.equal(
+      shouldAutoProvisionStagingSandbox({
+        environment: 'staging',
+        pathname: route.pathname,
+        search: route.search,
+      }),
+      true
+    );
+    assert.equal(
+      shouldAutoProvisionStagingSandbox({
+        environment: 'production',
+        pathname: route.pathname,
+        search: route.search,
+      }),
+      false
+    );
+  }
+
+  const spy = createSandboxAdapterSpy();
+  const createdRes = await ensureStagingSandboxComplex(mockUser, {
+    pathname: '/',
+    search: '',
+    firestore: spy.firestore,
+  });
+  assert.equal(createdRes.complexId, 'staging-sandbox-uid-normal-tester');
+  assert.equal(createdRes.created, true);
+  assert.equal(spy.getTxCount(), 1);
+  assert.equal(spy.store.has('complejos/staging-sandbox-uid-normal-tester'), true);
+  assert.equal(
+    spy.store.has('complejos/staging-sandbox-uid-normal-tester/members/uid-normal-tester'),
+    true
+  );
+  assert.equal(spy.store.has('collaborators/uid-normal-tester'), true);
+
+  // Onboarding self-service sigue resolviendo hacia 'onboarding' en Staging y Producción
+  assert.equal(
+    resolvePostAuthEntryRoute({
+      environment: 'staging',
+      isAuthenticated: true,
+      environmentAccessStatus: 'authorized',
+      loading: false,
+      hasAccess: false,
+      activeComplexId: null,
+      collaboratorData: null,
+      expiredTrialComplex: null,
+      entryIntent: 'register',
+      isOnboardingRoute: true,
+      hasPendingOnboardingSubmission: true,
+    }),
+    'onboarding'
+  );
+});
+
+test('12. FirebaseContext delega los tres puntos de provisión de sandbox a shouldAutoProvisionStagingSandbox sin alterar cleanupRevokedMemberships', () => {
+  const ctxSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'components', 'FirebaseContext.tsx'), 'utf8');
+  const guardMatches = ctxSrc.match(/shouldAutoProvisionStagingSandbox\(\{\s*environment:\s*FIREBASE_ENVIRONMENT\s*\}\)/g) || [];
+  assert.equal(guardMatches.length, 3, 'Los 3 puntos de bootstrap de sandbox deben usar shouldAutoProvisionStagingSandbox');
+  assert.equal(ctxSrc.includes('if (revokedComplexIds.length > 0 && !isInviteRoute)'), true);
+});
+

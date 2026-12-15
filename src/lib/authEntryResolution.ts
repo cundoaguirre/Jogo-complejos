@@ -141,3 +141,27 @@ export function resolvePostAuthEntryRoute(
 
   return 'access_denied';
 }
+
+export interface PostAuthActionReturnInput {
+  hasPendingOnboarding: boolean;
+  pendingInviteToken?: string | null;
+}
+
+/**
+ * Resuelve a qué ruta retornar luego de completar o salir de /auth/action
+ * (verificación de correo o restablecimiento de contraseña), preservando el
+ * contexto de onboarding de propietarios o de invitación de empleados.
+ */
+export function resolvePostAuthActionReturnRoute(
+  input: PostAuthActionReturnInput
+): string {
+  if (input.hasPendingOnboarding) {
+    return '/onboarding';
+  }
+  const cleanToken = String(input.pendingInviteToken || '').trim();
+  if (cleanToken) {
+    return `/invite/${cleanToken}`;
+  }
+  return '/';
+}
+

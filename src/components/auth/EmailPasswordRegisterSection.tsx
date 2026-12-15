@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertCircle, ArrowLeft, Eye, EyeOff, Loader2, Lock, Mail } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
-import { registerWithEmailAndPassword } from '../../lib/authService';
+import { registerWithEmailAndPassword, type EmailRegisterOutcome } from '../../lib/authService';
 import {
   AUTH_PASSWORD_MIN_LENGTH,
+  normalizeAuthEmail,
   validateEmailPasswordRegistration,
   type AuthFormErrors,
 } from '../../lib/authValidation';
@@ -14,9 +15,10 @@ interface EmailPasswordRegisterSectionProps {
   declaredEmail: string;
   ownerName: string;
   disabled?: boolean;
-  onSyncDeclaredEmail: (email: string) => void;
+  onSyncDeclaredEmail?: (email: string) => void;
   onEditOwnerData: () => void;
   onBeforeCreateAccount: () => void;
+  onAuthRequestError?: (message?: string | null) => void;
   onRegisteredPendingVerification: (params: {
     user: FirebaseUser;
     verificationEmailSent: boolean;
@@ -24,6 +26,13 @@ interface EmailPasswordRegisterSectionProps {
   }) => void;
   onSignedInExistingUser: (user: FirebaseUser) => void;
   onCancelSection: () => void;
+  registerFn?: (params: {
+    email: string;
+    password: string;
+    confirmPassword: string;
+    expectedEmail?: string;
+    displayName?: string;
+  }) => Promise<EmailRegisterOutcome>;
 }
 
 type SectionSubMode = 'register' | 'existing_login' | 'forgot_password';
@@ -32,12 +41,13 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
   declaredEmail,
   ownerName,
   disabled = false,
-  onSyncDeclaredEmail,
   onEditOwnerData,
   onBeforeCreateAccount,
+  onAuthRequestError,
   onRegisteredPendingVerification,
   onSignedInExistingUser,
   onCancelSection,
+  registerFn = registerWithEmailAndPassword,
 }) => {
   const [subMode, setSubMode] = useState<SectionSubMode>('register');
   const [email, setEmail] = useState(declaredEmail);
@@ -50,6 +60,16 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
   const [offerExistingLogin, setOfferExistingLogin] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  useEffect(() => {
+    setEmail(declaredEmail);
+    setFieldErrors((prev) => ({ ...prev, email: undefined }));
+  }, [declaredEmail]);
+
+  const hasDeclaredEmailMismatch =
+    Boolean(declaredEmail.trim()) &&
+    Boolean(email.trim()) &&
+    normalizeAuthEmail(email) !== normalizeAuthEmail(declaredEmail);
+
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting || disabled) return;
@@ -61,23 +81,22 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
       email,
       password,
       confirmPassword,
-      expectedEmail: email,
+      expectedEmail: declaredEmail,
     });
     setFieldErrors(validation);
     if (validation.email || validation.password || validation.confirmPassword) {
       return;
     }
 
-    onSyncDeclaredEmail(email.trim());
     onBeforeCreateAccount();
     setIsSubmitting(true);
 
     try {
-      const outcome = await registerWithEmailAndPassword({
+      const outcome = await registerFn({
         email,
         password,
         confirmPassword,
-        expectedEmail: email,
+        expectedEmail: declaredEmail,
         displayName: ownerName,
       });
 
@@ -86,6 +105,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
         if (outcome.error.code === 'auth/email-already-in-use') {
           setOfferExistingLogin(true);
         }
+        onAuthRequestError?.(outcome.error.message);
         return;
       }
 
@@ -94,6 +114,11 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
         verificationEmailSent: outcome.verificationEmailSent,
         verificationError: outcome.verificationError?.message || null,
       });
+    } catch (err: any) {
+      const fallbackMsg =
+        err?.message || 'No pudimos crear tu cuenta en este momento. Intentá nuevamente.';
+      setSubmitError(fallbackMsg);
+      onAuthRequestError?.(fallbackMsg);
     } finally {
       setIsSubmitting(false);
     }
@@ -120,7 +145,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
           Ingresá con tu contraseña existente para continuar con el alta de tu complejo sin perder los datos cargados.
         </p>
         <EmailPasswordLoginForm
-          initialEmail={email}
+          initialEmail={declaredEmail || email}
           backLabel="Volver al registro"
           submitLabel="Ingresar y continuar alta"
           onBack={() => setSubMode('register')}
@@ -129,7 +154,6 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
             setSubMode('forgot_password');
           }}
           onSuccess={(signedInUser) => {
-            onSyncDeclaredEmail((signedInUser.email || email).trim());
             onBeforeCreateAccount();
             onSignedInExistingUser(signedInUser);
           }}
@@ -213,9 +237,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
             autoComplete="email"
             value={email}
             onChange={(e) => {
-              const next = e.target.value;
-              setEmail(next);
-              onSyncDeclaredEmail(next);
+              setEmail(e.target.value);
               if (fieldErrors.email) setFieldErrors((p) => ({ ...p, email: undefined }));
               if (submitError) setSubmitError(null);
             }}
@@ -224,7 +246,18 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
           />
         </div>
         {fieldErrors.email && (
-          <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">{fieldErrors.email}</p>
+          <div className="mt-1 space-y-1">
+            <p className="text-xs text-red-600 dark:text-red-400 font-medium">{fieldErrors.email}</p>
+            {(hasDeclaredEmailMismatch || fieldErrors.email.includes('Mis datos')) && (
+              <button
+                type="button"
+                onClick={onEditOwnerData}
+                className="text-xs font-bold text-[#129D44] dark:text-emerald-400 underline cursor-pointer"
+              >
+                Editar correo en Mis datos
+              </button>
+            )}
+          </div>
         )}
       </div>
 

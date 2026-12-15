@@ -1,5 +1,5 @@
 import type { User as FirebaseUser } from 'firebase/auth';
-import { isValidEmailFormat } from './complexOnboarding';
+import { isValidEmailFormat, isValidPhoneFormat } from './complexOnboarding';
 
 export const AUTH_PASSWORD_MIN_LENGTH = 8;
 export const AUTH_PASSWORD_MAX_LENGTH = 128;
@@ -20,6 +20,11 @@ export type AuthErrorCategory =
   | 'requires_recent_login'
   | 'account_exists_different_credential'
   | 'iframe_redirect_unsupported'
+  | 'expired_action_code'
+  | 'invalid_action_code'
+  | 'unauthorized_continue_uri'
+  | 'invalid_continue_uri'
+  | 'operation_not_allowed'
   | 'unknown';
 
 export interface MappedAuthError {
@@ -39,6 +44,29 @@ export interface EmailPasswordRegisterInput {
   password: string;
   confirmPassword: string;
   expectedEmail?: string;
+}
+
+export interface PasswordResetConfirmInput {
+  password: string;
+  confirmPassword: string;
+}
+
+export type AuthActionMode = 'resetPassword' | 'verifyEmail' | 'recoverEmail' | 'other';
+
+export type ParsedAuthActionKind =
+  | 'reset_password'
+  | 'invalid_reset_request'
+  | 'verify_email'
+  | 'none';
+
+export interface ParsedAuthActionParams {
+  isActionPath: boolean;
+  mode: AuthActionMode | null;
+  rawMode: string | null;
+  oobCode: string;
+  continueUrl: string | null;
+  lang: string | null;
+  kind: ParsedAuthActionKind;
 }
 
 export interface AuthFormErrors {
@@ -92,6 +120,80 @@ export function validateEmailPasswordLogin(
   return errors;
 }
 
+export interface EmployeeInviteProfileInput {
+  firstName: string;
+  lastName: string;
+  email: string;
+  phone: string;
+  authenticatedEmail?: string | null;
+}
+
+export interface EmployeeInviteProfileErrors {
+  firstName?: string;
+  lastName?: string;
+  email?: string;
+  phone?: string;
+}
+
+export function splitPersonDisplayName(fullName?: string | null): {
+  firstName: string;
+  lastName: string;
+} {
+  const clean = String(fullName || '').trim().replace(/\s+/g, ' ');
+  if (!clean) return { firstName: '', lastName: '' };
+  const spaceIndex = clean.indexOf(' ');
+  if (spaceIndex === -1) {
+    return { firstName: clean, lastName: '' };
+  }
+  return {
+    firstName: clean.slice(0, spaceIndex).trim(),
+    lastName: clean.slice(spaceIndex + 1).trim(),
+  };
+}
+
+export function formatPersonFullName(firstName?: string | null, lastName?: string | null): string {
+  return [String(firstName || '').trim(), String(lastName || '').trim()]
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function validateEmployeeInviteProfile(
+  input: EmployeeInviteProfileInput
+): EmployeeInviteProfileErrors {
+  const errors: EmployeeInviteProfileErrors = {};
+  const cleanFirst = String(input.firstName || '').trim();
+  const cleanLast = String(input.lastName || '').trim();
+  const cleanEmail = String(input.email || '').trim();
+  const cleanPhone = String(input.phone || '').trim();
+
+  if (cleanFirst.length < 2) {
+    errors.firstName = 'Ingresá tu nombre (mínimo 2 caracteres).';
+  }
+  if (cleanLast.length < 2) {
+    errors.lastName = 'Ingresá tu apellido (mínimo 2 caracteres).';
+  }
+
+  const emailErr = validateAuthEmail(cleanEmail);
+  if (emailErr) {
+    errors.email = emailErr;
+  } else if (
+    input.authenticatedEmail &&
+    normalizeAuthEmail(cleanEmail) !== normalizeAuthEmail(input.authenticatedEmail)
+  ) {
+    errors.email = `El correo debe coincidir con tu cuenta autenticada (${String(input.authenticatedEmail).trim()}).`;
+  }
+
+  if (!cleanPhone) {
+    errors.phone = 'Ingresá tu teléfono personal.';
+  } else if (!isValidPhoneFormat(cleanPhone)) {
+    errors.phone = 'Ingresá un número de teléfono válido (entre 7 y 20 caracteres).';
+  }
+
+  return errors;
+}
+
 export function validateEmailPasswordRegistration(
   input: EmailPasswordRegisterInput
 ): AuthFormErrors {
@@ -122,6 +224,72 @@ export function validateEmailPasswordRegistration(
 
 export function validatePasswordResetEmail(email: string): string | undefined {
   return validateAuthEmail(email);
+}
+
+export function validatePasswordResetConfirmation(
+  input: PasswordResetConfirmInput
+): AuthFormErrors {
+  const errors: AuthFormErrors = {};
+  const passwordErr = validateNewPassword(input.password);
+  if (passwordErr) {
+    errors.password = passwordErr;
+  }
+
+  if (!String(input.confirmPassword || '')) {
+    errors.confirmPassword = 'Confirmá tu nueva contraseña.';
+  } else if (input.password !== input.confirmPassword) {
+    errors.confirmPassword = 'Las contraseñas no coinciden.';
+  }
+
+  return errors;
+}
+
+export function parseAuthActionParams(
+  pathname: string,
+  search: string | URLSearchParams
+): ParsedAuthActionParams {
+  const normalizedPath = String(pathname || '/').trim().toLowerCase().replace(/\/+$/, '') || '/';
+  const isActionPath =
+    normalizedPath === '/auth/action' || normalizedPath === '/__/auth/action';
+
+  const params =
+    search instanceof URLSearchParams
+      ? search
+      : new URLSearchParams(String(search || '').replace(/^\?/, ''));
+
+  const rawModeVal = params.get('mode');
+  const rawMode = rawModeVal !== null ? rawModeVal.trim() : null;
+  const oobCode = String(params.get('oobCode') || '').trim();
+  const continueUrlRaw = params.get('continueUrl');
+  const continueUrl = continueUrlRaw && continueUrlRaw.trim() ? continueUrlRaw.trim() : null;
+  const langRaw = params.get('lang');
+  const lang = langRaw && langRaw.trim() ? langRaw.trim() : null;
+
+  let mode: AuthActionMode | null = null;
+  if (rawMode === 'resetPassword') mode = 'resetPassword';
+  else if (rawMode === 'verifyEmail') mode = 'verifyEmail';
+  else if (rawMode === 'recoverEmail') mode = 'recoverEmail';
+  else if (rawMode) mode = 'other';
+
+  let kind: ParsedAuthActionKind = 'none';
+  if (mode === 'resetPassword') {
+    kind = oobCode ? 'reset_password' : 'invalid_reset_request';
+  } else if (mode === 'verifyEmail' && (oobCode || isActionPath)) {
+    kind = 'verify_email';
+  } else if (isActionPath && rawMode !== null) {
+    // En /auth/action con parámetros explícitos no reconocidos o sin oobCode de recuperación
+    kind = 'invalid_reset_request';
+  }
+
+  return {
+    isActionPath,
+    mode,
+    rawMode,
+    oobCode,
+    continueUrl,
+    lang,
+    kind,
+  };
 }
 
 export function classifyUserAuthProvider(
@@ -258,6 +426,46 @@ export function mapFirebaseAuthError(error: unknown): MappedAuthError {
         category: 'account_exists_different_credential',
         message:
           'Ya existe una cuenta con ese correo vinculada a otro método de acceso. Probá iniciar sesión con correo y contraseña o con Google.',
+        canRetry: false,
+      };
+    case 'auth/expired-action-code':
+      return {
+        code,
+        category: 'expired_action_code',
+        message:
+          'Este enlace de recuperación venció. Solicitá uno nuevo para restablecer tu contraseña.',
+        canRetry: false,
+      };
+    case 'auth/invalid-action-code':
+      return {
+        code,
+        category: 'invalid_action_code',
+        message:
+          'Este enlace es inválido o ya fue utilizado. Solicitá uno nuevo para continuar.',
+        canRetry: false,
+      };
+    case 'auth/unauthorized-continue-uri':
+      return {
+        code,
+        category: 'unauthorized_continue_uri',
+        message:
+          'El dominio actual no está habilitado para enlaces de retorno en este entorno.',
+        canRetry: false,
+      };
+    case 'auth/invalid-continue-uri':
+    case 'auth/missing-continue-uri':
+      return {
+        code,
+        category: 'invalid_continue_uri',
+        message: 'La dirección de retorno del enlace de recuperación no es válida.',
+        canRetry: false,
+      };
+    case 'auth/operation-not-allowed':
+      return {
+        code,
+        category: 'operation_not_allowed',
+        message:
+          'El proveedor de correo y contraseña no está habilitado actualmente en este entorno.',
         canRetry: false,
       };
     default:

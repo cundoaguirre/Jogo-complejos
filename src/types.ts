@@ -439,6 +439,9 @@ export interface CollaboratorProfile {
   uid: string;
   email: string | null;
   name: string | null;
+  firstName?: string;
+  lastName?: string;
+  phone?: string;
   photoURL: string | null;
   activeComplexId: string;
   complexIds?: string[];

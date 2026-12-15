@@ -13,8 +13,10 @@ import {
   type RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
 import {
+  collection,
   doc,
   getDoc,
+  getDocs,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -23,6 +25,11 @@ import {
   Timestamp,
   setLogLevel,
 } from 'firebase/firestore';
+import {
+  createSelfServiceComplexOnboarding,
+  type ComplexOnboardingInput,
+  type SelfServiceOnboardingTxLike,
+} from '../src/lib/complexOnboarding';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 const RULES_PATH = path.join(ROOT_DIR, 'firestore.rules');
@@ -75,8 +82,8 @@ function loadClientInvitationsForEmulatorDb(emulatorDb: any): {
   claimSaasInvitation: (
     token: string,
     user: any,
-    knownInviteDocId?: string
-  ) => Promise<{ success: boolean; complexId: string; complexName: string }>;
+    knownInviteDocIdOrOptions?: string | Record<string, any>
+  ) => Promise<{ success: boolean; complexId: string; complexName: string; role?: string; isMemberInvite?: boolean }>;
 } {
   const invitationsPath = path.join(ROOT_DIR, 'src', 'lib', 'invitations.ts');
   const tsSource = fs.readFileSync(invitationsPath, 'utf8')
@@ -1092,50 +1099,53 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
 
   await t.test('16. Onboarding autónomo en Producción: alta atómica con prueba de 7 días, un solo uso por cuenta y bloqueo de manipulación', async () => {
     const validEnd = Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const shortEnd = Timestamp.fromMillis(Date.now() + 1 * 24 * 60 * 60 * 1000);
     const abusiveEnd = Timestamp.fromMillis(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
     const newOwnerDb = testEnv
       .authenticatedContext('uid_self_1', {
-        email: 'nuevo@complejo.com',
+        email: 'Nuevo@Complejo.com',
         email_verified: true,
       })
       .firestore();
 
-    // Rechaza intento de crear complejo directamente con clientStatus 'active' o trial > 7 días
-    await assertFails(
-      runTransaction(newOwnerDb, async (tx) => {
-        tx.set(doc(newOwnerDb, 'complejos/comp_bad_trial'), {
-          id: 'comp_bad_trial',
-          name: 'Complejo Abusivo',
-          address: 'Calle 123',
-          timeZone: 'America/Argentina/Buenos_Aires',
-          ownerUid: 'uid_self_1',
-          ownerEmail: 'nuevo@complejo.com',
-          ownerPhone: '+5491155551111',
-          isActivated: true,
-          activatedAt: null,
-          clientStatus: 'trial',
-          onboardingSource: 'self_service',
-          trialStartedAt: serverTimestamp(),
-          trialEndsAt: abusiveEnd,
-        });
-        tx.set(doc(newOwnerDb, 'complejos/comp_bad_trial/members/uid_self_1'), {
-          uid: 'uid_self_1',
-          role: 'owner',
-          joinedAt: serverTimestamp(),
-        });
-        tx.set(doc(newOwnerDb, 'collaborators/uid_self_1'), {
-          uid: 'uid_self_1',
-          activeComplexId: 'comp_bad_trial',
-          complexIds: ['comp_bad_trial'],
-          memberships: [{ complexId: 'comp_bad_trial', complexName: 'Complejo Abusivo', role: 'owner' }],
-          selfServiceOnboardingConsumed: true,
-          selfServiceComplexId: 'comp_bad_trial',
-        });
-      })
-    );
+    // Rechaza intento de crear complejo con trial acortado (<7 días) o extendido (>7 días)
+    for (const badEnd of [shortEnd, abusiveEnd]) {
+      await assertFails(
+        runTransaction(newOwnerDb, async (tx) => {
+          tx.set(doc(newOwnerDb, 'complejos/comp_bad_trial'), {
+            id: 'comp_bad_trial',
+            name: 'Complejo Abusivo',
+            address: 'Calle 123',
+            timeZone: 'America/Argentina/Buenos_Aires',
+            ownerUid: 'uid_self_1',
+            ownerEmail: 'nuevo@complejo.com',
+            ownerPhone: '+5491155551111',
+            isActivated: true,
+            activatedAt: null,
+            clientStatus: 'trial',
+            onboardingSource: 'self_service',
+            trialStartedAt: serverTimestamp(),
+            trialEndsAt: badEnd,
+          });
+          tx.set(doc(newOwnerDb, 'complejos/comp_bad_trial/members/uid_self_1'), {
+            uid: 'uid_self_1',
+            role: 'owner',
+            joinedAt: serverTimestamp(),
+          });
+          tx.set(doc(newOwnerDb, 'collaborators/uid_self_1'), {
+            uid: 'uid_self_1',
+            activeComplexId: 'comp_bad_trial',
+            complexIds: ['comp_bad_trial'],
+            memberships: [{ complexId: 'comp_bad_trial', complexName: 'Complejo Abusivo', role: 'owner' }],
+            selfServiceOnboardingConsumed: true,
+            selfServiceComplexId: 'comp_bad_trial',
+          });
+        })
+      );
+    }
 
-    // Alta atómica legítima de 7 días funciona
+    // Alta atómica legítima de 7 días funciona incluso con diferencia de mayúsculas en email normalizado
     await assertSucceeds(
       runTransaction(newOwnerDb, async (tx) => {
         tx.set(doc(newOwnerDb, 'complejos/comp_self_1'), {
@@ -1208,6 +1218,342 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
           selfServiceComplexId: 'comp_self_2',
           updatedAt: serverTimestamp(),
         });
+      })
+    );
+  });
+
+  await t.test('17. Self-service Producción: integridad atómica, flags protegidos, idempotencia de servicio vs reglas y aislamiento de entorno', async () => {
+    // G. Aislamiento de entorno: verificar que esta suite carga exclusivamente firestore.rules y proyecto demo-jogo-rules
+    assert.equal(path.basename(RULES_PATH), 'firestore.rules');
+    assert.equal(PROJECT_ID, 'demo-jogo-rules');
+
+    const isolatedUserDb = testEnv
+      .authenticatedContext('uid_self_atomic', {
+        email: 'atomic@complejo.com',
+        email_verified: true,
+      })
+      .firestore();
+
+    // En Producción staging_testers no forma parte del modelo (default deny)
+    await assertFails(getDoc(doc(isolatedUserDb, 'staging_testers/uid_self_atomic')));
+
+    const validEnd = Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+    // E. Integridad atómica: complejo self_service SIN member/{uid} debe ser rechazado
+    await assertFails(
+      runTransaction(isolatedUserDb, async (tx) => {
+        tx.set(doc(isolatedUserDb, 'complejos/comp_no_member'), {
+          id: 'comp_no_member',
+          name: 'Sin Member',
+          address: 'Calle 1',
+          timeZone: 'America/Argentina/Buenos_Aires',
+          ownerUid: 'uid_self_atomic',
+          ownerEmail: 'atomic@complejo.com',
+          ownerPhone: '+5491155551111',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(isolatedUserDb, 'collaborators/uid_self_atomic'), {
+          uid: 'uid_self_atomic',
+          activeComplexId: 'comp_no_member',
+          complexIds: ['comp_no_member'],
+          memberships: [{ complexId: 'comp_no_member', complexName: 'Sin Member', role: 'owner' }],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_no_member',
+          selfServiceOperationId: 'op-missing-member',
+        });
+      })
+    );
+
+    // E. Integridad atómica: complejo self_service SIN collaborators/{uid} debe ser rechazado
+    await assertFails(
+      runTransaction(isolatedUserDb, async (tx) => {
+        tx.set(doc(isolatedUserDb, 'complejos/comp_no_colab'), {
+          id: 'comp_no_colab',
+          name: 'Sin Collaborator',
+          address: 'Calle 2',
+          timeZone: 'America/Argentina/Buenos_Aires',
+          ownerUid: 'uid_self_atomic',
+          ownerEmail: 'atomic@complejo.com',
+          ownerPhone: '+5491155551111',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(isolatedUserDb, 'complejos/comp_no_colab/members/uid_self_atomic'), {
+          uid: 'uid_self_atomic',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // E. Integridad atómica: crear collaborators con flags self_service sin complejo asociado debe ser rechazado
+    await assertFails(
+      setDoc(doc(isolatedUserDb, 'collaborators/uid_self_atomic'), {
+        uid: 'uid_self_atomic',
+        activeComplexId: 'comp_ghost',
+        complexIds: ['comp_ghost'],
+        memberships: [{ complexId: 'comp_ghost', complexName: 'Fantasma', role: 'owner' }],
+        selfServiceOnboardingConsumed: true,
+        selfServiceComplexId: 'comp_ghost',
+        selfServiceOperationId: 'op-ghost',
+      })
+    );
+
+    // A + B + C. Flujo real del servicio createSelfServiceComplexOnboarding contra el emulador de Producción
+    const emulatorAdapter = {
+      createComplexDocRef: () => doc(collection(isolatedUserDb, 'complejos')),
+      docRef: (...segments: string[]) =>
+        doc(isolatedUserDb, ...(segments as [string, ...string[]])),
+      runTransaction: <T>(fn: (tx: SelfServiceOnboardingTxLike) => Promise<T>) =>
+        runTransaction(isolatedUserDb, (tx) => fn(tx as unknown as SelfServiceOnboardingTxLike)),
+      serverTimestamp: () => serverTimestamp(),
+      timestampFromDate: (date: Date) => Timestamp.fromDate(date),
+    };
+
+    const userObj = {
+      uid: 'uid_self_atomic',
+      email: 'atomic@complejo.com',
+      emailVerified: true,
+      displayName: 'Owner Atomic',
+      photoURL: null,
+    };
+
+    const onboardingInput: ComplexOnboardingInput = {
+      name: 'Complejo Servicio Real',
+      country: 'Argentina',
+      countryCode: 'AR',
+      province: 'Buenos Aires',
+      locality: 'CABA',
+      address: 'Av. Santa Fe 1500',
+      coordinates: null,
+      locationSource: 'manual',
+      timeZone: 'America/Argentina/Buenos_Aires',
+      ownerName: 'Owner Atomic',
+      ownerEmail: 'atomic@complejo.com',
+      ownerPhone: '+5491155551111',
+    };
+
+    // A. Primera creación válida con operationId
+    const firstResult = await assertSucceeds(
+      createSelfServiceComplexOnboarding(userObj, onboardingInput, 'production', 'google', {
+        operationId: 'op-prod-idem-001',
+        resolveServerNowMs: async () => Date.now(),
+        firestore: emulatorAdapter,
+      })
+    );
+    assert.ok(firstResult.complexId);
+    assert.notEqual(firstResult.alreadyCompleted, true);
+
+    const createdColab = (await getDoc(doc(isolatedUserDb, 'collaborators/uid_self_atomic'))).data();
+    const createdMember = (
+      await getDoc(doc(isolatedUserDb, `complejos/${firstResult.complexId}/members/uid_self_atomic`))
+    ).data();
+    const createdComp = (await getDoc(doc(isolatedUserDb, `complejos/${firstResult.complexId}`))).data();
+
+    assert.equal(createdColab?.selfServiceOnboardingConsumed, true);
+    assert.equal(createdColab?.selfServiceComplexId, firstResult.complexId);
+    assert.equal(createdColab?.selfServiceOperationId, 'op-prod-idem-001');
+    assert.equal(createdMember?.role, 'owner');
+    assert.equal(createdComp?.selfServiceOperationId, 'op-prod-idem-001');
+    assert.equal(createdComp?.ownerUid, 'uid_self_atomic');
+
+    // B (servicio). Repetición con el MISMO operationId recupera idempotente sin crear un segundo complejo
+    const retrySameOp = await assertSucceeds(
+      createSelfServiceComplexOnboarding(userObj, onboardingInput, 'production', 'google', {
+        operationId: 'op-prod-idem-001',
+        resolveServerNowMs: async () => Date.now(),
+        firestore: emulatorAdapter,
+      })
+    );
+    assert.equal(retrySameOp.complexId, firstResult.complexId);
+    assert.equal(retrySameOp.alreadyCompleted, true);
+
+    // B (reglas). Un intento directo en Firestore creando otro complejo incluso repitiendo el mismo operationId es rechazado por reglas
+    await assertFails(
+      runTransaction(isolatedUserDb, async (tx) => {
+        tx.set(doc(isolatedUserDb, 'complejos/comp_dup_same_op'), {
+          id: 'comp_dup_same_op',
+          name: 'Duplicado Mismo OpId',
+          address: 'Av. Santa Fe 1500',
+          timeZone: 'America/Argentina/Buenos_Aires',
+          ownerUid: 'uid_self_atomic',
+          ownerEmail: 'atomic@complejo.com',
+          ownerPhone: '+5491155551111',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          selfServiceOperationId: 'op-prod-idem-001',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(isolatedUserDb, 'complejos/comp_dup_same_op/members/uid_self_atomic'), {
+          uid: 'uid_self_atomic',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+        tx.update(doc(isolatedUserDb, 'collaborators/uid_self_atomic'), {
+          uid: 'uid_self_atomic',
+          activeComplexId: 'comp_dup_same_op',
+          complexIds: [firstResult.complexId, 'comp_dup_same_op'],
+          memberships: [
+            { complexId: firstResult.complexId, complexName: 'Complejo Servicio Real', role: 'owner' },
+            { complexId: 'comp_dup_same_op', complexName: 'Duplicado Mismo OpId', role: 'owner' },
+          ],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_dup_same_op',
+          selfServiceOperationId: 'op-prod-idem-001',
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // C. Segundo onboarding con operationId diferente falla y no crea documentos adicionales
+    await assert.rejects(
+      () =>
+        createSelfServiceComplexOnboarding(
+          userObj,
+          { ...onboardingInput, name: 'Segundo Complejo Bloqueado' },
+          'production',
+          'google',
+          {
+            operationId: 'op-prod-diff-002',
+            resolveServerNowMs: async () => Date.now(),
+            firestore: emulatorAdapter,
+          }
+        ),
+      /ya tiene un complejo asociado/i
+    );
+
+    const complexesAfter = await getDocs(collection(isolatedUserDb, 'complejos'));
+    assert.equal(complexesAfter.docs.length, 1);
+
+    // D. Manipulación directa de los tres campos protegidos en collaborators/{uid}
+    await assertFails(
+      updateDoc(doc(isolatedUserDb, 'collaborators/uid_self_atomic'), {
+        selfServiceOnboardingConsumed: false,
+      })
+    );
+    await assertFails(
+      updateDoc(doc(isolatedUserDb, 'collaborators/uid_self_atomic'), {
+        selfServiceComplexId: 'comp_hijacked',
+      })
+    );
+    await assertFails(
+      updateDoc(doc(isolatedUserDb, 'collaborators/uid_self_atomic'), {
+        selfServiceOperationId: 'op-tampered',
+      })
+    );
+  });
+
+  await t.test('20. Onboarding atómico de empleados (Producción): claimSaasInvitation crea members/{uid} + collaborators/{uid} con datos personales, preserva email/membresías y bloquea escalamiento de rol', async () => {
+    await seedDocs([
+      ['complejos/comp_emp_prod', {
+        id: 'comp_emp_prod',
+        name: 'Complejo Pádel Sur',
+        ownerUid: 'owner_prod',
+        phone: '+5491100001111',
+        clientStatus: 'active',
+        memberInviteEnabled: true,
+        memberInviteToken: 'tok_emp_prod',
+      }],
+      ['collaborators/uid_emp_multi', {
+        uid: 'uid_emp_multi',
+        email: 'OriginalMulti@Equipo.com',
+        name: 'Nombre Anterior',
+        activeComplexId: 'comp_prev_prod',
+        complexIds: ['comp_prev_prod'],
+        memberships: [{ complexId: 'comp_prev_prod', complexName: 'Complejo Previo', role: 'owner' }],
+      }],
+    ]);
+
+    // A. Nuevo empleado reclama atómicamente en runTransaction con firstName/lastName/phone
+    const newEmpDb = testEnv.authenticatedContext('uid_emp_new', {
+      email: 'nuevo.empleado@equipo.com',
+      email_verified: true,
+    }).firestore();
+    const newEmpInv = loadClientInvitationsForEmulatorDb(newEmpDb);
+
+    const claimNew = await assertSucceeds(newEmpInv.claimSaasInvitation(
+      'member-comp_emp_prod-tok_emp_prod',
+      { uid: 'uid_emp_new', email: 'nuevo.empleado@equipo.com', emailVerified: true, displayName: 'Lucía Fernández', photoURL: null },
+      {
+        requireVerifiedEmail: true,
+        profile: {
+          firstName: 'Lucía',
+          lastName: 'Fernández',
+          email: 'nuevo.empleado@equipo.com',
+          phone: '+54 9 351 600-9988',
+        },
+      }
+    ));
+    assert.equal(claimNew.success, true);
+    assert.equal(claimNew.role, 'staff');
+
+    const empColab = (await getDoc(doc(newEmpDb, 'collaborators/uid_emp_new'))).data();
+    const empMember = (await getDoc(doc(newEmpDb, 'complejos/comp_emp_prod/members/uid_emp_new'))).data();
+    assert.equal(empColab?.firstName, 'Lucía');
+    assert.equal(empColab?.lastName, 'Fernández');
+    assert.equal(empColab?.phone, '+54 9 351 600-9988');
+    assert.equal(empColab?.name, 'Lucía Fernández');
+    assert.equal(empMember?.displayName, 'Lucía Fernández');
+    assert.equal(empMember?.role, 'staff');
+
+    // B. Empleado existente preserva email original y membresías previas
+    const multiEmpDb = testEnv.authenticatedContext('uid_emp_multi', {
+      email: 'originalmulti@equipo.com',
+      email_verified: true,
+    }).firestore();
+    const multiEmpInv = loadClientInvitationsForEmulatorDb(multiEmpDb);
+
+    await assertSucceeds(multiEmpInv.claimSaasInvitation(
+      'member-comp_emp_prod-tok_emp_prod',
+      { uid: 'uid_emp_multi', email: 'originalmulti@equipo.com', emailVerified: true, displayName: 'Mateo Díaz', photoURL: null },
+      {
+        requireVerifiedEmail: true,
+        profile: {
+          firstName: 'Mateo',
+          lastName: 'Díaz',
+          email: 'originalmulti@equipo.com',
+          phone: '+5491177776666',
+        },
+      }
+    ));
+    const multiColab = (await getDoc(doc(multiEmpDb, 'collaborators/uid_emp_multi'))).data();
+    assert.equal(multiColab?.email, 'OriginalMulti@Equipo.com');
+    assert.deepEqual(multiColab?.complexIds, ['comp_prev_prod', 'comp_emp_prod']);
+    assert.equal(multiColab?.memberships?.[0]?.role, 'owner');
+    assert.equal(multiColab?.memberships?.[1]?.role, 'staff');
+
+    // C. Rechazar intento de forjar rol 'owner' o 'manager' en member-invite y rechazo de phone en members/{uid}
+    const attackerDb = testEnv.authenticatedContext('uid_emp_attacker', {
+      email: 'attacker@equipo.com',
+      email_verified: true,
+    }).firestore();
+    await assertFails(
+      setDoc(doc(attackerDb, 'complejos/comp_emp_prod/members/uid_emp_attacker'), {
+        uid: 'uid_emp_attacker',
+        email: 'attacker@equipo.com',
+        role: 'owner',
+        inviteToken: 'tok_emp_prod',
+      })
+    );
+    await assertFails(
+      setDoc(doc(attackerDb, 'complejos/comp_emp_prod/members/uid_emp_attacker'), {
+        uid: 'uid_emp_attacker',
+        email: 'attacker@equipo.com',
+        role: 'staff',
+        phone: '+5491100000000',
+        inviteToken: 'tok_emp_prod',
       })
     );
   });

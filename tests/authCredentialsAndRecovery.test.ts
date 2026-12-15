@@ -7,11 +7,17 @@ import {
   classifyUserAuthProvider,
   isEmailVerificationPending,
   mapFirebaseAuthError,
+  parseAuthActionParams,
   validateEmailPasswordLogin,
   validateEmailPasswordRegistration,
+  validatePasswordResetConfirmation,
   validatePasswordResetEmail,
 } from '../src/lib/authValidation';
 import {
+  applyEmailVerificationActionCode,
+  buildAuthActionCodeSettings,
+  buildPasswordResetActionCodeSettings,
+  confirmPasswordResetAction,
   consumeGoogleRedirectResult,
   GOOGLE_REDIRECT_STATE_KEY,
   loginWithEmailAndPassword,
@@ -19,8 +25,10 @@ import {
   registerWithEmailAndPassword,
   requestPasswordReset,
   resendVerificationEmail,
+  resetAuthActionCacheForTests,
   signInWithGoogleWithFallback,
   signOutCurrentUser,
+  verifyPasswordResetActionCode,
   type AuthServiceDependencies,
   type StorageLike,
 } from '../src/lib/authService';
@@ -29,6 +37,8 @@ import {
 } from '../src/lib/complexOnboarding';
 import {
   clearOnboardingDraft,
+  clearPendingOnboardingAuthFlags,
+  hasPendingOnboardingAuthSubmission,
   loadOnboardingDraft,
   saveOnboardingDraft,
 } from '../src/lib/onboardingDraftStorage';
@@ -115,8 +125,18 @@ function createMockDeps(
       mockAuth.currentUser = user;
       return { user } as any;
     }) as any,
-    sendPasswordResetEmailFn: (async (_auth: any, email: string) => {
-      calls.push(`sendReset:${email}`);
+    sendPasswordResetEmailFn: (async (_auth: any, email: string, settings?: any) => {
+      calls.push(`sendReset:${email}:${settings?.url || 'none'}`);
+    }) as any,
+    verifyPasswordResetCodeFn: (async (_auth: any, code: string) => {
+      calls.push(`verifyReset:${code}`);
+      return 'owner@complejo.com';
+    }) as any,
+    confirmPasswordResetFn: (async (_auth: any, code: string) => {
+      calls.push(`confirmReset:${code}`);
+    }) as any,
+    applyActionCodeFn: (async (_auth: any, code: string) => {
+      calls.push(`applyAction:${code}`);
     }) as any,
     sendEmailVerificationFn: (async (u: any) => {
       calls.push(`sendVerification:${u?.email}`);
@@ -132,6 +152,7 @@ function createMockDeps(
       calls.push('signOut');
       mockAuth.currentUser = null;
     }) as any,
+    getActionOrigin: () => 'https://jogo-complejos-staging.web.app',
     ...overrides,
   };
 
@@ -201,6 +222,7 @@ test('2. Mapeo amigable de errores Firebase sin filtrar mensajes crudos ni enume
   assert.equal(mapFirebaseAuthError({ code: 'auth/popup-blocked' }).category, 'popup_blocked');
   assert.equal(mapFirebaseAuthError({ code: 'auth/unauthorized-domain' }).category, 'unauthorized_domain');
   assert.equal(mapFirebaseAuthError({ code: 'auth/user-disabled' }).category, 'user_disabled');
+  assert.equal(mapFirebaseAuthError({ code: 'auth/operation-not-allowed' }).category, 'operation_not_allowed');
 });
 
 test('3. Registro con correo y contraseña crea usuario, actualiza displayName y exige verificación previa', async () => {
@@ -484,3 +506,340 @@ test('8. Contratos modulares de UI y protección de InviteView contra doble cons
   assert.equal(landingSrc.includes('PasswordResetForm'), true);
   assert.equal(landingSrc.includes('Iniciar sesión con correo y contraseña'), true);
 });
+
+test('9. ActionCodeSettings en requestPasswordReset y fallback seguro ante continueUrl no autorizado', async () => {
+  const settings = buildPasswordResetActionCodeSettings('https://jogo-complejos-staging.web.app/');
+  assert.deepEqual(settings, {
+    url: 'https://jogo-complejos-staging.web.app/auth/action',
+    handleCodeInApp: true,
+  });
+
+  const { deps, calls } = createMockDeps();
+  const res = await requestPasswordReset('User@Complejo.com', deps);
+  assert.equal(res.status, 'sent');
+  if (res.status === 'sent') {
+    assert.equal(res.usedActionCodeSettings, true);
+  }
+  assert.deepEqual(calls, [
+    'sendReset:user@complejo.com:https://jogo-complejos-staging.web.app/auth/action',
+  ]);
+
+  // En dominio efímero no autorizado aún en Firebase Console, reintenta sin actionCodeSettings para no bloquear el envío
+  const fallbackCalls: string[] = [];
+  const { deps: fallbackDeps } = createMockDeps({
+    getActionOrigin: () => 'https://ais-preview-temporal.run.app',
+    sendPasswordResetEmailFn: (async (_auth: any, email: string, s?: any) => {
+      fallbackCalls.push(`${email}:${s?.url || 'default'}`);
+      if (s) {
+        throw { code: 'auth/unauthorized-continue-uri' };
+      }
+    }) as any,
+  });
+  const fallbackRes = await requestPasswordReset('owner@complejo.com', fallbackDeps);
+  assert.equal(fallbackRes.status, 'sent');
+  if (fallbackRes.status === 'sent') {
+    assert.equal(fallbackRes.usedActionCodeSettings, false);
+  }
+  assert.deepEqual(fallbackCalls, [
+    'owner@complejo.com:https://ais-preview-temporal.run.app/auth/action',
+    'owner@complejo.com:default',
+  ]);
+});
+
+test('10. Verificación de oobCode: válido, vencido, ya usado/inválido, red y sin enumeración', async () => {
+  resetAuthActionCacheForTests();
+
+  const { deps: validDeps } = createMockDeps({
+    verifyPasswordResetCodeFn: async () => '  Dueño@Complejo.com ',
+  });
+  const valid = await verifyPasswordResetActionCode('OOB-VALID-123', validDeps);
+  assert.deepEqual(valid, { status: 'valid', email: 'dueño@complejo.com' });
+
+  const { deps: expiredDeps } = createMockDeps({
+    verifyPasswordResetCodeFn: async () => {
+      throw { code: 'auth/expired-action-code' };
+    },
+  });
+  const expired = await verifyPasswordResetActionCode('OOB-EXPIRED', expiredDeps);
+  assert.equal(expired.status, 'error');
+  if (expired.status === 'error') {
+    assert.equal(expired.error.category, 'expired_action_code');
+    assert.ok(expired.error.message.includes('venció'));
+  }
+
+  const { deps: usedDeps } = createMockDeps({
+    verifyPasswordResetCodeFn: async () => {
+      throw { code: 'auth/invalid-action-code' };
+    },
+  });
+  const used = await verifyPasswordResetActionCode('OOB-USED', usedDeps);
+  assert.equal(used.status, 'error');
+  if (used.status === 'error') {
+    assert.equal(used.error.category, 'invalid_action_code');
+    assert.ok(used.error.message.includes('ya fue utilizado'));
+  }
+
+  // auth/user-not-found tratado de forma neutra sin filtrar existencia
+  const { deps: userMissingDeps } = createMockDeps({
+    verifyPasswordResetCodeFn: async () => {
+      throw { code: 'auth/user-not-found' };
+    },
+  });
+  const missing = await verifyPasswordResetActionCode('OOB-MISSING', userMissingDeps);
+  assert.equal(missing.status, 'error');
+  if (missing.status === 'error') {
+    assert.equal(missing.error.category, 'invalid_action_code');
+  }
+
+  const { deps: netDeps } = createMockDeps({
+    verifyPasswordResetCodeFn: async () => {
+      throw { code: 'auth/network-request-failed' };
+    },
+  });
+  const netErr = await verifyPasswordResetActionCode('OOB-NET', netDeps);
+  assert.equal(netErr.status, 'error');
+  if (netErr.status === 'error') {
+    assert.equal(netErr.error.category, 'network');
+  }
+
+  const empty = await verifyPasswordResetActionCode('   ', validDeps);
+  assert.equal(empty.status, 'error');
+  if (empty.status === 'error') {
+    assert.equal(empty.error.category, 'invalid_action_code');
+  }
+});
+
+test('11. Confirmación de nueva contraseña: validación local, éxito, código vencido/usado y errores de red', async () => {
+  const localWeak = validatePasswordResetConfirmation({
+    password: 'short',
+    confirmPassword: 'short',
+  });
+  assert.ok(localWeak.password?.includes('8 caracteres'));
+
+  const localMismatch = validatePasswordResetConfirmation({
+    password: 'Password123',
+    confirmPassword: 'Password124',
+  });
+  assert.equal(localMismatch.confirmPassword, 'Las contraseñas no coinciden.');
+
+  let confirmCalled = false;
+  const { deps: invalidInputDeps } = createMockDeps({
+    confirmPasswordResetFn: async () => {
+      confirmCalled = true;
+    },
+  });
+  const rejectedLocally = await confirmPasswordResetAction(
+    { oobCode: 'OOB-123', password: 'abc', confirmPassword: 'abc' },
+    invalidInputDeps
+  );
+  assert.equal(rejectedLocally.status, 'error');
+  assert.equal(confirmCalled, false);
+
+  const { deps: okDeps, calls } = createMockDeps();
+  const confirmed = await confirmPasswordResetAction(
+    { oobCode: 'OOB-123', password: 'NewPassword123', confirmPassword: 'NewPassword123' },
+    okDeps
+  );
+  assert.deepEqual(confirmed, { status: 'confirmed' });
+  assert.equal(calls.includes('confirmReset:OOB-123'), true);
+
+  const { deps: confirmNetFail } = createMockDeps({
+    confirmPasswordResetFn: async () => {
+      throw { code: 'auth/network-request-failed' };
+    },
+  });
+  const netConfirmErr = await confirmPasswordResetAction(
+    { oobCode: 'OOB-123', password: 'NewPassword123', confirmPassword: 'NewPassword123' },
+    confirmNetFail
+  );
+  assert.equal(netConfirmErr.status, 'error');
+  if (netConfirmErr.status === 'error') {
+    assert.equal(netConfirmErr.error.category, 'network');
+  }
+});
+
+test('12. Parsing de URL en recarga directa, separación resetPassword vs verifyEmail y navegación post-recuperación', async () => {
+  const actionPathReset = parseAuthActionParams(
+    '/auth/action',
+    '?mode=resetPassword&oobCode=CODE-999&lang=es'
+  );
+  assert.equal(actionPathReset.kind, 'reset_password');
+  assert.equal(actionPathReset.oobCode, 'CODE-999');
+
+  const rootQueryReset = parseAuthActionParams('/', '?mode=resetPassword&oobCode=CODE-ROOT');
+  assert.equal(rootQueryReset.kind, 'reset_password');
+  assert.equal(rootQueryReset.oobCode, 'CODE-ROOT');
+
+  const missingCodeReset = parseAuthActionParams('/auth/action', '?mode=resetPassword');
+  assert.equal(missingCodeReset.kind, 'invalid_reset_request');
+
+  const verifyEmailRoute = parseAuthActionParams(
+    '/auth/action',
+    '?mode=verifyEmail&oobCode=VERIFY-123'
+  );
+  assert.equal(verifyEmailRoute.kind, 'verify_email');
+  assert.notEqual(verifyEmailRoute.kind, 'reset_password');
+
+  const cleanActionLanding = parseAuthActionParams('/auth/action', '');
+  assert.equal(cleanActionLanding.isActionPath, true);
+  assert.equal(cleanActionLanding.kind, 'none');
+
+  // applyEmailVerificationActionCode funciona de forma separada
+  const fakeUser = createFakeUser({ emailVerified: false });
+  let reloaded = false;
+  const { deps: verifyEmailDeps } = createMockDeps({
+    auth: { currentUser: fakeUser, languageCode: null } as any,
+    reloadFn: async () => {
+      reloaded = true;
+      (fakeUser as any).emailVerified = true;
+    },
+  });
+  const applied = await applyEmailVerificationActionCode('VERIFY-123', verifyEmailDeps);
+  assert.deepEqual(applied, { status: 'verified' });
+  assert.equal(reloaded, true);
+
+  // Contrato de App.tsx y componentes: intercepta antes de loading/stagingGate y permite volver a login o pedir nuevo enlace
+  const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'App.tsx'), 'utf8');
+  const confirmViewSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'components', 'auth', 'PasswordResetConfirmView.tsx'),
+    'utf8'
+  );
+  const actionRoutePos = appSrc.indexOf("authActionRoute.kind === 'reset_password'");
+  const loadingPos = appSrc.indexOf('if (loading && !(isOnboardingRoute && !user))');
+  assert.ok(actionRoutePos > 0);
+  assert.ok(loadingPos > actionRoutePos, 'La recuperación debe evaluarse antes de loading y recargar directo');
+  assert.equal(appSrc.includes('PasswordResetConfirmView'), true);
+  assert.equal(appSrc.includes('EmailVerificationActionView'), true);
+  assert.equal(appSrc.includes('handleExitPasswordResetToLogin'), true);
+  assert.equal(confirmViewSrc.includes('Solicitar nuevo enlace'), true);
+  assert.equal(confirmViewSrc.includes('Ir a iniciar sesión'), true);
+  assert.equal(confirmViewSrc.includes('<PasswordResetForm'), true);
+});
+
+test('13. Verificación de correo usa ActionCodeSettings con origen del entorno, fallback seguro y maneja códigos vencidos/usados', async () => {
+  resetAuthActionCacheForTests();
+
+  assert.deepEqual(buildAuthActionCodeSettings('https://app.jogo.ar/'), {
+    url: 'https://app.jogo.ar/auth/action',
+    handleCodeInApp: true,
+  });
+  assert.equal(buildAuthActionCodeSettings('javascript:alert(1)'), undefined);
+  assert.equal(buildAuthActionCodeSettings(''), undefined);
+
+  // Registro envía ActionCodeSettings con origen del entorno activo
+  const registerSettingsSeen: Array<any> = [];
+  const { deps: regDeps } = createMockDeps({
+    getActionOrigin: () => 'https://jogo-complejos-staging.web.app/',
+    sendEmailVerificationFn: (async (_u: any, settings?: any) => {
+      registerSettingsSeen.push(settings ?? null);
+    }) as any,
+  });
+  const regOutcome = await registerWithEmailAndPassword(
+    {
+      email: 'tester-verify@complejo.com',
+      password: 'Password123',
+      confirmPassword: 'Password123',
+    },
+    regDeps
+  );
+  assert.equal(regOutcome.status, 'verification_pending');
+  if (regOutcome.status === 'verification_pending') {
+    assert.equal(regOutcome.verificationEmailSent, true);
+    assert.equal(regOutcome.usedActionCodeSettings, true);
+  }
+  assert.deepEqual(registerSettingsSeen, [
+    { url: 'https://jogo-complejos-staging.web.app/auth/action', handleCodeInApp: true },
+  ]);
+
+  // Reenvío con fallback cuando el dominio efímero aún no está autorizado en continueUrl
+  const resendCalls: Array<string> = [];
+  const unverifiedUser = createFakeUser({ email: 'pending@complejo.com', emailVerified: false });
+  const { deps: resendFallbackDeps } = createMockDeps({
+    getActionOrigin: () => 'https://ephemeral-preview.run.app',
+    sendEmailVerificationFn: (async (_u: any, settings?: any) => {
+      resendCalls.push(settings?.url || 'default');
+      if (settings) {
+        throw { code: 'auth/unauthorized-continue-uri' };
+      }
+    }) as any,
+  });
+  const resendOutcome = await resendVerificationEmail(unverifiedUser, resendFallbackDeps);
+  assert.equal(resendOutcome.status, 'sent');
+  if (resendOutcome.status === 'sent') {
+    assert.equal(resendOutcome.usedActionCodeSettings, false);
+  }
+  assert.deepEqual(resendCalls, [
+    'https://ephemeral-preview.run.app/auth/action',
+    'default',
+  ]);
+
+  // Enlaces verifyEmail con oobCode faltante en /auth/action y códigos vencidos/usados
+  const missingVerifyCode = parseAuthActionParams('/auth/action', '?mode=verifyEmail');
+  assert.equal(missingVerifyCode.kind, 'verify_email');
+  assert.equal(missingVerifyCode.oobCode, '');
+
+  const { deps: expiredVerifyDeps } = createMockDeps({
+    applyActionCodeFn: async () => {
+      throw { code: 'auth/expired-action-code' };
+    },
+  });
+  const expiredVerify = await applyEmailVerificationActionCode('V-EXPIRED', expiredVerifyDeps);
+  assert.equal(expiredVerify.status, 'error');
+  if (expiredVerify.status === 'error') {
+    assert.equal(expiredVerify.error.category, 'expired_action_code');
+  }
+
+  const { deps: invalidVerifyDeps } = createMockDeps({
+    applyActionCodeFn: async () => {
+      throw { code: 'auth/invalid-action-code' };
+    },
+  });
+  const invalidVerify = await applyEmailVerificationActionCode('V-USED', invalidVerifyDeps);
+  assert.equal(invalidVerify.status, 'error');
+  if (invalidVerify.status === 'error') {
+    assert.equal(invalidVerify.error.category, 'invalid_action_code');
+  }
+});
+
+test('14. Continuidad del borrador en Staging al volver a editar mis datos tras bloqueo de verificación o allowlist', () => {
+  const store = createMemoryStorage();
+  saveOnboardingDraft(
+    {
+      version: 2,
+      step: 3,
+      name: 'Complejo Test Staging',
+      country: 'Argentina',
+      countryCode: 'AR',
+      province: 'Córdoba',
+      locality: 'Córdoba',
+      address: 'Av. Colón 1500',
+      coordinates: null,
+      locationSource: 'manual',
+      timeZone: 'America/Argentina/Cordoba',
+      tzAutoDetected: false,
+      isManualAddressMode: true,
+      ownerName: 'Tester Staging',
+      ownerEmail: 'tester@complejo.com',
+      ownerPhone: '+54 9 351 555-0000',
+      pendingGoogleAuthSubmit: true,
+      authMethod: 'email_password',
+      pendingEmailVerification: true,
+      lastAuthError: 'Error previo',
+      updatedAtMs: Date.now(),
+    },
+    [store]
+  );
+
+  assert.equal(hasPendingOnboardingAuthSubmission([store]), true);
+  clearPendingOnboardingAuthFlags([store]);
+  assert.equal(hasPendingOnboardingAuthSubmission([store]), false);
+
+  const recovered = loadOnboardingDraft([store]);
+  assert.ok(recovered);
+  assert.equal(recovered.name, 'Complejo Test Staging');
+  assert.equal(recovered.ownerEmail, 'tester@complejo.com');
+  assert.equal(recovered.pendingGoogleAuthSubmit, false);
+  assert.equal(recovered.pendingEmailVerification, false);
+  assert.equal(recovered.lastAuthError, null);
+});
+

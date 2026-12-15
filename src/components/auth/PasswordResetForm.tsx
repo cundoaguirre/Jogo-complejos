@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { AlertCircle, ArrowLeft, CheckCircle2, Loader2, Mail } from 'lucide-react';
-import { requestPasswordReset } from '../../lib/authService';
+import { requestPasswordReset, type AuthServiceDependencies } from '../../lib/authService';
 import { validatePasswordResetEmail } from '../../lib/authValidation';
 
 interface PasswordResetFormProps {
   initialEmail?: string;
   onBackToLogin: (email: string) => void;
+  authDepsOverride?: Partial<AuthServiceDependencies>;
 }
 
 const RESET_COOLDOWN_SECONDS = 60;
@@ -13,6 +14,7 @@ const RESET_COOLDOWN_SECONDS = 60;
 export const PasswordResetForm: React.FC<PasswordResetFormProps> = ({
   initialEmail = '',
   onBackToLogin,
+  authDepsOverride,
 }) => {
   const [email, setEmail] = useState(initialEmail);
   const [emailError, setEmailError] = useState<string | null>(null);
@@ -44,7 +46,7 @@ export const PasswordResetForm: React.FC<PasswordResetFormProps> = ({
     setIsSubmitting(true);
 
     try {
-      const outcome = await requestPasswordReset(email);
+      const outcome = await requestPasswordReset(email, authDepsOverride);
       if (outcome.status === 'error') {
         setSubmitError(outcome.error.message);
         return;

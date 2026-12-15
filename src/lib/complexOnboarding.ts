@@ -54,6 +54,7 @@ export interface CreateSelfServiceComplexResult {
   complexName: string;
   timeZone: string;
   trialEndsAtMs: number;
+  alreadyCompleted?: boolean;
 }
 
 export interface OnboardingIdentityVerificationResult {
@@ -191,7 +192,7 @@ export function verifyOnboardingIdentityMatchesDeclaredEmail(
 
   return {
     ok: true,
-    verifiedEmail: authEmail,
+    verifiedEmail: normalizedAuth,
   };
 }
 
@@ -214,19 +215,101 @@ export function buildSelfServiceTrialWindow(nowMs: number = Date.now()): {
   };
 }
 
+export interface ResolveServerTimeOptions {
+  fetchImpl?: typeof fetch;
+  origin?: string | null;
+  timeoutMs?: number;
+  fallbackNowMs?: () => number;
+  user?: Pick<FirebaseUser, 'uid'> & {
+    getIdTokenResult?: (forceRefresh?: boolean) => Promise<{ issuedAtTime?: string | number }>;
+  };
+}
+
+export async function resolveAuthoritativeServerNowMs(
+  options: ResolveServerTimeOptions = {}
+): Promise<{ nowMs: number; source: 'http_date' | 'auth_token' | 'device_clock' }> {
+  const fallbackNowMs = options.fallbackNowMs || (() => Date.now());
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : 2500;
+  const fetchImpl =
+    options.fetchImpl ??
+    (typeof window !== 'undefined' && typeof window.fetch === 'function'
+      ? window.fetch.bind(window)
+      : typeof fetch === 'function'
+        ? fetch
+        : undefined);
+
+  const origin =
+    options.origin !== undefined
+      ? options.origin
+      : typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : null;
+
+  if (fetchImpl && origin && /^https?:\/\//i.test(origin)) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer =
+      controller && typeof setTimeout === 'function'
+        ? setTimeout(() => controller.abort(), timeoutMs)
+        : null;
+
+    try {
+      const cacheBust = `?_st=${fallbackNowMs()}`;
+      const res = await fetchImpl(`${origin.replace(/\/+$/, '')}/${cacheBust}`, {
+        method: 'HEAD',
+        cache: 'no-store',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      const dateHeader = res.headers?.get('date');
+      if (dateHeader) {
+        const parsedMs = Date.parse(dateHeader);
+        if (Number.isFinite(parsedMs) && parsedMs > 1_577_836_800_000) {
+          return { nowMs: parsedMs, source: 'http_date' };
+        }
+      }
+    } catch {
+      // Continuar con fallback de Firebase Auth o reloj local
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  if (options.user && typeof options.user.getIdTokenResult === 'function') {
+    try {
+      const tokenResult = await options.user.getIdTokenResult(true);
+      const rawIat = tokenResult?.issuedAtTime;
+      const parsedIat =
+        typeof rawIat === 'number' ? rawIat : typeof rawIat === 'string' ? Date.parse(rawIat) : NaN;
+      if (Number.isFinite(parsedIat) && parsedIat > 1_577_836_800_000) {
+        return { nowMs: parsedIat, source: 'auth_token' };
+      }
+    } catch {
+      // Continuar con reloj local si Auth falla o está offline
+    }
+  }
+
+  return { nowMs: fallbackNowMs(), source: 'device_clock' };
+}
+
 export function buildSelfServiceComplexPayloads(params: {
   complexId: string;
   user: Pick<FirebaseUser, 'uid' | 'email' | 'displayName' | 'photoURL'>;
   input: ComplexOnboardingInput;
   existingCollaborator?: Partial<CollaboratorProfile> | null;
   nowMs?: number;
+  operationId?: string;
 }) {
-  const { complexId, user, input, existingCollaborator, nowMs = Date.now() } = params;
+  const { complexId, user, input, existingCollaborator, nowMs = Date.now(), operationId } = params;
+  const cleanOperationId =
+    typeof operationId === 'string' && operationId.trim().length > 0 ? operationId.trim() : '';
 
   const cleanName = input.name.trim();
-  const cleanOwnerEmail = user.email?.trim() || input.ownerEmail.trim();
+  const normalizedAuthEmail = (user.email || '').trim().toLowerCase();
+  const normalizedDeclaredEmail = input.ownerEmail.trim().toLowerCase();
+  const cleanOwnerEmail = normalizedAuthEmail || normalizedDeclaredEmail;
   const cleanOwnerPhone = input.ownerPhone.trim();
-  const cleanCommercialEmail = String(input.email || '').trim() || cleanOwnerEmail;
+  const cleanCommercialEmail =
+    String(input.email || '').trim().toLowerCase() || cleanOwnerEmail;
   const cleanCommercialPhone = String(input.phone || '').trim() || cleanOwnerPhone;
   const cleanAddress = input.address.trim();
   const cleanLocality = String(input.locality || '').trim();
@@ -276,7 +359,7 @@ export function buildSelfServiceComplexPayloads(params: {
     services: {},
     photos: [],
     ownerUid: user.uid,
-    ownerEmail: user.email || '',
+    ownerEmail: cleanOwnerEmail,
     ownerName: cleanOwnerName,
     ownerPhone: cleanOwnerPhone,
     isActivated: true,
@@ -284,11 +367,12 @@ export function buildSelfServiceComplexPayloads(params: {
     clientStatus: 'trial',
     trialEndsAtMs: trialWindow.trialEndsAtMs,
     onboardingSource: 'self_service',
+    ...(cleanOperationId ? { selfServiceOperationId: cleanOperationId } : {}),
   };
 
   const memberPayload = {
     uid: user.uid,
-    email: user.email || '',
+    email: cleanOwnerEmail,
     displayName: cleanOwnerName,
     photoURL: user.photoURL || null,
     role: 'owner' as const,
@@ -313,15 +397,17 @@ export function buildSelfServiceComplexPayloads(params: {
         },
       ];
 
+  const normalizedColabEmail = (existingCollaborator?.email || '').trim().toLowerCase();
   const collaboratorBase = {
     uid: existingCollaborator?.uid || user.uid,
-    email: existingCollaborator?.email || user.email || null,
+    email: normalizedColabEmail || cleanOwnerEmail || null,
     name: existingCollaborator?.name || cleanOwnerName,
     activeComplexId: complexId,
     complexIds: nextIds,
     memberships: nextMemberships,
     selfServiceOnboardingConsumed: true,
     selfServiceComplexId: complexId,
+    ...(cleanOperationId ? { selfServiceOperationId: cleanOperationId } : {}),
   };
 
   return {
@@ -333,11 +419,32 @@ export function buildSelfServiceComplexPayloads(params: {
   };
 }
 
+export interface SelfServiceOnboardingTxLike {
+  get(ref: any): Promise<{ exists(): boolean; data(): any }>;
+  set(ref: any, data: Record<string, any>): void;
+  update(ref: any, data: Record<string, any>): void;
+}
+
+export interface CreateSelfServiceComplexDeps {
+  resolveServerNowMs?: () => Promise<number>;
+  operationId?: string;
+  firestore?: {
+    createComplexDocRef: () => any;
+    docRef: (...segments: string[]) => any;
+    runTransaction: <T>(fn: (tx: SelfServiceOnboardingTxLike) => Promise<T>) => Promise<T>;
+    serverTimestamp: () => any;
+    timestampFromDate: (date: Date) => any;
+  };
+}
+
 export async function createSelfServiceComplexOnboarding(
-  user: Pick<FirebaseUser, 'uid' | 'email' | 'emailVerified' | 'displayName' | 'photoURL'>,
+  user: Pick<FirebaseUser, 'uid' | 'email' | 'emailVerified' | 'displayName' | 'photoURL'> & {
+    getIdTokenResult?: (forceRefresh?: boolean) => Promise<{ issuedAtTime?: string | number }>;
+  },
   input: ComplexOnboardingInput,
   environment: 'staging' | 'production' = FIREBASE_ENVIRONMENT,
-  authMethod: 'google' | 'email_password' = 'google'
+  authMethod: 'google' | 'email_password' = 'google',
+  deps?: CreateSelfServiceComplexDeps
 ): Promise<CreateSelfServiceComplexResult> {
   const identityCheck = verifyOnboardingIdentityMatchesDeclaredEmail(
     user,
@@ -356,28 +463,80 @@ export async function createSelfServiceComplexOnboarding(
     throw new Error(firstError);
   }
 
-  const complexRef = doc(collection(db, 'complejos'));
-  const complexId = complexRef.id;
-  const memberRef = doc(db, 'complejos', complexId, 'members', user.uid);
-  const colabRef = doc(db, 'collaborators', user.uid);
+  const authoritativeNowMs = deps?.resolveServerNowMs
+    ? await deps.resolveServerNowMs()
+    : (await resolveAuthoritativeServerNowMs({ user })).nowMs;
+
+  const fsAdapter = deps?.firestore ?? {
+    createComplexDocRef: () => doc(collection(db, 'complejos')),
+    docRef: (...segments: string[]) => doc(db, ...(segments as [string, ...string[]])),
+    runTransaction: <T>(fn: (tx: SelfServiceOnboardingTxLike) => Promise<T>) =>
+      runTransaction(db, (tx) => fn(tx as unknown as SelfServiceOnboardingTxLike)),
+    serverTimestamp: () => serverTimestamp(),
+    timestampFromDate: (date: Date) => Timestamp.fromDate(date),
+  };
+
+  const complexRef = fsAdapter.createComplexDocRef();
+  const complexId = String(complexRef.id);
+  const memberRef = fsAdapter.docRef('complejos', complexId, 'members', user.uid);
+  const colabRef = fsAdapter.docRef('collaborators', user.uid);
+  const cleanOperationId =
+    typeof deps?.operationId === 'string' && deps.operationId.trim().length > 0
+      ? deps.operationId.trim()
+      : undefined;
 
   let resultSummary: CreateSelfServiceComplexResult = {
     complexId,
     complexName: input.name.trim(),
     timeZone: input.timeZone,
-    trialEndsAtMs: Date.now() + ONBOARDING_TRIAL_DURATION_MS,
+    trialEndsAtMs: authoritativeNowMs + ONBOARDING_TRIAL_DURATION_MS,
   };
 
-  await runTransaction(db, async (tx) => {
+  await fsAdapter.runTransaction(async (tx) => {
     const colabSnap = await tx.get(colabRef);
     const existingColab = colabSnap.exists()
-      ? (colabSnap.data() as Partial<CollaboratorProfile>)
+      ? (colabSnap.data() as (Partial<CollaboratorProfile> & { selfServiceOperationId?: string }) | null)
       : null;
+
+    if (existingColab?.selfServiceOnboardingConsumed === true) {
+      const existingCid =
+        typeof existingColab.selfServiceComplexId === 'string'
+          ? existingColab.selfServiceComplexId.trim()
+          : '';
+      if (
+        cleanOperationId &&
+        existingCid &&
+        existingColab.selfServiceOperationId === cleanOperationId
+      ) {
+        const existingCompSnap = await tx.get(fsAdapter.docRef('complejos', existingCid));
+        const existingCompData = existingCompSnap.exists() ? existingCompSnap.data() : null;
+        const membershipMatch = Array.isArray(existingColab.memberships)
+          ? existingColab.memberships.find((m) => m?.complexId === existingCid)
+          : undefined;
+        resultSummary = {
+          complexId: existingCid,
+          complexName:
+            (existingCompData?.name as string) ||
+            membershipMatch?.complexName ||
+            input.name.trim(),
+          timeZone: (existingCompData?.timeZone as string) || input.timeZone,
+          trialEndsAtMs:
+            typeof existingCompData?.trialEndsAt?.toMillis === 'function'
+              ? existingCompData.trialEndsAt.toMillis()
+              : authoritativeNowMs + ONBOARDING_TRIAL_DURATION_MS,
+          alreadyCompleted: true,
+        };
+        return;
+      }
+
+      throw new Error(
+        'Esta cuenta ya tiene un complejo asociado o realizó el alta autónoma. Si necesitás sumar otra sede, contactanos por WhatsApp o correo.'
+      );
+    }
 
     if (
       environment === 'production' &&
-      (existingColab?.selfServiceOnboardingConsumed === true ||
-        (Array.isArray(existingColab?.complexIds) && existingColab.complexIds.length > 0) ||
+      ((Array.isArray(existingColab?.complexIds) && existingColab.complexIds.length > 0) ||
         (Array.isArray(existingColab?.memberships) && existingColab.memberships.length > 0))
     ) {
       throw new Error(
@@ -390,35 +549,37 @@ export async function createSelfServiceComplexOnboarding(
       user,
       input,
       existingCollaborator: existingColab,
+      nowMs: authoritativeNowMs,
+      operationId: cleanOperationId,
     });
 
     const { trialEndsAtMs: _ignoredMs, ...complexBase } = built.complexPayload;
 
     tx.set(complexRef, {
       ...complexBase,
-      trialStartedAt: serverTimestamp(),
-      trialEndsAt: Timestamp.fromDate(built.trialWindow.trialEndsAtDate),
-      onboardingCompletedAt: serverTimestamp(),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      trialStartedAt: fsAdapter.serverTimestamp(),
+      trialEndsAt: fsAdapter.timestampFromDate(built.trialWindow.trialEndsAtDate),
+      onboardingCompletedAt: fsAdapter.serverTimestamp(),
+      createdAt: fsAdapter.serverTimestamp(),
+      updatedAt: fsAdapter.serverTimestamp(),
     });
 
     tx.set(memberRef, {
       ...built.memberPayload,
-      joinedAt: serverTimestamp(),
+      joinedAt: fsAdapter.serverTimestamp(),
     });
 
     if (!colabSnap.exists()) {
       tx.set(colabRef, {
         ...built.collaboratorBase,
         photoURL: user.photoURL || null,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: fsAdapter.serverTimestamp(),
+        updatedAt: fsAdapter.serverTimestamp(),
       });
     } else {
       tx.update(colabRef, {
         ...built.collaboratorBase,
-        updatedAt: serverTimestamp(),
+        updatedAt: fsAdapter.serverTimestamp(),
       });
     }
 
@@ -432,7 +593,7 @@ export async function createSelfServiceComplexOnboarding(
 
   try {
     if (typeof window !== 'undefined') {
-      localStorage.setItem('activeComplexId', complexId);
+      localStorage.setItem('activeComplexId', resultSummary.complexId);
     }
   } catch {}
 

@@ -2,6 +2,68 @@ import type { User as FirebaseUser } from 'firebase/auth';
 import { doc, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { db, FIREBASE_ENVIRONMENT } from './firebase';
 import { normalizeUnifiedCourt, resolveUnifiedSchedule } from './complexProfileSync';
+import { parseAuthActionParams } from './authValidation';
+
+export interface StagingSandboxTxLike {
+  get(ref: any): Promise<{ exists(): boolean; data(): any }>;
+  set(ref: any, data: Record<string, any>): void;
+  update(ref: any, data: Record<string, any>): void;
+}
+
+export interface EnsureStagingSandboxOptions {
+  pathname?: string;
+  search?: string | URLSearchParams;
+  firestore?: {
+    docRef: (...segments: string[]) => any;
+    runTransaction: <T>(fn: (tx: StagingSandboxTxLike) => Promise<T>) => Promise<T>;
+    serverTimestamp: () => any;
+  };
+}
+
+export function isAuthActionRoute(
+  pathname: string = typeof window !== 'undefined' ? window.location.pathname : '/',
+  search: string | URLSearchParams = typeof window !== 'undefined' ? window.location.search : ''
+): boolean {
+  const parsed = parseAuthActionParams(pathname, search);
+  return parsed.isActionPath || parsed.kind !== 'none';
+}
+
+export function isStagingSandboxAutoProvisionRoute(
+  pathname: string = typeof window !== 'undefined' ? window.location.pathname : '/',
+  search: string | URLSearchParams = typeof window !== 'undefined' ? window.location.search : ''
+): boolean {
+  const cleanPath = String(pathname || '/').trim();
+  const normalizedPath = cleanPath.toLowerCase();
+  if (normalizedPath.startsWith('/invite/')) {
+    return false;
+  }
+  if (normalizedPath.startsWith('/onboarding')) {
+    return false;
+  }
+  const params =
+    search instanceof URLSearchParams
+      ? search
+      : new URLSearchParams(String(search || '').replace(/^\?/, ''));
+  if (params.get('onboarding') === '1') {
+    return false;
+  }
+  if (isAuthActionRoute(cleanPath, params)) {
+    return false;
+  }
+  return true;
+}
+
+export function shouldAutoProvisionStagingSandbox(params?: {
+  environment?: 'staging' | 'production';
+  pathname?: string;
+  search?: string | URLSearchParams;
+}): boolean {
+  const environment = params?.environment ?? FIREBASE_ENVIRONMENT;
+  if (environment !== 'staging') {
+    return false;
+  }
+  return isStagingSandboxAutoProvisionRoute(params?.pathname, params?.search);
+}
 
 function buildStagingSandboxComplexId(uid: string): string {
   const sanitized = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
@@ -55,13 +117,25 @@ function buildDefaultCourts() {
  * ni membresías comerciales de Producción.
  */
 export async function ensureStagingSandboxComplex(
-  user: Pick<FirebaseUser, 'uid' | 'email' | 'displayName' | 'photoURL'>
+  user: Pick<FirebaseUser, 'uid' | 'email' | 'displayName' | 'photoURL'>,
+  options?: EnsureStagingSandboxOptions
 ): Promise<{ complexId: string; created: boolean }> {
   if (FIREBASE_ENVIRONMENT !== 'staging') {
     throw new Error('ensureStagingSandboxComplex solo puede ejecutarse en Staging.');
   }
 
   const complexId = buildStagingSandboxComplexId(user.uid);
+  if (!isStagingSandboxAutoProvisionRoute(options?.pathname, options?.search)) {
+    return { complexId, created: false };
+  }
+
+  const fsAdapter = options?.firestore ?? {
+    docRef: (...segments: string[]) => doc(db, ...(segments as [string, ...string[]])),
+    runTransaction: <T>(fn: (tx: StagingSandboxTxLike) => Promise<T>) =>
+      runTransaction(db, (tx) => fn(tx as unknown as StagingSandboxTxLike)),
+    serverTimestamp: () => serverTimestamp(),
+  };
+
   const labelBase =
     user.displayName?.trim() ||
     user.email?.split('@')[0] ||
@@ -72,13 +146,13 @@ export async function ensureStagingSandboxComplex(
     closeTime: '23:00',
   });
 
-  const complexRef = doc(db, 'complejos', complexId);
-  const memberRef = doc(db, 'complejos', complexId, 'members', user.uid);
-  const colabRef = doc(db, 'collaborators', user.uid);
+  const complexRef = fsAdapter.docRef('complejos', complexId);
+  const memberRef = fsAdapter.docRef('complejos', complexId, 'members', user.uid);
+  const colabRef = fsAdapter.docRef('collaborators', user.uid);
 
   let created = false;
 
-  await runTransaction(db, async (tx) => {
+  await fsAdapter.runTransaction(async (tx) => {
     const [complexSnap, memberSnap, colabSnap] = await Promise.all([
       tx.get(complexRef),
       tx.get(memberRef),
@@ -105,8 +179,8 @@ export async function ensureStagingSandboxComplex(
         openTime: schedule.openTime,
         closeTime: schedule.closeTime,
         crossesMidnight: schedule.crossesMidnight,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: fsAdapter.serverTimestamp(),
+        updatedAt: fsAdapter.serverTimestamp(),
       });
     }
 
@@ -117,7 +191,7 @@ export async function ensureStagingSandboxComplex(
         displayName: labelBase,
         photoURL: user.photoURL || null,
         role: 'owner',
-        joinedAt: serverTimestamp(),
+        joinedAt: fsAdapter.serverTimestamp(),
       });
     }
 
@@ -151,8 +225,8 @@ export async function ensureStagingSandboxComplex(
         activeComplexId: complexId,
         complexIds: nextIds,
         memberships: nextMemberships,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: fsAdapter.serverTimestamp(),
+        updatedAt: fsAdapter.serverTimestamp(),
       });
     } else if (!hasComplexInIds || !hasMembership || !prevColab.activeComplexId) {
       tx.update(colabRef, {
@@ -162,7 +236,7 @@ export async function ensureStagingSandboxComplex(
         activeComplexId: prevColab.activeComplexId || complexId,
         complexIds: nextIds,
         memberships: nextMemberships,
-        updatedAt: serverTimestamp(),
+        updatedAt: fsAdapter.serverTimestamp(),
       });
     }
   });

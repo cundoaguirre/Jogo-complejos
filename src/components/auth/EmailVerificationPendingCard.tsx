@@ -7,7 +7,7 @@ interface EmailVerificationPendingCardProps {
   email: string;
   initialVerificationError?: string | null;
   initialEmailSent?: boolean;
-  context: 'onboarding' | 'access_denied';
+  context: 'onboarding' | 'access_denied' | 'invite';
   isStaging?: boolean;
   onCheckVerification: () => Promise<FirebaseUser | null>;
   onVerified?: (user: FirebaseUser) => void | Promise<void>;
@@ -140,7 +140,9 @@ export const EmailVerificationPendingCard: React.FC<EmailVerificationPendingCard
             <span className="font-bold text-slate-900 dark:text-white break-all">{email}</span>.
             {context === 'onboarding'
               ? ' Hasta que confirmes tu casilla, tu complejo no se creará ni correrá la prueba gratuita.'
-              : ' Confirmá tu casilla para continuar.'}
+              : context === 'invite'
+                ? ' Confirmá tu casilla para completar tu incorporación al complejo.'
+                : ' Confirmá tu casilla para continuar.'}
           </p>
           {isStaging && (
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">

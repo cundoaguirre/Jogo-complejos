@@ -15,7 +15,9 @@ import type { User, Match, Transaction, DashboardStats, Court } from './types';
 import { logCrashReport } from './logger';
 import { ContactSupportModal } from './components/ContactSupportModal';
 import { useFirebase } from './components/FirebaseContext';
-import { LandingAuthView } from './components/LandingAuthView';
+import { LandingAuthView, type LandingEntryMode } from './components/LandingAuthView';
+import { PasswordResetConfirmView } from './components/auth/PasswordResetConfirmView';
+import { EmailVerificationActionView } from './components/auth/EmailVerificationActionView';
 import { AccessDeniedView } from './components/AccessDeniedView';
 import { InviteView } from './components/InviteView';
 import { WelcomeCelebrationModal } from './components/WelcomeCelebrationModal';
@@ -25,11 +27,21 @@ import { MembersModal } from './components/MembersModal';
 import { StagingTestersModal } from './components/StagingTestersModal';
 import { DemandHeatmapModal } from './components/DemandHeatmapModal';
 import { APP_BRANDING } from './lib/appBranding';
-import { resolvePostAuthEntryRoute, type AuthEntryIntent } from './lib/authEntryResolution';
+import {
+  resolvePostAuthActionReturnRoute,
+  resolvePostAuthEntryRoute,
+  type AuthEntryIntent,
+} from './lib/authEntryResolution';
+import { parseAuthActionParams } from './lib/authValidation';
 import {
   clearOnboardingDraft,
+  clearPendingOnboardingAuthFlags,
   hasPendingOnboardingAuthSubmission,
 } from './lib/onboardingDraftStorage';
+import {
+  clearInviteDraft,
+  getPendingInviteToken,
+} from './lib/inviteDraftStorage';
 
 const OnboardingComplexView = lazy(() => import('./components/OnboardingComplexView'));
 import { 
@@ -4890,6 +4902,10 @@ export default function App() {
 
   const [activationSuccessBanner, setActivationSuccessBanner] = useState<string | null>(null);
   const [authEntryIntent, setAuthEntryIntent] = useState<AuthEntryIntent>(null);
+  const [landingReturnState, setLandingReturnState] = useState<{
+    mode: LandingEntryMode;
+    email: string;
+  }>({ mode: 'options', email: '' });
 
   useEffect(() => {
     const handlePopState = () => {
@@ -4899,6 +4915,23 @@ export default function App() {
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
+
+  const authActionRoute = useMemo(
+    () => parseAuthActionParams(currentPath, searchParams),
+    [currentPath, searchParams]
+  );
+
+  useEffect(() => {
+    if (!authActionRoute.isActionPath || authActionRoute.kind !== 'none') return;
+    if (!user) {
+      setLandingReturnState((prev) => ({ ...prev, mode: 'email_login' }));
+    }
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({}, '', '/');
+    }
+    setCurrentPath('/');
+    setSearchParams(new URLSearchParams());
+  }, [authActionRoute.isActionPath, authActionRoute.kind, user]);
 
   // Detect invitation route /invite/{token}
   let inviteToken = '';
@@ -4921,6 +4954,81 @@ export default function App() {
     setCurrentPath('/');
     setSearchParams(new URLSearchParams());
   }, []);
+
+  const handleExitPasswordResetToLogin = useCallback(
+    async (email?: string) => {
+      if (user) {
+        try {
+          await logout();
+        } catch {}
+      }
+      const pendingInviteToken = getPendingInviteToken();
+      const returnRoute = resolvePostAuthActionReturnRoute({
+        hasPendingOnboarding: hasPendingOnboardingAuthSubmission(),
+        pendingInviteToken,
+      });
+      if (returnRoute.startsWith('/invite/')) {
+        setAuthEntryIntent(null);
+        if (typeof window !== 'undefined') {
+          window.history.replaceState({}, '', returnRoute);
+        }
+        setCurrentPath(returnRoute);
+        setSearchParams(new URLSearchParams());
+        return;
+      }
+      setLandingReturnState({
+        mode: 'email_login',
+        email: String(email || '').trim(),
+      });
+      setAuthEntryIntent(null);
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', '/');
+      }
+      setCurrentPath('/');
+      setSearchParams(new URLSearchParams());
+    },
+    [logout, user]
+  );
+
+  const handleContinueAfterEmailVerification = useCallback(async () => {
+    const refreshedUser = await refreshCurrentUser().catch(() => null);
+    const activeUser = refreshedUser || user;
+    const returnRoute = resolvePostAuthActionReturnRoute({
+      hasPendingOnboarding: Boolean(activeUser && hasPendingOnboardingAuthSubmission()),
+      pendingInviteToken: getPendingInviteToken(),
+    });
+    if (returnRoute === '/onboarding') {
+      setAuthEntryIntent('register');
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', '/onboarding');
+      }
+      setCurrentPath('/onboarding');
+      setSearchParams(new URLSearchParams());
+      return;
+    }
+    if (returnRoute.startsWith('/invite/')) {
+      setAuthEntryIntent(null);
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', returnRoute);
+      }
+      setCurrentPath(returnRoute);
+      setSearchParams(new URLSearchParams());
+      return;
+    }
+
+    if (!activeUser) {
+      setLandingReturnState({
+        mode: 'email_login',
+        email: '',
+      });
+    }
+    setAuthEntryIntent(null);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({}, '', '/');
+    }
+    setCurrentPath('/');
+    setSearchParams(new URLSearchParams());
+  }, [refreshCurrentUser, user]);
 
   const navigateToOnboarding = useCallback(() => {
     setAuthEntryIntent('register');
@@ -4996,6 +5104,7 @@ export default function App() {
 
   useEffect(() => {
     if (!user) return;
+    if (inviteToken) return;
     if (postAuthEntryDestination === 'loading') return;
 
     if (postAuthEntryDestination === 'staging_denied') {
@@ -5679,6 +5788,29 @@ export default function App() {
     }
   };
 
+  // 0. Enlaces de acción de Firebase Auth (recuperación de contraseña / verificación de correo)
+  if (
+    authActionRoute.kind === 'reset_password' ||
+    authActionRoute.kind === 'invalid_reset_request'
+  ) {
+    return (
+      <PasswordResetConfirmView
+        oobCode={authActionRoute.oobCode}
+        initialInvalid={authActionRoute.kind === 'invalid_reset_request'}
+        onGoToLogin={handleExitPasswordResetToLogin}
+      />
+    );
+  }
+
+  if (authActionRoute.kind === 'verify_email') {
+    return (
+      <EmailVerificationActionView
+        oobCode={authActionRoute.oobCode}
+        onContinue={handleContinueAfterEmailVerification}
+      />
+    );
+  }
+
   // 1. Pantalla de carga mientras se verifica el estado de autenticación de Firebase
   if (loading && !(isOnboardingRoute && !user)) {
     return (
@@ -5688,11 +5820,35 @@ export default function App() {
     );
   }
 
+  const effectivePendingInviteToken = inviteToken || getPendingInviteToken();
+
   // Gate estricto de entorno Staging previo a rutas protegidas o invitaciones
   if (APP_BRANDING.isStaging && user && environmentAccessStatus !== 'authorized') {
     return (
       <AccessDeniedView
         isDarkMode={isDarkMode}
+        hasPendingOnboardingDraft={hasPendingOnboardingAuthSubmission()}
+        pendingInviteToken={effectivePendingInviteToken}
+        onReturnToOnboarding={() => {
+          clearPendingOnboardingAuthFlags();
+          navigateToOnboarding();
+        }}
+        onContinuePendingOnboarding={navigateToOnboarding}
+        onPrepareSwitchAccountOnboarding={navigateToOnboarding}
+        onReturnToInvite={() => {
+          if (!effectivePendingInviteToken) return;
+          const nextPath = `/invite/${effectivePendingInviteToken}`;
+          if (typeof window !== 'undefined') {
+            window.history.pushState({}, '', nextPath);
+          }
+          setCurrentPath(nextPath);
+          setSearchParams(new URLSearchParams());
+        }}
+        onCancelPendingInvite={() => {
+          clearInviteDraft();
+          setAuthEntryIntent(null);
+          navigateToHome();
+        }}
         onExitToLanding={() => {
           clearOnboardingDraft();
           setAuthEntryIntent(null);
@@ -5709,11 +5865,13 @@ export default function App() {
         token={inviteToken}
         isDarkMode={isDarkMode}
         onNavigateHome={() => {
+          clearInviteDraft();
           window.history.pushState({}, '', '/');
           setCurrentPath('/');
           setSearchParams(new URLSearchParams());
         }}
-        onSuccess={(newComplexId, complexName) => {
+        onSuccess={(newComplexId, complexName, meta) => {
+          clearInviteDraft();
           try {
             localStorage.setItem('activeComplexId', newComplexId);
           } catch {}
@@ -5722,11 +5880,15 @@ export default function App() {
           setCurrentPath('/');
           setSearchParams(new URLSearchParams());
           setActiveTab('schedule');
-          setActivationSuccessBanner(`¡Bienvenido! Has tomado el control del complejo "${complexName}".`);
-          setWelcomeCelebration({
-            userName: user?.displayName || user?.email?.split('@')[0] || 'Administrador',
-            complexName: complexName || 'tu complejo'
-          });
+          if (meta?.isMemberInvite || (meta?.role && meta.role !== 'owner')) {
+            setActivationSuccessBanner(`¡Te sumaste al equipo de "${complexName}"!`);
+          } else {
+            setActivationSuccessBanner(`¡Bienvenido! Has tomado el control del complejo "${complexName}".`);
+            setWelcomeCelebration({
+              userName: user?.displayName || user?.email?.split('@')[0] || 'Administrador',
+              complexName: complexName || 'tu complejo'
+            });
+          }
         }}
       />
     );
@@ -5781,14 +5943,17 @@ export default function App() {
     );
   }
 
-  // 2B. Si el usuario no está autenticado con Google => Renderizar Landing / Login View
+  // 2B. Si el usuario no está autenticado => Renderizar Landing / Login View
   if (!user) {
     return (
       <LandingAuthView
+        key={`${landingReturnState.mode}:${landingReturnState.email}`}
         onStartRegister={handleStartRegister}
         onLoginWithGoogle={handleLoginWithGoogle}
         onSignInWithGoogle={signInWithGoogle}
         onBeforeEmailLogin={handleBeforeEmailLogin}
+        initialEntryMode={landingReturnState.mode}
+        initialEmail={landingReturnState.email}
         isDarkMode={isDarkMode}
         onToggleDarkMode={toggleDarkMode}
       />
@@ -5800,7 +5965,29 @@ export default function App() {
     return (
       <AccessDeniedView
         isDarkMode={isDarkMode}
+        hasPendingOnboardingDraft={hasPendingOnboardingAuthSubmission()}
+        pendingInviteToken={effectivePendingInviteToken}
         onStartOnboarding={navigateToOnboarding}
+        onReturnToOnboarding={() => {
+          clearPendingOnboardingAuthFlags();
+          navigateToOnboarding();
+        }}
+        onContinuePendingOnboarding={navigateToOnboarding}
+        onPrepareSwitchAccountOnboarding={navigateToOnboarding}
+        onReturnToInvite={() => {
+          if (!effectivePendingInviteToken) return;
+          const nextPath = `/invite/${effectivePendingInviteToken}`;
+          if (typeof window !== 'undefined') {
+            window.history.pushState({}, '', nextPath);
+          }
+          setCurrentPath(nextPath);
+          setSearchParams(new URLSearchParams());
+        }}
+        onCancelPendingInvite={() => {
+          clearInviteDraft();
+          setAuthEntryIntent(null);
+          navigateToHome();
+        }}
         onExitToLanding={() => {
           clearOnboardingDraft();
           setAuthEntryIntent(null);

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { AlertCircle, ArrowLeft, Eye, EyeOff, Loader2, Lock, Mail } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
-import { loginWithEmailAndPassword } from '../../lib/authService';
+import { loginWithEmailAndPassword, type AuthServiceDependencies } from '../../lib/authService';
 import { validateEmailPasswordLogin, type AuthFormErrors } from '../../lib/authValidation';
 
 interface EmailPasswordLoginFormProps {
@@ -12,6 +12,7 @@ interface EmailPasswordLoginFormProps {
   onClearGlobalError?: () => void;
   submitLabel?: string;
   backLabel?: string;
+  authDepsOverride?: Partial<AuthServiceDependencies>;
 }
 
 export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
@@ -22,6 +23,7 @@ export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
   onClearGlobalError,
   submitLabel = 'Iniciar sesión',
   backLabel = 'Volver a las opciones de ingreso',
+  authDepsOverride,
 }) => {
   const [email, setEmail] = useState(initialEmail);
   const [password, setPassword] = useState('');
@@ -45,7 +47,7 @@ export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
 
     setIsSubmitting(true);
     try {
-      const outcome = await loginWithEmailAndPassword({ email, password });
+      const outcome = await loginWithEmailAndPassword({ email, password }, authDepsOverride);
       if (outcome.status === 'error') {
         setSubmitError(outcome.error.message);
         return;

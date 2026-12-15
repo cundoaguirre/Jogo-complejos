@@ -1,4 +1,6 @@
 import {
+  applyActionCode,
+  confirmPasswordReset,
   createUserWithEmailAndPassword,
   getRedirectResult,
   reload,
@@ -9,6 +11,8 @@ import {
   signInWithRedirect,
   signOut,
   updateProfile,
+  verifyPasswordResetCode,
+  type ActionCodeSettings,
   type Auth,
   type GoogleAuthProvider,
   type User as FirebaseUser,
@@ -21,9 +25,11 @@ import {
   validateAuthEmail,
   validateEmailPasswordLogin,
   validateEmailPasswordRegistration,
+  validatePasswordResetConfirmation,
   type EmailPasswordLoginInput,
   type EmailPasswordRegisterInput,
   type MappedAuthError,
+  type PasswordResetConfirmInput,
 } from './authValidation';
 
 export type GoogleAuthEntrySource = 'landing' | 'onboarding' | 'access_denied' | 'invite';
@@ -52,12 +58,16 @@ export interface AuthServiceDependencies {
   createUserWithEmailAndPasswordFn: typeof createUserWithEmailAndPassword;
   signInWithEmailAndPasswordFn: typeof signInWithEmailAndPassword;
   sendPasswordResetEmailFn: typeof sendPasswordResetEmail;
+  verifyPasswordResetCodeFn: typeof verifyPasswordResetCode;
+  confirmPasswordResetFn: typeof confirmPasswordReset;
+  applyActionCodeFn: typeof applyActionCode;
   sendEmailVerificationFn: typeof sendEmailVerification;
   updateProfileFn: typeof updateProfile;
   reloadFn: typeof reload;
   signOutFn: typeof signOut;
   storage?: StorageLike | null;
   isIframe?: () => boolean;
+  getActionOrigin?: () => string | null;
   nowMs?: () => number;
 }
 
@@ -76,6 +86,7 @@ export type EmailRegisterOutcome =
       status: 'verification_pending';
       user: FirebaseUser;
       verificationEmailSent: boolean;
+      usedActionCodeSettings?: boolean;
       verificationError?: MappedAuthError;
     }
   | { status: 'error'; error: MappedAuthError };
@@ -85,7 +96,19 @@ export type EmailLoginOutcome =
   | { status: 'error'; error: MappedAuthError };
 
 export type PasswordResetOutcome =
-  | { status: 'sent'; message: string }
+  | { status: 'sent'; message: string; usedActionCodeSettings?: boolean }
+  | { status: 'error'; error: MappedAuthError };
+
+export type PasswordResetCodeVerifyOutcome =
+  | { status: 'valid'; email: string }
+  | { status: 'error'; error: MappedAuthError };
+
+export type PasswordResetConfirmOutcome =
+  | { status: 'confirmed' }
+  | { status: 'error'; error: MappedAuthError };
+
+export type EmailVerificationActionOutcome =
+  | { status: 'verified' }
   | { status: 'error'; error: MappedAuthError };
 
 export type VerificationRefreshOutcome =
@@ -95,7 +118,7 @@ export type VerificationRefreshOutcome =
   | { status: 'error'; error: MappedAuthError };
 
 export type ResendVerificationOutcome =
-  | { status: 'sent'; message: string }
+  | { status: 'sent'; message: string; usedActionCodeSettings?: boolean }
   | { status: 'already_verified' }
   | { status: 'error'; error: MappedAuthError };
 
@@ -117,6 +140,76 @@ function defaultIsIframe(): boolean {
   }
 }
 
+function defaultGetActionOrigin(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const origin = String(window.location?.origin || '').trim();
+    return /^https?:\/\//i.test(origin) ? origin : null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildAuthActionCodeSettings(
+  origin?: string | null
+): ActionCodeSettings | undefined {
+  const cleanOrigin = String(origin ?? defaultGetActionOrigin() ?? '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (!cleanOrigin || !/^https?:\/\//i.test(cleanOrigin)) {
+    return undefined;
+  }
+  return {
+    url: `${cleanOrigin}/auth/action`,
+    handleCodeInApp: true,
+  };
+}
+
+export function buildPasswordResetActionCodeSettings(
+  origin?: string | null
+): ActionCodeSettings | undefined {
+  return buildAuthActionCodeSettings(origin);
+}
+
+async function sendVerificationEmailWithFallback(
+  targetUser: FirebaseUser,
+  deps: AuthServiceDependencies
+): Promise<{ usedActionCodeSettings: boolean }> {
+  const origin = deps.getActionOrigin ? deps.getActionOrigin() : null;
+  const actionCodeSettings = buildAuthActionCodeSettings(origin);
+
+  const sendWithOptionalSettings = async (settings?: ActionCodeSettings) => {
+    try {
+      deps.auth.languageCode = 'es';
+    } catch {}
+    if (settings) {
+      await deps.sendEmailVerificationFn(targetUser, settings);
+      return true;
+    }
+    await deps.sendEmailVerificationFn(targetUser);
+    return false;
+  };
+
+  try {
+    const usedActionCodeSettings = await sendWithOptionalSettings(actionCodeSettings);
+    return { usedActionCodeSettings };
+  } catch (err: unknown) {
+    const mapped = mapFirebaseAuthError(err);
+    if (
+      actionCodeSettings &&
+      (mapped.code === 'auth/unauthorized-continue-uri' ||
+        mapped.code === 'auth/invalid-continue-uri')
+    ) {
+      console.warn(
+        '[Auth] El dominio actual no está autorizado como continueUrl para verificación; usando enlace por defecto.'
+      );
+      await sendWithOptionalSettings(undefined);
+      return { usedActionCodeSettings: false };
+    }
+    throw err;
+  }
+}
+
 function resolveDeps(overrides?: Partial<AuthServiceDependencies>): AuthServiceDependencies {
   return {
     auth: defaultAuth,
@@ -127,12 +220,16 @@ function resolveDeps(overrides?: Partial<AuthServiceDependencies>): AuthServiceD
     createUserWithEmailAndPasswordFn: createUserWithEmailAndPassword,
     signInWithEmailAndPasswordFn: signInWithEmailAndPassword,
     sendPasswordResetEmailFn: sendPasswordResetEmail,
+    verifyPasswordResetCodeFn: verifyPasswordResetCode,
+    confirmPasswordResetFn: confirmPasswordReset,
+    applyActionCodeFn: applyActionCode,
     sendEmailVerificationFn: sendEmailVerification,
     updateProfileFn: updateProfile,
     reloadFn: reload,
     signOutFn: signOut,
     storage: getDefaultSessionStorage(),
     isIframe: defaultIsIframe,
+    getActionOrigin: defaultGetActionOrigin,
     nowMs: () => Date.now(),
     ...overrides,
   };
@@ -361,17 +458,19 @@ export async function registerWithEmailAndPassword(
   }
 
   try {
-    await deps.sendEmailVerificationFn(createdUser);
+    const { usedActionCodeSettings } = await sendVerificationEmailWithFallback(createdUser, deps);
     return {
       status: 'verification_pending',
       user: createdUser,
       verificationEmailSent: true,
+      usedActionCodeSettings,
     };
   } catch (verifyErr: unknown) {
     return {
       status: 'verification_pending',
       user: createdUser,
       verificationEmailSent: false,
+      usedActionCodeSettings: false,
       verificationError: mapFirebaseAuthError(verifyErr),
     };
   }
@@ -410,6 +509,9 @@ export async function loginWithEmailAndPassword(
   }
 }
 
+const NEUTRAL_PASSWORD_RESET_SENT_MESSAGE =
+  'Si existe una cuenta registrada con ese correo, te enviamos un enlace para restablecer tu contraseña. Revisá tu bandeja de entrada y spam.';
+
 export async function requestPasswordReset(
   email: string,
   overrides?: Partial<AuthServiceDependencies>
@@ -429,29 +531,222 @@ export async function requestPasswordReset(
 
   const deps = resolveDeps(overrides);
   const cleanEmail = normalizeAuthEmail(email);
+  const origin = deps.getActionOrigin ? deps.getActionOrigin() : null;
+  const actionCodeSettings = buildPasswordResetActionCodeSettings(origin);
 
-  try {
+  const sendEmailWithOptionalSettings = async (settings?: ActionCodeSettings) => {
     try {
       deps.auth.languageCode = 'es';
     } catch {}
+    if (settings) {
+      await deps.sendPasswordResetEmailFn(deps.auth, cleanEmail, settings);
+      return true;
+    }
     await deps.sendPasswordResetEmailFn(deps.auth, cleanEmail);
+    return false;
+  };
+
+  try {
+    const usedSettings = await sendEmailWithOptionalSettings(actionCodeSettings);
     return {
       status: 'sent',
-      message:
-        'Si existe una cuenta registrada con ese correo, te enviamos un enlace para restablecer tu contraseña. Revisá tu bandeja de entrada y spam.',
+      message: NEUTRAL_PASSWORD_RESET_SENT_MESSAGE,
+      usedActionCodeSettings: usedSettings,
     };
   } catch (err: unknown) {
     const mapped = mapFirebaseAuthError(err);
+
+    // En vistas embebidas o dominios efímeros aún no autorizados en Firebase Console
+    // (p. ej. *.run.app), reintentamos con el enlace por defecto para no bloquear el envío.
+    if (actionCodeSettings && mapped.code === 'auth/unauthorized-continue-uri') {
+      console.warn(
+        '[Auth] El dominio actual no está autorizado como continueUrl en Firebase Auth; usando enlace de recuperación por defecto.'
+      );
+      try {
+        await sendEmailWithOptionalSettings(undefined);
+        return {
+          status: 'sent',
+          message: NEUTRAL_PASSWORD_RESET_SENT_MESSAGE,
+          usedActionCodeSettings: false,
+        };
+      } catch (fallbackErr: unknown) {
+        const fallbackMapped = mapFirebaseAuthError(fallbackErr);
+        if (fallbackMapped.code === 'auth/user-not-found') {
+          return {
+            status: 'sent',
+            message: NEUTRAL_PASSWORD_RESET_SENT_MESSAGE,
+            usedActionCodeSettings: false,
+          };
+        }
+        return { status: 'error', error: fallbackMapped };
+      }
+    }
+
     // Nunca revelar si una dirección de correo existe o no en el sistema
     if (mapped.code === 'auth/user-not-found') {
       return {
         status: 'sent',
-        message:
-          'Si existe una cuenta registrada con ese correo, te enviamos un enlace para restablecer tu contraseña. Revisá tu bandeja de entrada y spam.',
+        message: NEUTRAL_PASSWORD_RESET_SENT_MESSAGE,
+        usedActionCodeSettings: Boolean(actionCodeSettings),
       };
     }
     return { status: 'error', error: mapped };
   }
+}
+
+const inFlightVerifyResetPromises = new Map<string, Promise<PasswordResetCodeVerifyOutcome>>();
+const inFlightVerifyEmailPromises = new Map<string, Promise<EmailVerificationActionOutcome>>();
+const appliedEmailActionCodes = new Set<string>();
+
+export function resetAuthActionCacheForTests(): void {
+  inFlightVerifyResetPromises.clear();
+  inFlightVerifyEmailPromises.clear();
+  appliedEmailActionCodes.clear();
+}
+
+export async function verifyPasswordResetActionCode(
+  oobCode: string,
+  overrides?: Partial<AuthServiceDependencies>
+): Promise<PasswordResetCodeVerifyOutcome> {
+  const cleanCode = String(oobCode || '').trim();
+  if (!cleanCode) {
+    return {
+      status: 'error',
+      error: mapFirebaseAuthError({ code: 'auth/invalid-action-code' }),
+    };
+  }
+
+  const isDefaultCall = !overrides;
+  if (isDefaultCall) {
+    const existing = inFlightVerifyResetPromises.get(cleanCode);
+    if (existing) return existing;
+  }
+
+  const run = async (): Promise<PasswordResetCodeVerifyOutcome> => {
+    const deps = resolveDeps(overrides);
+    try {
+      const associatedEmail = await deps.verifyPasswordResetCodeFn(deps.auth, cleanCode);
+      return {
+        status: 'valid',
+        email: normalizeAuthEmail(associatedEmail),
+      };
+    } catch (err: unknown) {
+      const mapped = mapFirebaseAuthError(err);
+      if (mapped.code === 'auth/user-not-found') {
+        return {
+          status: 'error',
+          error: mapFirebaseAuthError({ code: 'auth/invalid-action-code' }),
+        };
+      }
+      return { status: 'error', error: mapped };
+    }
+  };
+
+  if (!isDefaultCall) {
+    return run();
+  }
+
+  const promise = run().finally(() => {
+    inFlightVerifyResetPromises.delete(cleanCode);
+  });
+  inFlightVerifyResetPromises.set(cleanCode, promise);
+  return promise;
+}
+
+export async function confirmPasswordResetAction(
+  params: PasswordResetConfirmInput & { oobCode: string },
+  overrides?: Partial<AuthServiceDependencies>
+): Promise<PasswordResetConfirmOutcome> {
+  const cleanCode = String(params.oobCode || '').trim();
+  if (!cleanCode) {
+    return {
+      status: 'error',
+      error: mapFirebaseAuthError({ code: 'auth/invalid-action-code' }),
+    };
+  }
+
+  const validation = validatePasswordResetConfirmation({
+    password: params.password,
+    confirmPassword: params.confirmPassword,
+  });
+  const firstValidationError = validation.password || validation.confirmPassword;
+  if (firstValidationError) {
+    return {
+      status: 'error',
+      error: {
+        code: 'auth/validation-error',
+        category: 'weak_password',
+        message: firstValidationError,
+        canRetry: true,
+      },
+    };
+  }
+
+  const deps = resolveDeps(overrides);
+  try {
+    await deps.confirmPasswordResetFn(deps.auth, cleanCode, params.password);
+    return { status: 'confirmed' };
+  } catch (err: unknown) {
+    const mapped = mapFirebaseAuthError(err);
+    if (mapped.code === 'auth/user-not-found') {
+      return {
+        status: 'error',
+        error: mapFirebaseAuthError({ code: 'auth/invalid-action-code' }),
+      };
+    }
+    return { status: 'error', error: mapped };
+  }
+}
+
+export async function applyEmailVerificationActionCode(
+  oobCode: string,
+  overrides?: Partial<AuthServiceDependencies>
+): Promise<EmailVerificationActionOutcome> {
+  const cleanCode = String(oobCode || '').trim();
+  if (!cleanCode) {
+    return {
+      status: 'error',
+      error: mapFirebaseAuthError({ code: 'auth/invalid-action-code' }),
+    };
+  }
+
+  const isDefaultCall = !overrides;
+  if (isDefaultCall) {
+    if (appliedEmailActionCodes.has(cleanCode)) {
+      return { status: 'verified' };
+    }
+    const existing = inFlightVerifyEmailPromises.get(cleanCode);
+    if (existing) return existing;
+  }
+
+  const run = async (): Promise<EmailVerificationActionOutcome> => {
+    const deps = resolveDeps(overrides);
+    try {
+      await deps.applyActionCodeFn(deps.auth, cleanCode);
+      if (isDefaultCall) {
+        appliedEmailActionCodes.add(cleanCode);
+      }
+      if (deps.auth.currentUser) {
+        try {
+          await deps.reloadFn(deps.auth.currentUser);
+          await deps.auth.currentUser.getIdToken(true);
+        } catch {}
+      }
+      return { status: 'verified' };
+    } catch (err: unknown) {
+      return { status: 'error', error: mapFirebaseAuthError(err) };
+    }
+  };
+
+  if (!isDefaultCall) {
+    return run();
+  }
+
+  const promise = run().finally(() => {
+    inFlightVerifyEmailPromises.delete(cleanCode);
+  });
+  inFlightVerifyEmailPromises.set(cleanCode, promise);
+  return promise;
 }
 
 export async function resendVerificationEmail(
@@ -477,13 +772,11 @@ export async function resendVerificationEmail(
   }
 
   try {
-    try {
-      deps.auth.languageCode = 'es';
-    } catch {}
-    await deps.sendEmailVerificationFn(activeUser);
+    const { usedActionCodeSettings } = await sendVerificationEmailWithFallback(activeUser, deps);
     return {
       status: 'sent',
       message: 'Reenviamos el correo de verificación. Revisá tu bandeja de entrada y correo no deseado.',
+      usedActionCodeSettings,
     };
   } catch (err: unknown) {
     return { status: 'error', error: mapFirebaseAuthError(err) };

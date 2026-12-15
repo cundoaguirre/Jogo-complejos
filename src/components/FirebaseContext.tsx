@@ -5,7 +5,7 @@ import {
   setPersistence,
   browserLocalPersistence
 } from 'firebase/auth';
-import { doc, getDoc, onSnapshot, setDoc, updateDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot, setDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { auth, testConnection, db, FIREBASE_ENVIRONMENT } from '../lib/firebase';
 import {
   consumeGoogleRedirectResult,
@@ -26,7 +26,10 @@ import {
   type EnvironmentAccessDeniedReason,
   type EnvironmentAccessStatus,
 } from '../lib/environmentAccess';
-import { ensureStagingSandboxComplex } from '../lib/stagingSandbox';
+import {
+  ensureStagingSandboxComplex,
+  shouldAutoProvisionStagingSandbox,
+} from '../lib/stagingSandbox';
 import type { ComplexMembership, CollaboratorProfile, ComplexClientStatus, ComplexUserRole } from '../types';
 import type { BillingConfig } from '../lib/weeklyBilling';
 import { DEFAULT_BILLING_CONFIG, subscribeBillingConfig } from '../lib/weeklyBilling';
@@ -75,7 +78,7 @@ interface FirebaseContextType {
   clearAuthError: () => void;
   signInWithGoogle: (source?: GoogleAuthEntrySource) => Promise<FirebaseUser | null>;
   refreshCurrentUser: () => Promise<FirebaseUser | null>;
-  logout: () => Promise<void>;
+  logout: (options?: { preserveOnboardingDraft?: boolean } | unknown) => Promise<void>;
   setActiveComplexId: (complexId: string) => void;
   reloadCollaboratorData: (preferredComplexId?: string) => Promise<void>;
 }
@@ -412,15 +415,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           localStorage.removeItem('activeComplexId');
         } catch (e) {}
 
-        const isInviteRoute = typeof window !== 'undefined' && window.location.pathname.startsWith('/invite/');
-        const isOnboardingRoute =
-          typeof window !== 'undefined' &&
-          (window.location.pathname.startsWith('/onboarding') ||
-            new URLSearchParams(window.location.search).get('onboarding') === '1');
         if (
-          FIREBASE_ENVIRONMENT === 'staging' &&
-          !isInviteRoute &&
-          !isOnboardingRoute &&
+          shouldAutoProvisionStagingSandbox({ environment: FIREBASE_ENVIRONMENT }) &&
           !sandboxBootstrapAttemptedRef.current.has(capturedUid)
         ) {
           sandboxBootstrapAttemptedRef.current.add(capturedUid);
@@ -460,15 +456,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           localStorage.removeItem('activeComplexId');
         } catch (e) {}
 
-        const isInviteRoute = typeof window !== 'undefined' && window.location.pathname.startsWith('/invite/');
-        const isOnboardingRoute =
-          typeof window !== 'undefined' &&
-          (window.location.pathname.startsWith('/onboarding') ||
-            new URLSearchParams(window.location.search).get('onboarding') === '1');
         if (
-          FIREBASE_ENVIRONMENT === 'staging' &&
-          !isInviteRoute &&
-          !isOnboardingRoute &&
+          shouldAutoProvisionStagingSandbox({ environment: FIREBASE_ENVIRONMENT }) &&
           !sandboxBootstrapAttemptedRef.current.has(capturedUid)
         ) {
           sandboxBootstrapAttemptedRef.current.add(capturedUid);
@@ -531,14 +520,12 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const remainingComplexIds = remainingMemberships.map(m => m.complexId);
 
     if (remainingMemberships.length === 0) {
-      deleteDoc(doc(db, 'collaborators', uid)).catch(() => {
-        setDoc(doc(db, 'collaborators', uid), {
-          memberships: [],
-          complexIds: [],
-          activeComplexId: '',
-          updatedAt: serverTimestamp()
-        }, { merge: true }).catch(() => {});
-      });
+      setDoc(doc(db, 'collaborators', uid), {
+        memberships: [],
+        complexIds: [],
+        activeComplexId: '',
+        updatedAt: serverTimestamp()
+      }, { merge: true }).catch(() => {});
     } else {
       setDoc(doc(db, 'collaborators', uid), {
         memberships: remainingMemberships,
@@ -753,7 +740,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         );
         if (allResponded && !isInviteRoute && !isOnboardingRoute) {
           if (
-            FIREBASE_ENVIRONMENT === 'staging' &&
+            shouldAutoProvisionStagingSandbox({ environment: FIREBASE_ENVIRONMENT }) &&
             !sandboxBootstrapAttemptedRef.current.has(`${user.uid}:fallback`)
           ) {
             sandboxBootstrapAttemptedRef.current.add(`${user.uid}:fallback`);
@@ -936,8 +923,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return auth.currentUser || user || null;
   }, [user]);
 
-  const logout = async () => {
+  const logout = async (options?: { preserveOnboardingDraft?: boolean } | unknown) => {
     try {
+      const preserveOnboardingDraft = Boolean(
+        options &&
+          typeof options === 'object' &&
+          'preserveOnboardingDraft' in options &&
+          (options as { preserveOnboardingDraft?: boolean }).preserveOnboardingDraft
+      );
       if (typeof window !== 'undefined') {
         try {
           localStorage.removeItem('activeComplexId');
@@ -947,7 +940,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         typeof window !== 'undefined' &&
         (window.location.pathname.startsWith('/onboarding') ||
           new URLSearchParams(window.location.search).get('onboarding') === '1');
-      if (!isOnOnboardingRoute) {
+      if (!isOnOnboardingRoute && !preserveOnboardingDraft) {
         clearOnboardingDraft();
       }
       lastAuthUidRef.current = null;

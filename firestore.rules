@@ -224,7 +224,8 @@ service cloud.firestore {
           'claimedMemberInviteToken',
           'claimedMemberComplexId',
           'selfServiceOnboardingConsumed',
-          'selfServiceComplexId'
+          'selfServiceComplexId',
+          'selfServiceOperationId'
         ]) &&
         // Canonical activeComplexId must be empty or in the surviving complexIds:
         (
@@ -275,12 +276,24 @@ service cloud.firestore {
           )
         ) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'uid',
+          'email',
+          'name',
+          'firstName',
+          'lastName',
+          'phone',
           'memberships',
           'complexIds',
           'activeComplexId',
           'claimedInvitationToken',
           'updatedAt'
-        ]);
+        ]) &&
+        (
+          !('email' in resource.data) ||
+          resource.data.email == null ||
+          resource.data.email == '' ||
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])
+        );
     }
 
     function isMemberInviteAuthorizedForComplex(userId, targetCid, inviteToken) {
@@ -300,7 +313,13 @@ service cloud.firestore {
         get(compPath).data.memberInviteToken == inviteToken &&
         (
           ('ownerUid' in get(compPath).data && get(compPath).data.ownerUid == userId) ||
-          exists(memPath)
+          exists(memPath) ||
+          (
+            existsAfter(memPath) &&
+            getAfter(memPath).data.uid == userId &&
+            getAfter(memPath).data.inviteToken == inviteToken &&
+            getAfter(memPath).data.role in ['owner', 'manager', 'staff']
+          )
         );
     }
 
@@ -333,7 +352,18 @@ service cloud.firestore {
         request.resource.data.memberships.size() == 1 &&
         request.resource.data.memberships[0] is map &&
         request.resource.data.memberships[0].complexId == targetCid &&
-        request.resource.data.memberships[0].role == expectedRole;
+        request.resource.data.memberships[0].role == expectedRole &&
+        (!('firstName' in request.resource.data) || (request.resource.data.firstName is string && request.resource.data.firstName.size() <= 120)) &&
+        (!('lastName' in request.resource.data) || (request.resource.data.lastName is string && request.resource.data.lastName.size() <= 120)) &&
+        (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40)) &&
+        (
+          !('email' in request.auth.token) ||
+          !(request.auth.token.email is string) ||
+          !('email' in request.resource.data) ||
+          request.resource.data.email == null ||
+          request.resource.data.email == '' ||
+          (request.resource.data.email is string && request.resource.data.email.lower() == request.auth.token.email.lower())
+        );
     }
 
     function isLegitimateMemberInviteClaimUpdate(userId) {
@@ -346,7 +376,11 @@ service cloud.firestore {
       let newMem = request.resource.data.memberships;
       return isSignedIn() &&
         request.auth.uid == userId &&
-        request.resource.data.uid == resource.data.uid &&
+        (
+          (!('uid' in resource.data) || resource.data.uid == null || resource.data.uid == '')
+            ? request.resource.data.uid == request.auth.uid
+            : request.resource.data.uid == resource.data.uid
+        ) &&
         'claimedMemberInviteToken' in request.resource.data &&
         'claimedMemberComplexId' in request.resource.data &&
         isMemberInviteAuthorizedForComplex(userId, targetCid, inviteToken) &&
@@ -370,13 +404,25 @@ service cloud.firestore {
           'uid',
           'email',
           'name',
+          'firstName',
+          'lastName',
+          'phone',
           'memberships',
           'complexIds',
           'activeComplexId',
           'claimedMemberInviteToken',
           'claimedMemberComplexId',
           'updatedAt'
-        ]);
+        ]) &&
+        (!('firstName' in request.resource.data) || (request.resource.data.firstName is string && request.resource.data.firstName.size() <= 120)) &&
+        (!('lastName' in request.resource.data) || (request.resource.data.lastName is string && request.resource.data.lastName.size() <= 120)) &&
+        (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40)) &&
+        (
+          !('email' in resource.data) ||
+          resource.data.email == null ||
+          resource.data.email == '' ||
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])
+        );
     }
 
     // ------------------------------------------------------------------------
@@ -393,7 +439,10 @@ service cloud.firestore {
         request.resource.data.id == complexId &&
         request.resource.data.ownerUid == request.auth.uid &&
         'ownerEmail' in request.resource.data &&
-        request.resource.data.ownerEmail == request.auth.token.email &&
+        request.resource.data.ownerEmail is string &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.resource.data.ownerEmail.lower() == request.auth.token.email.lower() &&
         'name' in request.resource.data &&
         request.resource.data.name is string &&
         request.resource.data.name.size() >= 2 &&
@@ -413,7 +462,7 @@ service cloud.firestore {
         request.resource.data.trialStartedAt == request.time &&
         'trialEndsAt' in request.resource.data &&
         request.resource.data.trialEndsAt is timestamp &&
-        request.resource.data.trialEndsAt > request.time &&
+        request.resource.data.trialEndsAt >= request.time + duration.value(7, 'd') - duration.value(15, 'm') &&
         request.resource.data.trialEndsAt <= request.time + duration.value(7, 'd') + duration.value(15, 'm') &&
         existsAfter(memAfter) &&
         getAfter(memAfter).data.role == 'owner' &&
@@ -482,6 +531,7 @@ service cloud.firestore {
           'activeComplexId',
           'selfServiceOnboardingConsumed',
           'selfServiceComplexId',
+          'selfServiceOperationId',
           'updatedAt'
         ]);
     }

@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
-import { ArrowLeft, MessageCircle, Mail, AlertTriangle, ShieldAlert, CreditCard, FileDown, Lock, Copy, Check, Building2, Clock, MailCheck } from 'lucide-react';
+import { ArrowLeft, MessageCircle, Mail, AlertTriangle, ShieldAlert, CreditCard, FileDown, Lock, Copy, Check, Building2, Clock, MailCheck, RefreshCw } from 'lucide-react';
+import type { User as FirebaseUser } from 'firebase/auth';
 import { useFirebase } from './FirebaseContext';
 import { APP_BRANDING } from '../lib/appBranding';
 import { hasAccountAssociatedComplex } from '../lib/authEntryResolution';
+import { prepareOnboardingDraftForEdit } from '../lib/onboardingDraftStorage';
 import type { BillingConfig, WeeklyPaymentObligation } from '../lib/weeklyBilling';
 import { formatDDMM, formatCurrencyARS, downloadWeeklyBillingPdf, getPaymentWhatsAppUrl } from '../lib/weeklyBilling';
 import { EmailVerificationPendingCard } from './auth/EmailVerificationPendingCard';
@@ -28,6 +30,17 @@ const GoogleIcon: React.FC = () => (
   </svg>
 );
 
+interface AccessDeniedFirebaseOverride {
+  user?: FirebaseUser | null;
+  logout?: (options?: { preserveOnboardingDraft?: boolean } | unknown) => Promise<void>;
+  signInWithGoogle?: (source?: 'landing' | 'onboarding' | 'access_denied' | 'invite') => Promise<FirebaseUser | null>;
+  refreshCurrentUser?: () => Promise<FirebaseUser | null>;
+  billingConfig?: BillingConfig;
+  environmentAccessDeniedReason?: 'not_registered' | 'revoked' | 'email_unverified' | 'email_mismatch' | null;
+  expiredTrialComplex?: any;
+  collaboratorData?: any;
+}
+
 interface AccessDeniedViewProps {
   isDarkMode?: boolean;
   isBlockedByDebt?: boolean;
@@ -41,6 +54,15 @@ interface AccessDeniedViewProps {
   onOpenPayModal?: () => void;
   onStartOnboarding?: () => void;
   onExitToLanding?: () => void;
+  hasPendingOnboardingDraft?: boolean;
+  onReturnToOnboarding?: () => void;
+  onContinuePendingOnboarding?: () => void;
+  onPrepareSwitchAccountOnboarding?: () => void;
+  pendingInviteToken?: string | null;
+  onReturnToInvite?: () => void;
+  onCancelPendingInvite?: () => void;
+  isStagingOverride?: boolean;
+  firebaseOverride?: AccessDeniedFirebaseOverride;
 }
 
 export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
@@ -54,39 +76,117 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
   complexName = 'Mi Complejo',
   onOpenPayModal,
   onStartOnboarding,
-  onExitToLanding
+  onExitToLanding,
+  hasPendingOnboardingDraft = false,
+  onReturnToOnboarding,
+  onContinuePendingOnboarding,
+  onPrepareSwitchAccountOnboarding,
+  pendingInviteToken = null,
+  onReturnToInvite,
+  onCancelPendingInvite,
+  isStagingOverride,
+  firebaseOverride,
 }) => {
-  const {
-    user,
-    logout,
-    signInWithGoogle,
-    refreshCurrentUser,
-    billingConfig: contextBillingConfig,
-    environmentAccessDeniedReason,
-    expiredTrialComplex,
-    collaboratorData,
-  } = useFirebase();
-  const [uidCopied, setUidCopied] = useState(false);
+  const firebaseCtx = useFirebase();
+  const user = firebaseOverride && 'user' in firebaseOverride ? (firebaseOverride.user ?? null) : firebaseCtx.user;
+  const logout = firebaseOverride?.logout ?? firebaseCtx.logout;
+  const signInWithGoogle = firebaseOverride?.signInWithGoogle ?? firebaseCtx.signInWithGoogle;
+  const refreshCurrentUser = firebaseOverride?.refreshCurrentUser ?? firebaseCtx.refreshCurrentUser;
+  const contextBillingConfig = firebaseOverride?.billingConfig ?? firebaseCtx.billingConfig;
+  const environmentAccessDeniedReason =
+    firebaseOverride && 'environmentAccessDeniedReason' in firebaseOverride
+      ? (firebaseOverride.environmentAccessDeniedReason ?? null)
+      : firebaseCtx.environmentAccessDeniedReason;
+  const expiredTrialComplex =
+    firebaseOverride && 'expiredTrialComplex' in firebaseOverride
+      ? (firebaseOverride.expiredTrialComplex ?? null)
+      : firebaseCtx.expiredTrialComplex;
+  const collaboratorData =
+    firebaseOverride && 'collaboratorData' in firebaseOverride
+      ? (firebaseOverride.collaboratorData ?? null)
+      : firebaseCtx.collaboratorData;
 
-  if (APP_BRANDING.isStaging) {
+  const isStagingEnv = isStagingOverride ?? APP_BRANDING.isStaging;
+  const [uidCopied, setUidCopied] = useState(false);
+  const [checkingAccess, setCheckingAccess] = useState(false);
+
+  const hasPendingInvite = Boolean(
+    typeof pendingInviteToken === 'string' &&
+      pendingInviteToken.trim().length > 0 &&
+      !hasPendingOnboardingDraft
+  );
+
+  const handleReturnToEditOnboarding = async () => {
+    prepareOnboardingDraftForEdit(2);
+    await logout({ preserveOnboardingDraft: true });
+    if (onReturnToOnboarding) {
+      onReturnToOnboarding();
+    } else {
+      onExitToLanding?.();
+    }
+  };
+
+  const handleSwitchGoogleAccount = async () => {
+    try {
+      if (hasPendingOnboardingDraft) {
+        await logout({ preserveOnboardingDraft: true });
+        onPrepareSwitchAccountOnboarding?.();
+        await signInWithGoogle('onboarding');
+        return;
+      }
+      if (hasPendingInvite) {
+        await logout();
+        await signInWithGoogle('invite');
+        return;
+      }
+      await logout();
+      await signInWithGoogle('access_denied');
+    } catch (err) {
+      console.error('Error switching Google account:', err);
+    }
+  };
+
+  if (isStagingEnv) {
     const isUnverifiedEmail = environmentAccessDeniedReason === 'email_unverified';
+    const isPendingOnboardingVerification = isUnverifiedEmail && hasPendingOnboardingDraft;
+    const isPendingInviteVerification = isUnverifiedEmail && hasPendingInvite;
+    const isPendingOnboardingAllowlist =
+      environmentAccessDeniedReason === 'not_registered' && hasPendingOnboardingDraft;
+    const isPendingInviteAllowlist =
+      environmentAccessDeniedReason === 'not_registered' && hasPendingInvite;
+    const isPendingFlowAllowlist = isPendingOnboardingAllowlist || isPendingInviteAllowlist;
+
     const reasonTitle =
       environmentAccessDeniedReason === 'revoked'
         ? 'Tu acceso fue revocado'
         : environmentAccessDeniedReason === 'email_mismatch'
           ? 'Correo no coincidente'
-          : isUnverifiedEmail
-            ? 'Verificá tu correo electrónico'
-            : 'Cuenta no habilitada en Jogo Test';
+          : isPendingOnboardingVerification
+            ? 'Confirmá tu correo para continuar tu alta'
+            : isPendingInviteVerification
+              ? 'Confirmá tu correo para unirte al equipo'
+              : isUnverifiedEmail
+                ? 'Verificá tu correo electrónico'
+                : isPendingOnboardingAllowlist || isPendingInviteAllowlist
+                  ? 'Falta habilitar tu UID en Jogo Test'
+                  : 'Cuenta no habilitada en Jogo Test';
 
     const reasonDescription =
       environmentAccessDeniedReason === 'revoked'
         ? 'Esta cuenta tenía acceso a Staging, pero fue deshabilitada por un administrador de Jogo Test.'
         : environmentAccessDeniedReason === 'email_mismatch'
           ? 'El correo autenticado no coincide con la habilitación registrada en Staging.'
-          : isUnverifiedEmail
-            ? 'Para continuar en Staging necesitás confirmar tu dirección de correo electrónico.'
-            : 'Solo las cuentas previamente autorizadas pueden operar en el entorno Jogo Test.';
+          : isPendingOnboardingVerification
+            ? 'Tu cuenta fue creada y los datos de tu complejo siguen guardados. Confirmá tu correo electrónico para habilitar el siguiente paso en Jogo Test.'
+            : isPendingInviteVerification
+              ? 'Tu cuenta fue creada y tu invitación al equipo sigue guardada. Confirmá tu correo electrónico para continuar tu incorporación en Jogo Test.'
+              : isUnverifiedEmail
+                ? 'Para continuar en Staging necesitás confirmar tu dirección de correo electrónico.'
+                : isPendingOnboardingAllowlist
+                  ? 'Tu correo ya está verificado y el borrador de tu complejo está guardado. Un administrador debe habilitar este UID en staging_testers para completar el alta.'
+                  : isPendingInviteAllowlist
+                    ? 'Tu correo ya está verificado y tu invitación al equipo está guardada. Un administrador debe habilitar este UID en staging_testers para completar tu incorporación.'
+                    : 'Solo las cuentas previamente autorizadas pueden operar en el entorno Jogo Test.';
 
     const handleCopyUid = () => {
       if (!user?.uid) return;
@@ -97,16 +197,35 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
       } catch {}
     };
 
+    const handleCheckStagingAccess = async () => {
+      if (checkingAccess) return;
+      setCheckingAccess(true);
+      try {
+        await refreshCurrentUser();
+      } finally {
+        setCheckingAccess(false);
+      }
+    };
+
     return (
       <div className="min-h-screen w-full bg-white text-gray-900 flex flex-col justify-between selection:bg-[#129D44] selection:text-white">
         <header className="w-full max-w-xl mx-auto px-6 pt-6 sm:pt-8 flex items-center justify-between">
           <button
             type="button"
             onClick={() => {
+              if (hasPendingOnboardingDraft && onReturnToOnboarding) {
+                void handleReturnToEditOnboarding();
+                return;
+              }
+              if (hasPendingInvite && onCancelPendingInvite) {
+                onCancelPendingInvite();
+                void logout();
+                return;
+              }
               onExitToLanding?.();
               void logout();
             }}
-            aria-label="Cerrar sesión"
+            aria-label={hasPendingOnboardingDraft && onReturnToOnboarding ? 'Volver al registro' : 'Cerrar sesión'}
             className="p-2 -ml-2 rounded-full text-gray-700 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
           >
             <ArrowLeft className="w-6 h-6" />
@@ -129,8 +248,18 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
         </header>
 
         <main className="w-full max-w-md mx-auto px-6 py-8 flex-1 flex flex-col items-center justify-center text-center">
-          <div className="w-20 h-20 rounded-full bg-[#DE5B5B]/10 flex items-center justify-center text-[#DE5B5B] mb-5">
-            <Lock className="w-9 h-9 stroke-[2.2]" />
+          <div
+            className={`w-20 h-20 rounded-full flex items-center justify-center mb-5 ${
+              isPendingOnboardingVerification || isPendingInviteVerification
+                ? 'bg-emerald-500/10 text-[#129D44]'
+                : 'bg-[#DE5B5B]/10 text-[#DE5B5B]'
+            }`}
+          >
+            {isPendingOnboardingVerification || isPendingInviteVerification ? (
+              <MailCheck className="w-9 h-9 stroke-[2.2]" />
+            ) : (
+              <Lock className="w-9 h-9 stroke-[2.2]" />
+            )}
           </div>
 
           <h1 className="text-2xl sm:text-3xl font-extrabold text-gray-900 tracking-tight mb-2">
@@ -142,27 +271,68 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
 
           {isUnverifiedEmail && user?.email ? (
             <div className="w-full space-y-3 mb-4">
-              <EmailVerificationPendingCard
-                email={user.email}
-                context="access_denied"
-                isStaging={true}
-                onCheckVerification={refreshCurrentUser}
-                secondaryActionLabel="Cerrar sesión"
-                onSecondaryAction={() => {
-                  onExitToLanding?.();
-                  void logout();
-                }}
-              />
+              {hasPendingInvite ? (
+                <EmailVerificationPendingCard
+                  email={user.email}
+                  context="invite"
+                  isStaging={true}
+                  onCheckVerification={refreshCurrentUser}
+                  onVerified={onReturnToInvite}
+                  secondaryActionLabel="Usar otra cuenta en la invitación"
+                  onSecondaryAction={async () => {
+                    await logout();
+                    onReturnToInvite?.();
+                  }}
+                />
+              ) : (
+                <EmailVerificationPendingCard
+                  email={user.email}
+                  context={hasPendingOnboardingDraft ? 'onboarding' : 'access_denied'}
+                  isStaging={true}
+                  onCheckVerification={refreshCurrentUser}
+                  onVerified={hasPendingOnboardingDraft ? onContinuePendingOnboarding : undefined}
+                  secondaryActionLabel={
+                    hasPendingOnboardingDraft && onReturnToOnboarding
+                      ? 'Volver a editar mis datos'
+                      : 'Cerrar sesión'
+                  }
+                  onSecondaryAction={() =>
+                    hasPendingOnboardingDraft && onReturnToOnboarding
+                      ? handleReturnToEditOnboarding()
+                      : Promise.resolve().then(() => {
+                          onExitToLanding?.();
+                          return logout();
+                        })
+                  }
+                />
+              )}
+              {hasPendingOnboardingDraft && onExitToLanding && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onExitToLanding();
+                    void logout();
+                  }}
+                  className="w-full py-2.5 px-4 rounded-full text-xs font-semibold text-gray-500 hover:text-gray-800 transition-colors cursor-pointer"
+                >
+                  Cancelar alta y volver al inicio
+                </button>
+              )}
+              {hasPendingInvite && onCancelPendingInvite && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCancelPendingInvite();
+                    void logout();
+                  }}
+                  className="w-full py-2.5 px-4 rounded-full text-xs font-semibold text-gray-500 hover:text-gray-800 transition-colors cursor-pointer"
+                >
+                  Cancelar invitación y volver al inicio
+                </button>
+              )}
               <button
                 type="button"
-                onClick={async () => {
-                  try {
-                    await logout();
-                    await signInWithGoogle('access_denied');
-                  } catch (err) {
-                    console.error('Error switching Google account in Staging:', err);
-                  }
-                }}
+                onClick={() => void handleSwitchGoogleAccount()}
                 className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
               >
                 <GoogleIcon />
@@ -202,23 +372,42 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
                     </div>
                   </div>
                 )}
+                {isPendingOnboardingAllowlist && (
+                  <div className="pt-2 border-t border-gray-200/70 text-[11px] text-emerald-800 bg-emerald-50/80 border border-emerald-200/80 rounded-xl p-2.5 leading-relaxed">
+                    Correo verificado y borrador guardado. Apenas un administrador habilite este UID en <code className="font-mono">staging_testers</code>, el registro continuará automáticamente.
+                  </div>
+                )}
+                {isPendingInviteAllowlist && (
+                  <div className="pt-2 border-t border-gray-200/70 text-[11px] text-emerald-800 bg-emerald-50/80 border border-emerald-200/80 rounded-xl p-2.5 leading-relaxed">
+                    Correo verificado e invitación guardada. Apenas un administrador habilite este UID en <code className="font-mono">staging_testers</code>, tu incorporación al equipo continuará automáticamente.
+                  </div>
+                )}
                 <p className="text-[11px] text-gray-500 leading-relaxed pt-1">
                   El acceso a Jogo Test se gestiona de forma independiente de Producción y no realiza consultas ni lecturas sin autorización previa.
                 </p>
               </div>
 
               <div className="w-full space-y-2.5">
+                {isPendingFlowAllowlist && (
+                  <button
+                    type="button"
+                    disabled={checkingAccess}
+                    onClick={() => void handleCheckStagingAccess()}
+                    className="w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw size={16} className={checkingAccess ? 'animate-spin' : ''} />
+                    <span>{checkingAccess ? 'Verificando habilitación...' : 'Ya habilitaron mi UID · Reintentar'}</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={async () => {
-                    try {
-                      await logout();
-                      await signInWithGoogle('access_denied');
-                    } catch (err) {
-                      console.error('Error switching Google account in Staging:', err);
-                    }
-                  }}
-                  className="w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm flex items-center justify-center gap-3 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99]"
+                  onClick={() => void handleSwitchGoogleAccount()}
+                  className={
+                    isPendingFlowAllowlist
+                      ? 'w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 flex items-center justify-center gap-2.5 transition-colors cursor-pointer'
+                      : 'w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm flex items-center justify-center gap-3 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99]'
+                  }
                 >
                   <div className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0 shadow-xs">
                     <GoogleIcon />
@@ -226,15 +415,46 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
                   <span>Probar con otra cuenta Google</span>
                 </button>
 
+                {hasPendingOnboardingDraft && onReturnToOnboarding && (
+                  <button
+                    type="button"
+                    onClick={() => void handleReturnToEditOnboarding()}
+                    className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 transition-colors cursor-pointer"
+                  >
+                    Volver a editar mis datos
+                  </button>
+                )}
+
+                {hasPendingInvite && onReturnToInvite && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await logout();
+                      onReturnToInvite();
+                    }}
+                    className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 transition-colors cursor-pointer"
+                  >
+                    Usar otra cuenta en la invitación
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
-                    onExitToLanding?.();
+                    if (hasPendingInvite && onCancelPendingInvite) {
+                      onCancelPendingInvite();
+                    } else {
+                      onExitToLanding?.();
+                    }
                     void logout();
                   }}
                   className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 transition-colors cursor-pointer"
                 >
-                  Cerrar sesión
+                  {hasPendingOnboardingDraft
+                    ? 'Cancelar alta y salir'
+                    : hasPendingInvite
+                      ? 'Cancelar invitación y salir'
+                      : 'Cerrar sesión'}
                 </button>
               </div>
             </>
@@ -569,10 +789,14 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
           <button
             type="button"
             onClick={() => {
+              if (hasPendingOnboardingDraft && onReturnToOnboarding) {
+                void handleReturnToEditOnboarding();
+                return;
+              }
               onExitToLanding?.();
               void logout();
             }}
-            aria-label="Volver al inicio"
+            aria-label={hasPendingOnboardingDraft && onReturnToOnboarding ? 'Volver al registro' : 'Volver al inicio'}
             className="p-2 -ml-2 rounded-full text-gray-700 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
           >
             <ArrowLeft className="w-6 h-6" />
@@ -585,23 +809,81 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
           </div>
 
           <h1 className="text-2xl sm:text-3xl font-extrabold text-gray-900 tracking-tight mb-2">
-            Confirmá tu correo para continuar
+            {hasPendingOnboardingDraft
+              ? 'Confirmá tu correo para continuar tu alta'
+              : hasPendingInvite
+                ? 'Confirmá tu correo para unirte al equipo'
+                : 'Confirmá tu correo para continuar'}
           </h1>
           <p className="text-sm text-gray-600 leading-relaxed mb-6">
-            Tu cuenta ya fue creada, pero necesitás verificar tu dirección de correo electrónico antes de operar o crear tu complejo.
+            {hasPendingOnboardingDraft
+              ? 'Tu cuenta fue creada y los datos de tu complejo siguen guardados. Verificá tu correo para activar tu prueba gratuita de 7 días.'
+              : hasPendingInvite
+                ? 'Tu cuenta fue creada y tu invitación al equipo sigue guardada. Verificá tu correo para completar tu incorporación.'
+                : 'Tu cuenta ya fue creada, pero necesitás verificar tu dirección de correo electrónico antes de operar o crear tu complejo.'}
           </p>
 
-          <EmailVerificationPendingCard
-            email={user.email || ''}
-            context="access_denied"
-            isStaging={false}
-            onCheckVerification={refreshCurrentUser}
-            secondaryActionLabel="Volver al inicio"
-            onSecondaryAction={() => {
-              onExitToLanding?.();
-              void logout();
-            }}
-          />
+          <div className="w-full space-y-3">
+            {hasPendingInvite ? (
+              <EmailVerificationPendingCard
+                email={user.email || ''}
+                context="invite"
+                isStaging={false}
+                onCheckVerification={refreshCurrentUser}
+                onVerified={onReturnToInvite}
+                secondaryActionLabel="Cancelar invitación y volver al inicio"
+                onSecondaryAction={() =>
+                  Promise.resolve().then(() => {
+                    onCancelPendingInvite?.();
+                    return logout();
+                  })
+                }
+              />
+            ) : (
+              <EmailVerificationPendingCard
+                email={user.email || ''}
+                context={hasPendingOnboardingDraft ? 'onboarding' : 'access_denied'}
+                isStaging={false}
+                onCheckVerification={refreshCurrentUser}
+                onVerified={hasPendingOnboardingDraft ? onContinuePendingOnboarding : undefined}
+                secondaryActionLabel={
+                  hasPendingOnboardingDraft && onReturnToOnboarding
+                    ? 'Volver a editar mis datos'
+                    : 'Volver al inicio'
+                }
+                onSecondaryAction={() =>
+                  hasPendingOnboardingDraft && onReturnToOnboarding
+                    ? handleReturnToEditOnboarding()
+                    : Promise.resolve().then(() => {
+                        onExitToLanding?.();
+                        return logout();
+                      })
+                }
+              />
+            )}
+
+            {hasPendingOnboardingDraft && onExitToLanding && (
+              <button
+                type="button"
+                onClick={() => {
+                  onExitToLanding();
+                  void logout();
+                }}
+                className="w-full py-2.5 px-4 rounded-full text-xs font-semibold text-gray-500 hover:text-gray-800 transition-colors cursor-pointer"
+              >
+                Cancelar alta y volver al inicio
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleSwitchGoogleAccount()}
+              className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
+            >
+              <GoogleIcon />
+              <span>Probar con otra cuenta Google</span>
+            </button>
+          </div>
         </main>
 
         <footer className="w-full max-w-md mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-6 text-xs text-gray-500 border-t border-gray-100">
@@ -634,8 +916,14 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
       <header className="w-full max-w-xl mx-auto px-6 pt-6 sm:pt-8 flex items-center justify-start">
         <button
           type="button"
-          onClick={logout}
-          aria-label="Volver al inicio"
+          onClick={() => {
+            if (hasPendingOnboardingDraft && onReturnToOnboarding) {
+              void handleReturnToEditOnboarding();
+              return;
+            }
+            void logout();
+          }}
+          aria-label={hasPendingOnboardingDraft && onReturnToOnboarding ? 'Volver al registro' : 'Volver al inicio'}
           className="p-2 -ml-2 rounded-full text-gray-700 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
         >
           <ArrowLeft className="w-6 h-6" />
@@ -685,19 +973,22 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
             </button>
           )}
 
+          {hasPendingOnboardingDraft && onReturnToOnboarding && (
+            <button
+              type="button"
+              onClick={() => void handleReturnToEditOnboarding()}
+              className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs sm:text-sm border border-gray-200 transition-all cursor-pointer"
+            >
+              Volver a editar mis datos
+            </button>
+          )}
+
           {/* Botón redondeado con ícono de Google */}
           <button
             type="button"
-            onClick={async () => {
-              try {
-                await logout();
-                await signInWithGoogle();
-              } catch (err) {
-                console.error('Error signing in with Google:', err);
-              }
-            }}
+            onClick={() => void handleSwitchGoogleAccount()}
             className={
-              canSelfOnboard
+              canSelfOnboard || hasPendingOnboardingDraft
                 ? 'w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs sm:text-sm border border-gray-200 flex items-center justify-center gap-2.5 transition-all cursor-pointer'
                 : 'w-full py-3.5 px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-3 shadow-md shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99]'
             }
@@ -705,7 +996,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
             <div className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0 shadow-xs">
               <GoogleIcon />
             </div>
-            <span>{canSelfOnboard ? 'Probar con otra cuenta Google' : 'Inicia sesión con Google'}</span>
+            <span>{canSelfOnboard || hasPendingOnboardingDraft ? 'Probar con otra cuenta Google' : 'Inicia sesión con Google'}</span>
           </button>
         </div>
 

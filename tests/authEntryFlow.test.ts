@@ -400,3 +400,23 @@ test('9. Orden de rutas en App.tsx, cero lecturas extras en LandingAuthView y fl
     assert.equal(entryResolverSrc.includes(forbidden), false);
   }
 });
+
+test('10. Staging mantiene gate estricto de staging_testers/{uid} con continuidad explícita para onboarding y copia agnóstica de método', () => {
+  const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'App.tsx'), 'utf8');
+  const accessDeniedSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'components', 'AccessDeniedView.tsx'),
+    'utf8'
+  );
+  const onboardingSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'components', 'OnboardingComplexView.tsx'),
+    'utf8'
+  );
+
+  assert.equal(appSrc.includes('hasPendingOnboardingDraft={hasPendingOnboardingAuthSubmission()}'), true);
+  assert.equal(appSrc.includes('clearPendingOnboardingAuthFlags()'), true);
+  assert.equal(accessDeniedSrc.includes("context={hasPendingOnboardingDraft ? 'onboarding' : 'access_denied'}"), true);
+  assert.equal(accessDeniedSrc.includes('Falta habilitar tu UID en Jogo Test'), true);
+  assert.equal(accessDeniedSrc.includes('Ya habilitaron mi UID'), true);
+  assert.equal(onboardingSrc.includes('placeholder="tu@correo.com"'), true);
+  assert.equal(onboardingSrc.includes('(Google o correo y contraseña)'), true);
+});

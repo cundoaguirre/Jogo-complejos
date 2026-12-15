@@ -2,6 +2,14 @@ import type { ComplexCoordinates, ComplexLocationSource } from '../types';
 
 export type OnboardingWizardStep = 1 | 2 | 3;
 
+export type OnboardingAuthSubmissionState =
+  | 'idle'
+  | 'google_in_flight'
+  | 'email_register_in_flight'
+  | 'email_login_in_flight'
+  | 'awaiting_email_verification'
+  | 'ready_to_finalize';
+
 export interface OnboardingDraftState {
   version: 2;
   step: OnboardingWizardStep;
@@ -20,8 +28,12 @@ export interface OnboardingDraftState {
   ownerEmail: string;
   ownerPhone: string;
   pendingGoogleAuthSubmit: boolean;
+  authSubmissionState?: OnboardingAuthSubmissionState;
   authMethod?: 'google' | 'email_password';
   pendingEmailVerification?: boolean;
+  onboardingOperationId?: string;
+  completedComplexId?: string | null;
+  completedComplexName?: string | null;
   lastAuthError: string | null;
   updatedAtMs: number;
 }
@@ -35,6 +47,24 @@ export interface StorageLike {
   removeItem(key: string): void;
 }
 
+const VALID_AUTH_SUBMISSION_STATES: ReadonlySet<OnboardingAuthSubmissionState> = new Set([
+  'idle',
+  'google_in_flight',
+  'email_register_in_flight',
+  'email_login_in_flight',
+  'awaiting_email_verification',
+  'ready_to_finalize',
+]);
+
+export function createOnboardingOperationId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `onb_${crypto.randomUUID()}`;
+    }
+  } catch {}
+  return `onb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function getDefaultStorages(): StorageLike[] {
   if (typeof window === 'undefined') return [];
   const targets: StorageLike[] = [];
@@ -45,6 +75,26 @@ function getDefaultStorages(): StorageLike[] {
     if (window.localStorage) targets.push(window.localStorage);
   } catch {}
   return targets;
+}
+
+export function resolveDraftAuthSubmissionState(
+  candidate: Partial<OnboardingDraftState>
+): OnboardingAuthSubmissionState {
+  if (
+    candidate.authSubmissionState &&
+    VALID_AUTH_SUBMISSION_STATES.has(candidate.authSubmissionState)
+  ) {
+    return candidate.authSubmissionState;
+  }
+  if (candidate.pendingEmailVerification) {
+    return 'awaiting_email_verification';
+  }
+  if (candidate.pendingGoogleAuthSubmit) {
+    return candidate.authMethod === 'email_password'
+      ? 'ready_to_finalize'
+      : 'google_in_flight';
+  }
+  return 'idle';
 }
 
 export function sanitizeOnboardingDraft(
@@ -88,6 +138,30 @@ export function sanitizeOnboardingDraft(
   const authMethod: 'google' | 'email_password' =
     candidate.authMethod === 'email_password' ? 'email_password' : 'google';
 
+  const authSubmissionState = resolveDraftAuthSubmissionState(candidate);
+  const pendingEmailVerification =
+    authSubmissionState === 'awaiting_email_verification' ||
+    Boolean(candidate.pendingEmailVerification && authSubmissionState !== 'idle');
+  const pendingGoogleAuthSubmit =
+    authSubmissionState !== 'idle' || Boolean(candidate.pendingGoogleAuthSubmit);
+
+  const onboardingOperationId =
+    typeof candidate.onboardingOperationId === 'string' &&
+    candidate.onboardingOperationId.trim().length > 0
+      ? candidate.onboardingOperationId.trim()
+      : undefined;
+
+  const completedComplexId =
+    typeof candidate.completedComplexId === 'string' &&
+    candidate.completedComplexId.trim().length > 0
+      ? candidate.completedComplexId.trim()
+      : null;
+  const completedComplexName =
+    typeof candidate.completedComplexName === 'string' &&
+    candidate.completedComplexName.trim().length > 0
+      ? candidate.completedComplexName.trim()
+      : null;
+
   return {
     version: 2,
     step,
@@ -105,9 +179,13 @@ export function sanitizeOnboardingDraft(
     ownerName: typeof candidate.ownerName === 'string' ? candidate.ownerName : '',
     ownerEmail: typeof candidate.ownerEmail === 'string' ? candidate.ownerEmail : '',
     ownerPhone: typeof candidate.ownerPhone === 'string' ? candidate.ownerPhone : '',
-    pendingGoogleAuthSubmit: Boolean(candidate.pendingGoogleAuthSubmit),
+    pendingGoogleAuthSubmit,
+    authSubmissionState,
     authMethod,
-    pendingEmailVerification: Boolean(candidate.pendingEmailVerification),
+    pendingEmailVerification,
+    ...(onboardingOperationId ? { onboardingOperationId } : {}),
+    ...(completedComplexId ? { completedComplexId } : {}),
+    ...(completedComplexName ? { completedComplexName } : {}),
     lastAuthError:
       typeof candidate.lastAuthError === 'string' && candidate.lastAuthError.trim()
         ? candidate.lastAuthError
@@ -120,9 +198,19 @@ export function saveOnboardingDraft(
   draft: OnboardingDraftState,
   storages: StorageLike[] = getDefaultStorages()
 ): void {
+  const existing = loadOnboardingDraft(storages);
+  const authSubmissionState = resolveDraftAuthSubmissionState(draft);
+  const operationId =
+    (typeof draft.onboardingOperationId === 'string' && draft.onboardingOperationId.trim()) ||
+    existing?.onboardingOperationId ||
+    createOnboardingOperationId();
   const payload = JSON.stringify({
     ...draft,
     version: 2,
+    authSubmissionState,
+    pendingGoogleAuthSubmit: authSubmissionState !== 'idle' || Boolean(draft.pendingGoogleAuthSubmit),
+    pendingEmailVerification: authSubmissionState === 'awaiting_email_verification',
+    onboardingOperationId: operationId,
     updatedAtMs: Date.now(),
   });
   for (const store of storages) {
@@ -158,10 +246,74 @@ export function clearOnboardingDraft(
   }
 }
 
+export function clearPendingOnboardingAuthFlags(
+  storages: StorageLike[] = getDefaultStorages(),
+  nowMs: number = Date.now()
+): void {
+  const existing = loadOnboardingDraft(storages, nowMs);
+  if (!existing) return;
+  saveOnboardingDraft(
+    {
+      ...existing,
+      authSubmissionState: 'idle',
+      pendingGoogleAuthSubmit: false,
+      pendingEmailVerification: false,
+      lastAuthError: null,
+      updatedAtMs: nowMs,
+    },
+    storages
+  );
+}
+
+export function prepareOnboardingDraftForEdit(
+  targetStep: OnboardingWizardStep = 2,
+  storages: StorageLike[] = getDefaultStorages(),
+  nowMs: number = Date.now()
+): OnboardingDraftState | null {
+  const existing = loadOnboardingDraft(storages, nowMs);
+  if (!existing) return null;
+  const updated: OnboardingDraftState = {
+    ...existing,
+    step: targetStep,
+    authSubmissionState: 'idle',
+    pendingGoogleAuthSubmit: false,
+    pendingEmailVerification: false,
+    lastAuthError: null,
+    updatedAtMs: nowMs,
+  };
+  saveOnboardingDraft(updated, storages);
+  return loadOnboardingDraft(storages, nowMs);
+}
+
+export function markOnboardingDraftCompleted(
+  complexId: string,
+  complexName: string,
+  storages: StorageLike[] = getDefaultStorages(),
+  nowMs: number = Date.now()
+): void {
+  const existing = loadOnboardingDraft(storages, nowMs);
+  if (!existing) return;
+  saveOnboardingDraft(
+    {
+      ...existing,
+      authSubmissionState: 'idle',
+      pendingGoogleAuthSubmit: false,
+      pendingEmailVerification: false,
+      completedComplexId: complexId,
+      completedComplexName: complexName,
+      lastAuthError: null,
+      updatedAtMs: nowMs,
+    },
+    storages
+  );
+}
+
 export function hasPendingOnboardingAuthSubmission(
   storages: StorageLike[] = getDefaultStorages(),
   nowMs: number = Date.now()
 ): boolean {
   const draft = loadOnboardingDraft(storages, nowMs);
-  return Boolean(draft?.pendingGoogleAuthSubmit);
+  if (!draft || draft.completedComplexId) return false;
+  const state = resolveDraftAuthSubmissionState(draft);
+  return state !== 'idle';
 }

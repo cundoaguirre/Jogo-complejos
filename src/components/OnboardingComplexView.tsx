@@ -31,6 +31,7 @@ import {
   type GeoCoordinates,
 } from '../lib/geolocationTimezone';
 import {
+  ONBOARDING_TRIAL_DURATION_MS,
   createSelfServiceComplexOnboarding,
   validateComplexOnboardingStep1,
   validateComplexOnboardingStep2,
@@ -39,12 +40,18 @@ import {
   type CreateSelfServiceComplexResult,
   type OnboardingValidationErrors,
 } from '../lib/complexOnboarding';
-import { refreshEmailVerificationStatus } from '../lib/authService';
+import { refreshEmailVerificationStatus, type EmailRegisterOutcome } from '../lib/authService';
 import { classifyUserAuthProvider } from '../lib/authValidation';
 import {
+  ONBOARDING_DRAFT_STORAGE_KEY,
   clearOnboardingDraft,
+  createOnboardingOperationId,
   loadOnboardingDraft,
+  markOnboardingDraftCompleted,
+  resolveDraftAuthSubmissionState,
+  sanitizeOnboardingDraft,
   saveOnboardingDraft,
+  type OnboardingAuthSubmissionState,
   type OnboardingWizardStep,
 } from '../lib/onboardingDraftStorage';
 import { hasAccountAssociatedComplex } from '../lib/authEntryResolution';
@@ -87,10 +94,18 @@ interface OnboardingComplexViewProps {
   hasExistingAccess?: boolean;
   onAuthenticateWithGoogle: () => Promise<FirebaseUser | null>;
   onRefreshAuthUser?: () => Promise<FirebaseUser | null>;
-  onLogout: () => Promise<void>;
+  onLogout: (options?: { preserveOnboardingDraft?: boolean }) => Promise<void>;
   onClearAuthError?: () => void;
   onCancel: () => void;
   onSuccess: (result: CreateSelfServiceComplexResult) => Promise<void> | void;
+  createComplexFn?: typeof createSelfServiceComplexOnboarding;
+  registerWithEmailFn?: (params: {
+    email: string;
+    password: string;
+    confirmPassword: string;
+    expectedEmail?: string;
+    displayName?: string;
+  }) => Promise<EmailRegisterOutcome>;
 }
 
 const STEP_META: Array<{ id: OnboardingWizardStep; label: string }> = [
@@ -114,8 +129,13 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   onClearAuthError,
   onCancel,
   onSuccess,
+  createComplexFn = createSelfServiceComplexOnboarding,
+  registerWithEmailFn,
 }) => {
   const initialDraft = useMemo(() => loadOnboardingDraft(), []);
+  const [onboardingOperationId] = useState<string>(
+    () => initialDraft?.onboardingOperationId || createOnboardingOperationId()
+  );
 
   const [step, setStep] = useState<OnboardingWizardStep>(() => initialDraft?.step || 1);
 
@@ -155,35 +175,49 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   );
   const [ownerPhone, setOwnerPhone] = useState(() => initialDraft?.ownerPhone || '');
 
-  // Estado de validación, persistencia de intento Auth y envío transaccional
+  // Máquina de estado explícita para intento Auth + verificación + envío transaccional
   const [fieldErrors, setFieldErrors] = useState<OnboardingValidationErrors>({});
   const [submitError, setSubmitError] = useState<string | null>(
     () => initialDraft?.lastAuthError || null
   );
-  const [pendingGoogleAuthSubmit, setPendingGoogleAuthSubmit] = useState<boolean>(
-    () => initialDraft?.pendingGoogleAuthSubmit || false
+  const [authSubmissionState, setAuthSubmissionState] = useState<OnboardingAuthSubmissionState>(() =>
+    initialDraft ? resolveDraftAuthSubmissionState(initialDraft) : 'idle'
   );
   const [selectedAuthMethod, setSelectedAuthMethod] = useState<'google' | 'email_password'>(
     () => initialDraft?.authMethod || 'google'
   );
   const [showEmailRegisterSection, setShowEmailRegisterSection] = useState<boolean>(
-    () => initialDraft?.authMethod === 'email_password' && !initialDraft?.pendingEmailVerification
+    () =>
+      initialDraft?.authMethod === 'email_password' &&
+      resolveDraftAuthSubmissionState(initialDraft) !== 'awaiting_email_verification'
   );
-  const [pendingEmailVerification, setPendingEmailVerification] = useState<boolean>(
-    () => Boolean(initialDraft?.pendingEmailVerification)
-  );
+  const [sessionFallbackUser, setSessionFallbackUser] = useState<FirebaseUser | null>(null);
   const [verificationEmailMeta, setVerificationEmailMeta] = useState<{
     sent: boolean;
     error: string | null;
   }>({ sent: true, error: null });
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const effectiveUser = user || sessionFallbackUser;
+  const hasPendingAuthSubmission = authSubmissionState !== 'idle';
+  const pendingEmailVerification = authSubmissionState === 'awaiting_email_verification';
+
   const geocodeTimerRef = useRef<number | null>(null);
   const geocodeAbortRef = useRef<AbortController | null>(null);
   const completionLockRef = useRef(false);
+  const completionResolvedRef = useRef(false);
+  const inFlightEmailAuthRef = useRef(false);
+
+  // Sincronizar fallback local si ya llegó user desde onAuthStateChanged
+  useEffect(() => {
+    if (user && sessionFallbackUser && user.uid === sessionFallbackUser.uid) {
+      setSessionFallbackUser(null);
+    }
+  }, [user, sessionFallbackUser]);
 
   // Guardar borrador continuamente para sobrevivir a recargas, redirecciones y reintentos
   useEffect(() => {
+    if (completionResolvedRef.current) return;
     saveOnboardingDraft({
       version: 2,
       step,
@@ -201,9 +235,11 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       ownerName,
       ownerEmail,
       ownerPhone,
-      pendingGoogleAuthSubmit,
+      pendingGoogleAuthSubmit: hasPendingAuthSubmission,
+      authSubmissionState,
       authMethod: selectedAuthMethod,
       pendingEmailVerification,
+      onboardingOperationId,
       lastAuthError: submitError,
       updatedAtMs: Date.now(),
     });
@@ -223,9 +259,11 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     ownerName,
     ownerEmail,
     ownerPhone,
-    pendingGoogleAuthSubmit,
+    hasPendingAuthSubmission,
+    authSubmissionState,
     selectedAuthMethod,
     pendingEmailVerification,
+    onboardingOperationId,
     submitError,
   ]);
 
@@ -253,7 +291,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
 
   const prodAccountBlocked =
     environment === 'production' &&
-    Boolean(user) &&
+    Boolean(effectiveUser) &&
     !authLoading &&
     hasAccountAssociatedComplex({
       hasAccess: hasExistingAccess,
@@ -261,6 +299,14 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       collaboratorData,
       expiredTrialComplex,
     });
+
+  const selfServiceAlreadyConsumedElsewhere = Boolean(
+    effectiveUser &&
+      !authLoading &&
+      collaboratorData?.selfServiceOnboardingConsumed === true &&
+      (collaboratorData as (CollaboratorProfile & { selfServiceOperationId?: string }) | null)
+        ?.selfServiceOperationId !== onboardingOperationId
+  );
 
   const runReverseGeocoding = useCallback(async (coords: GeoCoordinates) => {
     if (geocodeAbortRef.current) {
@@ -439,7 +485,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   };
 
   const handlePrevStep = () => {
-    if (isSubmitting || pendingGoogleAuthSubmit) return;
+    if (isSubmitting || hasPendingAuthSubmission) return;
     setSubmitError(null);
     onClearAuthError?.();
     setFieldErrors({});
@@ -456,7 +502,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       authenticatedUser: FirebaseUser,
       authMethodOverride?: 'google' | 'email_password'
     ) => {
-      if (completionLockRef.current) return;
+      if (completionLockRef.current || completionResolvedRef.current) return;
       completionLockRef.current = true;
       setIsSubmitting(true);
 
@@ -471,14 +517,14 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         const s1 = validateComplexOnboardingStep1(input);
         if (Object.keys(s1).length > 0) {
           setFieldErrors(s1);
-          setPendingGoogleAuthSubmit(false);
+          setAuthSubmissionState('idle');
           setStep(1);
           return;
         }
         const s2 = validateComplexOnboardingStep2(input);
         if (Object.keys(s2).length > 0) {
           setFieldErrors(s2);
-          setPendingGoogleAuthSubmit(false);
+          setAuthSubmissionState('idle');
           setStep(2);
           return;
         }
@@ -495,39 +541,36 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
             effectiveMethod === 'email_password'
           ) {
             setSelectedAuthMethod('email_password');
-            setPendingEmailVerification(true);
             setShowEmailRegisterSection(false);
-            setPendingGoogleAuthSubmit(true);
+            setSessionFallbackUser(authenticatedUser);
+            setAuthSubmissionState('awaiting_email_verification');
             return;
           }
           const msg =
             identityCheck.message ||
             'Tu cuenta no coincide con el correo electrónico declarado o aún no está verificada.';
-          setPendingGoogleAuthSubmit(false);
-          setPendingEmailVerification(false);
+          setAuthSubmissionState('idle');
+          setSessionFallbackUser(null);
           setSubmitError(msg);
-          await onLogout();
+          await onLogout({ preserveOnboardingDraft: true });
           return;
         }
 
         // 2. Verificar autorización de Staging (staging_testers/{uid})
         if (environment === 'staging' && environmentAccessStatus !== 'authorized') {
-          setPendingGoogleAuthSubmit(false);
+          setAuthSubmissionState('ready_to_finalize');
           return;
         }
 
-        // 3. En Producción, impedir crear un segundo complejo o segundo trial si ya posee complejo/alta previa
+        // 3. Impedir segundo complejo autónomo si la cuenta ya consumió otra operación distinta
+        const consumedOpId = (
+          collaboratorData as (CollaboratorProfile & { selfServiceOperationId?: string }) | null
+        )?.selfServiceOperationId;
         if (
-          environment === 'production' &&
-          hasAccountAssociatedComplex({
-            hasAccess: hasExistingAccess,
-            activeComplexId: hasExistingAccess ? 'existing' : null,
-            collaboratorData,
-            expiredTrialComplex,
-          })
+          collaboratorData?.selfServiceOnboardingConsumed === true &&
+          consumedOpId !== onboardingOperationId
         ) {
-          setPendingGoogleAuthSubmit(false);
-          setPendingEmailVerification(false);
+          setAuthSubmissionState('idle');
           clearOnboardingDraft();
           setSubmitError(
             'Esta cuenta ya tiene un complejo asociado o realizó el alta autónoma con prueba gratuita.'
@@ -535,19 +578,44 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
           return;
         }
 
-        // 4. Ejecutar servicio transaccional existente (complejo + member owner + collaborator + trial 7 días)
-        const result = await createSelfServiceComplexOnboarding(
+        // En Producción también bloquear si ya posee otro complejo/membresía previa
+        if (
+          environment === 'production' &&
+          hasAccountAssociatedComplex({
+            hasAccess: hasExistingAccess,
+            activeComplexId: hasExistingAccess ? 'existing' : null,
+            collaboratorData,
+            expiredTrialComplex,
+          }) &&
+          !(
+            collaboratorData?.selfServiceOnboardingConsumed === true &&
+            consumedOpId === onboardingOperationId
+          )
+        ) {
+          setAuthSubmissionState('idle');
+          clearOnboardingDraft();
+          setSubmitError(
+            'Esta cuenta ya tiene un complejo asociado o realizó el alta autónoma con prueba gratuita.'
+          );
+          return;
+        }
+
+        // 4. Ejecutar servicio transaccional idempotente por onboardingOperationId
+        const result = await createComplexFn(
           authenticatedUser,
           input,
           environment,
-          effectiveMethod
+          effectiveMethod,
+          { operationId: onboardingOperationId }
         );
-        setPendingGoogleAuthSubmit(false);
-        setPendingEmailVerification(false);
+        completionResolvedRef.current = true;
+        setAuthSubmissionState('idle');
+        setSessionFallbackUser(null);
+        markOnboardingDraftCompleted(result.complexId, result.complexName);
         clearOnboardingDraft();
         await onSuccess(result);
       } catch (err: any) {
-        setPendingGoogleAuthSubmit(false);
+        setAuthSubmissionState('idle');
         const code = String(err?.code || '').toLowerCase();
         if (code.includes('permission-denied')) {
           setSubmitError(
@@ -566,53 +634,140 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     [
       buildInputObject,
       collaboratorData,
+      createComplexFn,
       environment,
       environmentAccessStatus,
       expiredTrialComplex,
       hasExistingAccess,
+      onboardingOperationId,
       onLogout,
       onSuccess,
       selectedAuthMethod,
     ]
   );
 
+  // Sincronización entre pestañas via Broadcast/localStorage y snapshot de collaboratorData
+  useEffect(() => {
+    const resolveFromCrossTab = (complexId: string, complexName?: string | null) => {
+      if (completionResolvedRef.current) return;
+      completionResolvedRef.current = true;
+      setAuthSubmissionState('idle');
+      setSessionFallbackUser(null);
+      clearOnboardingDraft();
+      void onSuccess({
+        complexId,
+        complexName: complexName || name.trim() || 'Tu complejo',
+        timeZone,
+        trialEndsAtMs: Date.now() + ONBOARDING_TRIAL_DURATION_MS,
+        alreadyCompleted: true,
+      });
+    };
+
+    const colabWithOp = collaboratorData as
+      | (CollaboratorProfile & { selfServiceOperationId?: string })
+      | null
+      | undefined;
+    if (
+      colabWithOp?.selfServiceOnboardingConsumed === true &&
+      colabWithOp.selfServiceComplexId &&
+      colabWithOp.selfServiceOperationId === onboardingOperationId
+    ) {
+      const matchedName = colabWithOp.memberships?.find(
+        (m) => m.complexId === colabWithOp.selfServiceComplexId
+      )?.complexName;
+      resolveFromCrossTab(colabWithOp.selfServiceComplexId, matchedName);
+      return;
+    }
+
+    if (typeof window === 'undefined') return;
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key !== ONBOARDING_DRAFT_STORAGE_KEY || !event.newValue) return;
+      try {
+        const parsed = sanitizeOnboardingDraft(JSON.parse(event.newValue));
+        if (
+          parsed?.completedComplexId &&
+          parsed.onboardingOperationId === onboardingOperationId
+        ) {
+          resolveFromCrossTab(parsed.completedComplexId, parsed.completedComplexName);
+        }
+      } catch {}
+    };
+
+    window.addEventListener('storage', handleStorageChange);
+    return () => window.removeEventListener('storage', handleStorageChange);
+  }, [collaboratorData, name, onboardingOperationId, onSuccess, timeZone]);
+
   const handleRefreshVerification = useCallback(async (): Promise<FirebaseUser | null> => {
     if (onRefreshAuthUser) {
       return onRefreshAuthUser();
     }
-    const outcome = await refreshEmailVerificationStatus(user);
+    const targetUser = effectiveUser;
+    const outcome = await refreshEmailVerificationStatus(targetUser);
     if (outcome.status === 'verified' || outcome.status === 'pending') {
       return outcome.user;
     }
-    return user;
-  }, [onRefreshAuthUser, user]);
+    return targetUser;
+  }, [onRefreshAuthUser, effectiveUser]);
 
-  // Si un redirect de Google falla al volver sin usuario, desbloquear estado pendiente
+  // Limpiar estados pendientes huérfanos sin romper solicitudes activas en vuelo
   useEffect(() => {
-    if (pendingGoogleAuthSubmit && !user && !authLoading && authError) {
-      setPendingGoogleAuthSubmit(false);
+    if (authSubmissionState === 'idle') return;
+    if (authLoading) return;
+    if (effectiveUser) return;
+
+    if (
+      authSubmissionState === 'email_register_in_flight' ||
+      authSubmissionState === 'email_login_in_flight'
+    ) {
+      if (inFlightEmailAuthRef.current) return;
+      setAuthSubmissionState('idle');
+      return;
     }
-  }, [pendingGoogleAuthSubmit, user, authLoading, authError]);
+
+    if (authSubmissionState === 'google_in_flight') {
+      if (authError || !effectiveUser) {
+        setAuthSubmissionState('idle');
+      }
+      return;
+    }
+
+    if (
+      authSubmissionState === 'awaiting_email_verification' ||
+      authSubmissionState === 'ready_to_finalize'
+    ) {
+      setAuthSubmissionState('idle');
+    }
+  }, [authSubmissionState, effectiveUser, authLoading, authError]);
 
   // Efecto reactivo que completa el alta cuando Auth + verificación terminan (incluye recargas/redirecciones)
   useEffect(() => {
-    if (!pendingGoogleAuthSubmit) return;
-    if (!user) return;
+    if (
+      authSubmissionState !== 'google_in_flight' &&
+      authSubmissionState !== 'awaiting_email_verification' &&
+      authSubmissionState !== 'ready_to_finalize'
+    ) {
+      return;
+    }
+    if (!effectiveUser) return;
     if (authLoading) return;
 
     const inferredMethod =
-      classifyUserAuthProvider(user) === 'password' ? 'email_password' : selectedAuthMethod;
+      classifyUserAuthProvider(effectiveUser) === 'password'
+        ? 'email_password'
+        : selectedAuthMethod;
 
-    if (inferredMethod === 'email_password' && user.emailVerified !== true) {
-      setPendingEmailVerification(true);
+    if (inferredMethod === 'email_password' && effectiveUser.emailVerified !== true) {
+      if (authSubmissionState !== 'awaiting_email_verification') {
+        setAuthSubmissionState('awaiting_email_verification');
+      }
       return;
     }
 
     if (environment === 'staging' && environmentAccessStatus !== 'authorized') return;
-    void finalizeAuthenticatedRegistration(user, inferredMethod);
+    void finalizeAuthenticatedRegistration(effectiveUser, inferredMethod);
   }, [
-    pendingGoogleAuthSubmit,
-    user,
+    authSubmissionState,
+    effectiveUser,
     authLoading,
     environment,
     environmentAccessStatus,
@@ -621,12 +776,11 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   ]);
 
   const handleContinueWithGoogleClick = async () => {
-    if (isSubmitting || pendingGoogleAuthSubmit) return;
+    if (isSubmitting || hasPendingAuthSubmission) return;
     setSubmitError(null);
     onClearAuthError?.();
     setSelectedAuthMethod('google');
     setShowEmailRegisterSection(false);
-    setPendingEmailVerification(false);
 
     const input = buildInputObject();
     const s1 = validateComplexOnboardingStep1(input);
@@ -644,31 +798,35 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
 
     // Si ya hay un usuario conectado con otro correo distinto al declarado, cerramos sesión antes de pedir Google Auth
     if (
-      user &&
-      (user.email || '').trim().toLowerCase() !== input.ownerEmail.trim().toLowerCase()
+      effectiveUser &&
+      (effectiveUser.email || '').trim().toLowerCase() !== input.ownerEmail.trim().toLowerCase()
     ) {
-      await onLogout();
+      setSessionFallbackUser(null);
+      await onLogout({ preserveOnboardingDraft: true });
     }
 
     // Si ya venía autenticado con el mismo correo verificado (ej. desde AccessDeniedView), completar directo
     if (
-      user &&
-      user.emailVerified === true &&
-      (user.email || '').trim().toLowerCase() === input.ownerEmail.trim().toLowerCase()
+      effectiveUser &&
+      effectiveUser.emailVerified === true &&
+      (effectiveUser.email || '').trim().toLowerCase() === input.ownerEmail.trim().toLowerCase()
     ) {
-      setPendingGoogleAuthSubmit(true);
+      setAuthSubmissionState('ready_to_finalize');
       return;
     }
 
-    setPendingGoogleAuthSubmit(true);
+    setAuthSubmissionState('google_in_flight');
     const signedInUser = await onAuthenticateWithGoogle();
     if (!signedInUser) {
       // Cancelación, redirección o cierre del popup: conservamos todos los datos para reintentar o continuar tras volver
-      setPendingGoogleAuthSubmit(false);
+      setAuthSubmissionState('idle');
+    } else {
+      setSessionFallbackUser(signedInUser);
+      setAuthSubmissionState('ready_to_finalize');
     }
   };
 
-  if (prodAccountBlocked && !pendingGoogleAuthSubmit) {
+  if ((prodAccountBlocked || selfServiceAlreadyConsumedElsewhere) && !hasPendingAuthSubmission) {
     return (
       <div className="min-h-[100dvh] w-full bg-[#F6F8F7] dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
         <header className="w-full max-w-2xl mx-auto px-4 sm:px-6 pt-5 pb-3 flex items-center justify-between">
@@ -732,7 +890,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         <button
           type="button"
           onClick={handlePrevStep}
-          disabled={isSubmitting || pendingGoogleAuthSubmit}
+          disabled={isSubmitting || hasPendingAuthSubmission}
           className="min-h-[44px] px-3 -ml-2 inline-flex items-center gap-2 rounded-full text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
         >
           <ArrowLeft className="w-5 h-5" />
@@ -1136,12 +1294,12 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                         setOwnerEmail(e.target.value);
                         if (fieldErrors.ownerEmail) setFieldErrors((p) => ({ ...p, ownerEmail: undefined }));
                       }}
-                      placeholder="tu@gmail.com"
+                      placeholder="tu@correo.com"
                       className="w-full min-h-[48px] pl-10 pr-4 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#129D44]/40 focus:border-[#129D44]"
                     />
                   </div>
                   <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
-                    Usá el mismo correo de la cuenta Google con la que vas a confirmar el alta.
+                    Usá el mismo correo con el que vas a confirmar el alta (Google o correo y contraseña).
                   </p>
                   {fieldErrors.ownerEmail && (
                     <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">
@@ -1288,27 +1446,26 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                 </div>
               )}
 
-              {user && user.emailVerified !== true ? (
+              {effectiveUser && effectiveUser.emailVerified !== true ? (
                 <EmailVerificationPendingCard
-                  email={user.email || ownerEmail}
+                  email={effectiveUser.email || ownerEmail}
                   initialEmailSent={verificationEmailMeta.sent}
                   initialVerificationError={verificationEmailMeta.error}
                   context="onboarding"
                   isStaging={environment === 'staging'}
                   onCheckVerification={handleRefreshVerification}
                   onVerified={(verifiedUser) => {
-                    setPendingEmailVerification(false);
+                    setSessionFallbackUser(verifiedUser);
                     setSelectedAuthMethod('email_password');
-                    if (verifiedUser.email) {
-                      setOwnerEmail(verifiedUser.email);
-                    }
+                    setAuthSubmissionState('ready_to_finalize');
                     void finalizeAuthenticatedRegistration(verifiedUser, 'email_password');
                   }}
                   onSecondaryAction={async () => {
-                    setPendingEmailVerification(false);
-                    setPendingGoogleAuthSubmit(false);
+                    inFlightEmailAuthRef.current = false;
+                    setSessionFallbackUser(null);
+                    setAuthSubmissionState('idle');
                     setShowEmailRegisterSection(true);
-                    await onLogout();
+                    await onLogout({ preserveOnboardingDraft: true });
                   }}
                 />
               ) : showEmailRegisterSection ? (
@@ -1316,55 +1473,54 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                   declaredEmail={ownerEmail}
                   ownerName={ownerName}
                   disabled={isSubmitting}
-                  onSyncDeclaredEmail={(nextEmail) => {
-                    setOwnerEmail(nextEmail);
-                    setFieldErrors((p) => ({ ...p, ownerEmail: undefined }));
-                  }}
+                  registerFn={registerWithEmailFn}
                   onEditOwnerData={() => {
+                    inFlightEmailAuthRef.current = false;
+                    setAuthSubmissionState('idle');
                     setSubmitError(null);
                     setStep(2);
                   }}
                   onBeforeCreateAccount={() => {
+                    inFlightEmailAuthRef.current = true;
                     setSubmitError(null);
                     onClearAuthError?.();
                     setSelectedAuthMethod('email_password');
-                    setPendingGoogleAuthSubmit(true);
+                    setAuthSubmissionState('email_register_in_flight');
+                  }}
+                  onAuthRequestError={() => {
+                    inFlightEmailAuthRef.current = false;
+                    setAuthSubmissionState('idle');
                   }}
                   onRegisteredPendingVerification={({
                     user: registeredUser,
                     verificationEmailSent,
                     verificationError,
                   }) => {
+                    inFlightEmailAuthRef.current = false;
                     setVerificationEmailMeta({
                       sent: verificationEmailSent,
                       error: verificationError || null,
                     });
-                    if (registeredUser.email) {
-                      setOwnerEmail(registeredUser.email);
-                    }
-                    setPendingEmailVerification(true);
+                    setSessionFallbackUser(registeredUser);
                     setShowEmailRegisterSection(false);
-                    setPendingGoogleAuthSubmit(true);
+                    setAuthSubmissionState('awaiting_email_verification');
                   }}
                   onSignedInExistingUser={(signedUser) => {
-                    if (signedUser.email) {
-                      setOwnerEmail(signedUser.email);
-                    }
+                    inFlightEmailAuthRef.current = false;
+                    setSessionFallbackUser(signedUser);
+                    setShowEmailRegisterSection(false);
                     if (signedUser.emailVerified !== true) {
-                      setPendingEmailVerification(true);
-                      setShowEmailRegisterSection(false);
-                      setPendingGoogleAuthSubmit(true);
+                      setAuthSubmissionState('awaiting_email_verification');
                     } else {
-                      setPendingEmailVerification(false);
-                      setShowEmailRegisterSection(false);
-                      setPendingGoogleAuthSubmit(true);
+                      setAuthSubmissionState('ready_to_finalize');
                       void finalizeAuthenticatedRegistration(signedUser, 'email_password');
                     }
                   }}
                   onCancelSection={() => {
+                    inFlightEmailAuthRef.current = false;
                     setSelectedAuthMethod('google');
                     setShowEmailRegisterSection(false);
-                    setPendingGoogleAuthSubmit(false);
+                    setAuthSubmissionState('idle');
                   }}
                 />
               ) : (
@@ -1372,11 +1528,11 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                   <button
                     type="button"
                     data-onboarding-submit="google"
-                    disabled={isSubmitting || pendingGoogleAuthSubmit}
+                    disabled={isSubmitting || hasPendingAuthSubmission}
                     onClick={() => void handleContinueWithGoogleClick()}
                     className="w-full min-h-[52px] px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-3 shadow-lg shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed"
                   >
-                    {isSubmitting || pendingGoogleAuthSubmit ? (
+                    {isSubmitting || hasPendingAuthSubmission ? (
                       <>
                         <Loader2 className="w-5 h-5 animate-spin shrink-0" />
                         <span>Verificando cuenta y creando complejo...</span>
@@ -1394,7 +1550,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                   <button
                     type="button"
                     data-onboarding-submit="email-password-open"
-                    disabled={isSubmitting || pendingGoogleAuthSubmit}
+                    disabled={isSubmitting || hasPendingAuthSubmission}
                     onClick={() => {
                       setSubmitError(null);
                       onClearAuthError?.();

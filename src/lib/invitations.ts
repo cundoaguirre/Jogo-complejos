@@ -28,6 +28,28 @@ export interface InvitationValidationResult {
   complexId?: string;
 }
 
+export interface InviteClaimProfileInput {
+  firstName?: string;
+  lastName?: string;
+  email?: string;
+  phone?: string;
+}
+
+export interface ClaimSaasInvitationOptions {
+  knownInviteDocId?: string;
+  profile?: InviteClaimProfileInput;
+  requireVerifiedEmail?: boolean;
+  environment?: 'staging' | 'production';
+}
+
+export interface ClaimSaasInvitationResult {
+  success: boolean;
+  complexId: string;
+  complexName: string;
+  role?: 'owner' | 'manager' | 'staff' | string;
+  isMemberInvite?: boolean;
+}
+
 export const DEFAULT_PUBLIC_APP_URL = 'https://jogo-complejos.vercel.app';
 
 function normalizeOriginUrl(raw?: string | null): string {
@@ -157,6 +179,9 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
     return { valid: false, reason: 'not_found' };
   }
 
+  const effectiveEnv: 'staging' | 'production' =
+    FIREBASE_ENVIRONMENT === 'staging' ? 'staging' : 'production';
+
   // Handle reusable member invitation links: member-{complexId}-{token}
   if (cleanToken.startsWith('member-')) {
     const rest = cleanToken.slice('member-'.length);
@@ -166,6 +191,9 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
     }
     const complexId = rest.slice(0, lastDash);
     const inviteToken = rest.slice(lastDash + 1);
+    if (!complexId || !inviteToken) {
+      return { valid: false, reason: 'not_found' };
+    }
 
     try {
       const compSnap = await instrumentedGetDoc(doc(db, 'complejos', complexId), {
@@ -186,7 +214,20 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
           valid: false, 
           reason: 'revoked', 
           complexName: compName,
+          complexId,
+          isMemberInvite: true,
           errorMessage: 'El enlace de invitación para este complejo fue pausado o restablecido.' 
+        };
+      }
+
+      if (!isComplexCommerciallyAuthorized(cData, Date.now(), effectiveEnv)) {
+        return {
+          valid: false,
+          reason: 'revoked',
+          complexName: compName,
+          complexId,
+          isMemberInvite: true,
+          errorMessage: 'Este complejo no se encuentra activo actualmente para incorporar nuevos miembros.',
         };
       }
 
@@ -265,11 +306,11 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
     };
 
     if (inv.status === 'claimed') {
-      return { valid: false, reason: 'claimed', invitation: inv, documentId };
+      return { valid: false, reason: 'claimed', invitation: inv, documentId, complexId: inv.complexId, complexName: inv.complexName };
     }
 
     if (inv.status === 'revoked') {
-      return { valid: false, reason: 'revoked', invitation: inv, documentId };
+      return { valid: false, reason: 'revoked', invitation: inv, documentId, complexId: inv.complexId, complexName: inv.complexName };
     }
 
     // Check expiration
@@ -286,11 +327,11 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
     }
 
     if (expiresMs && expiresMs <= now) {
-      return { valid: false, reason: 'expired', invitation: inv, documentId };
+      return { valid: false, reason: 'expired', invitation: inv, documentId, complexId: inv.complexId, complexName: inv.complexName };
     }
 
     if (inv.status !== 'pending') {
-      return { valid: false, reason: 'revoked', invitation: inv, documentId };
+      return { valid: false, reason: 'revoked', invitation: inv, documentId, complexId: inv.complexId, complexName: inv.complexName };
     }
 
     // Fetch complex name
@@ -317,6 +358,7 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
       valid: true,
       invitation: inv,
       documentId,
+      complexId: inv.complexId,
       complexName
     };
   } catch (err: any) {
@@ -330,14 +372,17 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
 }
 
 /**
- * Claims a SaaS invitation atomically.
- * Prevents race conditions and preserves existing user memberships.
+ * Claims a SaaS invitation or reusable member link atomically via runTransaction.
+ * Prevents race conditions, enforces role integrity, stores personal profile on
+ * collaborators/{uid} without altering existing account emails or complex info,
+ * and preserves existing user memberships.
  */
 export async function claimSaasInvitation(
   token: string, 
   user: FirebaseUser,
-  knownInviteDocId?: string
-): Promise<{ success: boolean; complexId: string; complexName: string }> {
+  knownInviteDocIdOrOptions?: string | ClaimSaasInvitationOptions,
+  maybeOptions?: ClaimSaasInvitationOptions
+): Promise<ClaimSaasInvitationResult> {
   const cleanToken = token.trim();
   if (!cleanToken) {
     throw new Error('Token de invitación inválido.');
@@ -345,6 +390,32 @@ export async function claimSaasInvitation(
   if (!user || !user.uid) {
     throw new Error('Usuario no autenticado.');
   }
+
+  const options: ClaimSaasInvitationOptions =
+    typeof knownInviteDocIdOrOptions === 'string'
+      ? { knownInviteDocId: knownInviteDocIdOrOptions, ...(maybeOptions || {}) }
+      : { ...(knownInviteDocIdOrOptions || {}), ...(maybeOptions || {}) };
+
+  const knownInviteDocId = options.knownInviteDocId;
+  const profile = options.profile;
+  const effectiveEnv: 'staging' | 'production' =
+    options.environment ?? (FIREBASE_ENVIRONMENT === 'staging' ? 'staging' : 'production');
+
+  if (options.requireVerifiedEmail && user.emailVerified !== true) {
+    throw new Error('Debés verificar tu correo electrónico antes de completar el acceso al complejo.');
+  }
+
+  const cleanUserEmail = (user.email || '').trim().toLowerCase();
+  const cleanDeclaredEmail = (profile?.email || '').trim().toLowerCase();
+  if (cleanDeclaredEmail && cleanUserEmail && cleanDeclaredEmail !== cleanUserEmail) {
+    throw new Error(
+      `El correo ingresado (${profile?.email?.trim()}) no coincide con tu cuenta autenticada (${user.email}).`
+    );
+  }
+
+  const cleanFirstNameInput = (profile?.firstName || '').trim();
+  const cleanLastNameInput = (profile?.lastName || '').trim();
+  const cleanPhoneInput = (profile?.phone || '').trim();
 
   // Handle reusable member invitation claim: member-{complexId}-{token}
   if (cleanToken.startsWith('member-')) {
@@ -355,169 +426,154 @@ export async function claimSaasInvitation(
     }
     const complexId = rest.slice(0, lastDash);
     const inviteToken = rest.slice(lastDash + 1);
-
-    const compSnap = await instrumentedGetDoc(doc(db, 'complejos', complexId), {
-      module: 'invitations',
-      operation: 'claim_member_invite_complex',
-      collection: 'complejos',
-      complexId,
-      getDocImpl: getDoc,
-    });
-    if (!compSnap.exists()) {
-      throw new Error('El complejo no existe.');
-    }
-    const cData = compSnap.data();
-    if (!cData.memberInviteEnabled || cData.memberInviteToken !== inviteToken) {
-      throw new Error('Este enlace de invitación ya no está activo.');
+    if (!complexId || !inviteToken) {
+      throw new Error('Token de invitación a miembros inválido.');
     }
 
-    const compName = cData.name || cData.company || 'Mi Complejo';
-
-    // 1. Register member in subcollection preserving existing owner/manager/staff doc
+    const complexRef = doc(db, 'complejos', complexId);
     const memberRef = doc(db, 'complejos', complexId, 'members', user.uid);
-    let resolvedMemberRole: 'owner' | 'manager' | 'staff' = 'staff';
-    let memberAlreadyExists = false;
-    try {
-      const existingMember = await instrumentedGetDoc(memberRef, {
-        module: 'invitations',
-        operation: 'claim_member_invite_existing_member',
-        collection: 'members',
-        complexId,
-        getDocImpl: getDoc,
-      });
-      if (existingMember.exists()) {
-        memberAlreadyExists = true;
-        const existingRole = (existingMember.data()?.role || '').toString().toLowerCase().trim();
+    const colabRef = doc(db, 'collaborators', user.uid);
+
+    const txResult = await runTransaction(db, async (transaction) => {
+      // All reads executed first inside atomic transaction (3 doc reads)
+      const [compSnap, memberSnap, colabSnap] = await Promise.all([
+        transaction.get(complexRef),
+        transaction.get(memberRef),
+        transaction.get(colabRef),
+      ]);
+
+      if (!compSnap.exists()) {
+        throw new Error('El complejo no existe.');
+      }
+
+      const cData = compSnap.data();
+      if (!cData.memberInviteEnabled || cData.memberInviteToken !== inviteToken) {
+        throw new Error('Este enlace de invitación ya no está activo.');
+      }
+      if (!isComplexCommerciallyAuthorized(cData, Date.now(), effectiveEnv)) {
+        throw new Error('Este complejo no se encuentra activo para incorporar nuevos miembros.');
+      }
+
+      const compName = cData.name || cData.company || 'Mi Complejo';
+      const existingColab = colabSnap.exists() ? (colabSnap.data() as CollaboratorProfile) : null;
+
+      let resolvedMemberRole: 'owner' | 'manager' | 'staff' = 'staff';
+      if (cData.ownerUid && cData.ownerUid === user.uid) {
+        resolvedMemberRole = 'owner';
+      } else if (memberSnap.exists()) {
+        const existingRole = (memberSnap.data()?.role || '').toString().toLowerCase().trim();
         if (existingRole === 'owner' || existingRole === 'propietario') {
           resolvedMemberRole = 'owner';
         } else if (existingRole === 'manager' || existingRole === 'encargado') {
           resolvedMemberRole = 'manager';
         }
       }
-    } catch {
-      // Proceed if member doc doesn't exist or isn't readable before collaborator linking
-    }
 
-    if (cData.ownerUid && cData.ownerUid === user.uid) {
-      resolvedMemberRole = 'owner';
-    }
+      const resolvedFirstName = cleanFirstNameInput || (existingColab?.firstName || '').trim();
+      const resolvedLastName = cleanLastNameInput || (existingColab?.lastName || '').trim();
+      const combinedName = [resolvedFirstName, resolvedLastName]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const resolvedFullName =
+        combinedName ||
+        (existingColab?.name || '').trim() ||
+        (user.displayName || '').trim() ||
+        user.email?.split('@')[0] ||
+        'Miembro';
+      const resolvedPhone = cleanPhoneInput || (existingColab?.phone || '').trim();
 
-    let memberCreateDeferred = false;
-    const memberPayload = {
-      uid: user.uid,
-      email: user.email || '',
-      displayName: user.displayName || user.email?.split('@')[0] || 'Miembro',
-      photoURL: user.photoURL || null,
-      role: resolvedMemberRole === 'owner' ? 'owner' : 'staff',
-      inviteToken,
-      joinedAt: serverTimestamp()
-    };
-
-    if (!memberAlreadyExists) {
-      try {
-        await setDoc(memberRef, memberPayload);
-      } catch (memberErr: any) {
-        const code = String(memberErr?.code || '').toLowerCase();
-        const msg = String(memberErr?.message || '').toLowerCase();
-        if (code.includes('permission-denied') || msg.includes('permission')) {
-          // May already exist in members/{uid} while unreadable before collaborator doc is linked
-          memberCreateDeferred = true;
-        } else {
-          throw memberErr;
-        }
-      }
-    }
-
-    // 2. Register membership in collaborator profile
-    const colabRef = doc(db, 'collaborators', user.uid);
-    const colabSnap = await instrumentedGetDoc(colabRef, {
-      module: 'invitations',
-      operation: 'claim_member_invite_collaborator',
-      collection: 'collaborators',
-      complexId,
-      getDocImpl: getDoc,
-    });
-
-    if (!colabSnap.exists()) {
-      await setDoc(colabRef, {
-        uid: user.uid,
-        email: user.email || null,
-        name: user.displayName || user.email?.split('@')[0] || 'Miembro',
-        photoURL: user.photoURL || null,
-        activeComplexId: complexId,
-        complexIds: [complexId],
-        memberships: [
-          {
-            complexId,
-            complexName: compName,
-            role: resolvedMemberRole
-          }
-        ],
-        claimedMemberInviteToken: inviteToken,
-        claimedMemberComplexId: complexId,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
-      });
-    } else {
-      const existing = colabSnap.data() as CollaboratorProfile;
-      const existingMemberships = Array.isArray(existing.memberships) ? existing.memberships : [];
-      const existingComplexIds = Array.isArray(existing.complexIds)
-        ? existing.complexIds
-        : existingMemberships.map(m => m.complexId);
-
-      const alreadyHas = existingMemberships.some(m => m.complexId === complexId);
-      const updatedMemberships = alreadyHas
-        ? existingMemberships
-        : [...existingMemberships, { complexId, complexName: compName, role: resolvedMemberRole }];
-
-      const updatedComplexIds = Array.from(new Set([...existingComplexIds, complexId]));
-
-      await updateDoc(colabRef, {
-        uid: existing.uid || user.uid,
-        email: existing.email || user.email || null,
-        name: existing.name || user.displayName || user.email?.split('@')[0] || 'Miembro',
-        memberships: updatedMemberships,
-        complexIds: updatedComplexIds,
-        activeComplexId: complexId,
-        claimedMemberInviteToken: inviteToken,
-        claimedMemberComplexId: complexId,
-        updatedAt: serverTimestamp()
-      });
-    }
-
-    // 3. Verify member doc if initial create was deferred due to pre-claim read restriction
-    if (memberCreateDeferred) {
-      let verifiedExists = false;
-      try {
-        const verifySnap = await instrumentedGetDoc(memberRef, {
-          module: 'invitations',
-          operation: 'claim_member_invite_verify_member',
-          collection: 'members',
-          complexId,
-          getDocImpl: getDoc,
+      // 1. Create canonical membership doc ONLY if absent (preserves existing role and satisfies rules)
+      if (!memberSnap.exists()) {
+        transaction.set(memberRef, {
+          uid: user.uid,
+          email: user.email || '',
+          displayName: resolvedFullName,
+          photoURL: user.photoURL || null,
+          role: resolvedMemberRole === 'owner' ? 'owner' : 'staff',
+          inviteToken,
+          joinedAt: serverTimestamp(),
         });
-        verifiedExists = verifySnap.exists();
-      } catch {
-        verifiedExists = false;
       }
-      if (!verifiedExists) {
-        await setDoc(memberRef, memberPayload);
+
+      // 2. Atomically create or update collaborator profile preserving existing email & memberships
+      if (!colabSnap.exists()) {
+        transaction.set(colabRef, {
+          uid: user.uid,
+          email: user.email || null,
+          name: resolvedFullName,
+          ...(resolvedFirstName ? { firstName: resolvedFirstName } : {}),
+          ...(resolvedLastName ? { lastName: resolvedLastName } : {}),
+          ...(resolvedPhone ? { phone: resolvedPhone } : {}),
+          photoURL: user.photoURL || null,
+          activeComplexId: complexId,
+          complexIds: [complexId],
+          memberships: [
+            {
+              complexId,
+              complexName: compName,
+              role: resolvedMemberRole,
+            },
+          ],
+          claimedMemberInviteToken: inviteToken,
+          claimedMemberComplexId: complexId,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const existingMemberships = Array.isArray(existingColab?.memberships)
+          ? existingColab.memberships
+          : [];
+        const existingComplexIds = Array.isArray(existingColab?.complexIds)
+          ? existingColab.complexIds
+          : existingMemberships.map((m) => m.complexId);
+
+        const alreadyHas = existingMemberships.some((m) => m.complexId === complexId);
+        const updatedMemberships = alreadyHas
+          ? existingMemberships
+          : [...existingMemberships, { complexId, complexName: compName, role: resolvedMemberRole }];
+
+        const updatedComplexIds = Array.from(new Set([...existingComplexIds, complexId]));
+        const hasExistingEmail =
+          typeof existingColab?.email === 'string' && existingColab.email.trim().length > 0;
+
+        const colabUpdates: Record<string, any> = {
+          uid: existingColab?.uid || user.uid,
+          ...(!hasExistingEmail && user.email ? { email: user.email } : {}),
+          name: combinedName || existingColab?.name || resolvedFullName,
+          ...(resolvedFirstName ? { firstName: resolvedFirstName } : {}),
+          ...(resolvedLastName ? { lastName: resolvedLastName } : {}),
+          ...(resolvedPhone ? { phone: resolvedPhone } : {}),
+          memberships: updatedMemberships,
+          complexIds: updatedComplexIds,
+          activeComplexId: complexId,
+          claimedMemberInviteToken: inviteToken,
+          claimedMemberComplexId: complexId,
+          updatedAt: serverTimestamp(),
+        };
+
+        transaction.update(colabRef, colabUpdates);
       }
-    }
+
+      return {
+        success: true,
+        complexId,
+        complexName: compName,
+        role: resolvedMemberRole,
+        isMemberInvite: true,
+      };
+    });
 
     try {
       if (typeof window !== 'undefined') {
-        localStorage.setItem('activeComplexId', complexId);
+        localStorage.setItem('activeComplexId', txResult.complexId);
       }
     } catch {
       // Ignore storage error
     }
 
-    return {
-      success: true,
-      complexId,
-      complexName: compName
-    };
+    return txResult;
   }
 
   let inviteDocId = knownInviteDocId;
@@ -558,7 +614,7 @@ export async function claimSaasInvitation(
   const inviteRef = doc(db, 'saasInvitations', inviteDocId);
   const colabRef = doc(db, 'collaborators', user.uid);
 
-  return await runTransaction(db, async (transaction) => {
+  const txResult = await runTransaction(db, async (transaction) => {
     // 1. Read invitation inside transaction
     const invSnap = await transaction.get(inviteRef);
     if (!invSnap.exists()) {
@@ -595,14 +651,30 @@ export async function claimSaasInvitation(
 
     const complexRef = doc(db, 'complejos', invData.complexId);
     const memberRef = doc(db, 'complejos', invData.complexId, 'members', user.uid);
-    const compSnap = await transaction.get(complexRef);
-    const memberSnap = await transaction.get(memberRef);
+    const [compSnap, memberSnap, colabSnap] = await Promise.all([
+      transaction.get(complexRef),
+      transaction.get(memberRef),
+      transaction.get(colabRef),
+    ]);
     const compName = compSnap.exists()
       ? (compSnap.data().name || compSnap.data().company || invData.complexName || 'Mi Complejo')
       : (invData.complexName || 'Mi Complejo');
 
-    // 2. Read collaborator inside transaction
-    const colabSnap = await transaction.get(colabRef);
+    const existingColab = colabSnap.exists() ? (colabSnap.data() as CollaboratorProfile) : null;
+    const resolvedFirstName = cleanFirstNameInput || (existingColab?.firstName || '').trim();
+    const resolvedLastName = cleanLastNameInput || (existingColab?.lastName || '').trim();
+    const combinedName = [resolvedFirstName, resolvedLastName]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const resolvedFullName =
+      combinedName ||
+      (existingColab?.name || '').trim() ||
+      (user.displayName || '').trim() ||
+      user.email?.split('@')[0] ||
+      (isOwnerInvitation ? 'Propietario' : 'Operador');
+    const resolvedPhone = cleanPhoneInput || (existingColab?.phone || '').trim();
 
     // 3. Update invitation to claimed (atomic barrier)
     transaction.update(inviteRef, {
@@ -612,12 +684,15 @@ export async function claimSaasInvitation(
       claimedAt: serverTimestamp()
     });
 
-    // 4. Update or create collaborator with non-destructive memberships
+    // 4. Update or create collaborator with non-destructive memberships & optional personal fields
     if (!colabSnap.exists()) {
       const newColab: CollaboratorProfile & { claimedInvitationToken?: string } = {
         uid: user.uid,
         email: user.email || null,
-        name: user.displayName || user.email?.split('@')[0] || 'Operador',
+        name: resolvedFullName,
+        ...(resolvedFirstName ? { firstName: resolvedFirstName } : {}),
+        ...(resolvedLastName ? { lastName: resolvedLastName } : {}),
+        ...(resolvedPhone ? { phone: resolvedPhone } : {}),
         photoURL: user.photoURL || null,
         activeComplexId: invData.complexId,
         complexIds: [invData.complexId],
@@ -634,9 +709,12 @@ export async function claimSaasInvitation(
       };
       transaction.set(colabRef, newColab);
     } else {
-      const existing = colabSnap.data() as CollaboratorProfile;
-      const existingMemberships = Array.isArray(existing.memberships) ? existing.memberships : [];
-      const existingComplexIds = Array.isArray(existing.complexIds) ? existing.complexIds : existingMemberships.map(m => m.complexId);
+      const existingMemberships = Array.isArray(existingColab?.memberships)
+        ? existingColab.memberships
+        : [];
+      const existingComplexIds = Array.isArray(existingColab?.complexIds)
+        ? existingColab.complexIds
+        : existingMemberships.map((m) => m.complexId);
 
       const alreadyHas = existingMemberships.some(m => m.complexId === invData.complexId);
       const updatedMemberships = alreadyHas
@@ -644,8 +722,16 @@ export async function claimSaasInvitation(
         : [...existingMemberships, { complexId: invData.complexId, complexName: compName, role: invData.role || 'owner' }];
 
       const updatedComplexIds = Array.from(new Set([...existingComplexIds, invData.complexId]));
+      const hasExistingEmail =
+        typeof existingColab?.email === 'string' && existingColab.email.trim().length > 0;
 
       transaction.update(colabRef, {
+        ...(existingColab?.uid ? {} : { uid: user.uid }),
+        ...(!hasExistingEmail && user.email ? { email: user.email } : {}),
+        ...(combinedName ? { name: combinedName } : {}),
+        ...(resolvedFirstName ? { firstName: resolvedFirstName } : {}),
+        ...(resolvedLastName ? { lastName: resolvedLastName } : {}),
+        ...(resolvedPhone ? { phone: resolvedPhone } : {}),
         memberships: updatedMemberships,
         complexIds: updatedComplexIds,
         activeComplexId: invData.complexId, // Switch to the freshly claimed venue
@@ -667,7 +753,7 @@ export async function claimSaasInvitation(
       transaction.set(memberRef, {
         uid: user.uid,
         email: user.email || '',
-        displayName: user.displayName || user.email?.split('@')[0] || (canCreateOwnerMember ? 'Propietario' : 'Miembro'),
+        displayName: resolvedFullName || (canCreateOwnerMember ? 'Propietario' : 'Miembro'),
         photoURL: user.photoURL || null,
         role: resolvedMemberRole,
         inviteToken: inviteDocId,
@@ -750,9 +836,21 @@ export async function claimSaasInvitation(
     return {
       success: true,
       complexId: invData.complexId,
-      complexName: compName
+      complexName: compName,
+      role: invData.role || 'owner',
+      isMemberInvite: false
     };
   });
+
+  try {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('activeComplexId', txResult.complexId);
+    }
+  } catch {
+    // Ignore storage error
+  }
+
+  return txResult;
 }
 
 /**

@@ -159,7 +159,7 @@ export const StagingTestersModal: React.FC<StagingTestersModalProps> = ({
 
           <form onSubmit={handleAuthorize} className="space-y-3 bg-slate-50 dark:bg-slate-800/60 p-4 rounded-2xl border border-slate-200/80 dark:border-slate-700/60">
             <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Autorizar cuenta Google
+              Autorizar cuenta de prueba
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -177,7 +177,7 @@ export const StagingTestersModal: React.FC<StagingTestersModalProps> = ({
               </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
-                  Correo Google verificado *
+                  Correo electrónico verificado *
                 </label>
                 <input
                   type="email"

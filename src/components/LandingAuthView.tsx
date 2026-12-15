@@ -14,11 +14,13 @@ interface LandingAuthViewProps {
   onLoginWithGoogle?: () => Promise<any>;
   onSignInWithGoogle?: () => Promise<any>;
   onBeforeEmailLogin?: () => void;
+  initialEntryMode?: LandingEntryMode;
+  initialEmail?: string;
   isDarkMode?: boolean;
   onToggleDarkMode?: () => void;
 }
 
-type LandingEntryMode = 'options' | 'email_login' | 'password_reset';
+export type LandingEntryMode = 'options' | 'email_login' | 'password_reset';
 
 const GoogleIcon: React.FC = () => (
   <svg className="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" aria-hidden="true">
@@ -46,11 +48,13 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
   onLoginWithGoogle,
   onSignInWithGoogle,
   onBeforeEmailLogin,
+  initialEntryMode = 'options',
+  initialEmail = '',
 }) => {
   const { authError, clearAuthError } = useFirebase();
   const [isLoggingIn, setIsLoggingIn] = useState(false);
-  const [entryMode, setEntryMode] = useState<LandingEntryMode>('options');
-  const [recoveryEmail, setRecoveryEmail] = useState('');
+  const [entryMode, setEntryMode] = useState<LandingEntryMode>(initialEntryMode);
+  const [recoveryEmail, setRecoveryEmail] = useState(initialEmail);
 
   const handleRegister = () => {
     if (isLoggingIn) return;
