@@ -6,10 +6,12 @@
   "scripts": {
     "dev": "tsx server.ts",
     "dev:staging": "vite --mode staging --port 3000",
-    "build": "rm -rf dist && vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
+    "build": "rm -rf dist dist-server && vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist-server/server.cjs",
+    "build:web": "rm -rf dist && vite build",
+    "build:server": "rm -rf dist-server && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist-server/server.cjs",
     "build:staging": "rm -rf dist-staging && vite build --mode staging",
-    "start": "node dist/server.cjs",
-    "clean": "rm -rf dist dist-staging",
+    "start": "node dist-server/server.cjs",
+    "clean": "rm -rf dist dist-staging dist-server",
     "lint": "tsc --noEmit",
     "test:env": "npx tsx --test tests/firebaseEnvironmentSeparation.test.ts tests/previewStagingIsolation.test.ts",
     "test:rules": "firebase -c firebase.emulator.json -P demo-jogo-rules emulators:exec --only firestore \"npx tsx --test tests/firestoreRules.emulator.test.ts\""

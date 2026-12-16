@@ -150,6 +150,40 @@ function isProductionConfigImport(source: string, importer?: string): boolean {
   return false;
 }
 
+function collectAllEmittedFiles(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectAllEmittedFiles(fullPath));
+    } else {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function assertPublicOutputSanitized(outDirAbsolute: string): void {
+  const emittedFiles = collectAllEmittedFiles(outDirAbsolute);
+  for (const filePath of emittedFiles) {
+    const relPath = path.relative(outDirAbsolute, filePath).replace(/\\/g, '/');
+    const baseName = path.basename(filePath);
+    if (
+      /^server\.cjs(?:\.map)?$/i.test(baseName) ||
+      /\.md$/i.test(baseName) ||
+      /^Screenshot_/i.test(baseName) ||
+      /\.(?:db|sqlite|sqlite3|sql)$/i.test(baseName) ||
+      /^\.env(?:\.|$)/i.test(baseName) ||
+      /^erp-jogo/i.test(baseName)
+    ) {
+      throw new Error(
+        `[PublicArtifactSanitization] Archivo interno o sensible prohibido en artefacto público (${relPath}).`
+      );
+    }
+  }
+}
+
 function createFirebaseEnvironmentIsolationPlugin(
   resolved: ResolvedFirebaseEnvironment,
   outDirAbsolute: string,
@@ -221,6 +255,7 @@ function createFirebaseEnvironmentIsolationPlugin(
       }
     },
     closeBundle() {
+      assertPublicOutputSanitized(outDirAbsolute);
       if (!isStaging) return;
 
       // Copiar íconos diferenciados exclusivos de Staging hacia dist-staging

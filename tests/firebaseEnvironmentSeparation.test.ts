@@ -375,13 +375,22 @@ test('10. Scripts de build, .gitignore, .env.staging.example, .firebaserc y fire
   assert.equal(typeof pkg.scripts.build, 'string');
   assert.equal(pkg.scripts.build.includes('vite build'), true);
   assert.equal(pkg.scripts.build.includes('esbuild server.ts'), true);
+  assert.equal(pkg.scripts.build.includes('dist/server.cjs'), false);
+  assert.equal(pkg.scripts.build.includes('dist-server/server.cjs'), true);
+  assert.equal(pkg.scripts['build:web'], 'rm -rf dist && vite build');
+  assert.equal(pkg.scripts.start, 'node dist-server/server.cjs');
   assert.equal(pkg.scripts['build:staging'], 'rm -rf dist-staging && vite build --mode staging');
   assert.equal(typeof pkg.scripts['test:rules'], 'string');
+
+  const vercelJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'vercel.json'), 'utf8'));
+  assert.equal(vercelJson.buildCommand, 'npm run build:web');
+  assert.equal(vercelJson.outputDirectory, 'dist');
 
   const gitignore = fs.readFileSync(path.join(ROOT_DIR, '.gitignore'), 'utf8');
   assert.equal(gitignore.includes('.env*'), true);
   assert.equal(gitignore.includes('!.env.staging.example'), true);
   assert.equal(gitignore.includes('dist-staging/'), true);
+  assert.equal(gitignore.includes('dist-server/'), true);
 
   const stagingExample = fs.readFileSync(path.join(ROOT_DIR, '.env.staging.example'), 'utf8');
   for (const key of REQUIRED_STAGING_FIREBASE_ENV_KEYS) {

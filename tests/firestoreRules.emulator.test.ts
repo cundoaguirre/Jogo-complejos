@@ -252,7 +252,7 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
       }],
     ]);
 
-    const userDb = testEnv.authenticatedContext('uid_user').firestore();
+    const userDb = testEnv.authenticatedContext('uid_user', { email: 'u@jogo.test', email_verified: true }).firestore();
 
     for (const tok of ['tok_expired', 'tok_bad_exp', 'tok_revoked', 'tok_claimed']) {
       await assertFails(updateDoc(doc(userDb, 'saasInvitations', tok), {
@@ -287,7 +287,7 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
     ]);
 
     // 3A. Create collaborator intentando colar comp_b con invitación de comp_a
-    const newDb = testEnv.authenticatedContext('uid_new').firestore();
+    const newDb = testEnv.authenticatedContext('uid_new', { email: 'new@jogo.test', email_verified: true }).firestore();
     await assertFails(runTransaction(newDb, async (tx) => {
       tx.update(doc(newDb, 'saasInvitations', 'tok_a'), {
         status: 'claimed',
@@ -308,7 +308,7 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
     }));
 
     // 3B. Update collaborator existente intentando inyectar comp_b junto con comp_a
-    const exDb = testEnv.authenticatedContext('uid_existing').firestore();
+    const exDb = testEnv.authenticatedContext('uid_existing', { email: 'ex@jogo.test', email_verified: true }).firestore();
     await assertFails(runTransaction(exDb, async (tx) => {
       tx.update(doc(exDb, 'saasInvitations', 'tok_a'), {
         status: 'claimed',
@@ -422,7 +422,7 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
       }],
     ]);
 
-    const attackerDb = testEnv.authenticatedContext('uid_intruder').firestore();
+    const attackerDb = testEnv.authenticatedContext('uid_intruder', { email: 'intruder@jogo.test', email_verified: true }).firestore();
 
     // Sin inviteToken (antiguo bypass) -> RECHAZADO
     await assertFails(setDoc(doc(attackerDb, 'complejos', 'comp_enabled', 'members', 'uid_intruder'), {
@@ -490,7 +490,7 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
       }],
     ]);
 
-    const userDb = testEnv.authenticatedContext('uid_user').firestore();
+    const userDb = testEnv.authenticatedContext('uid_user', { email: 'user@jogo.test', email_verified: true }).firestore();
 
     // Member token de comp_a usado en comp_b -> RECHAZADO
     await assertFails(setDoc(doc(userDb, 'complejos', 'comp_b', 'members', 'uid_user'), {
@@ -718,7 +718,7 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
       }],
     ]);
 
-    const userDb = testEnv.authenticatedContext('uid_user').firestore();
+    const userDb = testEnv.authenticatedContext('uid_user', { email: 'user@jogo.test', email_verified: true }).firestore();
     const invRef = doc(userDb, 'saasInvitations', 'tok_immut');
 
     // Cambiar complexId -> RECHAZADO
@@ -1556,6 +1556,268 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
         inviteToken: 'tok_emp_prod',
       })
     );
+  });
+
+  await t.test('21. collaborators/{uid} prohíbe auto-eliminación para proteger flags de trial y reserva delete exclusivamente a superAdmin', async () => {
+    await seedDocs([
+      ['admins/uid_super_del', { uid: 'uid_super_del', role: 'super_admin' }],
+      ['collaborators/uid_self_del', {
+        uid: 'uid_self_del',
+        email: 'owner.self@jogo.test',
+        activeComplexId: 'comp_self_x',
+        complexIds: ['comp_self_x'],
+        memberships: [{ complexId: 'comp_self_x', complexName: 'Complejo X', role: 'owner' }],
+        selfServiceOnboardingConsumed: true,
+        selfServiceComplexId: 'comp_self_x',
+        selfServiceOperationId: 'op-keep-locked',
+      }],
+      ['collaborators/uid_other_del', {
+        uid: 'uid_other_del',
+        email: 'other.del@jogo.test',
+        activeComplexId: 'comp_self_x',
+        complexIds: ['comp_self_x'],
+        memberships: [{ complexId: 'comp_self_x', complexName: 'Complejo X', role: 'staff' }],
+      }],
+    ]);
+
+    const selfDb = testEnv.authenticatedContext('uid_self_del', {
+      email: 'owner.self@jogo.test',
+      email_verified: true,
+    }).firestore();
+
+    // 1. El propio usuario NO puede borrar su documento collaborators/{uid}
+    await assertFails(deleteDoc(doc(selfDb, 'collaborators/uid_self_del')));
+    await assertFails(deleteDoc(doc(selfDb, 'collaborators/uid_other_del')));
+
+    // Sus flags de onboarding permanecen intactos tras el intento rechazado
+    const colabAfterAttempt = (await getDoc(doc(selfDb, 'collaborators/uid_self_del'))).data();
+    assert.equal(colabAfterAttempt?.selfServiceOnboardingConsumed, true);
+    assert.equal(colabAfterAttempt?.selfServiceComplexId, 'comp_self_x');
+    assert.equal(colabAfterAttempt?.selfServiceOperationId, 'op-keep-locked');
+
+    // 2. superAdmin por documento admins/{uid} SÍ puede eliminar collaborators/{uid}
+    const superAdminDocDb = testEnv.authenticatedContext('uid_super_del', {
+      email: 'ops@jogo.test',
+      email_verified: true,
+    }).firestore();
+    await assertSucceeds(deleteDoc(doc(superAdminDocDb, 'collaborators/uid_other_del')));
+
+    // 3. superAdmin por correo verificado autorizado SÍ puede eliminar collaborators/{uid}
+    const superAdminEmailDb = testEnv.authenticatedContext('uid_super_email', {
+      email: 'aguirrecundo@gmail.com',
+      email_verified: true,
+    }).firestore();
+    await assertSucceeds(deleteDoc(doc(superAdminEmailDb, 'collaborators/uid_self_del')));
+  });
+
+  await t.test('22. Reclamo de invitaciones (member- y saasInvitations) exige email_verified == true en reglas, bloquea escalamiento y preserva atomicidad', async () => {
+    const futureExp = Timestamp.fromMillis(Date.now() + 24 * 60 * 60 * 1000);
+    await seedDocs([
+      ['complejos/comp_mem_auth', {
+        id: 'comp_mem_auth',
+        name: 'Complejo Member Auth',
+        ownerUid: 'owner_mem_auth',
+        clientStatus: 'active',
+        memberInviteEnabled: true,
+        memberInviteToken: 'tok_mem_verify',
+      }],
+      ['complejos/comp_saas_auth', {
+        id: 'comp_saas_auth',
+        name: 'Complejo SaaS Auth',
+        clientStatus: 'inactive',
+        isActivated: false,
+      }],
+      ['saasInvitations/tok_saas_verify_staff', {
+        token: 'tok_saas_verify_staff',
+        complexId: 'comp_mem_auth',
+        complexName: 'Complejo Member Auth',
+        role: 'staff',
+        status: 'pending',
+        expiresAt: futureExp,
+      }],
+      ['saasInvitations/tok_saas_verify_owner', {
+        token: 'tok_saas_verify_owner',
+        complexId: 'comp_saas_auth',
+        complexName: 'Complejo SaaS Auth',
+        role: 'owner',
+        status: 'pending',
+        expiresAt: futureExp,
+      }],
+      ['collaborators/uid_unverified_existing', {
+        uid: 'uid_unverified_existing',
+        email: 'unverified.ex@jogo.test',
+        activeComplexId: 'comp_prev',
+        complexIds: ['comp_prev'],
+        memberships: [{ complexId: 'comp_prev', complexName: 'Previo', role: 'staff' }],
+      }],
+    ]);
+
+    // A. Usuario con correo NO verificado (email_verified: false y sin claim) es RECHAZADO en member-
+    const unverifiedContexts = [
+      testEnv.authenticatedContext('uid_unver_mem_false', { email: 'unver1@jogo.test', email_verified: false }).firestore(),
+      testEnv.authenticatedContext('uid_unver_mem_omitted', { email: 'unver2@jogo.test' }).firestore(),
+    ];
+
+    for (const [idx, dbCtx] of unverifiedContexts.entries()) {
+      const uid = idx === 0 ? 'uid_unver_mem_false' : 'uid_unver_mem_omitted';
+      await assertFails(setDoc(doc(dbCtx, `complejos/comp_mem_auth/members/${uid}`), {
+        uid,
+        email: `unver${idx + 1}@jogo.test`,
+        role: 'staff',
+        inviteToken: 'tok_mem_verify',
+      }));
+      await assertFails(runTransaction(dbCtx, async (tx) => {
+        tx.set(doc(dbCtx, `complejos/comp_mem_auth/members/${uid}`), {
+          uid,
+          email: `unver${idx + 1}@jogo.test`,
+          role: 'staff',
+          inviteToken: 'tok_mem_verify',
+        });
+        tx.set(doc(dbCtx, `collaborators/${uid}`), {
+          uid,
+          email: `unver${idx + 1}@jogo.test`,
+          activeComplexId: 'comp_mem_auth',
+          complexIds: ['comp_mem_auth'],
+          memberships: [{ complexId: 'comp_mem_auth', complexName: 'Complejo Member Auth', role: 'staff' }],
+          claimedMemberInviteToken: 'tok_mem_verify',
+          claimedMemberComplexId: 'comp_mem_auth',
+        });
+      }));
+    }
+
+    // Update de collaborator existente con email_verified: false también falla en member-
+    const unverExistingDb = testEnv.authenticatedContext('uid_unverified_existing', {
+      email: 'unverified.ex@jogo.test',
+      email_verified: false,
+    }).firestore();
+    await assertFails(runTransaction(unverExistingDb, async (tx) => {
+      tx.set(doc(unverExistingDb, 'complejos/comp_mem_auth/members/uid_unverified_existing'), {
+        uid: 'uid_unverified_existing',
+        email: 'unverified.ex@jogo.test',
+        role: 'staff',
+        inviteToken: 'tok_mem_verify',
+      });
+      tx.update(doc(unverExistingDb, 'collaborators/uid_unverified_existing'), {
+        complexIds: ['comp_prev', 'comp_mem_auth'],
+        memberships: [
+          { complexId: 'comp_prev', complexName: 'Previo', role: 'staff' },
+          { complexId: 'comp_mem_auth', complexName: 'Complejo Member Auth', role: 'staff' },
+        ],
+        activeComplexId: 'comp_mem_auth',
+        claimedMemberInviteToken: 'tok_mem_verify',
+        claimedMemberComplexId: 'comp_mem_auth',
+        updatedAt: serverTimestamp(),
+      });
+    }));
+
+    // B. Usuario con correo NO verificado es RECHAZADO en saasInvitations/{token} (update, collaborator, member y complex)
+    const unverSaasDb = testEnv.authenticatedContext('uid_unver_saas', {
+      email: 'unver.saas@jogo.test',
+      email_verified: false,
+    }).firestore();
+
+    await assertFails(updateDoc(doc(unverSaasDb, 'saasInvitations/tok_saas_verify_staff'), {
+      status: 'claimed',
+      claimedByUid: 'uid_unver_saas',
+      claimedByEmail: 'unver.saas@jogo.test',
+      claimedAt: serverTimestamp(),
+    }));
+
+    const unverSaasInv = loadClientInvitationsForEmulatorDb(unverSaasDb);
+    await assertFails(unverSaasInv.claimSaasInvitation(
+      'tok_saas_verify_owner',
+      { uid: 'uid_unver_saas', email: 'unver.saas@jogo.test', emailVerified: false, displayName: 'Sin Verificar', photoURL: null },
+      'tok_saas_verify_owner'
+    ));
+
+    // C. Atomicidad:
+    // 1) Intentar crear collaborators/{uid} de member-invite SIN members/{uid} falla
+    const verifiedDb = testEnv.authenticatedContext('uid_verified_emp', {
+      email: 'verificado@jogo.test',
+      email_verified: true,
+    }).firestore();
+    await assertFails(setDoc(doc(verifiedDb, 'collaborators/uid_verified_emp'), {
+      uid: 'uid_verified_emp',
+      email: 'verificado@jogo.test',
+      activeComplexId: 'comp_mem_auth',
+      complexIds: ['comp_mem_auth'],
+      memberships: [{ complexId: 'comp_mem_auth', complexName: 'Complejo Member Auth', role: 'staff' }],
+      claimedMemberInviteToken: 'tok_mem_verify',
+      claimedMemberComplexId: 'comp_mem_auth',
+    }));
+
+    // 2) Intentar crear collaborators/{uid} de saasInvitation SIN reclamar saasInvitations/{token} falla
+    await assertFails(setDoc(doc(verifiedDb, 'collaborators/uid_verified_emp'), {
+      uid: 'uid_verified_emp',
+      email: 'verificado@jogo.test',
+      activeComplexId: 'comp_mem_auth',
+      complexIds: ['comp_mem_auth'],
+      memberships: [{ complexId: 'comp_mem_auth', complexName: 'Complejo Member Auth', role: 'staff' }],
+      claimedInvitationToken: 'tok_saas_verify_staff',
+    }));
+
+    // 3) Si falla la escritura de collaborators por escalamiento de rol dentro de la transacción, members/{uid} tampoco persiste (rollback atómico)
+    await assertFails(runTransaction(verifiedDb, async (tx) => {
+      tx.set(doc(verifiedDb, 'complejos/comp_mem_auth/members/uid_verified_emp'), {
+        uid: 'uid_verified_emp',
+        email: 'verificado@jogo.test',
+        role: 'staff',
+        inviteToken: 'tok_mem_verify',
+      });
+      tx.set(doc(verifiedDb, 'collaborators/uid_verified_emp'), {
+        uid: 'uid_verified_emp',
+        email: 'verificado@jogo.test',
+        activeComplexId: 'comp_mem_auth',
+        complexIds: ['comp_mem_auth'],
+        memberships: [{ complexId: 'comp_mem_auth', complexName: 'Complejo Member Auth', role: 'owner' }],
+        claimedMemberInviteToken: 'tok_mem_verify',
+        claimedMemberComplexId: 'comp_mem_auth',
+      });
+    }));
+    const memberAfterRollback = await getDoc(doc(verifiedDb, 'complejos/comp_mem_auth/members/uid_verified_emp'));
+    assert.equal(memberAfterRollback.exists(), false);
+
+    // 4) Escalamiento de rol directo en members/{uid} también es rechazado
+    await assertFails(setDoc(doc(verifiedDb, 'complejos/comp_mem_auth/members/uid_verified_emp'), {
+      uid: 'uid_verified_emp',
+      email: 'verificado@jogo.test',
+      role: 'manager',
+      inviteToken: 'tok_mem_verify',
+    }));
+
+    // D. Con email_verified == true, ambos flujos legítimos (member- y saasInvitations) aprueban atómicamente
+    const verifiedInv = loadClientInvitationsForEmulatorDb(verifiedDb);
+    const memberClaimOk = await assertSucceeds(verifiedInv.claimSaasInvitation(
+      'member-comp_mem_auth-tok_mem_verify',
+      { uid: 'uid_verified_emp', email: 'verificado@jogo.test', emailVerified: true, displayName: 'Verificado Emp', photoURL: null },
+      {
+        requireVerifiedEmail: true,
+        profile: {
+          firstName: 'Verificado',
+          lastName: 'Emp',
+          email: 'verificado@jogo.test',
+          phone: '+5491144445555',
+        },
+      }
+    ));
+    assert.equal(memberClaimOk.success, true);
+
+    const verifiedOwnerDb = testEnv.authenticatedContext('uid_verified_owner', {
+      email: 'verificado.owner@jogo.test',
+      email_verified: true,
+    }).firestore();
+    const verifiedOwnerInv = loadClientInvitationsForEmulatorDb(verifiedOwnerDb);
+    const saasClaimOk = await assertSucceeds(verifiedOwnerInv.claimSaasInvitation(
+      'tok_saas_verify_owner',
+      { uid: 'uid_verified_owner', email: 'verificado.owner@jogo.test', emailVerified: true, displayName: 'Verificado Owner', photoURL: null },
+      'tok_saas_verify_owner'
+    ));
+    assert.equal(saasClaimOk.success, true);
+
+    const claimedSaasColab = (await getDoc(doc(verifiedOwnerDb, 'collaborators/uid_verified_owner'))).data();
+    const claimedSaasMem = (await getDoc(doc(verifiedOwnerDb, 'complejos/comp_saas_auth/members/uid_verified_owner'))).data();
+    assert.equal(claimedSaasColab?.activeComplexId, 'comp_saas_auth');
+    assert.equal(claimedSaasMem?.role, 'owner');
   });
 });
 

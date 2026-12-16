@@ -469,20 +469,25 @@ export async function claimSaasInvitation(
         }
       }
 
-      const resolvedFirstName = cleanFirstNameInput || (existingColab?.firstName || '').trim();
-      const resolvedLastName = cleanLastNameInput || (existingColab?.lastName || '').trim();
+      const existingFirstName = (existingColab?.firstName || '').trim();
+      const existingLastName = (existingColab?.lastName || '').trim();
+      const existingName = (existingColab?.name || '').trim();
+      const existingPhone = (existingColab?.phone || '').trim();
+
+      const resolvedFirstName = existingFirstName || cleanFirstNameInput;
+      const resolvedLastName = existingLastName || cleanLastNameInput;
       const combinedName = [resolvedFirstName, resolvedLastName]
         .filter(Boolean)
         .join(' ')
         .replace(/\s+/g, ' ')
         .trim();
       const resolvedFullName =
+        existingName ||
         combinedName ||
-        (existingColab?.name || '').trim() ||
         (user.displayName || '').trim() ||
         user.email?.split('@')[0] ||
         'Miembro';
-      const resolvedPhone = cleanPhoneInput || (existingColab?.phone || '').trim();
+      const resolvedPhone = existingPhone || cleanPhoneInput;
 
       // 1. Create canonical membership doc ONLY if absent (preserves existing role and satisfies rules)
       if (!memberSnap.exists()) {
@@ -541,10 +546,10 @@ export async function claimSaasInvitation(
         const colabUpdates: Record<string, any> = {
           uid: existingColab?.uid || user.uid,
           ...(!hasExistingEmail && user.email ? { email: user.email } : {}),
-          name: combinedName || existingColab?.name || resolvedFullName,
-          ...(resolvedFirstName ? { firstName: resolvedFirstName } : {}),
-          ...(resolvedLastName ? { lastName: resolvedLastName } : {}),
-          ...(resolvedPhone ? { phone: resolvedPhone } : {}),
+          ...(!existingName && combinedName ? { name: combinedName } : {}),
+          ...(!existingFirstName && cleanFirstNameInput ? { firstName: cleanFirstNameInput } : {}),
+          ...(!existingLastName && cleanLastNameInput ? { lastName: cleanLastNameInput } : {}),
+          ...(!existingPhone && cleanPhoneInput ? { phone: cleanPhoneInput } : {}),
           memberships: updatedMemberships,
           complexIds: updatedComplexIds,
           activeComplexId: complexId,
@@ -661,20 +666,25 @@ export async function claimSaasInvitation(
       : (invData.complexName || 'Mi Complejo');
 
     const existingColab = colabSnap.exists() ? (colabSnap.data() as CollaboratorProfile) : null;
-    const resolvedFirstName = cleanFirstNameInput || (existingColab?.firstName || '').trim();
-    const resolvedLastName = cleanLastNameInput || (existingColab?.lastName || '').trim();
+    const existingFirstName = (existingColab?.firstName || '').trim();
+    const existingLastName = (existingColab?.lastName || '').trim();
+    const existingName = (existingColab?.name || '').trim();
+    const existingPhone = (existingColab?.phone || '').trim();
+
+    const resolvedFirstName = existingFirstName || cleanFirstNameInput;
+    const resolvedLastName = existingLastName || cleanLastNameInput;
     const combinedName = [resolvedFirstName, resolvedLastName]
       .filter(Boolean)
       .join(' ')
       .replace(/\s+/g, ' ')
       .trim();
     const resolvedFullName =
+      existingName ||
       combinedName ||
-      (existingColab?.name || '').trim() ||
       (user.displayName || '').trim() ||
       user.email?.split('@')[0] ||
       (isOwnerInvitation ? 'Propietario' : 'Operador');
-    const resolvedPhone = cleanPhoneInput || (existingColab?.phone || '').trim();
+    const resolvedPhone = existingPhone || cleanPhoneInput;
 
     // 3. Update invitation to claimed (atomic barrier)
     transaction.update(inviteRef, {
@@ -728,10 +738,10 @@ export async function claimSaasInvitation(
       transaction.update(colabRef, {
         ...(existingColab?.uid ? {} : { uid: user.uid }),
         ...(!hasExistingEmail && user.email ? { email: user.email } : {}),
-        ...(combinedName ? { name: combinedName } : {}),
-        ...(resolvedFirstName ? { firstName: resolvedFirstName } : {}),
-        ...(resolvedLastName ? { lastName: resolvedLastName } : {}),
-        ...(resolvedPhone ? { phone: resolvedPhone } : {}),
+        ...(!existingName && combinedName ? { name: combinedName } : {}),
+        ...(!existingFirstName && cleanFirstNameInput ? { firstName: cleanFirstNameInput } : {}),
+        ...(!existingLastName && cleanLastNameInput ? { lastName: cleanLastNameInput } : {}),
+        ...(!existingPhone && cleanPhoneInput ? { phone: cleanPhoneInput } : {}),
         memberships: updatedMemberships,
         complexIds: updatedComplexIds,
         activeComplexId: invData.complexId, // Switch to the freshly claimed venue

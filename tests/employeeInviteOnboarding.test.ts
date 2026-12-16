@@ -78,7 +78,7 @@ function makeAuthDeps(overrides: Partial<AuthServiceDependencies> = {}): Partial
     signInWithPopupFn: async () => {
       throw new Error('unexpected popup');
     },
-    signInWithRedirectFn: async () => {},
+    signInWithRedirectFn: (async () => {}) as any,
     getRedirectResultFn: async () => null,
     createUserWithEmailAndPasswordFn: async () => {
       throw new Error('unexpected create');
@@ -561,9 +561,9 @@ test('3. InviteView: Google redirect fallback conserva retorno y maneja error au
             err.code = 'auth/popup-blocked';
             throw err;
           },
-          signInWithRedirectFn: async () => {
+          signInWithRedirectFn: (async () => {
             redirectCalled = true;
-          },
+          }) as any,
           createUserWithEmailAndPasswordFn: async () => {
             const err: any = new Error('already in use');
             err.code = 'auth/email-already-in-use';
@@ -1020,6 +1020,7 @@ test('8. Login existente con correo/contraseña y recuperación de contraseña m
                   firstName: 'Martín',
                   lastName: 'Vera',
                   phone: '+5491122334455',
+                  photoURL: null,
                   activeComplexId: 'comp_old',
                   complexIds: ['comp_old'],
                   memberships: [
