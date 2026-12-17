@@ -38,6 +38,7 @@ import {
   User as UserIcon,
   FileText
 } from 'lucide-react';
+import { buildWhatsappUrl, resolveComplexPhoneCountryCode } from '../shared/phone';
 import type { Product, ProductCategory, InventoryMovement, ProductBatch, FinancialPaymentMethod, ExpenseEntity, ExpenseEntityType } from '../types';
 import { 
   subscribeToInventoryCategories, 
@@ -1355,16 +1356,10 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 
   // Helper for WhatsApp links
   const getWhatsAppUrl = (phone?: string) => {
-    if (!phone) return '#';
-    const clean = phone.replace(/\D/g, '');
-    if (!clean) return '#';
-    if (clean.length === 10 && !clean.startsWith('54')) {
-      return `https://wa.me/549${clean}`;
-    }
-    if (clean.startsWith('54') && !clean.startsWith('549') && clean.length === 12) {
-      return `https://wa.me/549${clean.slice(2)}`;
-    }
-    return `https://wa.me/${clean}`;
+    const complexCountryCode = resolveComplexPhoneCountryCode(
+      venueProfile || (targetId ? getCachedVenueProfile(targetId) : null)
+    );
+    return buildWhatsappUrl(phone, { countryCode: complexCountryCode }) ?? '#';
   };
 
   // Helper for Entity Type badge classes
@@ -2151,16 +2146,22 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                                     {entity.name}
                                   </h5>
                                   {phoneClean ? (
-                                    <a
-                                      href={waUrl}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      onClick={(e) => e.stopPropagation()}
-                                      className="text-[#129D44] font-semibold hover:underline truncate block"
-                                      title="Abrir WhatsApp"
-                                    >
-                                      {phoneClean}
-                                    </a>
+                                    waUrl !== '#' ? (
+                                      <a
+                                        href={waUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="text-[#129D44] font-semibold hover:underline truncate block"
+                                        title="Abrir WhatsApp"
+                                      >
+                                        {phoneClean}
+                                      </a>
+                                    ) : (
+                                      <span className="text-slate-600 dark:text-slate-300 font-semibold truncate block">
+                                        {phoneClean}
+                                      </span>
+                                    )
                                   ) : (
                                     <span className="text-slate-400">—</span>
                                   )}

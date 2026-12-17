@@ -7,6 +7,7 @@ import { hasAccountAssociatedComplex } from '../lib/authEntryResolution';
 import { prepareOnboardingDraftForEdit } from '../lib/onboardingDraftStorage';
 import type { BillingConfig, WeeklyPaymentObligation } from '../lib/weeklyBilling';
 import { formatDDMM, formatCurrencyARS, downloadWeeklyBillingPdf, getPaymentWhatsAppUrl } from '../lib/weeklyBilling';
+import { resolveWhatsappDigits } from '../shared/phone';
 import { EmailVerificationPendingCard } from './auth/EmailVerificationPendingCard';
 
 const GoogleIcon: React.FC = () => (
@@ -507,7 +508,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
 
   const amountFormatted = formatCurrencyARS(totalOutstanding);
 
-  const rawNumber = (effectiveBillingConfig?.whatsappNumber || '').replace(/\D/g, '');
+  const rawNumber = resolveWhatsappDigits(effectiveBillingConfig?.whatsappNumber) ?? '';
   const waContactUrl = rawNumber
     ? `https://wa.me/${rawNumber}?text=${encodeURIComponent('Hola, quiero empezar a usar Jogo en mi complejo.')}`
     : `https://wa.me/?text=${encodeURIComponent('Hola, quiero empezar a usar Jogo en mi complejo.')}`;

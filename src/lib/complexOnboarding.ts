@@ -15,6 +15,12 @@ import type {
   ComplexLocationSource,
 } from '../types';
 import { areValidCoordinates, roundCoordinate } from './geolocationTimezone';
+import {
+  normalizePhoneCountryCode,
+  resolveInitialPhoneCountry,
+  toE164Phone,
+  validateStructuredPhoneInput,
+} from '../shared/phone';
 
 export const ONBOARDING_TRIAL_DAYS = 7;
 export const ONBOARDING_TRIAL_DURATION_MS = ONBOARDING_TRIAL_DAYS * 24 * 60 * 60 * 1000;
@@ -32,6 +38,7 @@ export interface ComplexOnboardingInput {
   ownerName: string;
   ownerEmail: string;
   ownerPhone: string;
+  ownerPhoneCountryCode?: string;
   // Campos comerciales opcionales por compatibilidad retroactiva
   email?: string;
   phone?: string;
@@ -70,9 +77,16 @@ export function isValidEmailFormat(value: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed);
 }
 
-export function isValidPhoneFormat(value: string): boolean {
-  const digits = value.replace(/\D/g, '');
-  return digits.length >= 7 && digits.length <= 20;
+export function isValidPhoneFormat(
+  value: string,
+  countryCode?: string | null,
+  complexContext?: unknown
+): boolean {
+  return validateStructuredPhoneInput({
+    rawInput: value,
+    countryCode,
+    complexContext,
+  }).isValid;
 }
 
 /**
@@ -113,7 +127,13 @@ export function validateComplexOnboardingStep1(
  * Exactamente tres campos: Nombre y apellido, Correo electrónico personal, Número de teléfono.
  */
 export function validateComplexOnboardingStep2(
-  input: Pick<ComplexOnboardingInput, 'ownerName' | 'ownerEmail' | 'ownerPhone'>
+  input: Pick<ComplexOnboardingInput, 'ownerName' | 'ownerEmail' | 'ownerPhone'> &
+    Partial<
+      Pick<
+        ComplexOnboardingInput,
+        'ownerPhoneCountryCode' | 'countryCode' | 'country' | 'timeZone'
+      >
+    >
 ): OnboardingValidationErrors {
   const errors: OnboardingValidationErrors = {};
   if (!String(input.ownerName || '').trim() || String(input.ownerName || '').trim().length < 2) {
@@ -128,8 +148,20 @@ export function validateComplexOnboardingStep2(
   const ownerPhone = String(input.ownerPhone || '').trim();
   if (!ownerPhone) {
     errors.ownerPhone = 'Ingresá tu número de teléfono.';
-  } else if (!isValidPhoneFormat(ownerPhone)) {
-    errors.ownerPhone = 'Ingresá un número de teléfono válido (mínimo 7 dígitos).';
+  } else {
+    const phoneValidation = validateStructuredPhoneInput({
+      rawInput: ownerPhone,
+      countryCode: input.ownerPhoneCountryCode,
+      complexContext: {
+        countryCode: input.countryCode,
+        country: input.country,
+        timeZone: input.timeZone,
+      },
+    });
+    if (!phoneValidation.isValid) {
+      errors.ownerPhone =
+        phoneValidation.errorMessage || 'Ingresá un número de teléfono válido.';
+    }
   }
   return errors;
 }
@@ -298,8 +330,17 @@ export function buildSelfServiceComplexPayloads(params: {
   existingCollaborator?: Partial<CollaboratorProfile> | null;
   nowMs?: number;
   operationId?: string;
+  environment?: 'staging' | 'production';
 }) {
-  const { complexId, user, input, existingCollaborator, nowMs = Date.now(), operationId } = params;
+  const {
+    complexId,
+    user,
+    input,
+    existingCollaborator,
+    nowMs = Date.now(),
+    operationId,
+    environment = 'staging',
+  } = params;
   const cleanOperationId =
     typeof operationId === 'string' && operationId.trim().length > 0 ? operationId.trim() : '';
 
@@ -307,15 +348,32 @@ export function buildSelfServiceComplexPayloads(params: {
   const normalizedAuthEmail = (user.email || '').trim().toLowerCase();
   const normalizedDeclaredEmail = input.ownerEmail.trim().toLowerCase();
   const cleanOwnerEmail = normalizedAuthEmail || normalizedDeclaredEmail;
-  const cleanOwnerPhone = input.ownerPhone.trim();
-  const cleanCommercialEmail =
-    String(input.email || '').trim().toLowerCase() || cleanOwnerEmail;
-  const cleanCommercialPhone = String(input.phone || '').trim() || cleanOwnerPhone;
   const cleanAddress = input.address.trim();
   const cleanLocality = String(input.locality || '').trim();
   const cleanProvince = String(input.province || '').trim();
   const cleanCountry = String(input.country || '').trim();
   const cleanCountryCode = String(input.countryCode || '').trim().toUpperCase();
+  const cleanOwnerPhoneRaw = input.ownerPhone.trim();
+  const resolvedPhoneCountry =
+    normalizePhoneCountryCode(input.ownerPhoneCountryCode) ??
+    resolveInitialPhoneCountry({
+      existingPhone: cleanOwnerPhoneRaw,
+      complexContext: {
+        countryCode: cleanCountryCode,
+        country: cleanCountry,
+        timeZone: input.timeZone,
+      },
+    });
+  const cleanOwnerPhone =
+    toE164Phone(cleanOwnerPhoneRaw, resolvedPhoneCountry) || cleanOwnerPhoneRaw;
+  const cleanCommercialEmail =
+    String(input.email || '').trim().toLowerCase() || cleanOwnerEmail;
+  const explicitCommercialPhone = String(input.phone || '').trim();
+  const cleanCommercialPhone = explicitCommercialPhone
+    ? toE164Phone(explicitCommercialPhone, resolvedPhoneCountry) || explicitCommercialPhone
+    : environment === 'production'
+      ? cleanOwnerPhone
+      : '';
   const cleanOwnerName =
     input.ownerName.trim() || user.displayName?.trim() || cleanOwnerEmail.split('@')[0] || 'Propietario';
 
@@ -340,7 +398,7 @@ export function buildSelfServiceComplexPayloads(params: {
     name: cleanName,
     company: cleanName,
     email: cleanCommercialEmail,
-    phone: cleanCommercialPhone,
+    ...(cleanCommercialPhone ? { phone: cleanCommercialPhone } : {}),
     address: cleanAddress,
     ...(cityFallback ? { city: cityFallback } : {}),
     ...(cleanLocality ? { locality: cleanLocality } : {}),
@@ -361,7 +419,7 @@ export function buildSelfServiceComplexPayloads(params: {
     ownerUid: user.uid,
     ownerEmail: cleanOwnerEmail,
     ownerName: cleanOwnerName,
-    ownerPhone: cleanOwnerPhone,
+    ...(environment === 'production' ? { ownerPhone: cleanOwnerPhone } : {}),
     isActivated: true,
     activatedAt: null,
     clientStatus: 'trial',
@@ -402,6 +460,7 @@ export function buildSelfServiceComplexPayloads(params: {
     uid: existingCollaborator?.uid || user.uid,
     email: normalizedColabEmail || cleanOwnerEmail || null,
     name: existingCollaborator?.name || cleanOwnerName,
+    ...(environment === 'staging' ? { phone: cleanOwnerPhone } : {}),
     activeComplexId: complexId,
     complexIds: nextIds,
     memberships: nextMemberships,
@@ -551,6 +610,7 @@ export async function createSelfServiceComplexOnboarding(
       existingCollaborator: existingColab,
       nowMs: authoritativeNowMs,
       operationId: cleanOperationId,
+      environment,
     });
 
     const { trialEndsAtMs: _ignoredMs, ...complexBase } = built.complexPayload;

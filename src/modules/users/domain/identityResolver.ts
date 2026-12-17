@@ -7,6 +7,10 @@ import {
 } from '../../../lib/crmActivityIndex';
 import { isSyntheticClientId } from '../../../lib/clients';
 import { resolveExplicitClientOriginComplexId } from '../../../shared/data';
+import {
+  buildInternationalPhoneSearchTokens,
+  resolvePhoneSearchQueryCandidates,
+} from '../../../shared/phone';
 import { isSameComplex } from '../../../lib/crmActivityIndex';
 import { encodeComplexScopeKey, fnv1aHex } from './userPeriods';
 
@@ -91,6 +95,7 @@ export function buildLookupKeys(input: {
   normalizedPhone?: string | null;
   email?: string | null;
   nameKey?: string | null;
+  countryCode?: string | null;
 }): string[] {
   const keys = new Set<string>();
   const cleanClientId =
@@ -115,14 +120,16 @@ export function buildLookupKeys(input: {
       const clean = String(h || '').trim();
       if (!clean || clean === '0') continue;
       keys.add(`hist:${clean}`);
-      const normHistPhone = normalizePhoneNumber(clean);
+      const normHistPhone = normalizePhoneNumber(clean, { countryCode: input.countryCode });
       if (normHistPhone.length >= 7) {
         keys.add(`phone:${normHistPhone}`);
       }
     }
   }
 
-  const normPhone = normalizePhoneNumber(input.normalizedPhone || '');
+  const normPhone = normalizePhoneNumber(input.normalizedPhone || '', {
+    countryCode: input.countryCode,
+  });
   if (normPhone.length >= 7) {
     keys.add(`phone:${normPhone}`);
   }
@@ -145,6 +152,7 @@ export function buildSearchTermsForDirectory(params: {
   canonicalName?: string | null;
   phone?: string | null;
   normalizedPhone?: string | null;
+  countryCode?: string | null;
 }): string[] {
   const terms = new Set<string>();
   const addPrefixTokens = (rawText: string, maxTokensPerWord = 14) => {
@@ -180,15 +188,11 @@ export function buildSearchTermsForDirectory(params: {
     addPrefixTokens(params.canonicalName);
   }
 
-  const phoneVariants = new Set<string>();
-  const rawDigits = String(params.phone || '').replace(/\D/g, '');
-  const normPhone = normalizePhoneNumber(params.normalizedPhone || params.phone || '');
-  if (rawDigits.length >= 3) phoneVariants.add(rawDigits);
-  if (normPhone.length >= 3) phoneVariants.add(normPhone);
-  if (normPhone.length >= 8) {
-    phoneVariants.add(`549${normPhone}`);
-    phoneVariants.add(`54${normPhone}`);
-  }
+  const { phoneVariants } = buildInternationalPhoneSearchTokens({
+    phone: params.phone,
+    normalizedPhone: params.normalizedPhone,
+    countryCode: params.countryCode,
+  });
 
   for (const pv of phoneVariants) {
     const maxLen = pv.length;
@@ -204,7 +208,10 @@ export function buildSearchTermsForDirectory(params: {
   return Array.from(terms).slice(0, 160);
 }
 
-export function resolveSearchQueryToken(rawSearch: string): {
+export function resolveSearchQueryToken(
+  rawSearch: string,
+  options?: { countryCode?: string | null }
+): {
   rawLower: string;
   normalizedText: string;
   digitsOnly: string;
@@ -213,10 +220,9 @@ export function resolveSearchQueryToken(rawSearch: string): {
 } {
   const rawLower = String(rawSearch || '').trim().toLowerCase();
   const normalizedText = stripAccents(rawSearch).replace(/\s+/g, ' ');
-  const digitsOnly = rawLower.replace(/\D/g, '');
-  const normPhoneDigits = normalizePhoneNumber(rawLower);
+  const phoneResolution = resolvePhoneSearchQueryCandidates(rawSearch, options);
 
-  if (!normalizedText && !digitsOnly) {
+  if (!normalizedText && !phoneResolution.digitsOnly) {
     return {
       rawLower: '',
       normalizedText: '',
@@ -226,15 +232,13 @@ export function resolveSearchQueryToken(rawSearch: string): {
     };
   }
 
-  // If user is typing digits (e.g., phone search), pick the cleanest digit token >= 3 chars
-  if (digitsOnly.length >= 3 && /^[+\d\s\-()]+$/.test(rawLower)) {
-    const candidateDigits = normPhoneDigits.length >= 3 ? normPhoneDigits : digitsOnly;
+  if (phoneResolution.isPhoneSearch) {
     return {
       rawLower,
       normalizedText,
-      digitsOnly,
-      normPhoneDigits,
-      queryToken: candidateDigits.slice(0, 15),
+      digitsOnly: phoneResolution.digitsOnly,
+      normPhoneDigits: phoneResolution.normPhoneDigits,
+      queryToken: phoneResolution.queryToken,
     };
   }
 
@@ -246,47 +250,42 @@ export function resolveSearchQueryToken(rawSearch: string): {
   return {
     rawLower,
     normalizedText,
-    digitsOnly,
-    normPhoneDigits,
+    digitsOnly: phoneResolution.digitsOnly,
+    normPhoneDigits: phoneResolution.normPhoneDigits,
     queryToken: queryToken || null,
   };
 }
 
-export function resolveSearchQueryCandidates(rawSearch: string): {
+export function resolveSearchQueryCandidates(
+  rawSearch: string,
+  options?: { countryCode?: string | null }
+): {
   rawLower: string;
   normalizedText: string;
   digitsOnly: string;
   normPhoneDigits: string;
   candidates: string[];
 } {
-  const parsed = resolveSearchQueryToken(rawSearch);
-  const candidates = new Set<string>();
+  const parsed = resolveSearchQueryToken(rawSearch, options);
+  const phoneResolution = resolvePhoneSearchQueryCandidates(rawSearch, options);
 
-  if (parsed.digitsOnly.length >= 3 && /^[+\d\s\-()]+$/.test(parsed.rawLower)) {
-    const addCandidate = (token: string | null | undefined) => {
-      const clean = String(token || '').replace(/\D/g, '').slice(0, 15);
-      if (clean.length >= 3) candidates.add(clean);
+  if (phoneResolution.isPhoneSearch) {
+    return {
+      ...parsed,
+      candidates: phoneResolution.candidates,
     };
-    addCandidate(parsed.normPhoneDigits);
-    addCandidate(parsed.digitsOnly);
-    const strippedZero = parsed.digitsOnly.replace(/^0+/, '');
-    if (strippedZero.length >= 3) addCandidate(strippedZero);
-    const strippedAr15 = strippedZero.replace(/^(\d{2,4})15(\d{6,8})$/, '$1$2');
-    if (strippedAr15.length >= 3) addCandidate(strippedAr15);
-    if (parsed.queryToken) addCandidate(parsed.queryToken);
-  } else if (parsed.queryToken) {
-    candidates.add(parsed.queryToken);
   }
 
   return {
     ...parsed,
-    candidates: Array.from(candidates).slice(0, 10),
+    candidates: parsed.queryToken ? [parsed.queryToken] : [],
   };
 }
 
 export function resolveRegisteredClientIdentity(
   client: Record<string, any>,
-  complexId: string
+  complexId: string,
+  options?: { countryCode?: string | null }
 ): ResolvedParticipantIdentity | null {
   if (!client || typeof client !== 'object') return null;
   const cleanComplexId = String(complexId || '').trim();
@@ -324,7 +323,7 @@ export function resolveRegisteredClientIdentity(
   const historicalIds = Array.from(new Set(rawHist));
 
   const phone = String(client.phone || '').trim();
-  const normPhone = normalizePhoneNumber(phone);
+  const normPhone = normalizePhoneNumber(phone, { countryCode: options?.countryCode });
   const email = normalizeEmail(client.email || '');
   const rawName = String(client.name || '').trim();
   const name =
@@ -353,6 +352,7 @@ export function resolveRegisteredClientIdentity(
     normalizedPhone: normPhone,
     email,
     nameKey: normalizeNameKey(name),
+    countryCode: options?.countryCode,
   });
 
   return {
@@ -374,13 +374,14 @@ export function resolveRegisteredClientIdentity(
 }
 
 export function extractResolvedBookingParticipantIdentities(
-  booking: Record<string, any>
+  booking: Record<string, any>,
+  options?: { countryCode?: string | null }
 ): ResolvedParticipantIdentity[] {
-  const extracted = extractBookingParticipants(booking);
+  const extracted = extractBookingParticipants(booking, { countryCode: options?.countryCode });
   const byIdentity = new Map<string, ResolvedParticipantIdentity>();
 
   for (const p of extracted) {
-    const resolved = mapExtractedParticipantToIdentity(p);
+    const resolved = mapExtractedParticipantToIdentity(p, options);
     if (!resolved) continue;
     const prev = byIdentity.get(resolved.identityKey);
     if (!prev) {
@@ -414,12 +415,15 @@ export function extractResolvedBookingParticipantIdentities(
 }
 
 function mapExtractedParticipantToIdentity(
-  p: ExtractedParticipant
+  p: ExtractedParticipant,
+  options?: { countryCode?: string | null }
 ): ResolvedParticipantIdentity | null {
   const cleanRawId = p.rawId && !isInvalidIdentityToken(p.rawId) ? String(p.rawId).trim() : null;
   const cleanCanon =
     p.canonicalId && !isInvalidIdentityToken(p.canonicalId) ? String(p.canonicalId).trim() : null;
-  const normPhone = normalizePhoneNumber(p.normPhone || p.rawPhone || '');
+  const normPhone = normalizePhoneNumber(p.normPhone || p.rawPhone || '', {
+    countryCode: options?.countryCode,
+  });
   const cleanEmail = normalizeEmail(p.email || '');
   const nameKey = normalizeNameKey(p.name || '');
 
@@ -461,6 +465,7 @@ function mapExtractedParticipantToIdentity(
     normalizedPhone: normPhone,
     email: cleanEmail,
     nameKey,
+    countryCode: options?.countryCode,
   });
 
   return {
@@ -595,6 +600,7 @@ export function hasStrongMemberIdentity(input: {
   normalizedPhone?: string | null;
   phone?: string | null;
   email?: string | null;
+  countryCode?: string | null;
 }): boolean {
   const pickValid = (v: unknown) => {
     const s = String(v || '').trim();
@@ -608,7 +614,9 @@ export function hasStrongMemberIdentity(input: {
   ) {
     return true;
   }
-  const normPhone = normalizePhoneNumber(input.normalizedPhone || input.phone || '');
+  const normPhone = normalizePhoneNumber(input.normalizedPhone || input.phone || '', {
+    countryCode: input.countryCode,
+  });
   if (normPhone.length >= 7) {
     return true;
   }
@@ -638,7 +646,8 @@ export function isDirectoryDocEligibleForUsersKpi(
       }
     | null
     | undefined,
-  expectedComplexId?: string
+  expectedComplexId?: string,
+  options?: { countryCode?: string | null }
 ): boolean {
   if (!doc || typeof doc !== 'object') return false;
   if (expectedComplexId && (!doc.complexId || !isSameComplex(doc.complexId, expectedComplexId))) {
@@ -654,7 +663,7 @@ export function isDirectoryDocEligibleForUsersKpi(
   if (String(doc.identityKey || '').startsWith('name:')) {
     return false;
   }
-  if (!hasStrongMemberIdentity(doc)) {
+  if (!hasStrongMemberIdentity({ ...doc, countryCode: options?.countryCode })) {
     return false;
   }
   return true;
@@ -678,7 +687,8 @@ export function areIdentityRecordsConflicting(
     personId?: string | null;
     erpUserId?: string | null;
     normalizedPhone?: string | null;
-  }
+  },
+  options?: { countryCode?: string | null }
 ): boolean {
   const aClientId =
     a.kind === 'registered' && a.clientId && !isInvalidIdentityToken(a.clientId)
@@ -702,8 +712,12 @@ export function areIdentityRecordsConflicting(
     return true;
   }
 
-  const aPhone = normalizePhoneNumber(a.normalizedPhone || '');
-  const bPhone = normalizePhoneNumber(b.normalizedPhone || '');
+  const aPhone = normalizePhoneNumber(a.normalizedPhone || '', {
+    countryCode: options?.countryCode,
+  });
+  const bPhone = normalizePhoneNumber(b.normalizedPhone || '', {
+    countryCode: options?.countryCode,
+  });
   if (
     aPhone.length >= 7 &&
     bPhone.length >= 7 &&

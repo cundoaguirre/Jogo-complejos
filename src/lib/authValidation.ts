@@ -1,5 +1,6 @@
 import type { User as FirebaseUser } from 'firebase/auth';
-import { isValidEmailFormat, isValidPhoneFormat } from './complexOnboarding';
+import { isValidEmailFormat } from './complexOnboarding';
+import { validateStructuredPhoneInput } from '../shared/phone';
 
 export const AUTH_PASSWORD_MIN_LENGTH = 8;
 export const AUTH_PASSWORD_MAX_LENGTH = 128;
@@ -125,6 +126,8 @@ export interface EmployeeInviteProfileInput {
   lastName: string;
   email: string;
   phone: string;
+  phoneCountryCode?: string | null;
+  complexContext?: unknown;
   authenticatedEmail?: string | null;
 }
 
@@ -187,8 +190,16 @@ export function validateEmployeeInviteProfile(
 
   if (!cleanPhone) {
     errors.phone = 'Ingresá tu teléfono personal.';
-  } else if (!isValidPhoneFormat(cleanPhone)) {
-    errors.phone = 'Ingresá un número de teléfono válido (entre 7 y 20 caracteres).';
+  } else {
+    const phoneValidation = validateStructuredPhoneInput({
+      rawInput: cleanPhone,
+      countryCode: input.phoneCountryCode,
+      complexContext: input.complexContext,
+    });
+    if (!phoneValidation.isValid) {
+      errors.phone =
+        phoneValidation.errorMessage || 'Ingresá un número de teléfono válido.';
+    }
   }
 
   return errors;

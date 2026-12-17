@@ -28,60 +28,23 @@ import {
   inspectExplicitClientOrigin,
   resolveExplicitClientOriginComplexId,
 } from '../shared/data';
+import {
+  normalizePhoneMatchingKey,
+  resolveComplexPhoneCountryCode,
+} from '../shared/phone';
+import { getCachedComplejoDocSnapshot } from './catalogs/catalogCache';
 
 /**
- * Normaliza un número telefónico argentino eliminando formato y prefijos redundantes:
- * - Extrae solo dígitos.
- * - Elimina prefijo internacional '549' (si longitud >= 12) o '54' (si longitud >= 11).
- * - Elimina ceros a la izquierda (códigos de área con 0, ej: 011 -> 11).
- * - Si tras normalizar tiene 10 dígitos o al menos 7 dígitos válidos, retorna el número limpio.
- * - Si tiene menos de 7 dígitos, se considera insuficiente para matching unívoco.
+ * Normaliza un número telefónico utilizando el núcleo internacional de Jogo:
+ * - Para Argentina (`AR`), preserva la clave canónica de 10 dígitos sin `54`/`9`/`0`/`15`.
+ * - Para otros países, conserva el identificador internacional completo sin aplicar heurísticas argentinas.
+ * - Si no es un número válido o es incompleto, retorna `''`.
  */
-export function normalizePhoneNumber(phone?: string | null): string {
-  if (!phone || typeof phone !== 'string') return '';
-  
-  let digits = phone.replace(/\D/g, '');
-  if (!digits) return '';
-
-  // Quitar 549 (móvil internacional Argentina)
-  if (digits.startsWith('549') && digits.length >= 12) {
-    digits = digits.slice(3);
-  } else if (digits.startsWith('54') && digits.length >= 11) {
-    // Quitar 54
-    digits = digits.slice(2);
-  }
-
-  // Quitar ceros iniciales (prefijo de discado interurbano en Argentina)
-  while (digits.startsWith('0') && digits.length > 6) {
-    digits = digits.slice(1);
-  }
-
-  // Si tiene formato con prefijo '15' de móvil en Argentina (ej: 11 15 xxxx xxxx, 351 15 xxx xxxx, 2966 15 xx xxxx)
-  // El número móvil argentino estándar tiene exactamente 10 dígitos (código de área + número sin 15)
-  if (digits.length === 11) {
-    if (digits.startsWith('1115')) {
-      digits = '11' + digits.slice(4);
-    } else if (digits.startsWith('15')) {
-      digits = digits.slice(2);
-    }
-  } else if (digits.length === 12) {
-    // Código de área de 3 dígitos (ej: 351, 223, 261, 341) seguido de 15
-    if (digits.slice(3, 5) === '15') {
-      digits = digits.slice(0, 3) + digits.slice(5);
-    } else if (digits.slice(2, 4) === '15') {
-      digits = digits.slice(0, 2) + digits.slice(4);
-    } else if (digits.slice(4, 6) === '15') {
-      // Código de área de 4 dígitos (ej: 2966, 3874) seguido de 15
-      digits = digits.slice(0, 4) + digits.slice(6);
-    }
-  }
-
-  // Para considerarse un teléfono unívoco debe tener al menos 7 dígitos
-  if (digits.length < 7) {
-    return '';
-  }
-
-  return digits;
+export function normalizePhoneNumber(
+  phone?: string | null,
+  options?: { countryCode?: string | null }
+): string {
+  return normalizePhoneMatchingKey(phone, options);
 }
 
 /**
@@ -179,8 +142,17 @@ export interface ExtractedParticipant {
  * Extrae todos los participantes (organizador y jugadores en players) de una reserva.
  * Soporta de manera exhaustiva los esquemas de reserva de SaaS y ERP.
  */
-export function extractBookingParticipants(booking: Match | any): ExtractedParticipant[] {
+export function extractBookingParticipants(
+  booking: Match | any,
+  options?: { countryCode?: string | null }
+): ExtractedParticipant[] {
   if (!booking) return [];
+
+  const countryCode =
+    options?.countryCode ??
+    (booking?.complexId
+      ? resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(String(booking.complexId))?.data)
+      : null);
 
   const participants: ExtractedParticipant[] = [];
 
@@ -211,7 +183,7 @@ export function extractBookingParticipants(booking: Match | any): ExtractedParti
   }
 
   const orgRawPhone = booking.userPhone ?? booking.clientPhone ?? booking.host_phone ?? booking.phone ?? booking.user_phone ?? booking.client_phone ?? booking.hostPhone ?? booking.contactPhone ?? booking.telephone ?? booking.canonicalPhone;
-  const orgNormPhone = normalizePhoneNumber(orgRawPhone);
+  const orgNormPhone = normalizePhoneNumber(orgRawPhone, { countryCode });
 
   const orgRawName = booking.userName ?? booking.clientName ?? booking.host_name ?? booking.user_name ?? booking.client_name ?? booking.hostName ?? booking.customerName ?? booking.responsibleName ?? booking.name ?? '';
   const orgName = typeof orgRawName === 'string' && !isGenericPlaceholderName(orgRawName) ? orgRawName.trim() : undefined;
@@ -257,7 +229,7 @@ export function extractBookingParticipants(booking: Match | any): ExtractedParti
       const strVal = String(p).trim();
       if (!strVal || isGenericPlaceholderName(strVal)) continue;
 
-      const asNormPhone = normalizePhoneNumber(strVal);
+      const asNormPhone = normalizePhoneNumber(strVal, { countryCode });
       if (asNormPhone) {
         participants.push({
           rawPhone: strVal,
@@ -298,7 +270,7 @@ export function extractBookingParticipants(booking: Match | any): ExtractedParti
       }
 
       const pRawPhone = p.phone ?? p.userPhone ?? p.clientPhone ?? p.user_phone ?? p.client_phone ?? p.playerPhone ?? p.player_phone ?? p.telephone ?? p.contactPhone;
-      const pNormPhone = normalizePhoneNumber(pRawPhone);
+      const pNormPhone = normalizePhoneNumber(pRawPhone, { countryCode });
 
       const pRawName = p.name ?? p.userName ?? p.clientName ?? p.player_name ?? p.user_name ?? p.client_name ?? p.playerName ?? '';
       const pName = typeof pRawName === 'string' && !isGenericPlaceholderName(pRawName) ? pRawName.trim() : undefined;
@@ -358,12 +330,17 @@ export function findMatchingLocalUser(
     email?: string | null;
   },
   complexId?: string | null,
-  options?: { includeHidden?: boolean }
+  options?: { includeHidden?: boolean; countryCode?: string | null }
 ): User | null {
   if (!users || users.length === 0 || !criteria) return null;
 
   const includeHidden = Boolean(options?.includeHidden);
   const cleanComplexId = String(complexId ?? '').trim();
+  const countryCode =
+    options?.countryCode ??
+    (cleanComplexId
+      ? resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(cleanComplexId)?.data)
+      : null);
 
   // Filtrar candidatos exigiendo pertenencia explícita al complejo cuando complexId está especificado
   const candidateUsers = (users || []).filter(u => {
@@ -398,7 +375,7 @@ export function findMatchingLocalUser(
     .filter(Boolean);
   if (rawHist && !histList.includes(rawHist)) histList.push(rawHist);
 
-  const normPhone = normalizePhoneNumber(criteria.phone);
+  const normPhone = normalizePhoneNumber(criteria.phone, { countryCode });
 
   const cleanEmail = criteria.email ? criteria.email.trim().toLowerCase() : '';
   const validEmail = cleanEmail && !cleanEmail.includes('@sin-correo.com') && cleanEmail.includes('@') ? cleanEmail : '';
@@ -453,7 +430,7 @@ export function findMatchingLocalUser(
   if (normPhone) {
     const byPhone = candidateUsers.find(u => {
       const uPhone = u.phone || (u as any).userPhone || (u as any).clientPhone;
-      return normalizePhoneNumber(uPhone) === normPhone;
+      return normalizePhoneNumber(uPhone, { countryCode }) === normPhone;
     });
     if (byPhone) return byPhone;
   }
@@ -501,6 +478,11 @@ export function buildCrmActivityIndex(
 ): CrmActivityIndexResult {
   const complexTz = resolveTemporalTimeZone(temporalContext);
   const normComplexId = String(activeComplexId || '').trim();
+  const complexCountryCode =
+    resolveComplexPhoneCountryCode(temporalContext) ??
+    (normComplexId
+      ? resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(normComplexId)?.data)
+      : null);
   const deletedKeysSet = new Set(
     (Array.isArray(deletedPlayerKeys) ? deletedPlayerKeys : [])
       .map(k => String(k || '').trim())
@@ -577,7 +559,7 @@ export function buildCrmActivityIndex(
       historicalIds: p.historicalIds,
       phone: p.rawPhone || p.normPhone,
       email: p.email
-    }, normComplexId || undefined);
+    }, normComplexId || undefined, { countryCode: complexCountryCode });
 
     if (localMatch) {
       // Prioridad de ficha local: NUNCA sobrescribir el nombre local del complejo
@@ -620,7 +602,7 @@ export function buildCrmActivityIndex(
         historicalIds: p.historicalIds,
         phone: p.rawPhone || p.normPhone,
         email: p.email
-      }, normComplexId || undefined, { includeHidden: true });
+      }, normComplexId || undefined, { includeHidden: true, countryCode: complexCountryCode });
       if (hiddenMatch) {
         return null;
       }
@@ -727,7 +709,7 @@ export function buildCrmActivityIndex(
         complexTz
       ) ||
       undefined;
-    const participants = extractBookingParticipants(booking);
+    const participants = extractBookingParticipants(booking, { countryCode: complexCountryCode });
 
     for (const p of participants) {
       const resolvedUser = resolveUserForParticipant(p, bookingDate);

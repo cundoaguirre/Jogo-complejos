@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { NewUserModal } from '../../../components/NewUserModal';
 import type { User } from '../../../types';
 import type { TemporalContext } from '../../../shared/temporal';
+import { resolveComplexPhoneCountryCode } from '../../../shared/phone';
 import { registerComplexClientWithValidation } from '../data/usersClientService';
 import type { UsersStatsReadAdapter } from '../data/usersStatsRepository';
 import { useUsersDirectory } from '../hooks/useUsersDirectory';
@@ -120,6 +121,8 @@ export const UsersModuleView: React.FC<UsersModuleViewProps> = ({
       {/* 5. Modal de alta de nuevo usuario */}
       <NewUserModal
         isOpen={showNewUserModal}
+        complexId={complexId}
+        countryCode={resolveComplexPhoneCountryCode(complexDoc)}
         onClose={() => setShowNewUserModal(false)}
         onSave={handleCreateUser}
       />

@@ -6,6 +6,8 @@ import {
 } from '../../shared/data';
 import type { GetEntityOptions, QueryIdentityDescriptor } from '../../shared/data';
 import { getComplexAliasIds, isUserHiddenForComplex, normalizePhoneNumber } from '../crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from '../catalogs/catalogCache';
+import { resolveComplexPhoneCountryCode } from '../../shared/phone';
 import { invalidateFinanceCache } from '../financeQueries';
 import {
   CLIENT_QUERY_NAMESPACES,
@@ -326,6 +328,7 @@ export function findHiddenOrExistingClientInCache(
     id?: string | number | null;
     phone?: string | null;
     canonicalId?: string | null;
+    countryCode?: string | null;
   }
 ): ClientRawRecord | null {
   const cleanComplexId = String(complexId ?? '').trim();
@@ -338,8 +341,12 @@ export function findHiddenOrExistingClientInCache(
     if (direct) return direct;
   }
 
+  const effectiveCountryCode =
+    resolveComplexPhoneCountryCode(criteria.countryCode) ??
+    resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(cleanComplexId)?.data);
+
   const validCanon = criteria.canonicalId ? String(criteria.canonicalId).trim() : '';
-  const normPhone = normalizePhoneNumber(criteria.phone);
+  const normPhone = normalizePhoneNumber(criteria.phone, { countryCode: effectiveCountryCode });
   if (!validCanon && !normPhone) return null;
 
   const allInScope = sharedEntityStore.listEntities<ClientRawRecord>(
@@ -363,7 +370,7 @@ export function findHiddenOrExistingClientInCache(
     if (validCanon && (String(uCanon || '').trim() === validCanon || String(u.id).trim() === validCanon)) {
       return u;
     }
-    if (normPhone && normalizePhoneNumber(u.phone) === normPhone) {
+    if (normPhone && normalizePhoneNumber(u.phone, { countryCode: effectiveCountryCode }) === normPhone) {
       return u;
     }
   }

@@ -28,6 +28,7 @@ import {
   utcMsToZonedParts,
   type NormalizedComplexSchedule,
 } from '../../../shared/temporal';
+import { resolveComplexPhoneCountryCode } from '../../../shared/phone';
 import type { FinancialPaymentMethod, Match, User } from '../../../types';
 import {
   getAvailableBookingHours,
@@ -1967,6 +1968,9 @@ export function useCreateMatchModal({
     bookingSheetDragControls,
     isCourtOccupiedForTime,
     isCourtSwitchDisabled,
+    complexCountryCode: resolveComplexPhoneCountryCode(
+      venue || (complexId ? getCachedVenueProfile(complexId) : null)
+    ),
     handleCourtChange,
     handleProceedToPayment,
     handleSubmit,

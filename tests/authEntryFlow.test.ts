@@ -166,8 +166,8 @@ test('4. Segundo formulario (Mis datos): exactamente tres campos (nombre y apell
   assert.ok(step2Match);
   const s2 = step2Match[1];
 
-  const inputMatches = s2.match(/<input\b/g) || [];
-  assert.equal(inputMatches.length, 3, 'El segundo formulario debe tener exactamente 3 campos <input>');
+  const inputMatches = s2.match(/<(?:input|PhoneInput)\b/g) || [];
+  assert.equal(inputMatches.length, 3, 'El segundo formulario debe tener exactamente 3 campos <input> / <PhoneInput>');
 
   assert.equal(s2.includes('onboarding-owner-name'), true);
   assert.equal(s2.includes('Nombre y apellido'), true);

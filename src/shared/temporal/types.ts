@@ -174,6 +174,8 @@ export type TemporalContext =
   | NormalizedComplexSchedule
   | {
       timeZone?: unknown;
+      countryCode?: unknown;
+      country?: unknown;
       schedule?: NormalizedComplexSchedule | Record<string, any> | null;
     }
   | string

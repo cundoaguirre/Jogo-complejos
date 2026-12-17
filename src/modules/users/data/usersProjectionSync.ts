@@ -23,6 +23,7 @@ import {
 } from '../../../lib/clients';
 import { getCachedComplejoDocSnapshot } from '../../../lib/catalogs/catalogCache';
 import { isGenericPlaceholderName } from '../../../lib/crmActivityIndex';
+import { resolveComplexPhoneCountryCode } from '../../../shared/phone';
 import {
   DEFAULT_COMPLEX_TIMEZONE,
   type TemporalContext,
@@ -165,6 +166,9 @@ export function createFirestoreUsersProjectionWriteAdapter(): UsersProjectionWri
             complexId: cleanComplexId,
             phone: normalizedPhone || '',
             canonicalId: canonicalId || undefined,
+            countryCode: resolveComplexPhoneCountryCode(
+              getCachedComplejoDocSnapshot(cleanComplexId)?.data
+            ),
             includeHidden: true,
           });
           if (byPhoneOrCanon.found && byPhoneOrCanon.client) {
@@ -438,6 +442,11 @@ function mergeTwoDirectoryDocs(
   const normalizedPhone = target.normalizedPhone || source.normalizedPhone || '';
   const email = target.email || source.email || '';
   const name = chooseBestPersonName(source.name, target.name);
+  const countryCode =
+    resolveComplexPhoneCountryCode(temporalContext) ??
+    resolveComplexPhoneCountryCode(
+      getCachedComplejoDocSnapshot(target.complexId || source.complexId)?.data
+    );
   const lookupKeys = buildLookupKeys({
     clientId,
     canonicalId,
@@ -447,6 +456,7 @@ function mergeTwoDirectoryDocs(
     historicalIds,
     normalizedPhone,
     email,
+    countryCode,
   });
 
   const createdAtMs =
@@ -498,6 +508,7 @@ function mergeTwoDirectoryDocs(
       name,
       phone,
       normalizedPhone,
+      countryCode,
     }),
     createdAtMs,
     bookingSummaries: mergedSummaries,
@@ -506,29 +517,36 @@ function mergeTwoDirectoryDocs(
     projectionVersion: USERS_PROJECTION_VERSION,
     statsRegActive,
     statsRegYmd,
-    membershipEligible: isDirectoryDocEligibleForUsersKpi({
-      complexId: target.complexId || source.complexId,
-      kind: mergedKind,
-      clientId,
-      identityKey: target.identityKey || source.identityKey,
-      canonicalId,
-      canonicalUserId,
-      personId,
-      erpUserId,
-      normalizedPhone,
-      phone,
-      email,
-      name,
-      hidden: target.hidden ?? source.hidden,
-      status: target.status ?? source.status,
-    }),
+    membershipEligible: isDirectoryDocEligibleForUsersKpi(
+      {
+        complexId: target.complexId || source.complexId,
+        kind: mergedKind,
+        clientId,
+        identityKey: target.identityKey || source.identityKey,
+        canonicalId,
+        canonicalUserId,
+        personId,
+        erpUserId,
+        normalizedPhone,
+        phone,
+        email,
+        name,
+        hidden: target.hidden ?? source.hidden,
+        status: target.status ?? source.status,
+      },
+      target.complexId || source.complexId,
+      { countryCode }
+    ),
   };
 }
 
-function hasIncompatibleDirectoryPair(docs: ComplexUserDirectoryDoc[]): boolean {
+function hasIncompatibleDirectoryPair(
+  docs: ComplexUserDirectoryDoc[],
+  countryCode?: string | null
+): boolean {
   for (let i = 0; i < docs.length; i += 1) {
     for (let j = i + 1; j < docs.length; j += 1) {
-      if (areIdentityRecordsConflicting(docs[i], docs[j])) {
+      if (areIdentityRecordsConflicting(docs[i], docs[j], { countryCode })) {
         return true;
       }
     }
@@ -580,13 +598,17 @@ async function resolveOrBuildDirectoryDoc(params: {
     10
   );
 
+  const countryCode =
+    resolveComplexPhoneCountryCode(temporalContext) ??
+    resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(complexId)?.data);
+
   const byId = new Map<string, ComplexUserDirectoryDoc>();
   for (const m of matches) {
     if (String(m.data?.complexId || '').trim() !== complexId) continue;
     const candidateDoc = { id: m.id, ...(m.data as any) } as ComplexUserDirectoryDoc;
     if (
       candidateDoc.id === directDocId ||
-      !areIdentityRecordsConflicting(effectiveIdentity, candidateDoc)
+      !areIdentityRecordsConflicting(effectiveIdentity, candidateDoc, { countryCode })
     ) {
       byId.set(m.id, candidateDoc);
     }
@@ -609,7 +631,10 @@ async function resolveOrBuildDirectoryDoc(params: {
   // Detectar ambigüedad de colisión (p. ej. 2 fichas distintas con mismo email y distinta persona)
   let ambiguousMatchDetected = false;
   const nonConflictingMatchedList = Array.from(byId.values());
-  if (nonConflictingMatchedList.length > 1 && hasIncompatibleDirectoryPair(nonConflictingMatchedList)) {
+  if (
+    nonConflictingMatchedList.length > 1 &&
+    hasIncompatibleDirectoryPair(nonConflictingMatchedList, countryCode)
+  ) {
     ambiguousMatchDetected = true;
     const directHit = byId.get(directDocId) || null;
     byId.clear();
@@ -646,9 +671,10 @@ async function resolveOrBuildDirectoryDoc(params: {
     if (clientMatch) {
       const regIdentity = resolveRegisteredClientIdentity(
         { id: clientMatch.id, ...clientMatch.data },
-        complexId
+        complexId,
+        { countryCode }
       );
-      if (regIdentity && !areIdentityRecordsConflicting(effectiveIdentity, regIdentity)) {
+      if (regIdentity && !areIdentityRecordsConflicting(effectiveIdentity, regIdentity, { countryCode })) {
         matchedRegisteredClient = { id: clientMatch.id, data: clientMatch.data };
         effectiveIdentity = {
           ...regIdentity,
@@ -666,7 +692,7 @@ async function resolveOrBuildDirectoryDoc(params: {
         for (const m of regMatches) {
           if (String(m.data?.complexId || '').trim() !== complexId) continue;
           const candidateDoc = { id: m.id, ...(m.data as any) } as ComplexUserDirectoryDoc;
-          if (!areIdentityRecordsConflicting(effectiveIdentity, candidateDoc)) {
+          if (!areIdentityRecordsConflicting(effectiveIdentity, candidateDoc, { countryCode })) {
             byId.set(m.id, candidateDoc);
           }
         }
@@ -728,6 +754,7 @@ async function resolveOrBuildDirectoryDoc(params: {
       statsRegYmd: null,
       statsRegActive: false,
       membershipEligible: false,
+      countryCode,
       createdAtMs,
       nowMs,
     });
@@ -761,7 +788,7 @@ async function resolveOrBuildDirectoryDoc(params: {
   let primary = allDocs[0];
   const obsoleteDocIds: string[] = [];
   for (let i = 1; i < allDocs.length; i += 1) {
-    if (areIdentityRecordsConflicting(primary, allDocs[i])) {
+    if (areIdentityRecordsConflicting(primary, allDocs[i], { countryCode })) {
       continue;
     }
     primary = mergeTwoDirectoryDocs(primary, allDocs[i], nowMs, temporalContext);
@@ -887,8 +914,11 @@ export async function syncClientProjectionAndStats(params: {
     temporalContext: params.temporalContext,
     getComplexData: params.adapter.getComplexData,
   });
+  const countryCode =
+    resolveComplexPhoneCountryCode(context) ??
+    resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(cleanComplexId)?.data);
 
-  const identity = resolveRegisteredClientIdentity(params.client, cleanComplexId);
+  const identity = resolveRegisteredClientIdentity(params.client, cleanComplexId, { countryCode });
   if (!identity) return;
 
   const isHidden = isClientSoftHiddenInComplex(params.client, cleanComplexId);
@@ -957,6 +987,7 @@ export async function syncClientProjectionAndStats(params: {
         historicalIds: combinedHistoricalIds,
         normalizedPhone: identity.normalizedPhone,
         email: identity.email,
+        countryCode,
       });
 
       const updatedName = chooseBestPersonName(baseDoc.name, identity.name);
@@ -1017,6 +1048,7 @@ export async function syncClientProjectionAndStats(params: {
           canonicalName: params.client.canonicalName,
           phone: updatedPhone,
           normalizedPhone: updatedNormPhone,
+          countryCode,
         }),
         category: String(params.client.category || baseDoc.category || 'jugador'),
         gender: String(params.client.gender || baseDoc.gender || ''),
@@ -1124,12 +1156,15 @@ export async function syncBookingProjectionAndStats(params: {
     temporalContext: params.temporalContext,
     getComplexData: params.adapter.getComplexData,
   });
+  const countryCode =
+    resolveComplexPhoneCountryCode(context) ??
+    resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(cleanComplexId)?.data);
 
   const beforeIdentities = params.beforeBooking
-    ? extractResolvedBookingParticipantIdentities(params.beforeBooking)
+    ? extractResolvedBookingParticipantIdentities(params.beforeBooking, { countryCode })
     : [];
   const afterIdentities = params.afterBooking
-    ? extractResolvedBookingParticipantIdentities(params.afterBooking)
+    ? extractResolvedBookingParticipantIdentities(params.afterBooking, { countryCode })
     : [];
 
   const bookingProvenance = resolveBookingProvenance(params.afterBooking ?? params.beforeBooking);
@@ -1376,7 +1411,8 @@ export async function syncBookingProjectionAndStats(params: {
             hidden: isHiddenClient,
             status: isHiddenClient ? 'inactivo' : 'activo',
           },
-          cleanComplexId
+          cleanComplexId,
+          { countryCode }
         );
 
         const regYmdFromMatchedClient = matchedClientPayload
@@ -1433,6 +1469,7 @@ export async function syncBookingProjectionAndStats(params: {
             name: nextName,
             phone: nextPhone,
             normalizedPhone: nextNormPhone,
+            countryCode,
           }),
           hidden: isHiddenClient,
           status: isHiddenClient ? 'inactivo' : 'activo',

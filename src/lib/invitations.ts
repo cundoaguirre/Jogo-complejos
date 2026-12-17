@@ -15,6 +15,11 @@ import {
 import { User as FirebaseUser } from 'firebase/auth';
 import { db, FIREBASE_ENVIRONMENT } from './firebase';
 import { instrumentedGetDoc, instrumentedGetDocs } from '../shared/data';
+import {
+  normalizePhoneCountryCode,
+  resolveInitialPhoneCountry,
+  toE164Phone,
+} from '../shared/phone';
 import type { SaaSInvitation, ComplexMembership, CollaboratorProfile } from '../types';
 
 export interface InvitationValidationResult {
@@ -23,6 +28,9 @@ export interface InvitationValidationResult {
   invitation?: SaaSInvitation;
   documentId?: string;
   complexName?: string;
+  complexCountryCode?: string;
+  complexCountry?: string;
+  complexTimeZone?: string;
   errorMessage?: string;
   isMemberInvite?: boolean;
   complexId?: string;
@@ -33,6 +41,7 @@ export interface InviteClaimProfileInput {
   lastName?: string;
   email?: string;
   phone?: string;
+  phoneCountryCode?: string;
 }
 
 export interface ClaimSaasInvitationOptions {
@@ -236,6 +245,15 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
         isMemberInvite: true,
         complexId,
         complexName: compName,
+        ...(typeof cData.countryCode === 'string' && cData.countryCode.trim()
+          ? { complexCountryCode: cData.countryCode.trim().toUpperCase() }
+          : {}),
+        ...(typeof cData.country === 'string' && cData.country.trim()
+          ? { complexCountry: cData.country.trim() }
+          : {}),
+        ...(typeof cData.timeZone === 'string' && cData.timeZone.trim()
+          ? { complexTimeZone: cData.timeZone.trim() }
+          : {}),
         invitation: {
           token: cleanToken,
           complexId,
@@ -334,8 +352,11 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
       return { valid: false, reason: 'revoked', invitation: inv, documentId, complexId: inv.complexId, complexName: inv.complexName };
     }
 
-    // Fetch complex name
+    // Fetch complex name and country context (already 1 read, 0 extra reads)
     let complexName = inv.complexName || 'Mi Complejo Deportivo';
+    let complexCountryCode: string | undefined;
+    let complexCountry: string | undefined;
+    let complexTimeZone: string | undefined;
     if (inv.complexId) {
       try {
         const compSnap = await instrumentedGetDoc(doc(db, 'complejos', inv.complexId), {
@@ -348,6 +369,15 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
         if (compSnap.exists()) {
           const compData = compSnap.data();
           complexName = compData.name || compData.company || complexName;
+          if (typeof compData.countryCode === 'string' && compData.countryCode.trim()) {
+            complexCountryCode = compData.countryCode.trim().toUpperCase();
+          }
+          if (typeof compData.country === 'string' && compData.country.trim()) {
+            complexCountry = compData.country.trim();
+          }
+          if (typeof compData.timeZone === 'string' && compData.timeZone.trim()) {
+            complexTimeZone = compData.timeZone.trim();
+          }
         }
       } catch (e) {
         console.warn('[Invitations] Could not read complex metadata:', e);
@@ -359,7 +389,10 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
       invitation: inv,
       documentId,
       complexId: inv.complexId,
-      complexName
+      complexName,
+      ...(complexCountryCode ? { complexCountryCode } : {}),
+      ...(complexCountry ? { complexCountry } : {}),
+      ...(complexTimeZone ? { complexTimeZone } : {}),
     };
   } catch (err: any) {
     console.error('[Invitations] Error validating token:', err);
@@ -487,7 +520,16 @@ export async function claimSaasInvitation(
         (user.displayName || '').trim() ||
         user.email?.split('@')[0] ||
         'Miembro';
-      const resolvedPhone = existingPhone || cleanPhoneInput;
+      const resolvedPhoneCountry =
+        normalizePhoneCountryCode(profile?.phoneCountryCode) ??
+        resolveInitialPhoneCountry({
+          existingPhone: cleanPhoneInput,
+          complexContext: cData,
+        });
+      const normalizedPhoneInput = cleanPhoneInput
+        ? toE164Phone(cleanPhoneInput, resolvedPhoneCountry) || cleanPhoneInput
+        : '';
+      const resolvedPhone = existingPhone || normalizedPhoneInput;
 
       // 1. Create canonical membership doc ONLY if absent (preserves existing role and satisfies rules)
       if (!memberSnap.exists()) {
@@ -549,7 +591,7 @@ export async function claimSaasInvitation(
           ...(!existingName && combinedName ? { name: combinedName } : {}),
           ...(!existingFirstName && cleanFirstNameInput ? { firstName: cleanFirstNameInput } : {}),
           ...(!existingLastName && cleanLastNameInput ? { lastName: cleanLastNameInput } : {}),
-          ...(!existingPhone && cleanPhoneInput ? { phone: cleanPhoneInput } : {}),
+          ...(!existingPhone && normalizedPhoneInput ? { phone: normalizedPhoneInput } : {}),
           memberships: updatedMemberships,
           complexIds: updatedComplexIds,
           activeComplexId: complexId,
@@ -684,7 +726,17 @@ export async function claimSaasInvitation(
       (user.displayName || '').trim() ||
       user.email?.split('@')[0] ||
       (isOwnerInvitation ? 'Propietario' : 'Operador');
-    const resolvedPhone = existingPhone || cleanPhoneInput;
+    const cDataForPhone = compSnap.exists() ? compSnap.data() : null;
+    const resolvedPhoneCountry =
+      normalizePhoneCountryCode(profile?.phoneCountryCode) ??
+      resolveInitialPhoneCountry({
+        existingPhone: cleanPhoneInput,
+        complexContext: cDataForPhone,
+      });
+    const normalizedPhoneInput = cleanPhoneInput
+      ? toE164Phone(cleanPhoneInput, resolvedPhoneCountry) || cleanPhoneInput
+      : '';
+    const resolvedPhone = existingPhone || normalizedPhoneInput;
 
     // 3. Update invitation to claimed (atomic barrier)
     transaction.update(inviteRef, {
@@ -741,7 +793,7 @@ export async function claimSaasInvitation(
         ...(!existingName && combinedName ? { name: combinedName } : {}),
         ...(!existingFirstName && cleanFirstNameInput ? { firstName: cleanFirstNameInput } : {}),
         ...(!existingLastName && cleanLastNameInput ? { lastName: cleanLastNameInput } : {}),
-        ...(!existingPhone && cleanPhoneInput ? { phone: cleanPhoneInput } : {}),
+        ...(!existingPhone && normalizedPhoneInput ? { phone: normalizedPhoneInput } : {}),
         memberships: updatedMemberships,
         complexIds: updatedComplexIds,
         activeComplexId: invData.complexId, // Switch to the freshly claimed venue

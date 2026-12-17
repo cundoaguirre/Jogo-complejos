@@ -1,5 +1,7 @@
 import React from 'react';
 import { cn } from '../../../lib/utils';
+import { getCachedComplejoDocSnapshot } from '../../../lib/catalogs/catalogCache';
+import { buildWhatsappUrl, resolveComplexPhoneCountryCode } from '../../../shared/phone';
 import type { UserDirectoryListItem } from '../types/users.types';
 
 export interface UserDirectoryRowProps {
@@ -14,18 +16,18 @@ function resolveDaysBadgeColorClass(days: number): string {
   return 'bg-[#E53E3E]';
 }
 
-function buildWhatsAppUrl(phone: string): string | null {
-  const digits = String(phone || '').replace(/\D/g, '');
-  if (!digits) return null;
-  const formatted = digits.startsWith('54') ? digits : `549${digits}`;
-  return `https://wa.me/${formatted}`;
+function buildWhatsAppUrl(phone: string, countryCode?: string | null): string | null {
+  return buildWhatsappUrl(phone, { countryCode });
 }
 
 export const DIRECTORY_GRID_COLUMNS =
   'grid-cols-[minmax(112px,1.55fr)_minmax(46px,0.7fr)_minmax(46px,0.7fr)_minmax(76px,1.05fr)_minmax(50px,0.75fr)]';
 
 export const UserDirectoryRow: React.FC<UserDirectoryRowProps> = ({ item, onClick }) => {
-  const waUrl = item.phone ? buildWhatsAppUrl(item.phone) : null;
+  const countryCode = item.complexId
+    ? resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(item.complexId)?.data)
+    : null;
+  const waUrl = item.phone ? buildWhatsAppUrl(item.phone, countryCode) : null;
 
   return (
     <div
@@ -59,6 +61,10 @@ export const UserDirectoryRow: React.FC<UserDirectoryRowProps> = ({ item, onClic
           >
             {item.phone}
           </a>
+        ) : item.phone ? (
+          <span className="text-[9.5px] md:text-[11px] font-normal text-[#999494] dark:text-slate-400 leading-tight mt-0.5 truncate inline-block max-w-full">
+            {item.phone}
+          </span>
         ) : (
           <span className="text-[9.5px] md:text-[11px] font-normal text-[#999494] dark:text-slate-500 leading-tight mt-0.5">
             -

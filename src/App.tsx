@@ -24,6 +24,7 @@ import { WelcomeCelebrationModal } from './components/WelcomeCelebrationModal';
 import { BillingNoticeModal } from './components/BillingNoticeModal';
 import { PayBalanceModal } from './components/PayBalanceModal';
 import { MembersModal } from './components/MembersModal';
+import { PersonalInfoModal } from './components/PersonalInfoModal';
 import { StagingTestersModal } from './components/StagingTestersModal';
 import { DemandHeatmapModal } from './components/DemandHeatmapModal';
 import { APP_BRANDING } from './lib/appBranding';
@@ -60,6 +61,7 @@ import { computeRetentionCohortsFromDirectory } from './lib/analyticsCohortQueri
 import { createSaasInvitation } from './lib/invitations';
 import { calculateUserLifecycleMetrics, formatDDMMYY, parseYMD, differenceInCalendarDays, isBookingPlayed, type UserLifecycleMetrics } from './lib/userMetrics';
 import { buildCrmActivityIndex, normalizePhoneNumber, isGenericPlaceholderName, findMatchingLocalUser, isUserHiddenForComplex } from './lib/crmActivityIndex';
+import { resolveComplexPhoneCountryCode, resolveWhatsappDigits } from './shared/phone';
 import {
   FinanceView,
   ReportsModal,
@@ -650,12 +652,8 @@ function formatTimelineDate(
   return `${parts.day} de ${shortMonths[parts.month - 1]}, ${timeStr}`;
 }
 
-function cleanPhoneForWa(phone: string): string {
-  const digits = String(phone || '').replace(/\D/g, '');
-  if (digits.startsWith('549')) return digits;
-  if (digits.startsWith('54')) return `549${digits.slice(2)}`;
-  if (digits.length === 10) return `549${digits}`;
-  return digits;
+function cleanPhoneForWa(phone: string, countryCode?: string | null): string {
+  return resolveWhatsappDigits(phone, { countryCode }) ?? '';
 }
 
 function calculateAgeFromBirthDate(
@@ -862,7 +860,12 @@ const UserDetailModal = ({
 
   if (!currentUser) return null;
 
-  const normUserPhone = normalizePhoneNumber(currentUser?.phone || '');
+  const complexCountryCode = resolveComplexPhoneCountryCode(
+    venueProfile || (complexId ? getCachedVenueProfile(complexId) : null)
+  );
+  const normUserPhone = normalizePhoneNumber(currentUser?.phone || '', {
+    countryCode: complexCountryCode,
+  });
 
   // Filter bookings belonging to this user in this active complex (used for Datos metrics and virtual operations)
   const userBookings = useMemo(() => {
@@ -885,7 +888,9 @@ const UserDetailModal = ({
       if (Array.isArray(b.historicalIds) && b.historicalIds.some((hId: any) => userHistoricalIds.includes(String(hId)))) return true;
 
       // 4. Normalized phone match
-      const bPhone = normalizePhoneNumber(b.userPhone || b.clientPhone || b.host_phone || '');
+      const bPhone = normalizePhoneNumber(b.userPhone || b.clientPhone || b.host_phone || '', {
+        countryCode: complexCountryCode,
+      });
       if (normUserPhone && bPhone && bPhone === normUserPhone) return true;
 
       // 5. Name match fallback
@@ -912,7 +917,9 @@ const UserDetailModal = ({
       if (userCanonicalId && b.canonicalId && String(b.canonicalId) === String(userCanonicalId)) return true;
       if (b.historicalId && userHistoricalIds.includes(String(b.historicalId))) return true;
       if (Array.isArray(b.historicalIds) && b.historicalIds.some((hId: any) => userHistoricalIds.includes(String(hId)))) return true;
-      const bPhone = normalizePhoneNumber(b.userPhone || b.clientPhone || b.host_phone || '');
+      const bPhone = normalizePhoneNumber(b.userPhone || b.clientPhone || b.host_phone || '', {
+        countryCode: complexCountryCode,
+      });
       if (normUserPhone && bPhone && bPhone === normUserPhone) return true;
       if (b.userName && currentUser.name && b.userName.trim().toLowerCase() === currentUser.name.trim().toLowerCase()) return true;
 
@@ -922,7 +929,9 @@ const UserDetailModal = ({
           if (!p) return false;
           const pId = String(p.id || p.userId || '');
           if (pId && (pId === userIdStr || (userCanonicalId && pId === String(userCanonicalId)) || userHistoricalIds.includes(pId))) return true;
-          const pPhone = normalizePhoneNumber(p.phone || '');
+          const pPhone = normalizePhoneNumber(p.phone || '', {
+            countryCode: complexCountryCode,
+          });
           if (normUserPhone && pPhone && pPhone === normUserPhone) return true;
           if (p.name && currentUser.name && p.name.trim().toLowerCase() === currentUser.name.trim().toLowerCase()) return true;
           return false;
@@ -943,6 +952,7 @@ const UserDetailModal = ({
     return buildPlayerCommercialOperations({
       user: currentUser,
       complexId,
+      temporalContext: effectiveVenueContext,
       operations,
       legacyTransactions,
       bookings: resolvedBookings,
@@ -1068,7 +1078,7 @@ const UserDetailModal = ({
     return parts.length > 0 ? parts.join(' • ') : '—';
   }, [calculatedAge, currentUser?.category]);
 
-  const cleanPhone = cleanPhoneForWa(currentUser?.phone || '');
+  const cleanPhone = cleanPhoneForWa(currentUser?.phone || '', complexCountryCode);
 
   return (
     <>
@@ -1653,14 +1663,20 @@ const UserDetailModal = ({
                 <div className="flex items-center gap-3.5 py-1">
                   <Phone size={18} className="text-gray-400 shrink-0" />
                   {currentUser.phone ? (
-                    <a 
-                      href={`https://wa.me/${cleanPhone}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-[#129D44] font-bold text-sm hover:underline cursor-pointer"
-                    >
-                      {currentUser.phone}
-                    </a>
+                    cleanPhone ? (
+                      <a 
+                        href={`https://wa.me/${cleanPhone}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[#129D44] font-bold text-sm hover:underline cursor-pointer"
+                      >
+                        {currentUser.phone}
+                      </a>
+                    ) : (
+                      <span className="text-gray-500 font-medium text-sm">
+                        {currentUser.phone}
+                      </span>
+                    )
                   ) : (
                     <span className="text-gray-500 font-medium text-sm">—</span>
                   )}
@@ -1713,6 +1729,8 @@ const UserDetailModal = ({
           <NewUserModal 
             isOpen={isEditModalOpen}
             isEdit={true}
+            complexId={complexId}
+            countryCode={complexCountryCode}
             initialData={currentUser}
             existingUsers={existingUsers}
             deleteWarningInfo={{
@@ -1735,7 +1753,8 @@ const UserDetailModal = ({
                 !Array.isArray(existingUsers) ||
                 existingUsers.length === 0 ||
                 Boolean(currentUser.isDerived) ||
-                normalizePhoneNumber(updatedFields.phone) !== normalizePhoneNumber(currentUser.phone);
+                normalizePhoneNumber(updatedFields.phone, { countryCode: complexCountryCode }) !==
+                  normalizePhoneNumber(currentUser.phone, { countryCode: complexCountryCode });
               if (needsBoundedPhoneValidation) {
                 await validateUniquePhoneForClient({
                   complexId,
@@ -1961,6 +1980,7 @@ const MatchDetailModal = ({
 
   const isJogoCreated = Boolean(match?.createdSource === 'jogo' || (match as any)?.originalDoc?.createdSource === 'jogo');
   const matchTemporalCtx = (match as any)?.complexId ? getCachedVenueProfile(String((match as any).complexId)) : null;
+  const matchCountryCode = resolveComplexPhoneCountryCode(matchTemporalCtx);
   const matchTemporal = resolveBookingTemporal(match, matchTemporalCtx);
   const isPast = matchTemporal.valid && matchTemporal.endAtMs !== null
     ? Date.now() > matchTemporal.endAtMs
@@ -2183,7 +2203,9 @@ const MatchDetailModal = ({
               {(() => {
                 const hostId = match.userId || match.host_id;
                 const hostPhone = match.userPhone || match.clientPhone || match.host_phone || '';
-                const hostNormPhone = normalizePhoneNumber(hostPhone);
+                const hostNormPhone = normalizePhoneNumber(hostPhone, {
+                  countryCode: matchCountryCode,
+                });
 
                 const hostCriteria = {
                   id: match.userId || match.host_id,
@@ -2249,20 +2271,26 @@ const MatchDetailModal = ({
               {(() => {
                 const hostId = match.userId || match.host_id;
                 const hostPhone = match.userPhone || match.clientPhone || match.host_phone || '';
-                const hostNormPhone = normalizePhoneNumber(hostPhone);
+                const hostNormPhone = normalizePhoneNumber(hostPhone, {
+                  countryCode: matchCountryCode,
+                });
 
                 const nonHostPlayers = (match.players || []).filter(p => {
                   if (!p) return false;
                   if (typeof p === 'string' || typeof p === 'number') {
                     if (isGenericPlaceholderName(String(p))) return false;
-                    const pNorm = normalizePhoneNumber(String(p));
+                    const pNorm = normalizePhoneNumber(String(p), {
+                      countryCode: matchCountryCode,
+                    });
                     if (pNorm && hostNormPhone && pNorm === hostNormPhone) return false;
                     return true;
                   }
                   const pId = p.id ?? p.userId ?? p.uid ?? p.player_id ?? p.user_id;
                   if (pId && hostId && String(pId) === String(hostId)) return false;
                   const pPhone = p.phone ?? p.userPhone ?? p.clientPhone ?? p.user_phone;
-                  const pNorm = normalizePhoneNumber(pPhone);
+                  const pNorm = normalizePhoneNumber(pPhone, {
+                    countryCode: matchCountryCode,
+                  });
                   if (pNorm && hostNormPhone && pNorm === hostNormPhone) return false;
                   const pName = p.name ?? p.userName ?? p.clientName;
                   if (isGenericPlaceholderName(pName)) return false;
@@ -2275,7 +2303,10 @@ const MatchDetailModal = ({
                   let pRawName = typeof player === 'object' ? (player.name ?? player.userName ?? player.clientName ?? player.player_name) : String(player);
                   let pSkill = typeof player === 'object' ? (player.skill_level || 'Amateur') : 'Amateur';
 
-                  const pNormPhone = normalizePhoneNumber(pRawPhone || (typeof player === 'string' ? player : ''));
+                  const pNormPhone = normalizePhoneNumber(
+                    pRawPhone || (typeof player === 'string' ? player : ''),
+                    { countryCode: matchCountryCode }
+                  );
                   if (pNormPhone && !pRawPhone) pRawPhone = pNormPhone;
 
                   const playerCriteria = {
@@ -3718,10 +3749,6 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
     instagram: activeComplex?.instagram || '',
     description: activeComplex?.description || activeComplex?.notes || '',
     alias: activeComplex?.alias || '',
-    ownerName: activeComplex?.ownerName || '',
-    ownerPhone: activeComplex?.ownerPhone || '',
-    managerName: activeComplex?.managerName || '',
-    managerPhone: activeComplex?.managerPhone || '',
     hours: Array.isArray(activeComplex?.hours) && activeComplex.hours.length > 0 ? activeComplex.hours : defaultHours,
     timeZone: resolveComplexTimeZone(activeComplex?.timeZone),
     services: activeComplex?.services || {},
@@ -3736,6 +3763,7 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
   
   // Modals
   const [editSection, setEditSection] = useState<'info' | 'hours' | 'court' | null>(null);
+  const [initialInfoModalPhone, setInitialInfoModalPhone] = useState<string>('');
   const [editingCourt, setEditingCourt] = useState<Court | null>(null);
   const [editingHourIndex, setEditingHourIndex] = useState<number | null>(null);
   const [photos, setPhotos] = useState<Array<{ id: string; url: string }>>(() => {
@@ -3805,7 +3833,11 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
         setPhotos(updatedPhotos);
         const updatedProfile = { ...profile, photos: updatedPhotos };
         setProfile(updatedProfile);
-        await saveVenueProfileInFirestore(complexId, updatedProfile);
+        await saveVenueProfileInFirestore(
+          complexId,
+          { photos: updatedPhotos },
+          { scope: 'photos', isOwner }
+        );
       } catch (err) {
         console.error('Error compressing or saving photo:', err);
       } finally {
@@ -3820,7 +3852,11 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
     const updatedProfile = { ...profile, photos: updatedPhotos };
     setProfile(updatedProfile);
     try {
-      await saveVenueProfileInFirestore(complexId, updatedProfile);
+      await saveVenueProfileInFirestore(
+        complexId,
+        { photos: updatedPhotos },
+        { scope: 'photos', isOwner }
+      );
     } catch (err) {
       console.error('Error deleting photo:', err);
     }
@@ -3841,15 +3877,18 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
       if (vData) {
         setProfile((prev: any) => ({
           ...prev,
-          ...vData,
-          name: vData.name || activeComplex?.name || prev?.name || '',
-          address: vData.address || activeComplex?.address || prev?.address || '',
-          phone: vData.phone || activeComplex?.phone || prev?.phone || '',
-          instagram: vData.instagram || activeComplex?.instagram || prev?.instagram || '',
-          description: vData.description || activeComplex?.description || prev?.description || '',
+          name: vData.name ?? '',
+          company: vData.company ?? vData.name ?? '',
+          address: vData.address ?? '',
+          phone: vData.phone ?? '',
+          email: vData.email ?? '',
+          alias: vData.alias ?? '',
+          instagram: vData.instagram ?? '',
+          description: vData.description ?? '',
           hours: Array.isArray(vData.hours) && vData.hours.length > 0 ? vData.hours : (Array.isArray(prev?.hours) && prev.hours.length > 0 ? prev.hours : defaultHours),
           timeZone: resolveComplexTimeZone(vData.timeZone || activeComplex?.timeZone || prev?.timeZone),
-          services: vData.services || prev?.services || ['Estacionamiento', 'Vestuarios', 'Buffet', 'Césped Sintético']
+          services: vData.services || prev?.services || ['Estacionamiento', 'Vestuarios', 'Buffet', 'Césped Sintético'],
+          photos: Array.isArray(vData.photos) ? vData.photos : (prev?.photos || []),
         }));
         if (Array.isArray(vData.photos)) {
           setPhotos(vData.photos.map((p: any, idx: number) =>
@@ -3910,14 +3949,38 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
     }
 
     setIsSaving(true);
-    const profileToSave = {
-      ...profile,
-      hours: safeHours,
-      timeZone: resolveComplexTimeZone(profile?.timeZone),
-      photos,
-    };
     try {
-      await saveVenueProfileInFirestore(complexId, profileToSave);
+      if (editSection === 'hours') {
+        await saveVenueProfileInFirestore(
+          complexId,
+          {
+            hours: safeHours,
+            timeZone: resolveComplexTimeZone(profile?.timeZone),
+          },
+          { scope: 'hours', isOwner }
+        );
+      } else {
+        const cleanPhone = String(profile?.phone || '').trim();
+        const phoneEdited = cleanPhone !== initialInfoModalPhone;
+        await saveVenueProfileInFirestore(
+          complexId,
+          {
+            name: profile?.name || '',
+            company: profile?.name || profile?.company || '',
+            address: profile?.address || '',
+            alias: profile?.alias || '',
+            phone: cleanPhone,
+            instagram: profile?.instagram || '',
+            email: profile?.email || '',
+            description: profile?.description || '',
+          },
+          {
+            scope: 'info',
+            isOwner,
+            confirmCommercialPhone: Boolean(isOwner && phoneEdited && cleanPhone.length > 0),
+          }
+        );
+      }
     } catch (e) {
       console.warn('Error saving venue to Firestore:', e);
     }
@@ -3985,7 +4048,10 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
           <div className="absolute top-5 right-5">
             <button
               type="button"
-              onClick={() => setEditSection('info')}
+              onClick={() => {
+                setInitialInfoModalPhone(String(profile?.phone || '').trim());
+                setEditSection('info');
+              }}
               className="p-1.5 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
               title="Editar información"
             >
@@ -4541,186 +4607,6 @@ const BottomNav = ({ active, onNavigate }: { active: NavTabId | string, onNaviga
 };
 
 // --- Main Layout ---
-
-/**
- * Modal de Información Personal (Dueño y Encargado del complejo)
- */
-function PersonalInfoModal({
-  isOpen,
-  onClose,
-  complexId
-}: {
-  isOpen: boolean;
-  onClose: () => void;
-  complexId: string;
-}) {
-  const [profile, setProfile] = useState<any>({});
-  const [isSaving, setIsSaving] = useState(false);
-  const [ownerName, setOwnerName] = useState('');
-  const [ownerPhone, setOwnerPhone] = useState('');
-  const [ownerEmail, setOwnerEmail] = useState('');
-  const [managerName, setManagerName] = useState('');
-  const [managerPhone, setManagerPhone] = useState('');
-  const [managerEmail, setManagerEmail] = useState('');
-
-  useEffect(() => {
-    if (!complexId || !isOpen) return;
-    const unsub = subscribeToVenueProfile(complexId, (data) => {
-      if (data) {
-        setProfile(data);
-        setOwnerName(data.ownerName || '');
-        setOwnerPhone(data.ownerPhone || '');
-        setOwnerEmail(data.ownerEmail || '');
-        setManagerName(data.managerName || '');
-        setManagerPhone(data.managerPhone || '');
-        setManagerEmail(data.managerEmail || '');
-      }
-    });
-    return () => unsub();
-  }, [complexId, isOpen]);
-
-  if (!isOpen) return null;
-
-  const handleSave = async () => {
-    setIsSaving(true);
-    try {
-      await saveVenueProfileInFirestore(complexId, {
-        ...profile,
-        ownerName,
-        ownerPhone,
-        ownerEmail,
-        managerName,
-        managerPhone,
-        managerEmail
-      });
-      onClose();
-    } catch (e) {
-      console.error('Error al guardar información personal:', e);
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  return (
-    <div 
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs"
-      onClick={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }}
-    >
-      <div 
-        className="bg-white dark:bg-slate-900 w-full max-w-md rounded-[28px] border border-gray-100 dark:border-slate-800 p-6 shadow-2xl relative space-y-5"
-        onClick={e => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between pb-2 border-b border-gray-100 dark:border-slate-800">
-          <div>
-            <h3 className="text-xl font-bold text-slate-800 dark:text-slate-100 tracking-tight">Información personal</h3>
-            <p className="text-xs text-slate-400 mt-0.5">Datos del dueño y encargado del complejo</p>
-          </div>
-          <button 
-            type="button" 
-            onClick={onClose} 
-            className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-          >
-            <X size={20} />
-          </button>
-        </div>
-
-        <div className="space-y-4 max-h-[65vh] overflow-y-auto pr-1">
-          {/* Dueño */}
-          <div className="space-y-2.5">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">Dueño</h4>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Nombre y apellido</label>
-              <input
-                type="text"
-                value={ownerName}
-                onChange={e => setOwnerName(e.target.value)}
-                placeholder="Nombre del dueño"
-                className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Teléfono</label>
-              <input
-                type="tel"
-                value={ownerPhone}
-                onChange={e => setOwnerPhone(e.target.value)}
-                placeholder="+54 11 ..."
-                className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Email</label>
-              <input
-                type="email"
-                value={ownerEmail}
-                onChange={e => setOwnerEmail(e.target.value)}
-                placeholder="dueno@complejo.com"
-                className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
-              />
-            </div>
-          </div>
-
-          {/* Encargado */}
-          <div className="space-y-2.5 pt-3 border-t border-gray-100 dark:border-slate-800">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">Encargado</h4>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Nombre y apellido</label>
-              <input
-                type="text"
-                value={managerName}
-                onChange={e => setManagerName(e.target.value)}
-                placeholder="Nombre del encargado"
-                className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Teléfono</label>
-              <input
-                type="tel"
-                value={managerPhone}
-                onChange={e => setManagerPhone(e.target.value)}
-                placeholder="+54 11 ..."
-                className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Email</label>
-              <input
-                type="email"
-                value={managerEmail}
-                onChange={e => setManagerEmail(e.target.value)}
-                placeholder="encargado@complejo.com"
-                className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="pt-2 flex flex-col gap-2">
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={isSaving}
-            className="w-full py-3 rounded-xl bg-[#129D44] hover:bg-emerald-700 text-white font-bold text-sm shadow-md transition-all active:scale-[0.98] cursor-pointer disabled:opacity-50"
-          >
-            {isSaving ? 'Guardando...' : 'Guardar'}
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-full py-2.5 rounded-xl text-slate-500 hover:text-slate-700 dark:text-slate-400 font-semibold text-sm cursor-pointer"
-          >
-            Cancelar
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>('finance');
@@ -5533,7 +5419,10 @@ export default function App() {
 
     const rawPhone = candidateObj?.phone || candidateObj?.userPhone || candidateObj?.clientPhone || candidateObj?.host_phone || (strId.startsWith('phone_') ? strId.slice(6) : strId);
     const rawEmail = candidateObj?.email || candidateObj?.userEmail || candidateObj?.clientEmail;
-    const normPhone = normalizePhoneNumber(rawPhone);
+    const activeCountryCode = resolveComplexPhoneCountryCode(
+      activeComplexId ? getCachedVenueProfile(activeComplexId) : null
+    );
+    const normPhone = normalizePhoneNumber(rawPhone, { countryCode: activeCountryCode });
     const rawName = candidateObj?.name || candidateObj?.userName || candidateObj?.clientName || candidateObj?.host_name || (isGenericPlaceholderName(strId) ? '' : strId);
     const validName = (rawName && typeof rawName === 'string' && !isGenericPlaceholderName(rawName))
       ? rawName.trim()

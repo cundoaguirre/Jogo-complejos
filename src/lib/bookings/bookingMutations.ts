@@ -406,8 +406,12 @@ export async function syncUserMetricsWithBookingsWithAdapter(
       );
     }
 
+    const cachedComplexForSync = effectiveCacheKey
+      ? adapter.getCachedComplexDoc(effectiveCacheKey)
+      : undefined;
     bookings = await fetchPlayerBookingsForMetricsSync({
       complexId: effectiveCacheKey,
+      complexDoc: cachedComplexForSync?.data,
       userId: uId,
       canonicalId: uData?.canonicalId ? String(uData.canonicalId) : undefined,
       userPhone,

@@ -131,3 +131,4 @@ export {
   toggleExpenseEntityStatusWithAdapter,
   toggleExpenseItemStatusWithAdapter,
 } from './catalogMutations';
+export type { SaveVenueProfileOptions } from './catalogMutations';

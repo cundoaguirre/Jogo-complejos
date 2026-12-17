@@ -226,10 +226,10 @@ test('4. buildSelfServiceComplexPayloads genera prueba exacta de 7 días, respet
   assert.equal(built.complexPayload.locality, 'Córdoba');
   assert.equal(built.complexPayload.address, 'Bv. San Juan 500');
   assert.equal(built.complexPayload.email, 'google-owner@gmail.com');
-  assert.equal(built.complexPayload.phone, '+54 9 351 999-8877');
+  assert.equal('phone' in built.complexPayload, false);
   assert.equal(built.complexPayload.ownerUid, 'uid-tester-1');
   assert.equal(built.complexPayload.ownerEmail, 'google-owner@gmail.com');
-  assert.equal(built.complexPayload.ownerPhone, '+54 9 351 999-8877');
+  assert.equal('ownerPhone' in built.complexPayload, false);
   assert.equal(built.complexPayload.clientStatus, 'trial');
   assert.equal(built.complexPayload.onboardingSource, 'self_service');
   assert.equal(built.complexPayload.isActivated, true);
@@ -239,6 +239,7 @@ test('4. buildSelfServiceComplexPayloads genera prueba exacta de 7 días, respet
   assert.equal(built.trialWindow.trialEndsAtMs, nowMs + ONBOARDING_TRIAL_DURATION_MS);
 
   assert.equal(built.memberPayload.role, 'owner');
+  assert.equal(built.collaboratorBase.phone, '+5493519998877');
   assert.equal(built.collaboratorBase.activeComplexId, 'comp-onboarding-1');
   assert.deepEqual(built.collaboratorBase.complexIds, [
     'staging-sandbox-uid-tester-1',

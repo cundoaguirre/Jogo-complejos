@@ -370,6 +370,11 @@ export interface ComplexCoordinates {
 
 export type ComplexLocationSource = 'gps' | 'map' | 'manual';
 
+export type LegacyPhoneReviewStatus =
+  | 'confirmed_commercial'
+  | 'moved_to_personal_cleared'
+  | 'shared_explicit';
+
 export interface CanonicalComplejo {
   id: string;
   name: string;
@@ -399,6 +404,12 @@ export interface CanonicalComplejo {
   ownerEmail?: string;
   ownerName?: string;
   ownerPhone?: string;
+  managerName?: string;
+  managerPhone?: string;
+  managerEmail?: string;
+  legacyPhoneReviewStatus?: LegacyPhoneReviewStatus;
+  legacyPhoneReviewedAt?: any;
+  legacyPhoneReviewedByUid?: string;
   onboardingSource?: 'self_service' | 'erp_invite' | 'staging_sandbox' | string;
   onboardingCompletedAt?: any;
   trialStartedAt?: any;

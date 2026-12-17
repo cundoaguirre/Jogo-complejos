@@ -13,6 +13,7 @@
 import { collection, doc, onSnapshot, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db, FIREBASE_ENVIRONMENT } from './firebase';
 import { SUPPORT_CONFIG } from '../config/support';
+import { resolveWhatsappDigits } from '../shared/phone';
 import {
   addDaysToYmd,
   DEFAULT_COMPLEX_TIMEZONE,
@@ -1642,7 +1643,7 @@ export async function syncPlayedBookings(
 // ---------------------------------------------------------------------------
 
 function cleanPhoneNumber(raw: string): string {
-  return (raw || '').replace(/\D/g, '');
+  return resolveWhatsappDigits(raw) ?? '';
 }
 
 /**

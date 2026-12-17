@@ -309,12 +309,34 @@ function createFirebaseContextHarness() {
         serverTimestamp: () => 'SERVER_TS',
       };
     }
-    if (specifier === '../lib/firebase') {
+    if (specifier === '../lib/firebase' || specifier === './firebase') {
       return {
         auth: mockAuth,
         googleProvider: { setCustomParameters: () => {} },
         testConnection: () => {},
         db: {},
+        FIREBASE_ENVIRONMENT: 'production',
+      };
+    }
+    if (specifier === '../lib/authService') {
+      return {
+        consumeGoogleRedirectResult: async () => ({ status: 'none' }),
+        refreshEmailVerificationStatus: async (u: any) => ({ status: 'verified', user: u }),
+        signInWithGoogleWithFallback: async () => ({ status: 'signed_in', user: mockAuth.currentUser }),
+        signOutCurrentUser: async () => {
+          mockAuth.currentUser = null;
+        },
+      };
+    }
+    if (specifier === '../lib/environmentAccess') {
+      return {
+        subscribeEnvironmentAccess: () => () => {},
+      };
+    }
+    if (specifier === '../lib/stagingSandbox') {
+      return {
+        shouldAutoProvisionStagingSandbox: () => false,
+        ensureStagingSandboxComplex: async () => {},
       };
     }
     if (specifier === '../lib/firestoreSync') {

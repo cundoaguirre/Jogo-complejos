@@ -512,7 +512,7 @@ test('2. InviteView Staging sin autorización ejecuta 0 lecturas a Firestore y G
 
   assert.equal(claimPayload?.profile?.firstName, 'Ana');
   assert.equal(claimPayload?.profile?.lastName, 'Pérez');
-  assert.equal(claimPayload?.profile?.phone, '+54 9 11 4555-7890');
+  assert.equal(claimPayload?.profile?.phone, '+5491145557890');
   assert.equal(claimPayload?.profile?.email, 'ana.perez@gmail.com');
   assert.equal(reloadedComplexId, 'comp_stg');
 
@@ -738,7 +738,7 @@ test('4. Registro email/contraseña + verificación de correo + auto-reclamo sin
   await renderFlow(verifiedUser);
   assert.equal(claimedOpts?.profile?.firstName, 'Sofía');
   assert.equal(claimedOpts?.profile?.lastName, 'Martínez');
-  assert.equal(claimedOpts?.profile?.phone, '+54 9 11 5555-1010');
+  assert.equal(claimedOpts?.profile?.phone, '+5491155551010');
   assert.equal(claimedOpts?.requireVerifiedEmail, true);
 });
 
@@ -902,7 +902,7 @@ test('6. Telemetría Firestore, atomicidad, ubicación exacta de datos personale
   assert.equal(newColab.firstName, 'Valentina');
   assert.equal(newColab.lastName, 'Sosa');
   assert.equal(newColab.name, 'Valentina Sosa');
-  assert.equal(newColab.phone, '+54 9 351 444-3322');
+  assert.equal(newColab.phone, '+5493514443322');
   assert.equal(newColab.email, 'nuevo.emp@equipo.com');
   assert.equal(newMember.displayName, 'Valentina Sosa');
   assert.equal(newMember.role, 'staff');

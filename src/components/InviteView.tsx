@@ -9,11 +9,16 @@ import {
   Loader2,
   Lock,
   Mail,
-  Phone,
   RefreshCw,
   User as UserIcon,
 } from 'lucide-react';
 import { updateProfile, type User as FirebaseUser } from 'firebase/auth';
+import { PhoneInput } from './shared/PhoneInput';
+import {
+  normalizePhoneCountryCode,
+  resolveInitialPhoneCountry,
+  toE164Phone,
+} from '../shared/phone';
 import { useFirebase } from './FirebaseContext';
 import { APP_BRANDING } from '../lib/appBranding';
 import {
@@ -158,6 +163,9 @@ export const InviteView: React.FC<InviteViewProps> = ({
   const [lastName, setLastName] = useState<string>(initialDraft?.lastName || '');
   const [email, setEmail] = useState<string>(initialDraft?.email || '');
   const [phone, setPhone] = useState<string>(initialDraft?.phone || '');
+  const [phoneCountryCode, setPhoneCountryCode] = useState<string>(
+    initialDraft?.phoneCountryCode || ''
+  );
   const [password, setPassword] = useState<string>('');
   const [confirmPassword, setConfirmPassword] = useState<string>('');
   const [showPassword, setShowPassword] = useState<boolean>(false);
@@ -203,8 +211,25 @@ export const InviteView: React.FC<InviteViewProps> = ({
       (validation?.invitation?.role && validation.invitation.role !== 'owner')
   );
 
+  const inviteComplexContext = useMemo(
+    () => ({
+      countryCode: validation?.complexCountryCode,
+      country: validation?.complexCountry,
+      timeZone: validation?.complexTimeZone,
+    }),
+    [
+      validation?.complexCountry,
+      validation?.complexCountryCode,
+      validation?.complexTimeZone,
+    ]
+  );
+
   const persistDraftSnapshot = useCallback(
     (patch: Partial<InviteDraftState> = {}) => {
+      const nextPhoneCountry =
+        'phoneCountryCode' in patch
+          ? patch.phoneCountryCode
+          : phoneCountryCode || undefined;
       const nextDraft: InviteDraftState = {
         version: 1,
         token: token.trim(),
@@ -212,6 +237,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
         lastName: patch.lastName ?? lastName,
         email: patch.email ?? email,
         phone: patch.phone ?? phone,
+        ...(nextPhoneCountry ? { phoneCountryCode: nextPhoneCountry } : {}),
         authMethod: patch.authMethod ?? authMethod,
         authSubmissionState: patch.authSubmissionState ?? authSubmissionState,
         lastAuthError:
@@ -220,7 +246,16 @@ export const InviteView: React.FC<InviteViewProps> = ({
       };
       saveInviteDraft(nextDraft);
     },
-    [authMethod, authSubmissionState, email, firstName, lastName, phone, token]
+    [
+      authMethod,
+      authSubmissionState,
+      email,
+      firstName,
+      lastName,
+      phone,
+      phoneCountryCode,
+      token,
+    ]
   );
 
   // Validate invitation token (0 Firestore reads while Staging awaits allowlist/auth)
@@ -378,6 +413,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
         lastName: string;
         email: string;
         phone: string;
+        phoneCountryCode?: string;
       }
     ) => {
       if (claimInFlightRef.current) return;
@@ -403,6 +439,19 @@ export const InviteView: React.FC<InviteViewProps> = ({
           }
         }
 
+        const rawPhone = profileInput.phone.trim();
+        const existingStoredPhone = (collaboratorData?.phone || '').trim();
+        const resolvedPhoneCountry =
+          normalizePhoneCountryCode(profileInput.phoneCountryCode ?? phoneCountryCode) ??
+          resolveInitialPhoneCountry({
+            existingPhone: rawPhone,
+            complexContext: inviteComplexContext,
+          });
+        const normalizedPhone =
+          rawPhone && (!existingStoredPhone || rawPhone !== existingStoredPhone)
+            ? toE164Phone(rawPhone, resolvedPhoneCountry) || rawPhone
+            : rawPhone;
+
         const claimFn = claimFnOverride || claimSaasInvitation;
         const result = await claimFn(token, targetUser, {
           knownInviteDocId: validation?.documentId,
@@ -410,7 +459,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
             firstName: profileInput.firstName.trim(),
             lastName: profileInput.lastName.trim(),
             email: profileInput.email.trim(),
-            phone: profileInput.phone.trim(),
+            phone: normalizedPhone,
+            ...(resolvedPhoneCountry ? { phoneCountryCode: resolvedPhoneCountry } : {}),
           },
           requireVerifiedEmail: true,
           environment: isStagingEnv ? 'staging' : 'production',
@@ -444,9 +494,12 @@ export const InviteView: React.FC<InviteViewProps> = ({
     [
       authDepsOverride,
       claimFnOverride,
+      collaboratorData?.phone,
+      inviteComplexContext,
       isStagingEnv,
       onUpdateProfileOverride,
       persistDraftSnapshot,
+      phoneCountryCode,
       reloadCollaboratorData,
       token,
       validation?.documentId,
@@ -477,6 +530,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
       lastName: resolvedProfileDefaults.lastName,
       email: resolvedProfileDefaults.email,
       phone: resolvedProfileDefaults.phone,
+      phoneCountryCode: phoneCountryCode || undefined,
+      complexContext: inviteComplexContext,
       authenticatedEmail: user.email,
     });
     const hasValidProfile =
@@ -497,11 +552,13 @@ export const InviteView: React.FC<InviteViewProps> = ({
     claimError,
     claimSuccess,
     hasCompleteExistingCollaboratorProfile,
+    inviteComplexContext,
     isClaiming,
     isMemberInviteToken,
     isStagingAwaitingAuth,
     loadingValidation,
     pendingSuccessResult,
+    phoneCountryCode,
     resolvedProfileDefaults.email,
     resolvedProfileDefaults.firstName,
     resolvedProfileDefaults.lastName,
@@ -512,8 +569,11 @@ export const InviteView: React.FC<InviteViewProps> = ({
 
   useEffect(() => {
     if (!shouldAutoClaimVerifiedUser || !user) return;
-    void executeClaim(user, resolvedProfileDefaults);
-  }, [executeClaim, resolvedProfileDefaults, shouldAutoClaimVerifiedUser, user]);
+    void executeClaim(user, {
+      ...resolvedProfileDefaults,
+      phoneCountryCode: phoneCountryCode || undefined,
+    });
+  }, [executeClaim, phoneCountryCode, resolvedProfileDefaults, shouldAutoClaimVerifiedUser, user]);
 
   // Confirm live authorization & activeComplexId before exiting InviteView into the main app
   useEffect(() => {
@@ -591,6 +651,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
       lastName,
       email,
       phone,
+      phoneCountryCode: phoneCountryCode || undefined,
+      complexContext: inviteComplexContext,
     });
     const aErrors = validateEmailPasswordRegistration({
       email,
@@ -616,7 +678,14 @@ export const InviteView: React.FC<InviteViewProps> = ({
     const cleanFirst = firstName.trim();
     const cleanLast = lastName.trim();
     const cleanEmail = normalizeAuthEmail(email);
-    const cleanPhone = phone.trim();
+    const resolvedRegCountry =
+      normalizePhoneCountryCode(phoneCountryCode) ??
+      resolveInitialPhoneCountry({
+        existingPhone: phone,
+        complexContext: inviteComplexContext,
+      });
+    const cleanPhone =
+      toE164Phone(phone.trim(), resolvedRegCountry) || phone.trim();
     const fullName = formatPersonFullName(cleanFirst, cleanLast);
 
     setAuthMethod('email_password');
@@ -626,6 +695,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
       lastName: cleanLast,
       email: cleanEmail,
       phone: cleanPhone,
+      ...(resolvedRegCountry ? { phoneCountryCode: resolvedRegCountry } : {}),
       authMethod: 'email_password',
       authSubmissionState: 'email_register_in_flight',
       lastAuthError: null,
@@ -684,26 +754,46 @@ export const InviteView: React.FC<InviteViewProps> = ({
     const cleanLast = lastName.trim();
     const cleanEmail = (user.email || email).trim();
     const cleanPhone = phone.trim();
+    const existingStoredPhone = (collaboratorData?.phone || '').trim();
+    const isUntouchedLegacyPhone = Boolean(
+      existingStoredPhone && cleanPhone === existingStoredPhone
+    );
 
     const pErrors = validateEmployeeInviteProfile({
       firstName: cleanFirst,
       lastName: cleanLast,
       email: cleanEmail,
       phone: cleanPhone,
+      phoneCountryCode: phoneCountryCode || undefined,
+      complexContext: inviteComplexContext,
       authenticatedEmail: user.email,
     });
+    if (isUntouchedLegacyPhone && pErrors.phone) {
+      delete pErrors.phone;
+    }
     setProfileErrors(pErrors);
 
     if (pErrors.firstName || pErrors.lastName || pErrors.email || pErrors.phone) {
       return;
     }
 
+    const resolvedCountry =
+      normalizePhoneCountryCode(phoneCountryCode) ??
+      resolveInitialPhoneCountry({
+        existingPhone: cleanPhone,
+        complexContext: inviteComplexContext,
+      });
+    const normalizedPhone = isUntouchedLegacyPhone
+      ? cleanPhone
+      : toE164Phone(cleanPhone, resolvedCountry) || cleanPhone;
+
     setAuthSubmissionState('ready_to_claim');
     persistDraftSnapshot({
       firstName: cleanFirst,
       lastName: cleanLast,
       email: cleanEmail,
-      phone: cleanPhone,
+      phone: normalizedPhone,
+      ...(resolvedCountry ? { phoneCountryCode: resolvedCountry } : {}),
       authSubmissionState: 'ready_to_claim',
       lastAuthError: null,
     });
@@ -712,7 +802,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
       firstName: cleanFirst,
       lastName: cleanLast,
       email: cleanEmail,
-      phone: cleanPhone,
+      phone: normalizedPhone,
+      ...(resolvedCountry ? { phoneCountryCode: resolvedCountry } : {}),
     });
   };
 
@@ -727,6 +818,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
     setLastName('');
     setEmail('');
     setPhone('');
+    setPhoneCountryCode('');
     setPassword('');
     setConfirmPassword('');
     persistDraftSnapshot({
@@ -734,6 +826,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
       lastName: '',
       email: '',
       phone: '',
+      phoneCountryCode: undefined,
       authSubmissionState: 'idle',
       lastAuthError: null,
     });
@@ -1179,29 +1272,43 @@ export const InviteView: React.FC<InviteViewProps> = ({
                   >
                     Teléfono personal
                   </label>
-                  <div className="relative">
-                    <Phone className="w-4 h-4 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      id="invite-profile-phone"
-                      type="tel"
-                      inputMode="tel"
-                      autoComplete="tel"
-                      value={phone}
-                      onChange={(e) => {
-                        setPhone(e.target.value);
-                        if (profileErrors.phone) {
-                          setProfileErrors((p) => ({ ...p, phone: undefined }));
-                        }
-                        persistDraftSnapshot({ phone: e.target.value });
-                      }}
-                      placeholder="+54 9 11 1234-5678"
-                      disabled={isClaiming}
-                      className="w-full min-h-[44px] pl-9 pr-3.5 py-2 rounded-2xl border border-[#D5DAE2] bg-[#F9FAFB] text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#129D44]/35 focus:border-[#129D44]"
-                    />
-                  </div>
-                  {profileErrors.phone ? (
-                    <p className="text-[11px] text-red-600 mt-1 font-medium">{profileErrors.phone}</p>
-                  ) : (
+                  <PhoneInput
+                    id="invite-profile-phone"
+                    variant="invite"
+                    value={phone}
+                    countryCode={phoneCountryCode || null}
+                    complexContext={inviteComplexContext}
+                    disabled={isClaiming}
+                    isHistoricalValue={Boolean((collaboratorData?.phone || '').trim())}
+                    historicalDirty={
+                      Boolean((collaboratorData?.phone || '').trim()) &&
+                      phone.trim() !== (collaboratorData?.phone || '').trim()
+                    }
+                    onChange={(nextValue, meta) => {
+                      setPhone(nextValue);
+                      if (meta.countryCode) {
+                        setPhoneCountryCode(meta.countryCode);
+                      }
+                      if (profileErrors.phone) {
+                        setProfileErrors((p) => ({ ...p, phone: undefined }));
+                      }
+                      persistDraftSnapshot({
+                        phone: nextValue,
+                        ...(meta.countryCode
+                          ? { phoneCountryCode: meta.countryCode }
+                          : {}),
+                      });
+                    }}
+                    onCountryChange={(nextCountryCode) => {
+                      setPhoneCountryCode(nextCountryCode);
+                      if (profileErrors.phone) {
+                        setProfileErrors((p) => ({ ...p, phone: undefined }));
+                      }
+                      persistDraftSnapshot({ phoneCountryCode: nextCountryCode });
+                    }}
+                    error={profileErrors.phone || null}
+                  />
+                  {!profileErrors.phone && (
                     <p className="text-[11px] text-gray-400 mt-1">
                       Se guarda únicamente en tu perfil personal, sin modificar los datos del complejo.
                     </p>
@@ -1454,31 +1561,37 @@ export const InviteView: React.FC<InviteViewProps> = ({
                     >
                       Teléfono personal
                     </label>
-                    <div className="relative">
-                      <Phone className="w-4 h-4 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="invite-reg-phone"
-                        type="tel"
-                        inputMode="tel"
-                        autoComplete="tel"
-                        value={phone}
-                        onChange={(e) => {
-                          setPhone(e.target.value);
-                          if (profileErrors.phone) {
-                            setProfileErrors((p) => ({ ...p, phone: undefined }));
-                          }
-                          persistDraftSnapshot({ phone: e.target.value });
-                        }}
-                        placeholder="+54 9 11 1234-5678"
-                        disabled={isRegistering}
-                        className="w-full min-h-[44px] pl-9 pr-3.5 py-2 rounded-2xl border border-[#D5DAE2] bg-[#F9FAFB] text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#129D44]/35 focus:border-[#129D44]"
-                      />
-                    </div>
-                    {profileErrors.phone && (
-                      <p className="text-[11px] text-red-600 mt-1 font-medium">
-                        {profileErrors.phone}
-                      </p>
-                    )}
+                    <PhoneInput
+                      id="invite-reg-phone"
+                      variant="invite"
+                      value={phone}
+                      countryCode={phoneCountryCode || null}
+                      complexContext={inviteComplexContext}
+                      disabled={isRegistering}
+                      onChange={(nextValue, meta) => {
+                        setPhone(nextValue);
+                        if (meta.countryCode) {
+                          setPhoneCountryCode(meta.countryCode);
+                        }
+                        if (profileErrors.phone) {
+                          setProfileErrors((p) => ({ ...p, phone: undefined }));
+                        }
+                        persistDraftSnapshot({
+                          phone: nextValue,
+                          ...(meta.countryCode
+                            ? { phoneCountryCode: meta.countryCode }
+                            : {}),
+                        });
+                      }}
+                      onCountryChange={(nextCountryCode) => {
+                        setPhoneCountryCode(nextCountryCode);
+                        if (profileErrors.phone) {
+                          setProfileErrors((p) => ({ ...p, phone: undefined }));
+                        }
+                        persistDraftSnapshot({ phoneCountryCode: nextCountryCode });
+                      }}
+                      error={profileErrors.phone || null}
+                    />
                   </div>
 
                   <div>

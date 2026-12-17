@@ -13,6 +13,7 @@ export interface InviteDraftState {
   lastName: string;
   email: string;
   phone: string;
+  phoneCountryCode?: string;
   authMethod?: 'google' | 'email_password';
   authSubmissionState: InviteAuthSubmissionState;
   completedComplexId?: string | null;
@@ -104,6 +105,10 @@ export function sanitizeInviteDraft(
     lastName: typeof candidate.lastName === 'string' ? candidate.lastName : '',
     email: typeof candidate.email === 'string' ? candidate.email : '',
     phone: typeof candidate.phone === 'string' ? candidate.phone : '',
+    ...(typeof candidate.phoneCountryCode === 'string' &&
+    /^[A-Za-z]{2}$/.test(candidate.phoneCountryCode.trim())
+      ? { phoneCountryCode: candidate.phoneCountryCode.trim().toUpperCase() }
+      : {}),
     authMethod,
     authSubmissionState: resolveInviteAuthSubmissionState(candidate),
     ...(completedComplexId ? { completedComplexId } : {}),

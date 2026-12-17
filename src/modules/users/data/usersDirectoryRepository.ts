@@ -12,6 +12,8 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
 import { normalizePhoneNumber } from '../../../lib/crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from '../../../lib/catalogs/catalogCache';
+import { resolveComplexPhoneCountryCode } from '../../../shared/phone';
 import {
   instrumentedGetDoc,
   instrumentedGetDocs,
@@ -230,6 +232,9 @@ export async function fetchUsersDirectoryPage(params: {
   const context = params.temporalContext ?? DEFAULT_COMPLEX_TIMEZONE;
   const timeZone = resolveTemporalTimeZone(context);
   const todayYmd = getTodayYmdInTimeZone(timeZone, now.getTime());
+  const complexCountryCode =
+    resolveComplexPhoneCountryCode(context) ??
+    resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(cleanComplexId)?.data);
 
   const descriptor = buildDirectoryQueryDescriptor({
     complexId: cleanComplexId,
@@ -313,8 +318,10 @@ export async function fetchUsersDirectoryPage(params: {
       const docIdField =
         typeof adapter.documentId === 'function' ? adapter.documentId() : '__name__';
 
-      const searchParsed = resolveSearchQueryToken(search);
-      const searchCandidatesParsed = resolveSearchQueryCandidates(search);
+      const searchParsed = resolveSearchQueryToken(search, { countryCode: complexCountryCode });
+      const searchCandidatesParsed = resolveSearchQueryCandidates(search, {
+        countryCode: complexCountryCode,
+      });
       const daysRange = resolveDaysInactiveLastPlayedRange(diasFilter, todayYmd);
       const filterBucketToken = selectPrimaryFilterBucketToken(reservasFilter, juegosFilter);
 
@@ -339,6 +346,7 @@ export async function fetchUsersDirectoryPage(params: {
             reservasFilter,
             juegosFilter,
             diasFilter,
+            countryCode: complexCountryCode,
           })
         ) {
           return false;
@@ -510,14 +518,27 @@ export async function fetchUsersDirectoryPage(params: {
 export async function findDirectoryUserByPhone(params: {
   complexId: string;
   phone: string;
+  countryCode?: string | null;
+  temporalContext?: TemporalContext;
   adapter?: UsersDirectoryQueryAdapter;
 }): Promise<ComplexUserDirectoryDoc | null> {
   const cleanComplexId = String(params.complexId || '').trim();
-  const normPhone = normalizePhoneNumber(params.phone || '');
-  if (!cleanComplexId || normPhone.length < 7) return null;
+  const countryCode =
+    resolveComplexPhoneCountryCode(
+      params.countryCode ?? params.temporalContext ?? getCachedComplejoDocSnapshot(cleanComplexId)?.data
+    ) ?? null;
+  const normPhone = normalizePhoneNumber(params.phone || '', { countryCode });
+  const rawDigits = String(params.phone || '').replace(/\D/g, '');
+  if (!cleanComplexId || (normPhone.length < 7 && rawDigits.length < 7)) return null;
 
   const adapter = params.adapter ?? defaultUsersDirectoryQueryAdapter;
-  const lookupKeys = buildLookupKeys({ normalizedPhone: normPhone });
+  const lookupKeySet = new Set<string>(
+    normPhone.length >= 7 ? buildLookupKeys({ normalizedPhone: normPhone, countryCode }) : []
+  );
+  if (!normPhone && rawDigits.length >= 7) {
+    lookupKeySet.add(`phone:${rawDigits}`);
+  }
+  const lookupKeys = Array.from(lookupKeySet).slice(0, 10);
   if (lookupKeys.length === 0) return null;
 
   const colRef = adapter.collection(adapter.db, USERS_DIRECTORY_COLLECTION);

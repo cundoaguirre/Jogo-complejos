@@ -314,13 +314,14 @@ export function matchesDirectoryItemFilters(
     reservasFilter: UsersCountFilter;
     juegosFilter: UsersCountFilter;
     diasFilter: UsersDaysInactiveFilter;
+    countryCode?: string | null;
   }
 ): boolean {
   if (item.rawDoc.hidden) return false;
 
-  const { search = '', reservasFilter, juegosFilter, diasFilter } = filters;
+  const { search = '', reservasFilter, juegosFilter, diasFilter, countryCode } = filters;
   if (search.trim()) {
-    const parsedSearch = resolveSearchQueryToken(search);
+    const parsedSearch = resolveSearchQueryToken(search, { countryCode });
     const normName = stripAccents(item.name);
     const phoneDigits = String(item.phone || '').replace(/\D/g, '');
     const normItemPhone = item.normalizedPhone || '';
@@ -383,6 +384,7 @@ export function buildEmptyDirectoryDoc(params: {
   membershipEligible?: boolean;
   statsRegYmd?: string | null;
   statsRegActive?: boolean;
+  countryCode?: string | null;
   createdAtMs?: number;
   nowMs?: number;
 }): ComplexUserDirectoryDoc {
@@ -408,6 +410,7 @@ export function buildEmptyDirectoryDoc(params: {
       name: params.name,
       phone: params.phone,
       normalizedPhone: params.normalizedPhone,
+      countryCode: params.countryCode,
     }),
     filterBuckets: buildFilterBuckets(0, 0),
     category: params.kind === 'registered' ? 'jugador' : 'invitado',

@@ -1258,14 +1258,14 @@ test('BLOQUE 5 FASE B — Sesiones, cambio de UID, concurrencia C1 y cierre tota
 
   // Verificar estatus comercial de complejo (trial vigente vs expirado vs paused)
   const now = Date.UTC(2026, 11, 1, 15, 0, 0);
-  assert.equal(isComplexCommerciallyAuthorized({ clientStatus: 'active' }, now), true);
-  assert.equal(isComplexCommerciallyAuthorized({ clientStatus: 'paused' }, now), false);
+  assert.equal(isComplexCommerciallyAuthorized({ clientStatus: 'active' }, now, 'production'), true);
+  assert.equal(isComplexCommerciallyAuthorized({ clientStatus: 'paused' }, now, 'production'), false);
   assert.equal(
-    isComplexCommerciallyAuthorized({ clientStatus: 'trial', trialEndsAt: FakeTimestamp.fromMillis(now + 60_000) }, now),
+    isComplexCommerciallyAuthorized({ clientStatus: 'trial', trialEndsAt: FakeTimestamp.fromMillis(now + 60_000) }, now, 'production'),
     true
   );
   assert.equal(
-    isComplexCommerciallyAuthorized({ clientStatus: 'trial', trialEndsAt: FakeTimestamp.fromMillis(now - 1) }, now),
+    isComplexCommerciallyAuthorized({ clientStatus: 'trial', trialEndsAt: FakeTimestamp.fromMillis(now - 1) }, now, 'production'),
     false
   );
 

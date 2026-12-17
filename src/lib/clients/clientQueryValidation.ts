@@ -1,5 +1,6 @@
-import { isSameComplex, isUserHiddenForComplex, normalizePhoneNumber } from '../crmActivityIndex';
+import { isSameComplex, isUserHiddenForComplex } from '../crmActivityIndex';
 import { resolveExplicitClientOriginComplexId } from '../../shared/data';
+import { buildInternationalPhoneQueryVariants } from '../../shared/phone';
 import {
   ClientQueryError,
   DEFAULT_CLIENT_PAGE_SIZE,
@@ -148,35 +149,11 @@ export function areClientCursorsEqual(
   );
 }
 
-export function buildPhoneQueryVariants(rawPhone?: string | null): {
-  trimmed: string;
-  normalized: string;
-  variants: string[];
-} {
-  const trimmed = typeof rawPhone === 'string' ? rawPhone.trim() : '';
-  const normalized = normalizePhoneNumber(trimmed);
-  const candidates: string[] = [];
-  const pushUnique = (val: string) => {
-    const clean = val.trim();
-    if (clean && !candidates.includes(clean)) {
-      candidates.push(clean);
-    }
-  };
-
-  if (trimmed) pushUnique(trimmed);
-  if (normalized) {
-    pushUnique(normalized);
-    pushUnique(`+549${normalized}`);
-    pushUnique(`549${normalized}`);
-    pushUnique(`+54${normalized}`);
-    pushUnique(`54${normalized}`);
-  }
-
-  return {
-    trimmed,
-    normalized,
-    variants: candidates.slice(0, 6),
-  };
+export function buildPhoneQueryVariants(
+  rawPhone?: string | null,
+  options?: { countryCode?: string | null }
+): ReturnType<typeof buildInternationalPhoneQueryVariants> {
+  return buildInternationalPhoneQueryVariants(rawPhone, options);
 }
 
 export function compareDocIdsAsc(a: string, b: string): number {

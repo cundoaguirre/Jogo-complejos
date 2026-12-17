@@ -5,6 +5,8 @@
  */
 
 import { normalizePhoneNumber } from '../../../lib/crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from '../../../lib/catalogs/catalogCache';
+import { resolveComplexPhoneCountryCode } from '../../../shared/phone';
 import {
   DEFAULT_COMPLEX_TIMEZONE,
   resolveTemporalTimeZone,
@@ -81,18 +83,22 @@ export function buildPlayerCommercialOperations(
     legacyTransactions,
     bookings,
     formatDate,
-    temporalContext = DEFAULT_COMPLEX_TIMEZONE
+    temporalContext
   } = params;
-  const tz = resolveTemporalTimeZone(temporalContext);
 
   if (!user) return [];
 
   const targetId = String(complexId || '').trim();
   const targetIds = targetId ? [targetId] : [];
+  const cachedComplexDoc = targetId ? getCachedComplejoDocSnapshot(targetId)?.data : null;
+  const tz = resolveTemporalTimeZone(temporalContext ?? cachedComplexDoc ?? DEFAULT_COMPLEX_TIMEZONE);
+  const complexCountryCode =
+    resolveComplexPhoneCountryCode(temporalContext) ??
+    resolveComplexPhoneCountryCode(cachedComplexDoc);
   const normPhone =
     params.normUserPhone !== undefined
       ? params.normUserPhone
-      : normalizePhoneNumber(user.phone || '');
+      : normalizePhoneNumber(user.phone || '', { countryCode: complexCountryCode });
 
   const userIdStr = String(user.id || '');
   const userCanonicalId = user.canonicalId || user.personId || user.erpUserId;
@@ -125,7 +131,8 @@ export function buildPlayerCommercialOperations(
       return true;
     }
     const ePhone = normalizePhoneNumber(
-      entity.userPhone || entity.clientPhone || entity.phone || entity.host_phone || ''
+      entity.userPhone || entity.clientPhone || entity.phone || entity.host_phone || '',
+      { countryCode: complexCountryCode }
     );
     if (normPhone && ePhone && ePhone === normPhone) return true;
     if (

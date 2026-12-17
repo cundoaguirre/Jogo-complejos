@@ -1,4 +1,4 @@
-import type { Court, ExpenseEntity, ExpenseEntityType, Product, ProductBatch, ProductCategory } from '../../types';
+import type { Court, ExpenseEntity, ExpenseEntityType, LegacyPhoneReviewStatus, Product, ProductBatch, ProductCategory } from '../../types';
 import { normalizeUnifiedCourt, resolveUnifiedSchedule } from '../complexProfileSync';
 import {
   CatalogQueryError,
@@ -201,6 +201,13 @@ export function mapComplejoDocToVenueProfile(
 ): VenueProfileRecord {
   const { hours, weeklySchedule, openTime, closeTime, crossesMidnight, timeZone } =
     resolveUnifiedSchedule(data);
+  const validReviewStatus: LegacyPhoneReviewStatus | undefined =
+    data.legacyPhoneReviewStatus === 'confirmed_commercial' ||
+    data.legacyPhoneReviewStatus === 'moved_to_personal_cleared' ||
+    data.legacyPhoneReviewStatus === 'shared_explicit'
+      ? data.legacyPhoneReviewStatus
+      : undefined;
+
   return {
     id,
     name: data.name || data.company || '',
@@ -211,6 +218,9 @@ export function mapComplejoDocToVenueProfile(
     instagram: data.instagram || '',
     description: data.description || data.notes || '',
     alias: data.alias || '',
+    ...(typeof data.ownerUid === 'string' && data.ownerUid.trim()
+      ? { ownerUid: data.ownerUid.trim() }
+      : {}),
     ownerName: data.ownerName || '',
     ownerPhone: data.ownerPhone || '',
     ownerEmail: data.ownerEmail || '',
@@ -227,5 +237,15 @@ export function mapComplejoDocToVenueProfile(
     services: data.services || {},
     photos: Array.isArray(data.photos) ? data.photos : [],
     courts: Array.isArray(data.courts) ? (data.courts.map(normalizeUnifiedCourt) as unknown as Court[]) : [],
+    ...(typeof data.onboardingSource === 'string' && data.onboardingSource.trim()
+      ? { onboardingSource: data.onboardingSource.trim() }
+      : {}),
+    ...(validReviewStatus ? { legacyPhoneReviewStatus: validReviewStatus } : {}),
+    ...(data.legacyPhoneReviewedAt !== undefined
+      ? { legacyPhoneReviewedAt: data.legacyPhoneReviewedAt }
+      : {}),
+    ...(typeof data.legacyPhoneReviewedByUid === 'string' && data.legacyPhoneReviewedByUid.trim()
+      ? { legacyPhoneReviewedByUid: data.legacyPhoneReviewedByUid.trim() }
+      : {}),
   };
 }

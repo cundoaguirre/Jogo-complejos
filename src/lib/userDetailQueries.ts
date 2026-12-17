@@ -27,6 +27,8 @@ import {
 } from './bookings';
 import { buildPhoneQueryVariants } from './clients';
 import { normalizePhoneNumber } from './crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from './catalogs/catalogCache';
+import { resolveComplexPhoneCountryCode } from '../shared/phone';
 
 export const DEFAULT_USER_DETAIL_BOOKINGS_FAST_LIMIT = DEFAULT_FULL_COMPLEX_BOOKINGS_FAST_LIMIT;
 export const DEFAULT_USER_DETAIL_BOOKINGS_PAGE_SIZE = DEFAULT_FULL_COMPLEX_BOOKINGS_PAGE_SIZE;
@@ -101,7 +103,8 @@ function isSyntheticOrEmptyId(val: unknown): boolean {
 }
 
 export function extractPlayerBookingQueryKeys(
-  player: PlayerBookingIdentityInput | User | null | undefined
+  player: PlayerBookingIdentityInput | User | null | undefined,
+  options?: { countryCode?: string | null; complexDoc?: unknown }
 ): {
   candidateIds: string[];
   candidatePhoneVariants: string[];
@@ -120,6 +123,9 @@ export function extractPlayerBookingQueryKeys(
       scopeKey: 'empty',
     };
   }
+
+  const resolvedCountryCode =
+    resolveComplexPhoneCountryCode(options?.countryCode ?? options?.complexDoc) ?? null;
 
   const idSet = new Set<string>();
   const rawIds = [
@@ -145,19 +151,25 @@ export function extractPlayerBookingQueryKeys(
   ].filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
   let normalizedPhone = '';
   for (const rawP of rawPhones) {
-    const info = buildPhoneQueryVariants(rawP);
+    const info = buildPhoneQueryVariants(rawP, { countryCode: resolvedCountryCode });
     if (!normalizedPhone && info.normalized) {
       normalizedPhone = info.normalized;
     }
     for (const v of info.variants) {
       phoneVariantSet.add(v);
     }
-    if (info.normalized && info.normalized.length === 10 && !info.normalized.startsWith('0')) {
+    const isArgentinePhone = info.countryCode === 'AR' || (!info.countryCode && resolvedCountryCode === 'AR');
+    if (
+      isArgentinePhone &&
+      info.normalized &&
+      info.normalized.length === 10 &&
+      !info.normalized.startsWith('0')
+    ) {
       phoneVariantSet.add(`0${info.normalized}`);
     }
   }
   if (!normalizedPhone && typeof player.phone === 'string') {
-    normalizedPhone = normalizePhoneNumber(player.phone);
+    normalizedPhone = normalizePhoneNumber(player.phone, { countryCode: resolvedCountryCode });
   }
 
   const candidateIds = Array.from(idSet).sort();
@@ -208,7 +220,8 @@ export function extractPlayerBookingQueryKeys(
 
 function recordMatchesPlayerBookingKeys(
   raw: Record<string, any>,
-  keys: ReturnType<typeof extractPlayerBookingQueryKeys>
+  keys: ReturnType<typeof extractPlayerBookingQueryKeys>,
+  countryCode?: string | null
 ): boolean {
   const idSet = new Set(keys.candidateIds);
   const recIds = [
@@ -230,7 +243,7 @@ function recordMatchesPlayerBookingKeys(
     const trimmed = typeof rawP === 'string' ? rawP.trim() : '';
     if (!trimmed) continue;
     if (variantSet.has(trimmed)) return true;
-    const norm = normalizePhoneNumber(trimmed);
+    const norm = normalizePhoneNumber(trimmed, { countryCode });
     if (norm && keys.normalizedPhone && norm === keys.normalizedPhone) return true;
   }
 
@@ -241,7 +254,7 @@ function recordMatchesPlayerBookingKeys(
         const cleanStr = p.trim();
         if (!cleanStr) continue;
         if (idSet.has(cleanStr) || variantSet.has(cleanStr)) return true;
-        const pNorm = normalizePhoneNumber(cleanStr);
+        const pNorm = normalizePhoneNumber(cleanStr, { countryCode });
         if (pNorm && keys.normalizedPhone && pNorm === keys.normalizedPhone) return true;
         continue;
       }
@@ -263,7 +276,7 @@ function recordMatchesPlayerBookingKeys(
         const trimmedPhone = typeof rawPlayerPhone === 'string' ? rawPlayerPhone.trim() : '';
         if (!trimmedPhone) continue;
         if (variantSet.has(trimmedPhone)) return true;
-        const pPhone = normalizePhoneNumber(trimmedPhone);
+        const pPhone = normalizePhoneNumber(trimmedPhone, { countryCode });
         if (pPhone && keys.normalizedPhone && pPhone === keys.normalizedPhone) return true;
       }
     }
@@ -355,7 +368,13 @@ export async function fetchUserDetailBookings(
   throwIfAborted(params.signal);
 
   const ttlMs = params.freshnessTtlMs ?? DEFAULT_BOOKING_CACHE_TTL_MS;
-  const keys = extractPlayerBookingQueryKeys(params.player);
+  const resolvedComplexDoc =
+    params.complexDoc ?? getCachedComplejoDocSnapshot(cleanComplexId)?.data;
+  const resolvedCountryCode = resolveComplexPhoneCountryCode(resolvedComplexDoc);
+  const keys = extractPlayerBookingQueryKeys(params.player, {
+    countryCode: resolvedCountryCode,
+    complexDoc: resolvedComplexDoc,
+  });
   const firstPageLimit = Math.max(
     20,
     Math.min(500, Number(params.fastLimit ?? DEFAULT_USER_DETAIL_BOOKINGS_FAST_LIMIT))
@@ -392,7 +411,9 @@ export async function fetchUserDetailBookings(
     if (cachedFull.hit) {
       const summarySet = new Set(keys.inlineSummaryBookingIds);
       const filteredRaw = cachedFull.rawDocs.filter(
-        (raw) => summarySet.has(String(raw.id)) || recordMatchesPlayerBookingKeys(raw, keys)
+        (raw) =>
+          summarySet.has(String(raw.id)) ||
+          recordMatchesPlayerBookingKeys(raw, keys, resolvedCountryCode)
       );
       readTelemetry.recordCacheHit({
         module: 'crm',

@@ -13,6 +13,8 @@ import {
   isUserHiddenForComplex,
   normalizePhoneNumber,
 } from '../crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from '../catalogs/catalogCache';
+import { resolveComplexPhoneCountryCode } from '../../shared/phone';
 import { invalidateFinanceCache, patchFinanceEntityInCache } from '../financeQueries';
 import type { User } from '../../types';
 import { resolveExplicitClientOriginComplexId } from '../../shared/data';
@@ -48,6 +50,7 @@ export interface ClientCascadeCheckParams {
   newName: string;
   newPhone: string;
   isNewOrUnmatched: boolean;
+  countryCode?: string | null;
 }
 
 export interface ClientCascadeWriteItem {
@@ -101,8 +104,9 @@ function isJogoBillingRecord(data: Record<string, any> | null | undefined): bool
 }
 
 export function shouldRunClientCascade(params: ClientCascadeCheckParams): boolean {
-  const oldPhoneClean = normalizePhoneNumber(params.oldPhone || params.existingPhone || '');
-  const newPhoneClean = normalizePhoneNumber(params.newPhone || '');
+  const countryOpt = params.countryCode ? { countryCode: params.countryCode } : undefined;
+  const oldPhoneClean = normalizePhoneNumber(params.oldPhone || params.existingPhone || '', countryOpt);
+  const newPhoneClean = normalizePhoneNumber(params.newPhone || '', countryOpt);
   const oldIdStr =
     params.oldId !== undefined && params.oldId !== null ? String(params.oldId).trim() : '';
   const hasValidOldId = Boolean(oldIdStr && oldIdStr !== '0');
@@ -114,8 +118,8 @@ export function shouldRunClientCascade(params: ClientCascadeCheckParams): boolea
   const hadPreviousReference = Boolean(
     (hasValidOldId && oldIdStr !== params.finalClientId) ||
       (params.oldPhone &&
-        normalizePhoneNumber(params.oldPhone) !== '' &&
-        normalizePhoneNumber(params.oldPhone) !== newPhoneClean)
+        normalizePhoneNumber(params.oldPhone, countryOpt) !== '' &&
+        normalizePhoneNumber(params.oldPhone, countryOpt) !== newPhoneClean)
   );
 
   if (params.isNewOrUnmatched && !hadPreviousReference) {
@@ -257,6 +261,9 @@ export async function saveClientWithAdapter(
   const targetId = assertValidClientComplexId(complexId, 'mutate_client');
   const aliases = getComplexAliasIds(targetId);
   const complexTz = await adapter.fetchComplexTimeZone(targetId);
+  const complexCountryCode =
+    resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(targetId)?.data) ??
+    resolveComplexPhoneCountryCode(complexTz);
   const nowParts = adapter.getNowParts(complexTz);
   const dateStr = nowParts.ymd;
   const timeStr = nowParts.hhmm;
@@ -317,6 +324,7 @@ export async function saveClientWithAdapter(
     const cachedByCriteria = findHiddenOrExistingClientInCache(targetId, {
       phone: client.phone,
       canonicalId: client.canonicalId || (client as any).canonicalUserId,
+      countryCode: complexCountryCode,
     });
     if (
       cachedByCriteria?.id &&
@@ -340,6 +348,7 @@ export async function saveClientWithAdapter(
           complexId: targetId,
           phone: candidatePhone,
           canonicalId: canonId ? String(canonId) : null,
+          countryCode: complexCountryCode,
           includeHidden: true,
           adapter: adapter.queryAdapter,
         });
@@ -557,7 +566,8 @@ export async function saveClientWithAdapter(
   const wasHiddenHere = Boolean(existingData && isUserHiddenForComplex(existingData, targetId));
   const membershipChanged = !isOwnDocument || wasHiddenHere || existingData?.status === 'inactivo';
   const phoneOrCanonChanged =
-    normalizePhoneNumber(existingData?.phone) !== normalizePhoneNumber(payload.phone) ||
+    normalizePhoneNumber(existingData?.phone, { countryCode: complexCountryCode }) !==
+      normalizePhoneNumber(payload.phone, { countryCode: complexCountryCode }) ||
     String(existingData?.canonicalId || '') !== String(payload.canonicalId || '');
 
   invalidateClientsCache(targetId, {
@@ -573,8 +583,8 @@ export async function saveClientWithAdapter(
   const newPhone = payload.phone;
   const oldPhoneVal = (client as any).oldPhone || existingData?.phone;
   const oldIdVal = (client as any).oldId || client.id;
-  const normNewPhone = normalizePhoneNumber(newPhone);
-  const normOldPhone = normalizePhoneNumber(oldPhoneVal);
+  const normNewPhone = normalizePhoneNumber(newPhone, { countryCode: complexCountryCode });
+  const normOldPhone = normalizePhoneNumber(oldPhoneVal, { countryCode: complexCountryCode });
 
   const runCascade = shouldRunClientCascade({
     finalClientId,
@@ -585,6 +595,7 @@ export async function saveClientWithAdapter(
     newName,
     newPhone,
     isNewOrUnmatched: !isOwnDocument,
+    countryCode: complexCountryCode,
   });
 
   if (runCascade) {
@@ -597,6 +608,7 @@ export async function saveClientWithAdapter(
       newPhone,
       normOldPhone,
       normNewPhone,
+      countryCode: complexCountryCode,
       adapter,
     });
   }
@@ -621,6 +633,7 @@ async function runClientFinancialAndBookingsCascade(params: {
   newPhone: string;
   normOldPhone: string;
   normNewPhone: string;
+  countryCode?: string | null;
   adapter: ClientMutationAdapter;
 }): Promise<void> {
   const {
@@ -632,6 +645,7 @@ async function runClientFinancialAndBookingsCascade(params: {
     newPhone,
     normOldPhone,
     normNewPhone,
+    countryCode,
     adapter,
   } = params;
 
@@ -695,7 +709,7 @@ async function runClientFinancialAndBookingsCascade(params: {
         (bData.host_id &&
           (String(bData.host_id) === finalClientId || String(bData.host_id) === oldIdStr)) ||
         (normOldPhone &&
-          normalizePhoneNumber(bData.userPhone || bData.host_phone || bData.clientPhone) ===
+          normalizePhoneNumber(bData.userPhone || bData.host_phone || bData.clientPhone, { countryCode }) ===
             normOldPhone);
 
       if (isHost) {
@@ -723,7 +737,7 @@ async function runClientFinancialAndBookingsCascade(params: {
         const updatedPlayers = bData.players.map((p: any) => {
           if (!p) return p;
           const pId = String(p.id || p.userId || '');
-          const pNorm = normalizePhoneNumber(p.phone || '');
+          const pNorm = normalizePhoneNumber(p.phone || '', { countryCode });
           const isMatch =
             (pId && (pId === finalClientId || pId === oldIdStr)) ||
             (normOldPhone && pNorm && pNorm === normOldPhone) ||
@@ -759,7 +773,7 @@ async function runClientFinancialAndBookingsCascade(params: {
         (opData.clientId &&
           (String(opData.clientId) === finalClientId || String(opData.clientId) === oldIdStr)) ||
         (normOldPhone &&
-          normalizePhoneNumber(opData.userPhone || opData.clientPhone) === normOldPhone);
+          normalizePhoneNumber(opData.userPhone || opData.clientPhone, { countryCode }) === normOldPhone);
 
       const alreadySynced =
         String(opData.userName || '') === newName &&
@@ -788,7 +802,7 @@ async function runClientFinancialAndBookingsCascade(params: {
         (txData.clientId &&
           (String(txData.clientId) === finalClientId || String(txData.clientId) === oldIdStr)) ||
         (normOldPhone &&
-          normalizePhoneNumber(txData.userPhone || txData.clientPhone) === normOldPhone);
+          normalizePhoneNumber(txData.userPhone || txData.clientPhone, { countryCode }) === normOldPhone);
 
       const alreadySynced =
         String(txData.userName || '') === newName &&
@@ -818,7 +832,7 @@ async function runClientFinancialAndBookingsCascade(params: {
         (movData.clientId &&
           (String(movData.clientId) === finalClientId || String(movData.clientId) === oldIdStr)) ||
         (normOldPhone &&
-          normalizePhoneNumber(movData.userPhone || movData.clientPhone) === normOldPhone);
+          normalizePhoneNumber(movData.userPhone || movData.clientPhone, { countryCode }) === normOldPhone);
 
       const alreadySynced =
         String(movData.responsibleName || '') === newName &&

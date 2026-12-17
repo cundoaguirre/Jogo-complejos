@@ -83,6 +83,7 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
     bookingSheetDragControls,
     isCourtOccupiedForTime,
     isCourtSwitchDisabled,
+    complexCountryCode,
     handleCourtChange,
     handleProceedToPayment,
     handleSubmit,
@@ -280,6 +281,7 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
             </>
           ) : (
             <BookingStepTwoPayment
+              countryCode={complexCountryCode}
               priceTotal={priceTotal}
               selectedCourtName={selectedCourt?.name || 'Cancha'}
               startTime={data.time}
@@ -332,6 +334,8 @@ export const CreateMatchModal: React.FC<CreateMatchModalProps> = (props) => {
       {isAddingNewUser && (
         <NewUserModal
           isOpen={isAddingNewUser}
+          complexId={props.complexId}
+          countryCode={complexCountryCode}
           existingUsers={isDirectoryMode ? [] : users}
           onClose={() => setIsAddingNewUser(false)}
           onSave={handleSaveFromNewUserModal}

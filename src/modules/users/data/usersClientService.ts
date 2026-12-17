@@ -3,19 +3,27 @@ import {
   persistClientRegistration,
 } from '../../../lib/firestoreSync';
 import { normalizePhoneNumber } from '../../../lib/crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from '../../../lib/catalogs/catalogCache';
+import { resolveComplexPhoneCountryCode } from '../../../shared/phone';
 import { findDirectoryUserByPhone } from './usersDirectoryRepository';
 import type { UsersDirectoryQueryAdapter } from '../types/users.types';
 
 export async function validateUniquePhoneForClient(params: {
   complexId: string;
   phone: string;
+  countryCode?: string | null;
   excludeClientId?: string | null;
   excludeCanonicalId?: string | null;
   directoryAdapter?: UsersDirectoryQueryAdapter;
 }): Promise<void> {
   const cleanComplexId = String(params.complexId || '').trim();
-  const normPhone = normalizePhoneNumber(params.phone || '');
-  if (!cleanComplexId || normPhone.length < 7) return;
+  const countryCode =
+    resolveComplexPhoneCountryCode(
+      params.countryCode ?? getCachedComplejoDocSnapshot(cleanComplexId)?.data
+    ) ?? null;
+  const normPhone = normalizePhoneNumber(params.phone || '', { countryCode });
+  const rawDigits = String(params.phone || '').replace(/\D/g, '');
+  if (!cleanComplexId || (normPhone.length < 7 && rawDigits.length < 7)) return;
 
   const excludeId = params.excludeClientId ? String(params.excludeClientId).trim() : null;
   const excludeCanon = params.excludeCanonicalId ? String(params.excludeCanonicalId).trim() : null;
@@ -23,6 +31,7 @@ export async function validateUniquePhoneForClient(params: {
   const dirMatch = await findDirectoryUserByPhone({
     complexId: cleanComplexId,
     phone: params.phone,
+    countryCode,
     adapter: params.directoryAdapter,
   });
 
@@ -40,6 +49,7 @@ export async function validateUniquePhoneForClient(params: {
   const clientMatch = await findClientByPhone({
     complexId: cleanComplexId,
     phone: params.phone,
+    countryCode,
     includeHidden: false,
   });
 
@@ -59,6 +69,7 @@ export async function validateUniquePhoneForClient(params: {
 export async function registerComplexClientWithValidation(params: {
   complexId: string;
   userData: Record<string, any>;
+  countryCode?: string | null;
 }): Promise<string> {
   const cleanComplexId = String(params.complexId || '').trim();
   if (!cleanComplexId) {
@@ -68,6 +79,7 @@ export async function registerComplexClientWithValidation(params: {
   await validateUniquePhoneForClient({
     complexId: cleanComplexId,
     phone: String(params.userData?.phone || ''),
+    countryCode: params.countryCode,
   });
 
   return persistClientRegistration(cleanComplexId, params.userData);

@@ -119,6 +119,7 @@ export interface FindClientByPhoneOptions {
   complexId: string;
   phone?: string | null;
   canonicalId?: string | null;
+  countryCode?: string | null;
   includeHidden?: boolean;
   forceRefresh?: boolean;
   freshnessTtlMs?: number;

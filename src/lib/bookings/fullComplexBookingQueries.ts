@@ -6,6 +6,8 @@ import {
 import { computeBoundedLegacySeedDates } from '../bookingLockProtocol';
 import { buildPhoneQueryVariants } from '../clients';
 import { normalizePhoneNumber } from '../crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from '../catalogs/catalogCache';
+import { resolveComplexPhoneCountryCode } from '../../shared/phone';
 import {
   BOOKING_QUERY_NAMESPACES,
   getCachedFullComplexBookings,
@@ -233,6 +235,8 @@ export async function fetchBoundedLegacyBookingsForDatesWithCache(params: {
  */
 export async function fetchPlayerBookingsForMetricsSync(params: {
   complexId: string;
+  complexDoc?: unknown;
+  countryCode?: string | null;
   userId?: string;
   canonicalId?: string;
   userPhone?: string;
@@ -243,7 +247,10 @@ export async function fetchPlayerBookingsForMetricsSync(params: {
   const cleanComplexId = assertValidComplexId(params.complexId, 'fetch_page');
   const uId = String(params.userId ?? '').trim();
   const cId = String(params.canonicalId ?? '').trim();
-  const phoneInfo = buildPhoneQueryVariants(params.userPhone);
+  const countryCode = resolveComplexPhoneCountryCode(
+    params.countryCode ?? params.complexDoc ?? getCachedComplejoDocSnapshot(cleanComplexId)?.data
+  );
+  const phoneInfo = buildPhoneQueryVariants(params.userPhone, { countryCode });
   const cleanPhone = phoneInfo.trimmed;
   const normPhone = phoneInfo.normalized;
 
@@ -277,7 +284,7 @@ export async function fetchPlayerBookingsForMetricsSync(params: {
             matchPhone = true;
             break;
           }
-          const candNorm = normalizePhoneNumber(trimmed);
+          const candNorm = normalizePhoneNumber(trimmed, { countryCode });
           if (normPhone && candNorm && candNorm === normPhone) {
             matchPhone = true;
             break;

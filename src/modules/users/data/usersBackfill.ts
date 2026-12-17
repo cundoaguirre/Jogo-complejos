@@ -1,5 +1,6 @@
 import { isSameComplex } from '../../../lib/crmActivityIndex';
 import { resolveExplicitClientOriginComplexId } from '../../../shared/data';
+import { resolveComplexPhoneCountryCode } from '../../../shared/phone';
 import { DEFAULT_COMPLEX_TIMEZONE, type TemporalContext } from '../../../shared/temporal';
 import {
   areIdentityRecordsConflicting,
@@ -103,6 +104,7 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
       ? await params.writeAdapter.getComplexData(cleanComplexId).catch(() => null)
       : null) ??
     DEFAULT_COMPLEX_TIMEZONE;
+  const countryCode = resolveComplexPhoneCountryCode(context);
 
   const warnings: string[] = [];
   let unmigratedCount = 0;
@@ -156,7 +158,7 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
       for (const hitIdentityKey of hitSet) {
         const doc = directoryByIdentityKey.get(hitIdentityKey);
         if (!doc) continue;
-        if (!candidate || !areIdentityRecordsConflicting(candidate, doc)) {
+        if (!candidate || !areIdentityRecordsConflicting(candidate, doc, { countryCode })) {
           compatibleHits.push(hitIdentityKey);
         }
       }
@@ -196,7 +198,9 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
           }
 
           const clientPayload = { id: row.id, ...raw };
-          const identity = resolveRegisteredClientIdentity(clientPayload, cleanComplexId);
+          const identity = resolveRegisteredClientIdentity(clientPayload, cleanComplexId, {
+            countryCode,
+          });
           if (!identity) {
             unmigratedCount += 1;
             warnings.push(`Cliente ${row.id} ignorado: identidad inválida o incompleta.`);
@@ -247,6 +251,7 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
                 acquisitionChannel: resolvedChannel,
                 provenanceSource: resolvedProvenance,
                 acquisitionDate: regYmd || '',
+                countryCode,
                 createdAtMs,
                 nowMs,
               })),
@@ -269,6 +274,7 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
               canonicalName: raw.canonicalName,
               phone: identity.phone || existing?.phone || '',
               normalizedPhone: identity.normalizedPhone || existing?.normalizedPhone || '',
+              countryCode,
             }),
             category: String(raw.category || existing?.category || 'jugador'),
             gender: String(raw.gender || existing?.gender || ''),
@@ -327,7 +333,9 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
             continue;
           }
 
-          const participants = extractResolvedBookingParticipantIdentities(booking);
+          const participants = extractResolvedBookingParticipantIdentities(booking, {
+            countryCode,
+          });
           if (participants.length === 0) {
             unmigratedCount += 1;
             warnings.push(`Reserva ${row.id} sin participantes identificables.`);
@@ -365,6 +373,7 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
                 historicalIds: p.historicalIds,
                 acquisitionChannel: bookingProvenance.acquisitionChannel,
                 provenanceSource: bookingProvenance.provenanceSource,
+                countryCode,
                 nowMs,
               });
             } else if (doc.kind === 'derived') {
@@ -463,7 +472,7 @@ export async function backfillComplexUsersDirectoryAndAggregates(params: {
       now,
       temporalContext: context,
     });
-    const isRegActive = isDirectoryDocEligibleForUsersKpi(doc, cleanComplexId);
+    const isRegActive = isDirectoryDocEligibleForUsersKpi(doc, cleanComplexId, { countryCode });
     const regYmd = isRegActive
       ? resolveDirectoryDocEffectiveRegYmd({
           kind: doc.kind,

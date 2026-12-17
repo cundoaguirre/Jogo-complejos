@@ -559,7 +559,14 @@ test('Integración temporal transversal de Jogo (Paso 2)', async (t) => {
     assert.equal(obligations[0].gmv, 30000);
     assert.equal(obligations[0].originalAmountDue, 3000);
 
-    const billingState = evaluateBillingNoticeState(COMPLEX_ID, complexDoc, obligations, evalNow);
+    const billingState = evaluateBillingNoticeState(
+      COMPLEX_ID,
+      complexDoc,
+      obligations,
+      evalNow,
+      [],
+      'production'
+    );
     assert.equal(billingState.totalDebt, 3000);
   });
 

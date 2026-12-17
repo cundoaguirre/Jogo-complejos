@@ -8,6 +8,8 @@ import type { FinancialMovementDocument, OperationDocument } from '../types';
 import type { BookingQueryAdapter } from './bookings';
 import { buildPhoneQueryVariants } from './clients';
 import { normalizePhoneNumber } from './crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from './catalogs/catalogCache';
+import { resolveComplexPhoneCountryCode } from '../shared/phone';
 import {
   DEFAULT_FINANCE_CACHE_TTL_MS,
   FINANCIAL_MOVEMENTS_COLLECTION_NAME,
@@ -43,6 +45,8 @@ export interface PlayerFinanceIdentityInput {
 
 export interface FetchPlayerFinanceDataParams {
   complexId: string;
+  complexDoc?: unknown;
+  countryCode?: string | null;
   player: PlayerFinanceIdentityInput | null | undefined;
   /** Teléfonos adicionales detectados en reservas del jugador para mejorar cobertura sin escaneo global. */
   extraPhones?: ReadonlyArray<string | null | undefined>;
@@ -86,7 +90,8 @@ function isDerivedOrEmptyId(val: unknown): boolean {
 
 export function extractPlayerFinanceQueryKeys(
   player: PlayerFinanceIdentityInput | null | undefined,
-  extraPhones?: ReadonlyArray<string | null | undefined>
+  extraPhones?: ReadonlyArray<string | null | undefined>,
+  options?: { countryCode?: string | null; complexDoc?: unknown }
 ): {
   candidateIds: string[];
   candidatePhones: string[];
@@ -96,6 +101,9 @@ export function extractPlayerFinanceQueryKeys(
   if (!player) {
     return { candidateIds: [], candidatePhones: [], candidateNames: [], scopeKey: 'empty' };
   }
+
+  const countryCode =
+    resolveComplexPhoneCountryCode(options?.countryCode ?? options?.complexDoc) ?? null;
 
   const idSet = new Set<string>();
   const rawIds = [
@@ -115,7 +123,7 @@ export function extractPlayerFinanceQueryKeys(
   const normPhoneSet = new Set<string>();
   const rawPhones = [player.phone, ...(Array.isArray(extraPhones) ? extraPhones : [])];
   for (const rawP of rawPhones) {
-    const info = buildPhoneQueryVariants(rawP);
+    const info = buildPhoneQueryVariants(rawP, { countryCode });
     if (info.normalized && info.normalized.length >= 6) {
       normPhoneSet.add(info.normalized);
     }
@@ -159,11 +167,14 @@ function recordMatchesPlayerEntity(
     candidateIds: string[];
     candidatePhones: string[];
     candidateNames: string[];
-  }
+  },
+  countryCode?: string | null
 ): boolean {
   const idSet = new Set(keys.candidateIds);
   const normPhones = new Set(
-    keys.candidatePhones.map((p) => normalizePhoneNumber(p)).filter((p) => p.length >= 6)
+    keys.candidatePhones
+      .map((p) => normalizePhoneNumber(p, { countryCode }))
+      .filter((p) => p.length >= 6)
   );
   const rawPhones = new Set(keys.candidatePhones);
 
@@ -182,7 +193,7 @@ function recordMatchesPlayerEntity(
     const trimmed = typeof rawPhone === 'string' ? rawPhone.trim() : '';
     if (!trimmed) continue;
     if (rawPhones.has(trimmed)) return true;
-    const norm = normalizePhoneNumber(trimmed);
+    const norm = normalizePhoneNumber(trimmed, { countryCode });
     if (norm && normPhones.has(norm)) return true;
   }
 
@@ -221,7 +232,14 @@ export async function fetchPlayerCommercialFinanceData(
   const cleanComplexId = assertValidFinanceComplexId(params?.complexId, 'fetch_window');
   throwIfAborted(params?.signal);
 
-  const keys = extractPlayerFinanceQueryKeys(params?.player, params?.extraPhones);
+  const resolvedCountryCode =
+    resolveComplexPhoneCountryCode(
+      params?.countryCode ?? params?.complexDoc ?? getCachedComplejoDocSnapshot(cleanComplexId)?.data
+    ) ?? null;
+  const keys = extractPlayerFinanceQueryKeys(params?.player, params?.extraPhones, {
+    countryCode: resolvedCountryCode,
+    complexDoc: params?.complexDoc,
+  });
   if (keys.candidateIds.length === 0 && keys.candidatePhones.length === 0) {
     return {
       operations: [],
@@ -307,7 +325,7 @@ export async function fetchPlayerCommercialFinanceData(
         for (const rec of sharedEntityStore.listEntities<FinanceRawRecord>(
           cleanComplexId,
           OPERATIONS_COLLECTION_NAME,
-          (data) => recordMatchesPlayerEntity(data, keys),
+          (data) => recordMatchesPlayerEntity(data, keys, resolvedCountryCode),
           { allowStale: false, minFidelity: 'raw', touchAccess: false }
         )) {
           opsMap.set(String(rec.id), rec);
@@ -315,7 +333,7 @@ export async function fetchPlayerCommercialFinanceData(
         for (const rec of sharedEntityStore.listEntities<FinanceRawRecord>(
           cleanComplexId,
           TRANSACTIONS_COLLECTION_NAME,
-          (data) => recordMatchesPlayerEntity(data, keys),
+          (data) => recordMatchesPlayerEntity(data, keys, resolvedCountryCode),
           { allowStale: false, minFidelity: 'raw', touchAccess: false }
         )) {
           txMap.set(String(rec.id), rec);
@@ -334,12 +352,12 @@ export async function fetchPlayerCommercialFinanceData(
 
           if (cachedPending.hit) {
             for (const op of cachedPending.operations) {
-              if (recordMatchesPlayerEntity(op, keys)) {
+              if (recordMatchesPlayerEntity(op, keys, resolvedCountryCode)) {
                 opsMap.set(String(op.id), op);
               }
             }
             for (const tx of cachedPending.legacyTransactions) {
-              if (recordMatchesPlayerEntity(tx, keys)) {
+              if (recordMatchesPlayerEntity(tx, keys, resolvedCountryCode)) {
                 txMap.set(String(tx.id), tx);
               }
             }
@@ -352,12 +370,12 @@ export async function fetchPlayerCommercialFinanceData(
               freshnessTtlMs: ttlMs,
             });
             for (const op of pendingRes.operations) {
-              if (recordMatchesPlayerEntity(op, keys)) {
+              if (recordMatchesPlayerEntity(op, keys, resolvedCountryCode)) {
                 opsMap.set(String(op.id), op);
               }
             }
             for (const tx of pendingRes.legacyTransactions) {
-              if (recordMatchesPlayerEntity(tx, keys)) {
+              if (recordMatchesPlayerEntity(tx, keys, resolvedCountryCode)) {
                 txMap.set(String(tx.id), tx);
               }
             }

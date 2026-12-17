@@ -2,13 +2,30 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import {
   calculateWeeklyObligations,
-  evaluateBillingNoticeState,
+  evaluateBillingNoticeState as evaluateBillingNoticeStateBase,
   calculateTotalWeeklyDebt,
   calculateOverdueWeeklyDebt,
   isPeriodClosed,
   type WeeklyPaymentObligation
 } from '../src/lib/weeklyBilling';
 import type { Match } from '../src/types';
+
+const evaluateBillingNoticeState = (
+  complexId: string,
+  complexDoc: any,
+  obligations: WeeklyPaymentObligation[],
+  now: Date = new Date(),
+  subcollectionObligations: any[] = [],
+  environment: 'staging' | 'production' = 'production'
+) =>
+  evaluateBillingNoticeStateBase(
+    complexId,
+    complexDoc,
+    obligations,
+    now,
+    subcollectionObligations,
+    environment
+  );
 
 describe('SaaS Weekly Debt and Access Lockout Logic', () => {
   const complexId = 'complex_test_1';

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   AlertCircle,
@@ -8,7 +8,6 @@ import {
   Loader2,
   Mail,
   MapPin,
-  Phone,
   Share2,
   Trash2,
   User as UserIcon,
@@ -16,8 +15,18 @@ import {
 } from 'lucide-react';
 import type { User } from '../types';
 import { normalizePhoneNumber } from '../lib/crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from '../lib/catalogs/catalogCache';
+import { isValidEmailFormat } from '../lib/complexOnboarding';
+import {
+  normalizePhoneCountryCode,
+  resolveComplexPhoneCountryCode,
+  resolveInitialPhoneCountry,
+  toE164Phone,
+  validateStructuredPhoneInput,
+} from '../shared/phone';
 import { cn } from '../lib/utils';
 import { ConfirmDeleteCardModal } from './ConfirmDeleteCardModal';
+import { PhoneInput } from './shared/PhoneInput';
 
 export function toCanonicalGender(gender?: string | null): 'masculino' | 'femenino' {
   if (!gender) return 'masculino';
@@ -34,6 +43,8 @@ export interface UserFormModalProps {
   initialData?: User | null;
   isEdit?: boolean;
   existingUsers?: User[];
+  complexId?: string;
+  countryCode?: string | null;
 }
 
 export const UserFormModal: React.FC<UserFormModalProps> = ({
@@ -44,6 +55,8 @@ export const UserFormModal: React.FC<UserFormModalProps> = ({
   initialData = null,
   isEdit = false,
   existingUsers = [],
+  complexId = '',
+  countryCode,
 }) => {
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const isFromJogoInitial = Boolean(
@@ -65,10 +78,25 @@ export const UserFormModal: React.FC<UserFormModalProps> = ({
     birthDate: '',
     notes: '',
   });
+  const [phoneCountryCode, setPhoneCountryCode] = useState<string>('');
+  const [phoneError, setPhoneError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  const resolvedComplexId = String(complexId || (initialData as any)?.complexId || '').trim();
+  const cachedComplexData = resolvedComplexId
+    ? getCachedComplejoDocSnapshot(resolvedComplexId)?.data
+    : null;
+  const effectiveComplexContext = useMemo(
+    () => ({
+      ...(cachedComplexData || {}),
+      ...(countryCode ? { countryCode } : {}),
+    }),
+    [cachedComplexData, countryCode]
+  );
+  const initialStoredPhone = isEdit ? String(initialData?.phone || '').trim() : '';
 
   useEffect(() => {
     if (isOpen) {
@@ -78,9 +106,10 @@ export const UserFormModal: React.FC<UserFormModalProps> = ({
           (initialData as any)?.createdSource === 'jogo' ||
           (initialData as any)?.originSource === 'jogo'
       );
+      const nextPhone = initialData?.phone || '';
       setFormData({
         name: initialData?.name || '',
-        phone: initialData?.phone || '',
+        phone: nextPhone,
         email:
           initialData?.email && !String(initialData.email).includes('@sin-correo.com')
             ? initialData.email
@@ -97,6 +126,14 @@ export const UserFormModal: React.FC<UserFormModalProps> = ({
             ? initialData.notes
             : '',
       });
+      setPhoneCountryCode(
+        resolveInitialPhoneCountry({
+          explicitCountryCode: countryCode,
+          existingPhone: nextPhone,
+          complexContext: cachedComplexData,
+        }) || ''
+      );
+      setPhoneError(null);
       setError(null);
       setIsSubmitting(false);
       setShowDeleteConfirm(false);
@@ -109,7 +146,7 @@ export const UserFormModal: React.FC<UserFormModalProps> = ({
         return () => clearTimeout(timer);
       }
     }
-  }, [isOpen, initialData, isEdit]);
+  }, [isOpen, initialData, isEdit, countryCode]);
 
   const isAcquiredByJogo =
     formData.acquisitionChannel === 'Jogo' ||
@@ -121,25 +158,66 @@ export const UserFormModal: React.FC<UserFormModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setPhoneError(null);
 
     const trimmedName = formData.name.trim();
     const trimmedPhone = formData.phone.trim();
+    const trimmedEmail = formData.email.trim();
 
     if (!trimmedName) {
       setError('El nombre y apellido es obligatorio.');
       return;
     }
     if (!trimmedPhone) {
+      setPhoneError('El teléfono es obligatorio.');
       setError('El teléfono es obligatorio.');
       return;
     }
+    if (trimmedEmail && !isValidEmailFormat(trimmedEmail)) {
+      setError('Ingresá un correo electrónico válido.');
+      return;
+    }
+
+    const effectiveCountryCode =
+      normalizePhoneCountryCode(phoneCountryCode) ??
+      normalizePhoneCountryCode(countryCode) ??
+      resolveComplexPhoneCountryCode(cachedComplexData) ??
+      resolveInitialPhoneCountry({
+        existingPhone: trimmedPhone,
+        complexContext: effectiveComplexContext,
+      });
+
+    const isUntouchedLegacyPhone = Boolean(
+      isEdit && initialStoredPhone && trimmedPhone === initialStoredPhone
+    );
+
+    let persistedPhone = trimmedPhone;
+    if (!isUntouchedLegacyPhone) {
+      const phoneValidation = validateStructuredPhoneInput({
+        rawInput: trimmedPhone,
+        countryCode: effectiveCountryCode,
+        complexContext: effectiveComplexContext,
+      });
+      if (!phoneValidation.isValid) {
+        const msg =
+          phoneValidation.errorMessage ||
+          'Ingresá un número de teléfono válido con su código de país.';
+        setPhoneError(msg);
+        setError(msg);
+        return;
+      }
+      persistedPhone =
+        phoneValidation.normalizedE164 ||
+        toE164Phone(trimmedPhone, effectiveCountryCode) ||
+        trimmedPhone;
+    }
 
     // Comprobar colisión de teléfono dentro de la sede activa
-    const normPhone = normalizePhoneNumber(trimmedPhone);
+    const normPhone = normalizePhoneNumber(persistedPhone, { countryCode: effectiveCountryCode });
     if (normPhone && Array.isArray(existingUsers) && existingUsers.length > 0) {
       const currentId = initialData?.id ? String(initialData.id) : null;
       const initialNormPhone = initialData?.phone
-        ? normalizePhoneNumber(initialData.phone)
+        ? normalizePhoneNumber(initialData.phone, { countryCode: effectiveCountryCode })
         : null;
       const duplicate = existingUsers.find((u) => {
         if (currentId && String(u.id) === currentId) return false;
@@ -157,7 +235,7 @@ export const UserFormModal: React.FC<UserFormModalProps> = ({
         ) {
           return false;
         }
-        return normalizePhoneNumber(u.phone) === normPhone;
+        return normalizePhoneNumber(u.phone, { countryCode: effectiveCountryCode }) === normPhone;
       });
       if (duplicate) {
         setError(
@@ -171,8 +249,8 @@ export const UserFormModal: React.FC<UserFormModalProps> = ({
       setIsSubmitting(true);
       await onSave({
         name: trimmedName,
-        phone: trimmedPhone,
-        email: formData.email.trim(),
+        phone: persistedPhone,
+        email: trimmedEmail,
         address: formData.address.trim(),
         city: formData.address.trim(),
         gender: formData.gender === 'femenino' ? 'femenino' : 'masculino',
@@ -269,6 +347,7 @@ export const UserFormModal: React.FC<UserFormModalProps> = ({
         <form
               id="user-form-modal"
               onSubmit={handleSubmit}
+              noValidate
               className="p-5 space-y-3.5 overflow-y-auto flex-1"
             >
               {error && (
@@ -304,25 +383,38 @@ export const UserFormModal: React.FC<UserFormModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">
+                  <label
+                    htmlFor="user-form-phone"
+                    className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5"
+                  >
                     Teléfono *
                   </label>
-                  <div className="relative flex items-center">
-                    <Phone
-                      size={15}
-                      className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
-                    />
-                    <input
-                      required
-                      type="tel"
-                      placeholder="Ej: 11 1234-5678"
-                      className="w-full h-11 pl-10 pr-3.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-medium text-slate-900 dark:text-white placeholder:text-slate-400 focus:ring-2 focus:ring-[#129D44] focus:border-transparent outline-none transition-all"
-                      value={formData.phone}
-                      onChange={(e) =>
-                        setFormData({ ...formData, phone: e.target.value })
+                  <PhoneInput
+                    id="user-form-phone"
+                    variant="modal"
+                    value={formData.phone}
+                    countryCode={phoneCountryCode || null}
+                    complexContext={effectiveComplexContext}
+                    disabled={isBusy}
+                    isHistoricalValue={Boolean(isEdit && initialStoredPhone)}
+                    historicalDirty={Boolean(
+                      isEdit && initialStoredPhone && formData.phone.trim() !== initialStoredPhone
+                    )}
+                    onChange={(nextValue, meta) => {
+                      setFormData((prev) => ({ ...prev, phone: nextValue }));
+                      if (meta.countryCode) {
+                        setPhoneCountryCode(meta.countryCode);
                       }
-                    />
-                  </div>
+                      if (phoneError) setPhoneError(null);
+                      if (error) setError(null);
+                    }}
+                    onCountryChange={(nextCountryCode) => {
+                      setPhoneCountryCode(nextCountryCode);
+                      if (phoneError) setPhoneError(null);
+                      if (error) setError(null);
+                    }}
+                    error={phoneError}
+                  />
                 </div>
               </div>
 

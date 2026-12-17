@@ -10,6 +10,8 @@ import {
   fetchMovementsForPlayerOperation,
   fetchPlayerCommercialFinanceData,
 } from '../../lib/userDetailFinanceQueries';
+import { getCachedComplejoDocSnapshot } from '../../lib/catalogs/catalogCache';
+import { resolveComplexPhoneCountryCode } from '../../shared/phone';
 import type { FinancialMovementDocument, Match, OperationDocument } from '../../types';
 import type { FinanceRawRecord } from '../../lib/financeQueries';
 
@@ -87,9 +89,18 @@ export function useUserDetailFinance({
     return out;
   }, [bookings]);
 
+  const cachedComplexData = cleanComplexId
+    ? getCachedComplejoDocSnapshot(cleanComplexId)?.data
+    : undefined;
+  const resolvedCountryCode = resolveComplexPhoneCountryCode(cachedComplexData);
+
   const playerKeys = useMemo(
-    () => extractPlayerFinanceQueryKeys(user, extraPhones),
-    [user, extraPhones]
+    () =>
+      extractPlayerFinanceQueryKeys(user, extraPhones, {
+        countryCode: resolvedCountryCode,
+        complexDoc: cachedComplexData,
+      }),
+    [user, extraPhones, resolvedCountryCode, cachedComplexData]
   );
 
   useEffect(() => {
@@ -109,6 +120,8 @@ export function useUserDetailFinance({
 
     void fetchPlayerCommercialFinanceData({
       complexId: cleanComplexId,
+      complexDoc: cachedComplexData,
+      countryCode: resolvedCountryCode,
       player: user,
       extraPhones,
       signal: controller.signal,

@@ -431,9 +431,22 @@ export function getCachedVenueProfileFromStore(
   return null;
 }
 
+function isDeleteFieldSentinel(val: unknown): boolean {
+  if (!val || typeof val !== 'object') return false;
+  const candidate = val as Record<string, any>;
+  return (
+    candidate._methodName === 'deleteField' ||
+    candidate.__fieldOp === 'delete' ||
+    (typeof candidate.isEqual === 'function' &&
+      typeof candidate.constructor?.name === 'string' &&
+      candidate.constructor.name.toLowerCase().includes('deletefield'))
+  );
+}
+
 export function patchComplejoDocInCache(
   complexId: string,
-  patch: Record<string, any>
+  patch: Record<string, any>,
+  options?: { deleteFields?: string[] }
 ): ComplejoDocSnapshot | null {
   const cleanComplexId = assertValidCatalogComplexId(complexId, 'mutate_catalog');
   const existing = sharedEntityStore.getEntity<CatalogRawRecord>(
@@ -444,9 +457,24 @@ export function patchComplejoDocInCache(
   );
   const nextData: CatalogRawRecord = {
     ...(existing ? cloneEntityData(existing) : {}),
-    ...cloneEntityData(patch),
     id: cleanComplexId,
   };
+  for (const [key, val] of Object.entries(patch || {})) {
+    if (key === 'id') continue;
+    if (isDeleteFieldSentinel(val)) {
+      delete nextData[key];
+      continue;
+    }
+    if (val === undefined) continue;
+    nextData[key] = cloneEntityData(val);
+  }
+  if (Array.isArray(options?.deleteFields)) {
+    for (const delKey of options.deleteFields) {
+      if (delKey && delKey !== 'id') {
+        delete nextData[delKey];
+      }
+    }
+  }
   return syncComplejoDocSnapshot(
     cleanComplexId,
     { exists: true, id: cleanComplexId, data: nextData },

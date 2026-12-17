@@ -14,8 +14,10 @@ import {
 } from 'lucide-react';
 import type { BookingPaymentMethod, BookingPaymentRow } from '../types/agenda.types';
 import { toBookingMethod } from '../hooks/useCreateMatchModal';
+import { buildWhatsappUrl } from '../../../shared/phone';
 
 export interface BookingStepTwoPaymentProps {
+  countryCode?: string | null;
   priceTotal: number;
   selectedCourtName: string;
   startTime: string;
@@ -101,6 +103,7 @@ function renderBookingMethodIcon(method: string) {
 }
 
 export const BookingStepTwoPayment: React.FC<BookingStepTwoPaymentProps> = ({
+  countryCode,
   priceTotal,
   selectedCourtName,
   startTime,
@@ -300,8 +303,8 @@ export const BookingStepTwoPayment: React.FC<BookingStepTwoPaymentProps> = ({
                 {clientDisplayPhone ? (
                   <p
                     onClick={() => {
-                      const cleanPhone = clientDisplayPhone.replace(/\D/g, '');
-                      if (cleanPhone) window.open(`https://wa.me/${cleanPhone}`, '_blank');
+                      const waUrl = buildWhatsappUrl(clientDisplayPhone, { countryCode });
+                      if (waUrl) window.open(waUrl, '_blank');
                     }}
                     className="text-xs font-mono text-[#129D44] hover:underline cursor-pointer"
                     title="Enviar WhatsApp"

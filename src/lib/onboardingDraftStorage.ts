@@ -27,6 +27,7 @@ export interface OnboardingDraftState {
   ownerName: string;
   ownerEmail: string;
   ownerPhone: string;
+  ownerPhoneCountryCode?: string;
   pendingGoogleAuthSubmit: boolean;
   authSubmissionState?: OnboardingAuthSubmissionState;
   authMethod?: 'google' | 'email_password';
@@ -179,6 +180,10 @@ export function sanitizeOnboardingDraft(
     ownerName: typeof candidate.ownerName === 'string' ? candidate.ownerName : '',
     ownerEmail: typeof candidate.ownerEmail === 'string' ? candidate.ownerEmail : '',
     ownerPhone: typeof candidate.ownerPhone === 'string' ? candidate.ownerPhone : '',
+    ...(typeof candidate.ownerPhoneCountryCode === 'string' &&
+    /^[A-Za-z]{2}$/.test(candidate.ownerPhoneCountryCode.trim())
+      ? { ownerPhoneCountryCode: candidate.ownerPhoneCountryCode.trim().toUpperCase() }
+      : {}),
     pendingGoogleAuthSubmit,
     authSubmissionState,
     authMethod,

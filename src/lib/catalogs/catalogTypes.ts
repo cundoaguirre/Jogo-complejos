@@ -2,6 +2,7 @@ import type {
   Court,
   ExpenseEntity,
   ExpenseEntityType,
+  LegacyPhoneReviewStatus,
   Product,
   ProductBatch,
   ProductCategory,
@@ -39,6 +40,7 @@ export interface VenueProfileRecord {
   instagram: string;
   description: string;
   alias: string;
+  ownerUid?: string;
   ownerName: string;
   ownerPhone: string;
   ownerEmail: string;
@@ -55,6 +57,10 @@ export interface VenueProfileRecord {
   services: Record<string, any>;
   photos: any[];
   courts: Court[];
+  onboardingSource?: string;
+  legacyPhoneReviewStatus?: LegacyPhoneReviewStatus;
+  legacyPhoneReviewedAt?: any;
+  legacyPhoneReviewedByUid?: string;
 }
 
 export type CatalogQueryErrorCode =
@@ -142,6 +148,7 @@ export interface CatalogMutationAdapter {
   queryAdapter: CatalogQueryAdapter;
   getCurrentAuthUid?(): string | null;
   serverTimestamp(): unknown;
+  deleteField?(): unknown;
   generateId?(prefix: string): string;
   setComplejoMerge(complexId: string, payload: Record<string, any>): Promise<void>;
   updateComplejoFields(complexId: string, patch: Record<string, any>): Promise<void>;

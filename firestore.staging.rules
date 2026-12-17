@@ -233,12 +233,17 @@ service cloud.firestore {
         targetCid.size() > 0 &&
         existsAfter(compAfter) &&
         compAfterData.ownerUid == request.auth.uid &&
+        (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40)) &&
         (
           !touchesSelfService ||
           (
             request.resource.data.selfServiceOnboardingConsumed == true &&
             request.resource.data.selfServiceComplexId == targetCid &&
-            compAfterData.onboardingSource == 'self_service'
+            compAfterData.onboardingSource == 'self_service' &&
+            'phone' in request.resource.data &&
+            request.resource.data.phone is string &&
+            request.resource.data.phone.size() >= 7 &&
+            request.resource.data.phone.size() <= 40
           )
         ) &&
         request.resource.data.complexIds == [targetCid] &&
@@ -278,9 +283,7 @@ service cloud.firestore {
         'timeZone' in request.resource.data &&
         request.resource.data.timeZone is string &&
         request.resource.data.timeZone.size() > 0 &&
-        'ownerPhone' in request.resource.data &&
-        request.resource.data.ownerPhone is string &&
-        request.resource.data.ownerPhone.size() >= 7 &&
+        !('ownerPhone' in request.resource.data) &&
         request.resource.data.isActivated == true &&
         (!('activatedAt' in request.resource.data) || request.resource.data.activatedAt == null) &&
         (!exists(colabPath) ||
@@ -297,7 +300,11 @@ service cloud.firestore {
         getAfter(memAfter).data.role == 'owner' &&
         existsAfter(colabPath) &&
         getAfter(colabPath).data.selfServiceOnboardingConsumed == true &&
-        getAfter(colabPath).data.selfServiceComplexId == complexId;
+        getAfter(colabPath).data.selfServiceComplexId == complexId &&
+        'phone' in getAfter(colabPath).data &&
+        getAfter(colabPath).data.phone is string &&
+        getAfter(colabPath).data.phone.size() >= 7 &&
+        getAfter(colabPath).data.phone.size() <= 40;
     }
 
     function isStagingOwnerSandboxCollaboratorUpdateData(userId) {
@@ -313,11 +320,16 @@ service cloud.firestore {
         'selfServiceComplexId',
         'selfServiceOperationId'
       ]);
-      return request.resource.data.uid == resource.data.uid &&
+      return (
+          (!('uid' in resource.data) || resource.data.uid == null || resource.data.uid == '')
+            ? request.resource.data.uid == request.auth.uid
+            : request.resource.data.uid == resource.data.uid
+        ) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'uid',
           'email',
           'name',
+          'phone',
           'memberships',
           'complexIds',
           'activeComplexId',
@@ -326,6 +338,7 @@ service cloud.firestore {
           'selfServiceOperationId',
           'updatedAt'
         ]) &&
+        (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40)) &&
         targetCid is string &&
         targetCid.size() > 0 &&
         existsAfter(compAfter) &&
@@ -352,6 +365,10 @@ service cloud.firestore {
                 request.resource.data.selfServiceOnboardingConsumed == true &&
                 request.resource.data.selfServiceComplexId == targetCid &&
                 compAfterData.onboardingSource == 'self_service' &&
+                'phone' in request.resource.data &&
+                request.resource.data.phone is string &&
+                request.resource.data.phone.size() >= 7 &&
+                request.resource.data.phone.size() <= 40 &&
                 !(targetCid in existingIds) &&
                 newIds.size() == existingIds.size() + 1 &&
                 newMem.size() == oldMem.size() + 1 &&
@@ -420,9 +437,14 @@ service cloud.firestore {
     }
 
     function isCollaboratorSelfUpdate(userId) {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
       return request.auth.uid == userId &&
-        request.resource.data.uid == resource.data.uid &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        (
+          (!('uid' in resource.data) || resource.data.uid == null || resource.data.uid == '')
+            ? (!('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid)
+            : request.resource.data.uid == resource.data.uid
+        ) &&
+        !affected.hasAny([
           'claimedInvitationToken',
           'claimedMemberInviteToken',
           'claimedMemberComplexId',
@@ -430,6 +452,9 @@ service cloud.firestore {
           'selfServiceComplexId',
           'selfServiceOperationId'
         ]) &&
+        (!affected.hasAny(['phone']) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40)) &&
+        (!affected.hasAny(['firstName']) || (request.resource.data.firstName is string && request.resource.data.firstName.size() <= 120)) &&
+        (!affected.hasAny(['lastName']) || (request.resource.data.lastName is string && request.resource.data.lastName.size() <= 120)) &&
         isCollaboratorSelfUpdateMembershipsValid();
     }
 
@@ -647,21 +672,63 @@ service cloud.firestore {
         isLegitimateMemberInviteClaimUpdateData(userId);
     }
 
+    function isValidLegacyPhoneReviewWrite() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let reviewFields = [
+        'legacyPhoneReviewStatus',
+        'legacyPhoneReviewedAt',
+        'legacyPhoneReviewedByUid'
+      ];
+      let touchesAnyReviewField = affected.hasAny(reviewFields);
+      return !touchesAnyReviewField || (
+        'legacyPhoneReviewStatus' in request.resource.data &&
+        request.resource.data.legacyPhoneReviewStatus in [
+          'confirmed_commercial',
+          'moved_to_personal_cleared',
+          'shared_explicit'
+        ] &&
+        'legacyPhoneReviewedByUid' in request.resource.data &&
+        request.resource.data.legacyPhoneReviewedByUid == request.auth.uid &&
+        'legacyPhoneReviewedAt' in request.resource.data &&
+        request.resource.data.legacyPhoneReviewedAt == request.time
+      );
+    }
+
     function isCollaboratorOperationalUpdate(complexId) {
-      let touchesInvite = request.resource.data.diff(resource.data).affectedKeys().hasAny([
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let touchesInvite = affected.hasAny([
         'memberInviteEnabled',
         'memberInviteToken'
       ]);
-      let touchesOnlyDeletedPlayerKeys = request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+      let touchesOwnerPhoneGovernance = affected.hasAny([
+        'ownerPhone',
+        'legacyPhoneReviewStatus',
+        'legacyPhoneReviewedAt',
+        'legacyPhoneReviewedByUid'
+      ]);
+      let ownerPhoneDeleteOnly = (
+        !affected.hasAny(['ownerPhone']) ||
+        !('ownerPhone' in request.resource.data)
+      );
+      let touchesOnlyDeletedPlayerKeys = affected.hasOnly([
         'deletedPlayerKeys',
         'updatedAt'
       ]) && (!('deletedPlayerKeys' in request.resource.data) || request.resource.data.deletedPlayerKeys is list);
       return hasComplexAccess(complexId) &&
         (
           touchesOnlyDeletedPlayerKeys ||
-          (isActiveComplexMember(complexId) && (touchesInvite ? isComplexOwner(complexId) : isComplexManagerOrOwner(complexId)))
+          (
+            isActiveComplexMember(complexId) &&
+            (
+              (touchesInvite || touchesOwnerPhoneGovernance)
+                ? isComplexOwner(complexId)
+                : isComplexManagerOrOwner(complexId)
+            ) &&
+            ownerPhoneDeleteOnly &&
+            isValidLegacyPhoneReviewWrite()
+          )
         ) &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        !affected.hasAny([
           'ownerUid',
           'ownerEmail',
           'id'

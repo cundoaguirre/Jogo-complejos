@@ -1,11 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertCircle,
   Calendar,
   Mail,
   MapPin,
-  Phone,
   Share2,
   Trash2,
   User as UserIcon,
@@ -13,9 +12,19 @@ import {
 } from 'lucide-react';
 import type { User } from '../types';
 import { normalizePhoneNumber } from '../lib/crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from '../lib/catalogs/catalogCache';
+import { isValidEmailFormat } from '../lib/complexOnboarding';
+import {
+  normalizePhoneCountryCode,
+  resolveComplexPhoneCountryCode,
+  resolveInitialPhoneCountry,
+  toE164Phone,
+  validateStructuredPhoneInput,
+} from '../shared/phone';
 import { cn } from '../lib/utils';
 import { ConfirmDeleteCardModal } from './ConfirmDeleteCardModal';
 import { toCanonicalGender } from './UserFormModal';
+import { PhoneInput } from './shared/PhoneInput';
 
 export interface NewUserModalProps {
   isOpen: boolean;
@@ -25,6 +34,8 @@ export interface NewUserModalProps {
   initialData?: User | null;
   isEdit?: boolean;
   existingUsers?: User[];
+  complexId?: string;
+  countryCode?: string | null;
   deleteWarningInfo?: {
     hasDebt?: boolean;
     debtAmount?: number;
@@ -40,6 +51,8 @@ export const NewUserModal = ({
   initialData = null,
   isEdit = false,
   existingUsers = [],
+  complexId = '',
+  countryCode,
   deleteWarningInfo,
 }: NewUserModalProps) => {
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -59,10 +72,25 @@ export const NewUserModal = ({
     category: initialData?.category || 'jugador',
     birthDate: '',
   });
+  const [phoneCountryCode, setPhoneCountryCode] = useState<string>('');
+  const [phoneError, setPhoneError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+
+  const resolvedComplexId = String(complexId || (initialData as any)?.complexId || '').trim();
+  const cachedComplexData = resolvedComplexId
+    ? getCachedComplejoDocSnapshot(resolvedComplexId)?.data
+    : null;
+  const effectiveComplexContext = useMemo(
+    () => ({
+      ...(cachedComplexData || {}),
+      ...(countryCode ? { countryCode } : {}),
+    }),
+    [cachedComplexData, countryCode]
+  );
+  const initialStoredPhone = isEdit ? String(initialData?.phone || '').trim() : '';
 
   useEffect(() => {
     if (isOpen) {
@@ -72,9 +100,10 @@ export const NewUserModal = ({
           (initialData as any)?.createdSource === 'jogo' ||
           (initialData as any)?.originSource === 'jogo'
       );
+      const nextPhone = initialData?.phone || '';
       setFormData({
         name: initialData?.name || '',
-        phone: initialData?.phone || '',
+        phone: nextPhone,
         email: initialData?.email || '',
         address: initialData?.address || initialData?.city || '',
         gender: toCanonicalGender(initialData?.gender),
@@ -82,6 +111,14 @@ export const NewUserModal = ({
         category: initialData?.category || 'jugador',
         birthDate: initialData?.birthDate || '',
       });
+      setPhoneCountryCode(
+        resolveInitialPhoneCountry({
+          explicitCountryCode: countryCode,
+          existingPhone: nextPhone,
+          complexContext: cachedComplexData,
+        }) || ''
+      );
+      setPhoneError(null);
       setError(null);
       setIsSubmitting(false);
       setIsDeleting(false);
@@ -94,7 +131,7 @@ export const NewUserModal = ({
         return () => clearTimeout(timer);
       }
     }
-  }, [isOpen, initialData, isEdit]);
+  }, [isOpen, initialData, isEdit, countryCode]);
 
   const isAcquiredByJogo =
     formData.acquisitionChannel === 'Jogo' ||
@@ -106,24 +143,67 @@ export const NewUserModal = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setPhoneError(null);
 
     const trimmedName = formData.name.trim();
     const trimmedPhone = formData.phone.trim();
+    const trimmedEmail = formData.email.trim();
 
     if (!trimmedName) {
       setError('El nombre y apellido es obligatorio.');
       return;
     }
     if (!trimmedPhone) {
+      setPhoneError('El teléfono es obligatorio.');
       setError('El teléfono es obligatorio.');
       return;
     }
+    if (trimmedEmail && !isValidEmailFormat(trimmedEmail)) {
+      setError('Ingresá un correo electrónico válido.');
+      return;
+    }
+
+    const effectiveCountryCode =
+      normalizePhoneCountryCode(phoneCountryCode) ??
+      normalizePhoneCountryCode(countryCode) ??
+      resolveComplexPhoneCountryCode(cachedComplexData) ??
+      resolveInitialPhoneCountry({
+        existingPhone: trimmedPhone,
+        complexContext: effectiveComplexContext,
+      });
+
+    const isUntouchedLegacyPhone = Boolean(
+      isEdit && initialStoredPhone && trimmedPhone === initialStoredPhone
+    );
+
+    let persistedPhone = trimmedPhone;
+    if (!isUntouchedLegacyPhone) {
+      const phoneValidation = validateStructuredPhoneInput({
+        rawInput: trimmedPhone,
+        countryCode: effectiveCountryCode,
+        complexContext: effectiveComplexContext,
+      });
+      if (!phoneValidation.isValid) {
+        const msg =
+          phoneValidation.errorMessage ||
+          'Ingresá un número de teléfono válido con su código de país.';
+        setPhoneError(msg);
+        setError(msg);
+        return;
+      }
+      persistedPhone =
+        phoneValidation.normalizedE164 ||
+        toE164Phone(trimmedPhone, effectiveCountryCode) ||
+        trimmedPhone;
+    }
 
     // Comprobar colisión de teléfono dentro de la sede activa
-    const normPhone = normalizePhoneNumber(trimmedPhone);
+    const normPhone = normalizePhoneNumber(persistedPhone, { countryCode: effectiveCountryCode });
     if (normPhone && Array.isArray(existingUsers) && existingUsers.length > 0) {
       const currentId = initialData?.id ? String(initialData.id) : null;
-      const initialNormPhone = initialData?.phone ? normalizePhoneNumber(initialData.phone) : null;
+      const initialNormPhone = initialData?.phone
+        ? normalizePhoneNumber(initialData.phone, { countryCode: effectiveCountryCode })
+        : null;
       const duplicate = existingUsers.find((u) => {
         if (currentId && String(u.id) === currentId) return false;
         if (u.isDerived || String(u.id).startsWith('derived_')) return false;
@@ -136,7 +216,7 @@ export const NewUserModal = ({
         ) {
           return false;
         }
-        return normalizePhoneNumber(u.phone) === normPhone;
+        return normalizePhoneNumber(u.phone, { countryCode: effectiveCountryCode }) === normPhone;
       });
       if (duplicate) {
         setError(
@@ -150,8 +230,8 @@ export const NewUserModal = ({
       setIsSubmitting(true);
       await onSave({
         name: trimmedName,
-        phone: trimmedPhone,
-        email: formData.email.trim(),
+        phone: persistedPhone,
+        email: trimmedEmail,
         address: formData.address.trim(),
         city: formData.address.trim(), // Compatibilidad hacia atrás
         gender: formData.gender === 'femenino' ? 'femenino' : 'masculino',
@@ -236,7 +316,7 @@ export const NewUserModal = ({
           </button>
         </div>
 
-        <form id="new-user-form" onSubmit={handleSubmit} className="p-3.5 sm:p-5 space-y-2 overflow-y-auto flex-1">
+        <form id="new-user-form" onSubmit={handleSubmit} noValidate className="p-3.5 sm:p-5 space-y-2 overflow-y-auto flex-1">
           {error && (
             <div className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 text-xs rounded-xl flex items-center gap-2">
               <AlertCircle size={15} className="shrink-0 text-red-600 dark:text-red-400" />
@@ -316,15 +396,35 @@ export const NewUserModal = ({
             </div>
 
             {/* Fila 2: Teléfono — Email */}
-            <div className="relative flex items-center">
-              <Phone size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-              <input
-                required
-                type="tel"
+            <div className="min-w-0">
+              <PhoneInput
+                id="new-user-phone"
+                variant="modal"
+                compact={true}
+                ariaLabel="Teléfono del jugador"
                 placeholder="Teléfono *"
-                className="w-full h-9 pl-8 pr-2.5 rounded-xl border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800 text-xs font-medium text-gray-900 dark:text-white placeholder:text-gray-400 focus:ring-2 focus:ring-[#129D44] outline-none"
                 value={formData.phone}
-                onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
+                countryCode={phoneCountryCode || null}
+                complexContext={effectiveComplexContext}
+                disabled={isSubmitting || isDeleting}
+                isHistoricalValue={Boolean(isEdit && initialStoredPhone)}
+                historicalDirty={Boolean(
+                  isEdit && initialStoredPhone && formData.phone.trim() !== initialStoredPhone
+                )}
+                onChange={(nextValue, meta) => {
+                  setFormData((prev) => ({ ...prev, phone: nextValue }));
+                  if (meta.countryCode) {
+                    setPhoneCountryCode(meta.countryCode);
+                  }
+                  if (phoneError) setPhoneError(null);
+                  if (error) setError(null);
+                }}
+                onCountryChange={(nextCountryCode) => {
+                  setPhoneCountryCode(nextCountryCode);
+                  if (phoneError) setPhoneError(null);
+                  if (error) setError(null);
+                }}
+                error={phoneError}
               />
             </div>
 

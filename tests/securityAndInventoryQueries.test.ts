@@ -86,11 +86,30 @@ test('SEGURIDAD FIRESTORE RULES (VERIFICACIÓN ESTRUCTURAL ESTÁTICA — NO EMUL
   const rules = readText(RULES_PATH);
 
   await t.test('Escenario 1: Invitaciones restringen complexIds, memberships y activeComplexId en collaborators/{userId}', () => {
-    const fnCreate = extractRuleBlock(rules, /function\s+isLegitimateCollaboratorClaimCreate\s*\([^)]*\)\s*\{/);
-    const fnUpdate = extractRuleBlock(rules, /function\s+isLegitimateCollaboratorClaimUpdate\s*\([^)]*\)\s*\{/);
-    const fnMemberCreate = extractRuleBlock(rules, /function\s+isLegitimateMemberInviteClaimCreate\s*\([^)]*\)\s*\{/);
-    const fnMemberUpdate = extractRuleBlock(rules, /function\s+isLegitimateMemberInviteClaimUpdate\s*\([^)]*\)\s*\{/);
-    const fnSelfUpdate = extractRuleBlock(rules, /function\s+isCollaboratorSelfUpdate\s*\([^)]*\)\s*\{/);
+    const fnCreate =
+      extractRuleBlock(rules, /function\s+isLegitimateCollaboratorClaimCreate\s*\([^)]*\)\s*\{/) +
+      '\n' +
+      extractRuleBlock(rules, /function\s+isLegitimateCollaboratorClaimCreateData\s*\([^)]*\)\s*\{/);
+    const fnUpdate =
+      extractRuleBlock(rules, /function\s+isLegitimateCollaboratorClaimUpdate\s*\([^)]*\)\s*\{/) +
+      '\n' +
+      extractRuleBlock(rules, /function\s+isLegitimateCollaboratorClaimUpdateData\s*\([^)]*\)\s*\{/);
+    const fnMemberCreate =
+      extractRuleBlock(rules, /function\s+isLegitimateMemberInviteClaimCreate\s*\([^)]*\)\s*\{/) +
+      '\n' +
+      extractRuleBlock(rules, /function\s+isLegitimateMemberInviteClaimCreateData\s*\([^)]*\)\s*\{/);
+    const fnMemberUpdate =
+      extractRuleBlock(rules, /function\s+isLegitimateMemberInviteClaimUpdate\s*\([^)]*\)\s*\{/) +
+      '\n' +
+      extractRuleBlock(rules, /function\s+isLegitimateMemberInviteClaimUpdateData\s*\([^)]*\)\s*\{/);
+    const fnMemberAuth =
+      extractRuleBlock(rules, /function\s+isMemberInviteComplexAuthorizedData\s*\([^)]*\)\s*\{/) +
+      '\n' +
+      extractRuleBlock(rules, /function\s+resolveMemberInviteRole\s*\([^)]*\)\s*\{/);
+    const fnSelfUpdate =
+      extractRuleBlock(rules, /function\s+isCollaboratorSelfUpdate\s*\([^)]*\)\s*\{/) +
+      '\n' +
+      extractRuleBlock(rules, /function\s+isCollaboratorSelfUpdateMembershipsValid\s*\([^)]*\)\s*\{/);
 
     // Claim create (saasInvitations) permite únicamente el complejo y rol de la invitación
     assert.match(fnCreate, /request\.resource\.data\.complexIds == \[targetCid\]/);
@@ -108,11 +127,11 @@ test('SEGURIDAD FIRESTORE RULES (VERIFICACIÓN ESTRUCTURAL ESTÁTICA — NO EMUL
     assert.match(fnUpdate, /newMem\[oldMem\.size\(\)\]\.role == expectedRole/);
 
     // Claim create/update de enlace de miembros exige membresía real y prohíbe complexIds/roles arbitrarios
-    assert.match(fnMemberCreate, /isMemberInviteAuthorizedForComplex\(userId, targetCid, inviteToken\)/);
+    assert.match(fnMemberCreate + '\n' + fnMemberAuth, /isMemberInviteComplexAuthorizedData\(compData, userId, targetCid, inviteToken\)/);
     assert.match(fnMemberCreate, /request\.resource\.data\.complexIds == \[targetCid\]/);
     assert.match(fnMemberCreate, /request\.resource\.data\.memberships\[0\]\.role == expectedRole/);
 
-    assert.match(fnMemberUpdate, /isMemberInviteAuthorizedForComplex\(userId, targetCid, inviteToken\)/);
+    assert.match(fnMemberUpdate + '\n' + fnMemberAuth, /isMemberInviteComplexAuthorizedData\(compData, userId, targetCid, inviteToken\)/);
     assert.match(fnMemberUpdate, /newIds\.hasOnly\(existingIds\.concat\(\[targetCid\]\)\)/);
     assert.match(fnMemberUpdate, /newMem\[oldMem\.size\(\)\]\.complexId == targetCid/);
     assert.match(fnMemberUpdate, /newMem\[oldMem\.size\(\)\]\.role == expectedRole/);
@@ -125,20 +144,24 @@ test('SEGURIDAD FIRESTORE RULES (VERIFICACIÓN ESTRUCTURAL ESTÁTICA — NO EMUL
   });
 
   await t.test('Escenario 2 y 3: /complejos/{complexId}/members/{memberUid} exige inviteToken válido y restringe rol a staff (sin bypass)', () => {
-    const membersMatch = extractRuleBlock(rules, /match\s+\/members\/\{memberUid\}\s*\{/);
+    const membersMatch =
+      extractRuleBlock(rules, /match\s+\/members\/\{memberUid\}\s*\{/) +
+      '\n' +
+      extractRuleBlock(rules, /function\s+isValidMemberInviteMemberDocCreate\s*\([^)]*\)\s*\{/);
 
     // Eliminado el bypass !('inviteToken' in request.resource.data)
     assert.doesNotMatch(membersMatch, /!\('inviteToken' in request\.resource\.data\)/);
 
     // Exige token no vacío coincidente con memberInviteToken y estado comercial activo
-    assert.match(membersMatch, /isDocCommerciallyActive\(get\(\/databases\/\$\(database\)\/documents\/complejos\/\$\(complexId\)\)\.data\)/);
+    assert.match(membersMatch, /isDocCommerciallyActive\(compData\)/);
     assert.match(membersMatch, /memberInviteEnabled == true/);
     assert.match(membersMatch, /memberInviteToken is string/);
     assert.match(membersMatch, /memberInviteToken\.size\(\) > 0/);
     assert.match(membersMatch, /'inviteToken' in request\.resource\.data/);
     assert.match(membersMatch, /request\.resource\.data\.inviteToken is string/);
     assert.match(membersMatch, /request\.resource\.data\.inviteToken\.size\(\) > 0/);
-    assert.match(membersMatch, /memberInviteToken == request\.resource\.data\.inviteToken/);
+    assert.match(membersMatch, /isValidMemberInviteMemberDocCreate\(complexId, request\.resource\.data\.inviteToken\)/);
+    assert.match(membersMatch, /compData\.memberInviteToken == inviteToken/);
     assert.match(membersMatch, /request\.resource\.data\.role == 'staff'/);
     assert.match(membersMatch, /request\.resource\.data\.uid == request\.auth\.uid/);
     assert.match(membersMatch, /request\.resource\.data\.keys\(\)\.hasAll\(\['uid', 'role', 'inviteToken'\]\)/);

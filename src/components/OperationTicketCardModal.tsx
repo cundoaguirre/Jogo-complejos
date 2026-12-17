@@ -46,6 +46,7 @@ import { useFirebase } from './FirebaseContext';
 import { ConfirmDeleteCardModal } from './ConfirmDeleteCardModal';
 import { useDirectoryClientPicker } from '../modules/users';
 import { fetchClientById, isSyntheticClientId } from '../lib/clients';
+import { resolveComplexPhoneCountryCode } from '../shared/phone';
 
 const normalizePhoneDigits = (phone?: string) => String(phone || '').replace(/\D/g, '');
 
@@ -987,7 +988,11 @@ export const OperationTicketCardModal: React.FC<OperationTicketCardModalProps> =
 
                       if (player) {
                         // ---------------- CASILLERO OCUPADO ----------------
-                        const waFormatted = formatPhoneForWhatsApp(player.phone);
+                        const complexCountryCode = resolveComplexPhoneCountryCode(
+                          venueProfile ||
+                            (effectiveComplexId ? getCachedVenueProfile(effectiveComplexId) : null)
+                        );
+                        const waFormatted = formatPhoneForWhatsApp(player.phone, complexCountryCode);
                         const bookingCourt = bookingCourtName;
                         const bookingDate = bookingDateFormatted;
                         const bookingTime = bookingTimeRange.split(' ')[0] || '';

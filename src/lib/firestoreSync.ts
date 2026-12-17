@@ -50,6 +50,7 @@ import {
   parseTemporalValue,
   resolveTemporalTimeZone,
 } from '../shared/temporal';
+import { resolveWhatsappDigits } from '../shared/phone';
 import {
   BookingQueryError,
   DEFAULT_BOOKING_CACHE_TTL_MS,
@@ -213,6 +214,7 @@ import {
   saveProductWithAdapter,
   saveSupplierConceptWithAdapter,
   saveVenueProfileWithAdapter,
+  type SaveVenueProfileOptions,
   seedDefaultExpenseCategoriesWithAdapter,
   subscribeToCatalogsCacheInvalidation,
   toggleExpenseCategoryStatusWithAdapter,
@@ -760,6 +762,7 @@ function getFirestoreSyncCatalogMutationAdapter(): CatalogMutationAdapter {
     queryAdapter: firestoreSyncCatalogQueryAdapter,
     getCurrentAuthUid: () => auth.currentUser?.uid || null,
     serverTimestamp: () => serverTimestamp(),
+    deleteField: () => deleteField(),
     generateId: (prefix) => `${prefix}_${Date.now()}_${generateUUID().slice(0, 6)}`,
     setComplejoMerge: async (complexId, payload) => {
       await setDoc(doc(db, COMPLEJOS_COLLECTION, complexId), payload, { merge: true });
@@ -1122,12 +1125,14 @@ export function subscribeToVenueProfile(
  */
 export async function saveVenueProfileInFirestore(
   complexId: string,
-  profile: any
+  profile: Record<string, any>,
+  options?: SaveVenueProfileOptions
 ): Promise<void> {
   return saveVenueProfileWithAdapter(
     complexId,
     profile,
-    getFirestoreSyncCatalogMutationAdapter()
+    getFirestoreSyncCatalogMutationAdapter(),
+    options
   );
 }
 
@@ -1988,48 +1993,16 @@ export async function saveClientInFirestore(
 }
 
 /**
- * Formatea un número telefónico para enlace de WhatsApp garantizando:
- * - Prefijo internacional 549 para Argentina.
- * - NUNCA recortar el primer '1' para números de AMBA (ej: 11 3803 2662 -> 5491138032662).
+ * Formatea un número telefónico para enlace de WhatsApp utilizando el motor internacional de Jogo:
+ * - Respeta números internacionales válidos sin prefijos argentinos indiscriminados.
+ * - Preserva el prefijo internacional 549 para móviles argentinos válidos (ej: 11 3803 2662 -> 5491138032662).
+ * - Rechaza de forma segura números inválidos o incompletos devolviendo ''.
  */
-export function formatPhoneForWhatsApp(rawPhone?: string | null): string {
-  if (!rawPhone || typeof rawPhone !== 'string') return '';
-  let digits = rawPhone.replace(/\D/g, '');
-  if (!digits) return '';
-
-  if (digits.startsWith('549') && digits.length >= 12) {
-    return digits;
-  }
-  if (digits.startsWith('54') && !digits.startsWith('549') && digits.length >= 11) {
-    const after = digits.slice(2);
-    const clean = after.startsWith('0') ? after.slice(1) : after;
-    return `549${clean}`;
-  }
-
-  while (digits.startsWith('0')) {
-    digits = digits.slice(1);
-  }
-
-  if (digits.startsWith('1115') && digits.length === 12) {
-    digits = '11' + digits.slice(4);
-  } else if (digits.startsWith('15') && digits.length === 10) {
-    digits = '11' + digits.slice(2);
-  } else if (digits.length === 12 && digits.slice(3, 5) === '15') {
-    digits = digits.slice(0, 3) + digits.slice(5);
-  } else if (digits.length === 13 && digits.slice(4, 6) === '15') {
-    digits = digits.slice(0, 4) + digits.slice(6);
-  }
-
-  if (digits.length === 10) {
-    return `549${digits}`;
-  }
-  if (digits.length === 11 && digits.startsWith('9')) {
-    return `54${digits}`;
-  }
-  if (digits.length > 10) {
-    return digits.startsWith('54') ? digits : `549${digits}`;
-  }
-  return `549${digits}`;
+export function formatPhoneForWhatsApp(
+  rawPhone?: string | null,
+  countryCode?: string | null
+): string {
+  return resolveWhatsappDigits(rawPhone, { countryCode }) ?? '';
 }
 
 /**

@@ -10,11 +10,12 @@ import {
   LocateFixed,
   Mail,
   MapPin,
-  Phone,
   ShieldCheck,
   Sparkles,
   User as UserIcon,
 } from 'lucide-react';
+import { PhoneInput } from './shared/PhoneInput';
+import { resolveInitialPhoneCountry } from '../shared/phone';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { APP_BRANDING } from '../lib/appBranding';
 import { DEFAULT_COMPLEX_TIMEZONE } from '../shared/temporal/timezone';
@@ -174,6 +175,18 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     () => initialDraft?.ownerEmail || user?.email?.trim() || ''
   );
   const [ownerPhone, setOwnerPhone] = useState(() => initialDraft?.ownerPhone || '');
+  const [ownerPhoneCountryCode, setOwnerPhoneCountryCode] = useState<string>(() =>
+    initialDraft?.ownerPhoneCountryCode ||
+    resolveInitialPhoneCountry({
+      existingPhone: initialDraft?.ownerPhone,
+      complexContext: {
+        countryCode: initialDraft?.countryCode,
+        country: initialDraft?.country,
+        timeZone: initialDraft?.timeZone,
+      },
+    }) ||
+    ''
+  );
 
   // Máquina de estado explícita para intento Auth + verificación + envío transaccional
   const [fieldErrors, setFieldErrors] = useState<OnboardingValidationErrors>({});
@@ -235,6 +248,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       ownerName,
       ownerEmail,
       ownerPhone,
+      ...(ownerPhoneCountryCode ? { ownerPhoneCountryCode } : {}),
       pendingGoogleAuthSubmit: hasPendingAuthSubmission,
       authSubmissionState,
       authMethod: selectedAuthMethod,
@@ -259,6 +273,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     ownerName,
     ownerEmail,
     ownerPhone,
+    ownerPhoneCountryCode,
     hasPendingAuthSubmission,
     authSubmissionState,
     selectedAuthMethod,
@@ -434,6 +449,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       ownerName,
       ownerEmail,
       ownerPhone,
+      ...(ownerPhoneCountryCode ? { ownerPhoneCountryCode } : {}),
     }),
     [
       name,
@@ -448,6 +464,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       ownerName,
       ownerEmail,
       ownerPhone,
+      ownerPhoneCountryCode,
     ]
   );
 
@@ -476,6 +493,10 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         ownerName,
         ownerEmail,
         ownerPhone,
+        ownerPhoneCountryCode,
+        countryCode,
+        country,
+        timeZone,
       });
       setFieldErrors(errors);
       if (Object.keys(errors).length === 0) {
@@ -1308,7 +1329,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                   )}
                 </div>
 
-                {/* 3. Número de teléfono (un único campo) */}
+                {/* 3. Número de teléfono (un único campo internacional estructurado) */}
                 <div>
                   <label
                     htmlFor="onboarding-owner-phone"
@@ -1316,26 +1337,33 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                   >
                     Número de teléfono
                   </label>
-                  <div className="relative">
-                    <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      id="onboarding-owner-phone"
-                      type="tel"
-                      inputMode="tel"
-                      value={ownerPhone}
-                      onChange={(e) => {
-                        setOwnerPhone(e.target.value);
-                        if (fieldErrors.ownerPhone) setFieldErrors((p) => ({ ...p, ownerPhone: undefined }));
-                      }}
-                      placeholder="+54 9 11 4444-5678"
-                      className="w-full min-h-[48px] pl-10 pr-4 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#129D44]/40 focus:border-[#129D44]"
-                    />
-                  </div>
-                  {fieldErrors.ownerPhone && (
-                    <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">
-                      {fieldErrors.ownerPhone}
-                    </p>
-                  )}
+                  <PhoneInput
+                    id="onboarding-owner-phone"
+                    variant="onboarding"
+                    value={ownerPhone}
+                    countryCode={ownerPhoneCountryCode || null}
+                    complexContext={{
+                      countryCode,
+                      country,
+                      timeZone,
+                    }}
+                    onChange={(nextValue, meta) => {
+                      setOwnerPhone(nextValue);
+                      if (meta.countryCode) {
+                        setOwnerPhoneCountryCode(meta.countryCode);
+                      }
+                      if (fieldErrors.ownerPhone) {
+                        setFieldErrors((p) => ({ ...p, ownerPhone: undefined }));
+                      }
+                    }}
+                    onCountryChange={(nextCountryCode) => {
+                      setOwnerPhoneCountryCode(nextCountryCode);
+                      if (fieldErrors.ownerPhone) {
+                        setFieldErrors((p) => ({ ...p, ownerPhone: undefined }));
+                      }
+                    }}
+                    error={fieldErrors.ownerPhone || null}
+                  />
                 </div>
               </div>
 

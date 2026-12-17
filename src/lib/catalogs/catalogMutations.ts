@@ -290,63 +290,230 @@ export async function deleteCourtWithAdapter(
   });
 }
 
+export interface SaveVenueProfileOptions {
+  scope?: 'photos' | 'hours' | 'info' | 'manager' | 'owner_identity' | 'full';
+  isOwner?: boolean;
+  confirmCommercialPhone?: boolean;
+}
+
+function isFieldDeleteSentinel(val: unknown): boolean {
+  if (!val || typeof val !== 'object') return false;
+  const candidate = val as Record<string, any>;
+  return (
+    candidate._methodName === 'deleteField' ||
+    candidate.__fieldOp === 'delete' ||
+    (typeof candidate.isEqual === 'function' &&
+      typeof candidate.constructor?.name === 'string' &&
+      candidate.constructor.name.toLowerCase().includes('deletefield'))
+  );
+}
+
 export async function saveVenueProfileWithAdapter(
   complexId: string,
-  profile: any,
-  adapter: CatalogMutationAdapter
+  profile: Record<string, any>,
+  adapter: CatalogMutationAdapter,
+  options?: SaveVenueProfileOptions
 ): Promise<void> {
   const targetId = assertValidCatalogComplexId(complexId, 'mutate_catalog');
-  const rawHours =
-    Array.isArray(profile.hours) && profile.hours.length > 0
-      ? profile.hours
-      : defaultMutationHours;
-  const resolvedTimeZone = resolveComplexTimeZone(profile.timeZone);
-  const normalizedSchedule = normalizeComplexSchedule({
-    hours: rawHours,
-    timeZone: resolvedTimeZone,
-  });
   const nowIso = new Date().toISOString();
-
   const payload: Record<string, any> = {
-    name: profile.name || '',
-    company: profile.name || profile.company || '',
-    phone: profile.phone || '',
-    email: profile.email || '',
-    address: profile.address || '',
-    instagram: profile.instagram || '',
-    description: profile.description || '',
-    alias: profile.alias || '',
-    ownerName: profile.ownerName || '',
-    ownerPhone: profile.ownerPhone || '',
-    ownerEmail: profile.ownerEmail || '',
-    managerName: profile.managerName || '',
-    managerPhone: profile.managerPhone || '',
-    managerEmail: profile.managerEmail || '',
-    hours: normalizedSchedule.hours,
-    weeklySchedule: normalizedSchedule.weeklySchedule,
-    openTime: normalizedSchedule.openTime,
-    closeTime: normalizedSchedule.closeTime,
-    crossesMidnight: normalizedSchedule.crossesMidnight,
-    timeZone: normalizedSchedule.timeZone,
-    services: profile.services || {},
-    photos: Array.isArray(profile.photos) ? profile.photos : [],
-    hoursUpdatedAt: nowIso,
     updatedAt: nowIso,
   };
+  const cachePatch: Record<string, any> = {
+    updatedAt: nowIso,
+  };
+  const deleteFields: string[] = [];
 
-  if (typeof profile.city === 'string') payload.city = profile.city;
-  if (typeof profile.locality === 'string') payload.locality = profile.locality;
-  if (typeof profile.province === 'string') payload.province = profile.province;
-  if (typeof profile.country === 'string') payload.country = profile.country;
-  if (typeof profile.countryCode === 'string') payload.countryCode = profile.countryCode;
-  if (profile.coordinates && typeof profile.coordinates.lat === 'number' && typeof profile.coordinates.lng === 'number') {
-    payload.coordinates = { lat: profile.coordinates.lat, lng: profile.coordinates.lng };
+  const hasOwn = (key: string): boolean =>
+    Boolean(profile && Object.prototype.hasOwnProperty.call(profile, key) && profile[key] !== undefined);
+
+  const scope = options?.scope;
+
+  // Schedule fields (only when saving hours or explicitly provided in full/hours)
+  const shouldIncludeSchedule =
+    scope === 'hours' || (scope !== 'photos' && scope !== 'manager' && scope !== 'owner_identity' && scope !== 'info' && (hasOwn('hours') || hasOwn('timeZone')));
+  if (shouldIncludeSchedule) {
+    const rawHours =
+      Array.isArray(profile.hours) && profile.hours.length > 0
+        ? profile.hours
+        : defaultMutationHours;
+    const resolvedTimeZone = resolveComplexTimeZone(profile.timeZone);
+    const normalizedSchedule = normalizeComplexSchedule({
+      hours: rawHours,
+      timeZone: resolvedTimeZone,
+    });
+    Object.assign(payload, {
+      hours: normalizedSchedule.hours,
+      weeklySchedule: normalizedSchedule.weeklySchedule,
+      openTime: normalizedSchedule.openTime,
+      closeTime: normalizedSchedule.closeTime,
+      crossesMidnight: normalizedSchedule.crossesMidnight,
+      timeZone: normalizedSchedule.timeZone,
+      hoursUpdatedAt: nowIso,
+    });
+    Object.assign(cachePatch, {
+      hours: normalizedSchedule.hours,
+      weeklySchedule: normalizedSchedule.weeklySchedule,
+      openTime: normalizedSchedule.openTime,
+      closeTime: normalizedSchedule.closeTime,
+      crossesMidnight: normalizedSchedule.crossesMidnight,
+      timeZone: normalizedSchedule.timeZone,
+      hoursUpdatedAt: nowIso,
+    });
   }
-  if (profile.locationSource) payload.locationSource = profile.locationSource;
+
+  // Photos (only when saving photos or explicitly provided outside unrelated scopes)
+  if (
+    scope === 'photos' ||
+    (scope !== 'hours' && scope !== 'manager' && scope !== 'owner_identity' && scope !== 'info' && hasOwn('photos'))
+  ) {
+    const cleanPhotos = Array.isArray(profile.photos) ? profile.photos : [];
+    payload.photos = cleanPhotos;
+    cachePatch.photos = cleanPhotos;
+  }
+
+  // Institutional complex info fields (never includes ownerPhone or managerPhone automatically)
+  if (scope === 'info' || !scope || scope === 'full') {
+    if (hasOwn('name')) {
+      payload.name = profile.name || '';
+      cachePatch.name = payload.name;
+    }
+    if (hasOwn('company') || hasOwn('name')) {
+      payload.company = profile.name || profile.company || '';
+      cachePatch.company = payload.company;
+    }
+    if (hasOwn('email')) {
+      payload.email = profile.email || '';
+      cachePatch.email = payload.email;
+    }
+    if (hasOwn('address')) {
+      payload.address = profile.address || '';
+      cachePatch.address = payload.address;
+    }
+    if (hasOwn('instagram')) {
+      payload.instagram = profile.instagram || '';
+      cachePatch.instagram = payload.instagram;
+    }
+    if (hasOwn('description')) {
+      payload.description = profile.description || '';
+      cachePatch.description = payload.description;
+    }
+    if (hasOwn('alias')) {
+      payload.alias = profile.alias || '';
+      cachePatch.alias = payload.alias;
+    }
+    if (hasOwn('services')) {
+      payload.services = profile.services || {};
+      cachePatch.services = payload.services;
+    }
+    if (typeof profile.city === 'string') {
+      payload.city = profile.city;
+      cachePatch.city = profile.city;
+    }
+    if (typeof profile.locality === 'string') {
+      payload.locality = profile.locality;
+      cachePatch.locality = profile.locality;
+    }
+    if (typeof profile.province === 'string') {
+      payload.province = profile.province;
+      cachePatch.province = profile.province;
+    }
+    if (typeof profile.country === 'string') {
+      payload.country = profile.country;
+      cachePatch.country = profile.country;
+    }
+    if (typeof profile.countryCode === 'string') {
+      payload.countryCode = profile.countryCode;
+      cachePatch.countryCode = profile.countryCode;
+    }
+    if (
+      profile.coordinates &&
+      typeof profile.coordinates.lat === 'number' &&
+      typeof profile.coordinates.lng === 'number'
+    ) {
+      payload.coordinates = { lat: profile.coordinates.lat, lng: profile.coordinates.lng };
+      cachePatch.coordinates = payload.coordinates;
+    }
+    if (profile.locationSource) {
+      payload.locationSource = profile.locationSource;
+      cachePatch.locationSource = profile.locationSource;
+    }
+
+    if (hasOwn('phone')) {
+      if (isFieldDeleteSentinel(profile.phone)) {
+        payload.phone = profile.phone;
+        deleteFields.push('phone');
+      } else {
+        const cleanPhone = typeof profile.phone === 'string' ? profile.phone.trim() : '';
+        if (cleanPhone === '') {
+          if (adapter.deleteField) {
+            payload.phone = adapter.deleteField();
+            deleteFields.push('phone');
+          } else {
+            payload.phone = '';
+            cachePatch.phone = '';
+          }
+        } else {
+          payload.phone = cleanPhone;
+          cachePatch.phone = cleanPhone;
+          if (scope === 'info' && options?.isOwner && options?.confirmCommercialPhone) {
+            const authUid = adapter.getCurrentAuthUid?.() || null;
+            payload.legacyPhoneReviewStatus = 'confirmed_commercial';
+            payload.legacyPhoneReviewedAt = adapter.serverTimestamp();
+            cachePatch.legacyPhoneReviewStatus = 'confirmed_commercial';
+            cachePatch.legacyPhoneReviewedAt = nowIso;
+            if (authUid) {
+              payload.legacyPhoneReviewedByUid = authUid;
+              cachePatch.legacyPhoneReviewedByUid = authUid;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Owner identity display fields (ownerName / ownerEmail only; NEVER writes ownerPhone back)
+  if (scope === 'owner_identity' || ((!scope || scope === 'full') && (hasOwn('ownerName') || hasOwn('ownerEmail')))) {
+    if (hasOwn('ownerName')) {
+      payload.ownerName = profile.ownerName || '';
+      cachePatch.ownerName = payload.ownerName;
+    }
+    if (hasOwn('ownerEmail')) {
+      payload.ownerEmail = profile.ownerEmail || '';
+      cachePatch.ownerEmail = payload.ownerEmail;
+    }
+  }
+
+  // Explicit deletion sentinel for ownerPhone only (never writes or clears via empty string)
+  if (hasOwn('ownerPhone') && isFieldDeleteSentinel(profile.ownerPhone)) {
+    payload.ownerPhone = profile.ownerPhone;
+    deleteFields.push('ownerPhone');
+  }
+
+  // Manager fields (only when saving manager scope or explicitly passed)
+  if (scope === 'manager' || ((!scope || scope === 'full') && (hasOwn('managerName') || hasOwn('managerPhone') || hasOwn('managerEmail')))) {
+    if (hasOwn('managerName')) {
+      payload.managerName = profile.managerName || '';
+      cachePatch.managerName = payload.managerName;
+    }
+    if (hasOwn('managerPhone')) {
+      if (isFieldDeleteSentinel(profile.managerPhone)) {
+        payload.managerPhone = profile.managerPhone;
+        deleteFields.push('managerPhone');
+      } else {
+        payload.managerPhone = typeof profile.managerPhone === 'string' ? profile.managerPhone.trim() : '';
+        cachePatch.managerPhone = payload.managerPhone;
+      }
+    }
+    if (hasOwn('managerEmail')) {
+      payload.managerEmail = profile.managerEmail || '';
+      cachePatch.managerEmail = payload.managerEmail;
+    }
+  }
 
   bumpCatalogsCacheEpoch(targetId, ['complejos']);
   await adapter.setComplejoMerge(targetId, payload);
-  patchComplejoDocInCache(targetId, payload);
+  patchComplejoDocInCache(targetId, cachePatch, { deleteFields });
 }
 
 export async function saveInventoryCategoriesWithAdapter(

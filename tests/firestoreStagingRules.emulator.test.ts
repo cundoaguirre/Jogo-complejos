@@ -15,6 +15,7 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -92,7 +93,6 @@ function buildValidSelfServiceComplexData(
     timeZone: 'America/Argentina/Cordoba',
     ownerUid,
     ownerEmail,
-    ownerPhone: '+5493515551122',
     isActivated: true,
     activatedAt: null,
     clientStatus: 'trial',
@@ -443,6 +443,7 @@ test('6. Alta autónoma self_service válida en Staging (con normalización case
         uid: 'uid-tester',
         email: 'tester@example.com',
         name: 'Tester',
+        phone: '+5493515551122',
         activeComplexId: 'comp-self-staging',
         complexIds: ['staging-sandbox-uid-tester', 'comp-self-staging'],
         memberships: [
@@ -487,7 +488,7 @@ test('7. Validaciones estrictas de campos en self_service rechazan payload incom
     ['name < 2 chars', { name: 'A' }],
     ['address < 3 chars', { address: 'AB' }],
     ['timeZone vacío', { timeZone: '' }],
-    ['ownerPhone < 7 chars', { ownerPhone: '123456' }],
+    ['ownerPhone en complejos self_service prohibido', { ownerPhone: '+5493515551122' }],
     ['activatedAt no nulo', { activatedAt: serverTimestamp() }],
     ['isActivated false', { isActivated: false }],
   ];
@@ -510,6 +511,7 @@ test('7. Validaciones estrictas de campos en self_service rechazan payload incom
           tx.set(doc(testerDb, 'collaborators/uid-fields'), {
             uid: 'uid-fields',
             email: 'fields@example.com',
+            phone: '+5493515551122',
             activeComplexId: cid,
             complexIds: [cid],
             memberships: [{ complexId: cid, complexName: 'Test', role: 'owner' }],
@@ -523,6 +525,32 @@ test('7. Validaciones estrictas de campos en self_service rechazan payload incom
       throw new Error(`Debió rechazar ${label}: ${err?.message || err}`);
     }
   }
+
+  // También rechaza self_service sin teléfono personal en collaborators/{uid}
+  await assertFails(
+    runTransaction(testerDb, async (tx) => {
+      tx.set(
+        doc(testerDb, 'complejos/comp-missing-colab-phone'),
+        buildValidSelfServiceComplexData('comp-missing-colab-phone', 'uid-fields', 'fields@example.com')
+      );
+      tx.set(doc(testerDb, 'complejos/comp-missing-colab-phone/members/uid-fields'), {
+        uid: 'uid-fields',
+        role: 'owner',
+        joinedAt: serverTimestamp(),
+      });
+      tx.set(doc(testerDb, 'collaborators/uid-fields'), {
+        uid: 'uid-fields',
+        email: 'fields@example.com',
+        phone: '123456',
+        activeComplexId: 'comp-missing-colab-phone',
+        complexIds: ['comp-missing-colab-phone'],
+        memberships: [{ complexId: 'comp-missing-colab-phone', complexName: 'Test', role: 'owner' }],
+        selfServiceOnboardingConsumed: true,
+        selfServiceComplexId: 'comp-missing-colab-phone',
+        updatedAt: serverTimestamp(),
+      });
+    })
+  );
 });
 
 test('8. Validación estricta del período de prueba de 7 días y clientStatus trial en self_service', async () => {
@@ -569,6 +597,7 @@ test('8. Validación estricta del período de prueba de 7 días y clientStatus t
           tx.set(doc(testerDb, 'collaborators/uid-trial'), {
             uid: 'uid-trial',
             email: 'trial@example.com',
+            phone: '+5493515551122',
             activeComplexId: cid,
             complexIds: [cid],
             memberships: [{ complexId: cid, complexName: 'Bad Trial', role: 'owner' }],
@@ -629,6 +658,7 @@ test('9. Integridad atómica de self_service: exige complejo, member owner y col
       );
       tx.update(doc(testerDb, 'collaborators/uid-atomic'), {
         uid: 'uid-atomic',
+        phone: '+5493515551122',
         activeComplexId: 'comp-no-mem',
         complexIds: [sandboxId, 'comp-no-mem'],
         memberships: [
@@ -733,6 +763,7 @@ test('10. Integridad de memberships y complexIds en isStagingOwnerSandboxCollabo
       });
       tx.update(doc(testerDb, 'collaborators/uid-mem'), {
         uid: 'uid-mem',
+        phone: '+5493515551122',
         activeComplexId: 'comp-self-stale-mem',
         complexIds: [sandboxId, 'comp-self-stale-mem'],
         memberships: [{ complexId: sandboxId, complexName: 'Sandbox Mem', role: 'owner' }],
@@ -757,6 +788,7 @@ test('10. Integridad de memberships y complexIds en isStagingOwnerSandboxCollabo
       });
       tx.update(doc(testerDb, 'collaborators/uid-mem'), {
         uid: 'uid-mem',
+        phone: '+5493515551122',
         activeComplexId: 'comp-self-bad-role',
         complexIds: [sandboxId, 'comp-self-bad-role'],
         memberships: [
@@ -784,6 +816,7 @@ test('10. Integridad de memberships y complexIds en isStagingOwnerSandboxCollabo
       });
       tx.update(doc(testerDb, 'collaborators/uid-mem'), {
         uid: 'uid-mem',
+        phone: '+5493515551122',
         activeComplexId: 'comp-self-drop-sandbox',
         complexIds: ['comp-self-drop-sandbox'],
         memberships: [
@@ -882,6 +915,7 @@ test('11. Protección de selfServiceOnboardingConsumed frente a eliminación y r
       });
       tx.update(doc(testerDb, 'collaborators/uid-del'), {
         uid: 'uid-del',
+        phone: '+5493515551122',
         activeComplexId: 'comp-second-after-clean',
         complexIds: ['comp-second-after-clean'],
         memberships: [{ complexId: 'comp-second-after-clean', complexName: 'Second', role: 'owner' }],
@@ -925,6 +959,7 @@ test('12. Unicidad de onboarding (1 por cuenta) e inmutabilidad de campos selfSe
       tx.set(doc(testerDb, 'collaborators/uid-uniq'), {
         uid: 'uid-uniq',
         email: 'uniq@example.com',
+        phone: '+5493515551122',
         activeComplexId: 'comp-uniq-1',
         complexIds: ['comp-uniq-1'],
         memberships: [{ complexId: 'comp-uniq-1', complexName: 'Uniq 1', role: 'owner' }],
@@ -1062,10 +1097,13 @@ test('13. Flujo real de createSelfServiceComplexOnboarding e idempotencia (servi
   const selfCompAfter = (await getDoc(doc(testerDb, `complejos/${firstResult.complexId}`))).data();
   assert.deepEqual(colabAfter?.complexIds, [sandboxComplexId, firstResult.complexId]);
   assert.equal(colabAfter?.activeComplexId, firstResult.complexId);
+  assert.equal(colabAfter?.phone, '+5493515551122');
   assert.equal(colabAfter?.selfServiceOnboardingConsumed, true);
   assert.equal(colabAfter?.selfServiceComplexId, firstResult.complexId);
   assert.equal(colabAfter?.selfServiceOperationId, 'op-stg-idem-001');
   assert.equal(selfCompAfter?.selfServiceOperationId, 'op-stg-idem-001');
+  assert.equal('ownerPhone' in (selfCompAfter || {}), false);
+  assert.equal('phone' in (selfCompAfter || {}), false);
 
   // Reintento en servicio con mismo operationId recupera el complejo existente sin duplicar
   const retrySameOp = await assertSucceeds(
@@ -1465,4 +1503,314 @@ test('16. Onboarding atómico de empleados en Staging: member-invite con staging
       inviteToken: 'tok_stg_team_1',
     })
   );
+});
+
+test('17 (3A.1). Privacidad de colaboradores y auto-edición segura de collaborators/{uid} incluyendo registros históricos sin uid', async () => {
+  await seedDocs([
+    [
+      'staging_testers/uid-owner-priv',
+      { uid: 'uid-owner-priv', email: 'owner.priv@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-staff-priv',
+      { uid: 'uid-staff-priv', email: 'staff.priv@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'collaborators/uid-owner-priv',
+      {
+        uid: 'uid-owner-priv',
+        email: 'owner.priv@example.com',
+        phone: '+59899111222',
+        activeComplexId: 'comp-priv',
+        complexIds: ['comp-priv'],
+        memberships: [{ complexId: 'comp-priv', complexName: 'Priv', role: 'owner' }],
+      },
+    ],
+    [
+      'collaborators/uid-staff-priv',
+      {
+        // Registro histórico sin campo uid
+        email: 'staff.priv@example.com',
+        activeComplexId: 'comp-priv',
+        complexIds: ['comp-priv'],
+        memberships: [{ complexId: 'comp-priv', complexName: 'Priv', role: 'staff' }],
+      },
+    ],
+  ]);
+
+  const staffDb = testEnv
+    .authenticatedContext('uid-staff-priv', {
+      email: 'staff.priv@example.com',
+      email_verified: true,
+    })
+    .firestore();
+
+  // Staff NO puede leer ni editar collaborators/{ownerUid}
+  await assertFails(getDoc(doc(staffDb, 'collaborators/uid-owner-priv')));
+  await assertFails(
+    setDoc(
+      doc(staffDb, 'collaborators/uid-owner-priv'),
+      { phone: '+59899999999' },
+      { merge: true }
+    )
+  );
+
+  // Staff puede editar su propio teléfono personal incluso si el doc histórico no tenía campo uid
+  await assertSucceeds(
+    setDoc(
+      doc(staffDb, 'collaborators/uid-staff-priv'),
+      {
+        uid: 'uid-staff-priv',
+        firstName: 'Sofía',
+        lastName: 'Silva',
+        phone: '+59894222333',
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    )
+  );
+  const updatedStaff = (await getDoc(doc(staffDb, 'collaborators/uid-staff-priv'))).data();
+  assert.equal(updatedStaff?.phone, '+59894222333');
+  assert.equal(updatedStaff?.uid, 'uid-staff-priv');
+});
+
+test('18 (3A.2). Reglas Staging: gobernanza de ownerPhone, legacyPhoneReviewStatus, limpieza atómica del propietario y bloqueo a Manager/Staff', async () => {
+  await seedDocs([
+    [
+      'staging_testers/uid-owner-3a2',
+      { uid: 'uid-owner-3a2', email: 'owner.3a2@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-mgr-3a2',
+      { uid: 'uid-mgr-3a2', email: 'mgr.3a2@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-staff-3a2',
+      { uid: 'uid-staff-3a2', email: 'staff.3a2@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'complejos/comp-3a2',
+      {
+        id: 'comp-3a2',
+        name: 'Club Histórico 3A.2',
+        ownerUid: 'uid-owner-3a2',
+        isActivated: true,
+        clientStatus: 'active',
+        phone: '+59899111222',
+        ownerPhone: '+59899111222',
+      },
+    ],
+    [
+      'complejos/comp-3a2/members/uid-owner-3a2',
+      { uid: 'uid-owner-3a2', role: 'owner' },
+    ],
+    [
+      'complejos/comp-3a2/members/uid-mgr-3a2',
+      { uid: 'uid-mgr-3a2', role: 'manager' },
+    ],
+    [
+      'complejos/comp-3a2/members/uid-staff-3a2',
+      { uid: 'uid-staff-3a2', role: 'staff' },
+    ],
+    [
+      'collaborators/uid-owner-3a2',
+      {
+        uid: 'uid-owner-3a2',
+        email: 'owner.3a2@example.com',
+        phone: '',
+        activeComplexId: 'comp-3a2',
+        complexIds: ['comp-3a2'],
+        memberships: [{ complexId: 'comp-3a2', complexName: 'Club', role: 'owner' }],
+      },
+    ],
+    [
+      'collaborators/uid-mgr-3a2',
+      {
+        uid: 'uid-mgr-3a2',
+        email: 'mgr.3a2@example.com',
+        phone: '',
+        activeComplexId: 'comp-3a2',
+        complexIds: ['comp-3a2'],
+        memberships: [{ complexId: 'comp-3a2', complexName: 'Club', role: 'manager' }],
+      },
+    ],
+    [
+      'collaborators/uid-staff-3a2',
+      {
+        uid: 'uid-staff-3a2',
+        email: 'staff.3a2@example.com',
+        phone: '',
+        activeComplexId: 'comp-3a2',
+        complexIds: ['comp-3a2'],
+        memberships: [{ complexId: 'comp-3a2', complexName: 'Club', role: 'staff' }],
+      },
+    ],
+  ]);
+
+  const ownerDb = testEnv
+    .authenticatedContext('uid-owner-3a2', { email: 'owner.3a2@example.com', email_verified: true })
+    .firestore();
+  const mgrDb = testEnv
+    .authenticatedContext('uid-mgr-3a2', { email: 'mgr.3a2@example.com', email_verified: true })
+    .firestore();
+  const staffDb = testEnv
+    .authenticatedContext('uid-staff-3a2', { email: 'staff.3a2@example.com', email_verified: true })
+    .firestore();
+
+  // Manager NO puede modificar ni eliminar ownerPhone ni legacyPhoneReviewStatus
+  await assertFails(
+    updateDoc(doc(mgrDb, 'complejos/comp-3a2'), {
+      ownerPhone: deleteField(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(mgrDb, 'complejos/comp-3a2'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+      legacyPhoneReviewedByUid: 'uid-mgr-3a2',
+      legacyPhoneReviewedAt: serverTimestamp(),
+    })
+  );
+  // Manager SÍ puede editar campos operativos normales como address sin tocar ownerPhone ni reviewStatus
+  await assertSucceeds(
+    updateDoc(doc(mgrDb, 'complejos/comp-3a2'), {
+      address: 'Av. Nueva 456',
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Staff NO puede editar campos institucionales ni teléfonos de terceros
+  await assertFails(
+    updateDoc(doc(staffDb, 'complejos/comp-3a2'), {
+      phone: '+59829000000',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(staffDb, 'complejos/comp-3a2'), {
+      ownerPhone: deleteField(),
+    })
+  );
+  await assertFails(getDoc(doc(staffDb, 'collaborators/uid-owner-3a2')));
+
+  // Manager y Staff SÍ pueden editar su propio teléfono personal
+  await assertSucceeds(
+    updateDoc(doc(mgrDb, 'collaborators/uid-mgr-3a2'), {
+      phone: '+59898111222',
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    updateDoc(doc(staffDb, 'collaborators/uid-staff-3a2'), {
+      phone: '+59894333444',
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  // Pruebas negativas de coherencia de metadatos (Owner tampoco puede dejar metadatos inconsistentes)
+  // 1. Actualizar únicamente el estado
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+    })
+  );
+  // 2. Actualizar estado y omitir UID
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+      legacyPhoneReviewedAt: serverTimestamp(),
+    })
+  );
+  // 3. Actualizar estado y omitir timestamp
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+      legacyPhoneReviewedByUid: 'uid-owner-3a2',
+    })
+  );
+  // 4. Enviar UID de otro usuario
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+      legacyPhoneReviewedByUid: 'uid-mgr-3a2',
+      legacyPhoneReviewedAt: serverTimestamp(),
+    })
+  );
+  // 5. Enviar timestamp incorrecto (fijo en el pasado / distinto de request.time)
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+      legacyPhoneReviewedByUid: 'uid-owner-3a2',
+      legacyPhoneReviewedAt: Timestamp.fromMillis(Date.UTC(2025, 0, 1)),
+    })
+  );
+  // Estado fuera del enum y reescritura de ownerPhone también deben fallar
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
+      ownerPhone: '+59899000000',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
+      legacyPhoneReviewStatus: 'invalid_status',
+      legacyPhoneReviewedByUid: 'uid-owner-3a2',
+      legacyPhoneReviewedAt: serverTimestamp(),
+    })
+  );
+
+  // Operaciones legítimas de resolución (las 3 variantes + coherencia tras transición)
+  // Op 1: confirmed_commercial
+  await assertSucceeds(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+      legacyPhoneReviewedByUid: 'uid-owner-3a2',
+      legacyPhoneReviewedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+  // Tras una revisión previa, un intento parcial que cambie el estado sin timestamp fresco o UID debe seguir fallando
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
+      legacyPhoneReviewStatus: 'shared_explicit',
+    })
+  );
+
+  // Op 2: shared_explicit (guarda personal y confirma compartido con metadatos completos)
+  await assertSucceeds(
+    runTransaction(ownerDb, async (tx) => {
+      tx.update(doc(ownerDb, 'collaborators/uid-owner-3a2'), {
+        phone: '+59899111222',
+        updatedAt: serverTimestamp(),
+      });
+      tx.update(doc(ownerDb, 'complejos/comp-3a2'), {
+        legacyPhoneReviewStatus: 'shared_explicit',
+        legacyPhoneReviewedAt: serverTimestamp(),
+        legacyPhoneReviewedByUid: 'uid-owner-3a2',
+        updatedAt: serverTimestamp(),
+      });
+    })
+  );
+
+  // Op 3: moved_to_personal_cleared (elimina ownerPhone + phone vía deleteField() atómicamente)
+  await assertSucceeds(
+    runTransaction(ownerDb, async (tx) => {
+      tx.update(doc(ownerDb, 'collaborators/uid-owner-3a2'), {
+        phone: '+59899111222',
+        updatedAt: serverTimestamp(),
+      });
+      tx.update(doc(ownerDb, 'complejos/comp-3a2'), {
+        phone: deleteField(),
+        ownerPhone: deleteField(),
+        legacyPhoneReviewStatus: 'moved_to_personal_cleared',
+        legacyPhoneReviewedAt: serverTimestamp(),
+        legacyPhoneReviewedByUid: 'uid-owner-3a2',
+        updatedAt: serverTimestamp(),
+      });
+    })
+  );
+
+  const compAfter = (await getDoc(doc(ownerDb, 'complejos/comp-3a2'))).data();
+  const ownerAfter = (await getDoc(doc(ownerDb, 'collaborators/uid-owner-3a2'))).data();
+  assert.equal(ownerAfter?.phone, '+59899111222');
+  assert.equal('phone' in (compAfter || {}), false);
+  assert.equal('ownerPhone' in (compAfter || {}), false);
+  assert.equal(compAfter?.legacyPhoneReviewStatus, 'moved_to_personal_cleared');
 });

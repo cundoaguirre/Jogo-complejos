@@ -20,6 +20,8 @@ import {
   sharedQueryPageStore,
 } from '../../shared/data';
 import { isUserHiddenForComplex, normalizePhoneNumber } from '../crmActivityIndex';
+import { getCachedComplejoDocSnapshot } from '../catalogs/catalogCache';
+import { resolveComplexPhoneCountryCode } from '../../shared/phone';
 import { db } from '../firebase';
 import {
   buildComplexDebtorsDescriptor,
@@ -295,7 +297,10 @@ export async function findClientByPhone(
 
   const includeHidden = options?.includeHidden !== false;
   const cleanCanon = options?.canonicalId ? String(options.canonicalId).trim() : '';
-  const phoneInfo = buildPhoneQueryVariants(options?.phone);
+  const countryCode =
+    resolveComplexPhoneCountryCode(options?.countryCode) ??
+    resolveComplexPhoneCountryCode(getCachedComplejoDocSnapshot(cleanComplexId)?.data);
+  const phoneInfo = buildPhoneQueryVariants(options?.phone, { countryCode });
 
   if (!phoneInfo.trimmed && !phoneInfo.normalized && !cleanCanon) {
     return {
@@ -313,6 +318,7 @@ export async function findClientByPhone(
     const cachedMatch = findHiddenOrExistingClientInCache(cleanComplexId, {
       phone: phoneInfo.trimmed,
       canonicalId: cleanCanon || undefined,
+      countryCode,
     });
     if (cachedMatch) {
       const visibleOrAllowed = includeHidden || !isUserHiddenForComplex(cachedMatch, cleanComplexId);
@@ -418,7 +424,7 @@ export async function findClientByPhone(
             if (!isClientAccessibleToComplex(r, cleanComplexId)) return false;
             if (!includeHidden && isUserHiddenForComplex(r, cleanComplexId)) return false;
             if (phoneInfo.normalized) {
-              return normalizePhoneNumber(r.phone) === phoneInfo.normalized;
+              return normalizePhoneNumber(r.phone, { countryCode }) === phoneInfo.normalized;
             }
             return String(r.phone ?? '').trim() === phoneInfo.trimmed;
           });
