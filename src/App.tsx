@@ -61,7 +61,15 @@ import { computeRetentionCohortsFromDirectory } from './lib/analyticsCohortQueri
 import { createSaasInvitation } from './lib/invitations';
 import { calculateUserLifecycleMetrics, formatDDMMYY, parseYMD, differenceInCalendarDays, isBookingPlayed, type UserLifecycleMetrics } from './lib/userMetrics';
 import { buildCrmActivityIndex, normalizePhoneNumber, isGenericPlaceholderName, findMatchingLocalUser, isUserHiddenForComplex } from './lib/crmActivityIndex';
-import { resolveComplexPhoneCountryCode, resolveWhatsappDigits } from './shared/phone';
+import { sanitizeComplexDocForRole } from './lib/complexPrivacy';
+import {
+  normalizePhoneCountryCode,
+  resolveComplexPhoneCountryCode,
+  resolveInitialPhoneCountry,
+  resolveWhatsappDigits,
+  toE164Phone,
+  validateStructuredPhoneInput,
+} from './shared/phone';
 import {
   FinanceView,
   ReportsModal,
@@ -75,6 +83,7 @@ import {
 } from './modules/agenda';
 import {
   UsersModuleView,
+  registerComplexClientWithValidation,
   validateUniquePhoneForClient,
 } from './modules/users';
 import {
@@ -115,7 +124,9 @@ import { PendingSettleModal } from './components/PendingSettleModal';
 import { OperationTicketCardModal } from './components/OperationTicketCardModal';
 import { CancelBookingModal } from './components/CancelBookingModal';
 import { DeleteBookingModal } from './components/DeleteBookingModal';
+import { CreateUserModal } from './components/CreateUserModal';
 import { NewUserModal } from './components/NewUserModal';
+import { PhoneInput } from './components/shared/PhoneInput';
 import { requestNotificationPermissionAndGetToken, initForegroundNotificationListener } from './lib/notifications';
 import {
   getCourtPriceForDuration,
@@ -1759,6 +1770,7 @@ const UserDetailModal = ({
                 await validateUniquePhoneForClient({
                   complexId,
                   phone: updatedFields.phone,
+                  countryCode: complexCountryCode || undefined,
                   excludeClientId: currentUser.isDerived ? null : String(currentUser.id),
                   excludeCanonicalId: currentUser.canonicalId || null,
                 });
@@ -1771,7 +1783,13 @@ const UserDetailModal = ({
                 oldPhone: currentUser.phone
               };
               const savedId = await saveClientInFirestore(complexId, clientToSave);
-              const merged = { ...currentUser, ...updatedFields, id: savedId || currentUser.id } as User;
+              const persistedRealDoc = Boolean(savedId && !String(savedId).startsWith('derived_'));
+              const merged = {
+                ...currentUser,
+                ...updatedFields,
+                id: savedId || currentUser.id,
+                ...(persistedRealDoc ? { isDerived: false } : {}),
+              } as User;
               setCurrentUser(merged);
               if (onUserUpdated) {
                 onUserUpdated(merged);
@@ -2407,223 +2425,6 @@ const MatchDetailModal = ({
   );
 };
 
-const CreateUserModal = ({ isOpen, onClose, onCreate }: { isOpen: boolean, onClose: () => void, onCreate: (user: any) => Promise<any> | void }) => {
-  const [formData, setFormData] = useState({
-    name: '',
-    phone: '',
-    email: '',
-    gender: '',
-    city: '',
-    category: 'jugador',
-    status: 'activo',
-    acquisitionChannel: '',
-    notes: ''
-  });
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  if (!isOpen) return null;
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isSubmitting) return;
-    setError(null);
-    try {
-      setIsSubmitting(true);
-      await onCreate({
-        name: formData.name.trim(),
-        phone: formData.phone.trim(),
-        email: formData.email.trim(),
-        gender: formData.gender,
-        address: formData.city.trim(),
-        city: formData.city.trim(),
-        category: formData.category,
-        status: formData.status,
-        acquisitionChannel: formData.acquisitionChannel || 'WhatsApp',
-        notes: formData.notes.trim()
-      });
-      onClose();
-    } catch (err: any) {
-      setError(err?.message || 'Error al registrar el usuario.');
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  return (
-    <div 
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 pointer-events-auto"
-      onClick={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }}
-    >
-      <motion.div 
-        initial={{ opacity: 0, scale: 0.95 }}
-        animate={{ opacity: 1, scale: 1 }}
-        onClick={(e) => e.stopPropagation()}
-        className="bg-white w-full max-w-lg rounded-2xl p-6 shadow-2xl max-h-[90vh] overflow-y-auto pointer-events-auto"
-      >
-        <div className="flex justify-between items-center mb-4">
-          <div>
-            <h2 className="text-xl font-bold text-gray-900">Nuevo Usuario</h2>
-            <p className="text-xs text-gray-500">Alta de cliente según contrato canónico de producción</p>
-          </div>
-          <button 
-            type="button" 
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onClose();
-            }}
-            className="text-gray-400 hover:text-gray-600 p-1 cursor-pointer"
-          >
-            <X size={20} />
-          </button>
-        </div>
-        <form onSubmit={handleSubmit} className="space-y-3.5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1">Nombre y Apellido *</label>
-              <input 
-                required 
-                type="text" 
-                placeholder="Ej: Facundo Aguirre"
-                value={formData.name}
-                onChange={e => setFormData({...formData, name: e.target.value})}
-                className="w-full p-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500" 
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1">Teléfono *</label>
-              <input 
-                required 
-                type="tel" 
-                placeholder="Ej: +54 9 11 1234-5678"
-                value={formData.phone}
-                onChange={e => setFormData({...formData, phone: e.target.value})}
-                className="w-full p-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500" 
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1">Email <span className="text-gray-400 font-normal">(Opcional)</span></label>
-              <input 
-                type="email" 
-                placeholder="jugador@ejemplo.com"
-                value={formData.email}
-                onChange={e => setFormData({...formData, email: e.target.value})}
-                className="w-full p-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500" 
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1">Ciudad / Localidad</label>
-              <input 
-                type="text" 
-                placeholder="Ej: CABA / Palermo"
-                value={formData.city}
-                onChange={e => setFormData({...formData, city: e.target.value})}
-                className="w-full p-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500" 
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1">Género</label>
-              <select 
-                value={formData.gender} 
-                onChange={e => setFormData({...formData, gender: e.target.value})}
-                className="w-full p-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-medium"
-              >
-                <option value="">Seleccionar género...</option>
-                <option value="masculino">Masculino</option>
-                <option value="femenino">Femenino</option>
-                <option value="mixto">Mixto</option>
-                <option value="otro">Otro</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1">Canal de Adquisición *</label>
-              <select 
-                required
-                value={formData.acquisitionChannel} 
-                onChange={e => setFormData({...formData, acquisitionChannel: e.target.value})}
-                className="w-full p-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-medium"
-              >
-                <option value="">Seleccionar canal...</option>
-                <option value="WhatsApp">WhatsApp</option>
-                <option value="Referido">Referido</option>
-                <option value="Ig">Instagram (Ig)</option>
-                <option value="Fb">Facebook (Fb)</option>
-                <option value="Tiktok">TikTok</option>
-                <option value="inbound">Inbound</option>
-                <option value="outbound">Outbound</option>
-                <option value="Evento">Evento</option>
-                <option value="Cliente">Cliente Presencial</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1">Categoría</label>
-              <select 
-                value={formData.category} 
-                onChange={e => setFormData({...formData, category: e.target.value})}
-                className="w-full p-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-medium"
-              >
-                <option value="jugador">Jugador</option>
-                <option value="capitán">Capitán</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-gray-700 mb-1">Estado de Negocio</label>
-              <select 
-                value={formData.status} 
-                onChange={e => setFormData({...formData, status: e.target.value})}
-                className="w-full p-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500 font-medium"
-              >
-                <option value="activo">Activo</option>
-                <option value="nuevo">Nuevo</option>
-                <option value="frecuente">Frecuente</option>
-                <option value="inactivo">Inactivo</option>
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-gray-700 mb-1">Notas u Observaciones</label>
-            <textarea 
-              rows={2}
-              placeholder="Preferencias de horario, observaciones..."
-              value={formData.notes}
-              onChange={e => setFormData({...formData, notes: e.target.value})}
-              className="w-full p-2.5 text-sm bg-gray-50 border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-emerald-500"
-            />
-          </div>
-
-          {error && (
-            <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-medium">
-              {error}
-            </div>
-          )}
-
-          <button 
-            type="submit" 
-            disabled={isSubmitting || !formData.name || !formData.phone}
-            className="w-full bg-emerald-600 text-white py-3 rounded-xl font-bold hover:bg-emerald-700 active:scale-[0.99] transition-all disabled:opacity-50 cursor-pointer shadow-md shadow-emerald-900/10 mt-2"
-          >
-            {isSubmitting ? 'Guardando...' : 'Guardar y Registrar Usuario'}
-          </button>
-        </form>
-      </motion.div>
-    </div>
-  );
-};
 
 // --- Views ---
 
@@ -3730,7 +3531,7 @@ const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; com
   );
 };
 
-const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkMode?: boolean, onToggleDarkMode?: () => void, complexId?: string }) => {
+const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '', onOpenPersonalInfo }: { isDarkMode?: boolean, onToggleDarkMode?: () => void, complexId?: string, onOpenPersonalInfo?: () => void }) => {
   const { user, activeComplex, collaboratorData, logout, isStaff, isOwner } = useFirebase();
   const targetId = String(complexId || '').trim();
   const [isLoading, setIsLoading] = useState(false);
@@ -3764,6 +3565,8 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
   // Modals
   const [editSection, setEditSection] = useState<'info' | 'hours' | 'court' | null>(null);
   const [initialInfoModalPhone, setInitialInfoModalPhone] = useState<string>('');
+  const [infoPhoneCountry, setInfoPhoneCountry] = useState<string>('');
+  const [infoPhoneError, setInfoPhoneError] = useState<string | null>(null);
   const [editingCourt, setEditingCourt] = useState<Court | null>(null);
   const [editingHourIndex, setEditingHourIndex] = useState<number | null>(null);
   const [photos, setPhotos] = useState<Array<{ id: string; url: string }>>(() => {
@@ -3872,8 +3675,10 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
     setIsLoading(true);
     setLoading(true);
 
-    const unsubVenue = subscribeToVenueProfile(targetId, (vData) => {
+    const unsubVenue = subscribeToVenueProfile(targetId, (rawVenueData) => {
       if (!isMounted) return;
+      const effectiveRole = isOwner ? 'owner' : isStaff ? 'staff' : 'manager';
+      const vData = sanitizeComplexDocForRole(rawVenueData, effectiveRole);
       if (vData) {
         setProfile((prev: any) => ({
           ...prev,
@@ -3946,6 +3751,21 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
         return;
       }
       setHoursValidationError(null);
+    } else {
+      const cleanPhone = String(profile?.phone || '').trim();
+      const phoneEdited = cleanPhone !== initialInfoModalPhone;
+      if (cleanPhone && phoneEdited) {
+        const phoneValidation = validateStructuredPhoneInput({
+          rawInput: cleanPhone,
+          countryCode: infoPhoneCountry || null,
+          complexContext: activeComplex || profile,
+        });
+        if (!phoneValidation.isValid) {
+          setInfoPhoneError(phoneValidation.errorMessage || 'Ingresá un número de teléfono válido.');
+          return;
+        }
+      }
+      setInfoPhoneError(null);
     }
 
     setIsSaving(true);
@@ -3962,6 +3782,17 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
       } else {
         const cleanPhone = String(profile?.phone || '').trim();
         const phoneEdited = cleanPhone !== initialInfoModalPhone;
+        const resolvedPhoneCountry =
+          normalizePhoneCountryCode(infoPhoneCountry) ??
+          resolveInitialPhoneCountry({
+            existingPhone: cleanPhone,
+            complexContext: activeComplex || profile,
+          });
+        const persistedPhone =
+          cleanPhone && phoneEdited
+            ? toE164Phone(cleanPhone, resolvedPhoneCountry) || cleanPhone
+            : cleanPhone;
+
         await saveVenueProfileInFirestore(
           complexId,
           {
@@ -3969,7 +3800,7 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
             company: profile?.name || profile?.company || '',
             address: profile?.address || '',
             alias: profile?.alias || '',
-            phone: cleanPhone,
+            phone: persistedPhone,
             instagram: profile?.instagram || '',
             email: profile?.email || '',
             description: profile?.description || '',
@@ -3977,7 +3808,7 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
           {
             scope: 'info',
             isOwner,
-            confirmCommercialPhone: Boolean(isOwner && phoneEdited && cleanPhone.length > 0),
+            confirmCommercialPhone: Boolean(isOwner && phoneEdited && persistedPhone.length > 0),
           }
         );
       }
@@ -4049,7 +3880,15 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
             <button
               type="button"
               onClick={() => {
-                setInitialInfoModalPhone(String(profile?.phone || '').trim());
+                const currentPhone = String(profile?.phone || '').trim();
+                setInitialInfoModalPhone(currentPhone);
+                setInfoPhoneCountry(
+                  resolveInitialPhoneCountry({
+                    existingPhone: currentPhone,
+                    complexContext: activeComplex || profile,
+                  }) || ''
+                );
+                setInfoPhoneError(null);
                 setEditSection('info');
               }}
               className="p-1.5 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
@@ -4252,6 +4091,34 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
         )}
       </div>
 
+      {/* Tarjeta de Información Personal: accesible para Owner, Manager y Staff (0 lecturas extra) */}
+      {user && onOpenPersonalInfo && (
+        <div className="bg-white dark:bg-slate-800 rounded-[28px] border border-gray-200/90 dark:border-slate-700/80 p-5 shadow-2xs flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h4 className="text-sm font-bold text-slate-700 dark:text-slate-100">
+                Mi información personal
+              </h4>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300">
+                {isOwner ? 'Propietario' : isStaff ? 'Staff' : 'Encargado'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+              {collaboratorData?.name || user.displayName || user.email || 'Mi cuenta'}
+              {collaboratorData?.phone ? ` · ${collaboratorData.phone}` : ''}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-open-personal-info="true"
+            onClick={onOpenPersonalInfo}
+            className="shrink-0 px-3.5 py-2 rounded-xl border border-gray-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 hover:border-[#129D44]/50 text-xs font-bold text-[#129D44] transition-colors cursor-pointer"
+          >
+            Ver o editar
+          </button>
+        </div>
+      )}
+
       <button
         type="button"
         onClick={logout}
@@ -4318,12 +4185,35 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '' }: { isDarkM
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">Teléfono general</label>
-                <input 
-                  value={profile.phone || ''} 
-                  onChange={e => setProfile({...profile, phone: e.target.value})}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#129D44] text-sm text-slate-800 dark:text-white"
-                  placeholder="Ej: +54 9 11 1234-5678"
+                <label
+                  htmlFor="venue-info-phone"
+                  className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1"
+                >
+                  Teléfono general
+                </label>
+                <PhoneInput
+                  id="venue-info-phone"
+                  variant="modal"
+                  value={profile.phone || ''}
+                  countryCode={infoPhoneCountry || null}
+                  complexContext={activeComplex || profile}
+                  isHistoricalValue={Boolean(initialInfoModalPhone)}
+                  historicalDirty={
+                    Boolean(initialInfoModalPhone) &&
+                    String(profile?.phone || '').trim() !== initialInfoModalPhone
+                  }
+                  onChange={(nextValue, meta) => {
+                    setProfile({ ...profile, phone: nextValue });
+                    if (meta.countryCode) {
+                      setInfoPhoneCountry(meta.countryCode);
+                    }
+                    if (infoPhoneError) setInfoPhoneError(null);
+                  }}
+                  onCountryChange={(nextCountryCode) => {
+                    setInfoPhoneCountry(nextCountryCode);
+                    if (infoPhoneError) setInfoPhoneError(null);
+                  }}
+                  error={infoPhoneError}
                 />
               </div>
               <div>
@@ -5658,10 +5548,14 @@ export default function App() {
     if (!complexIdTarget) {
       throw new Error('No hay un complejo activo seleccionado para registrar el usuario.');
     }
-    const createdId = await persistClientRegistration(complexIdTarget, {
-      ...data,
-      complexName: activeComplexName || data?.complexName || '',
-      ownerId: auth.currentUser?.uid || data?.ownerId || '',
+    const createdId = await registerComplexClientWithValidation({
+      complexId: complexIdTarget,
+      userData: {
+        ...data,
+        complexName: activeComplexName || data?.complexName || '',
+        ownerId: auth.currentUser?.uid || data?.ownerId || '',
+      },
+      countryCode: resolveComplexPhoneCountryCode(activeComplex) || undefined,
     });
     return createdId;
   };
@@ -6229,6 +6123,7 @@ export default function App() {
                   complexId={activeComplexId}
                   isDarkMode={isDarkMode}
                   onToggleDarkMode={toggleDarkMode}
+                  onOpenPersonalInfo={() => setShowPersonalInfoModal(true)}
                 />
               )}
             </div>
@@ -6421,6 +6316,7 @@ export default function App() {
             isOpen={isCreateUserOpen} 
             onClose={() => setCreateUserOpen(false)} 
             onCreate={handleCreateUser}
+            complexContext={activeComplex}
           />
         )}
         

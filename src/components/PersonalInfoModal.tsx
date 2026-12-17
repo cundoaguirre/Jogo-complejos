@@ -63,6 +63,8 @@ export interface PersonalInfoModalProps {
 }
 
 interface PersonalInfoErrors {
+  collabFirstName?: string;
+  collabLastName?: string;
   collabPhone?: string;
   managerPhone?: string;
   submit?: string;
@@ -127,7 +129,7 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
   );
   const isOwner =
     firebaseOverride && 'isOwner' in firebaseOverride
-      ? Boolean(firebaseOverride.isOwner)
+      ? Boolean(!isStaff && firebaseOverride.isOwner)
       : firebaseOverride
         ? Boolean(
             !isStaff &&
@@ -136,7 +138,7 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
                   (activeComplex?.ownerUid === user.uid ||
                     profile?.ownerUid === user.uid)))
           )
-        : firebaseCtx.isOwner;
+        : !isStaff && firebaseCtx.isOwner;
 
   const complexContext = useMemo(
     () => ({
@@ -337,6 +339,19 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
       }
     }
 
+    const cleanFirst = collabFirstName.trim();
+    const cleanLast = collabLastName.trim();
+    if (user) {
+      if (initialCollabFirstName && cleanFirst.length === 0) {
+        nextErrors.collabFirstName = 'Ingresá tu nombre.';
+      } else if (cleanFirst.length > 120) {
+        nextErrors.collabFirstName = 'El nombre no puede superar los 120 caracteres.';
+      }
+      if (cleanLast.length > 120) {
+        nextErrors.collabLastName = 'El apellido no puede superar los 120 caracteres.';
+      }
+    }
+
     const cleanManagerPhone = managerPhone.trim();
     const managerPhoneChanged = cleanManagerPhone !== initialManagerPhone;
     let persistedManagerPhone = cleanManagerPhone;
@@ -357,7 +372,12 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
       persistedManagerPhone = initialManagerPhone;
     }
 
-    if (nextErrors.collabPhone || nextErrors.managerPhone) {
+    if (
+      nextErrors.collabFirstName ||
+      nextErrors.collabLastName ||
+      nextErrors.collabPhone ||
+      nextErrors.managerPhone
+    ) {
       setErrors(nextErrors);
       return;
     }
@@ -365,8 +385,6 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
     setErrors({});
     setIsSaving(true);
     try {
-      const cleanFirst = collabFirstName.trim();
-      const cleanLast = collabLastName.trim();
       const fullCollabName = formatPersonFullName(cleanFirst, cleanLast);
       const colabInfoChanged = Boolean(
         user &&
@@ -510,10 +528,18 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
         <div className="space-y-4 max-h-[65vh] overflow-y-auto pr-1">
           {/* Mi perfil personal (collaborators/{uid}) */}
           {user && (
-            <div className="space-y-2.5">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                Mi cuenta personal
-              </h4>
+            <div className="space-y-2.5" data-personal-self-section="true">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                  Mi cuenta personal
+                </h4>
+                <span
+                  data-personal-role-badge="true"
+                  className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                >
+                  {isOwner ? 'Propietario' : isStaff ? 'Staff' : 'Encargado'}
+                </span>
+              </div>
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label
@@ -525,11 +551,22 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
                   <input
                     id="personal-collab-firstname"
                     type="text"
+                    maxLength={120}
                     value={collabFirstName}
-                    onChange={(e) => setCollabFirstName(e.target.value)}
+                    onChange={(e) => {
+                      setCollabFirstName(e.target.value);
+                      if (errors.collabFirstName) {
+                        setErrors((prev) => ({ ...prev, collabFirstName: undefined }));
+                      }
+                    }}
                     placeholder="Tu nombre"
                     className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
                   />
+                  {errors.collabFirstName && (
+                    <p className="text-[11px] text-red-600 dark:text-red-400 mt-1 font-medium">
+                      {errors.collabFirstName}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label
@@ -541,12 +578,42 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
                   <input
                     id="personal-collab-lastname"
                     type="text"
+                    maxLength={120}
                     value={collabLastName}
-                    onChange={(e) => setCollabLastName(e.target.value)}
+                    onChange={(e) => {
+                      setCollabLastName(e.target.value);
+                      if (errors.collabLastName) {
+                        setErrors((prev) => ({ ...prev, collabLastName: undefined }));
+                      }
+                    }}
                     placeholder="Tu apellido"
                     className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
                   />
+                  {errors.collabLastName && (
+                    <p className="text-[11px] text-red-600 dark:text-red-400 mt-1 font-medium">
+                      {errors.collabLastName}
+                    </p>
+                  )}
                 </div>
+              </div>
+              <div>
+                <label
+                  htmlFor="personal-collab-email"
+                  className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1"
+                >
+                  Correo de acceso
+                </label>
+                <input
+                  id="personal-collab-email"
+                  type="email"
+                  readOnly
+                  disabled
+                  value={user.email || collaboratorData?.email || ''}
+                  className="w-full px-3.5 py-2.5 bg-slate-100 dark:bg-slate-800/50 rounded-xl border border-gray-200 dark:border-slate-700/70 text-sm font-medium text-slate-500 dark:text-slate-400 cursor-not-allowed"
+                />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  El correo de acceso está vinculado a tu cuenta y no es editable.
+                </p>
               </div>
               <div>
                 <label

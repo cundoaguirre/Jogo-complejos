@@ -206,7 +206,7 @@ export interface CreateMatchModalProps {
   directoryQueryAdapter?: UsersDirectoryQueryAdapter;
   bootstrapAdapter?: UsersBootstrapAdapter;
   onHydrateClientById?: (params: { complexId: string; clientId: string }) => Promise<User | null>;
-  onValidateUniquePhone?: (params: { complexId: string; phone: string }) => Promise<void>;
+  onValidateUniquePhone?: (params: { complexId: string; phone: string; countryCode?: string }) => Promise<void>;
   isLoadingClients?: boolean;
   clientsError?: { message?: string } | Error | null;
   onRetryClients?: () => void;

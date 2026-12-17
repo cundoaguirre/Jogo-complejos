@@ -1745,16 +1745,21 @@ export function useCreateMatchModal({
   };
 
   const handleSaveFromNewUserModal = async (userData: any) => {
+    const resolvedModalCountryCode = resolveComplexPhoneCountryCode(
+      venue || (cleanComplexId ? getCachedVenueProfile(cleanComplexId) : null)
+    );
     if (isDirectoryMode && cleanComplexId) {
       if (onValidateUniquePhone) {
         await onValidateUniquePhone({
           complexId: cleanComplexId,
           phone: String(userData?.phone || ''),
+          ...(resolvedModalCountryCode ? { countryCode: resolvedModalCountryCode } : {}),
         });
       } else {
         await validateUniquePhoneForClient({
           complexId: cleanComplexId,
           phone: String(userData?.phone || ''),
+          countryCode: resolvedModalCountryCode || undefined,
           directoryAdapter: directoryQueryAdapter,
         });
       }

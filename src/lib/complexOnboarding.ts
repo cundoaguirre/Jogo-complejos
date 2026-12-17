@@ -17,6 +17,7 @@ import type {
 import { areValidCoordinates, roundCoordinate } from './geolocationTimezone';
 import {
   normalizePhoneCountryCode,
+  resolveComplexPhoneCountryCode,
   resolveInitialPhoneCountry,
   toE164Phone,
   validateStructuredPhoneInput,
@@ -42,6 +43,7 @@ export interface ComplexOnboardingInput {
   // Campos comerciales opcionales por compatibilidad retroactiva
   email?: string;
   phone?: string;
+  phoneCountryCode?: string;
 }
 
 export interface OnboardingValidationErrors {
@@ -51,6 +53,7 @@ export interface OnboardingValidationErrors {
   locality?: string;
   address?: string;
   timeZone?: string;
+  phone?: string;
   ownerName?: string;
   ownerEmail?: string;
   ownerPhone?: string;
@@ -92,13 +95,31 @@ export function isValidPhoneFormat(
 /**
  * Formulario 1 — Mi complejo:
  * Nombre del complejo, País, Provincia/Estado/Departamento, Ciudad/Localidad,
- * Ubicación exacta (dirección + coordenadas/mapa opcional) y zona horaria IANA validada.
+ * Ubicación exacta (dirección + coordenadas/mapa opcional), zona horaria IANA validada
+ * y teléfono comercial del complejo (opcional).
  */
+export function resolveOnboardingComplexCountryCode(params: {
+  countryCode?: string;
+  country?: string;
+  timeZone?: string;
+}): string {
+  return (
+    resolveComplexPhoneCountryCode({
+      countryCode: params.countryCode,
+      country: params.country,
+      timeZone: params.timeZone,
+    }) || ''
+  );
+}
+
 export function validateComplexOnboardingStep1(
   input: Pick<
     ComplexOnboardingInput,
     'name' | 'country' | 'province' | 'locality' | 'address' | 'timeZone' | 'coordinates' | 'locationSource'
-  >
+  > &
+    Partial<
+      Pick<ComplexOnboardingInput, 'countryCode' | 'phone' | 'phoneCountryCode'>
+    >
 ): OnboardingValidationErrors {
   const errors: OnboardingValidationErrors = {};
   if (!String(input.name || '').trim() || String(input.name || '').trim().length < 2) {
@@ -118,6 +139,23 @@ export function validateComplexOnboardingStep1(
   }
   if (!isValidTimeZone(input.timeZone)) {
     errors.timeZone = 'Seleccioná una zona horaria IANA válida.';
+  }
+  const commercialPhone = String(input.phone || '').trim();
+  if (commercialPhone) {
+    const commercialValidation = validateStructuredPhoneInput({
+      rawInput: commercialPhone,
+      countryCode: input.phoneCountryCode,
+      complexContext: {
+        countryCode: input.countryCode,
+        country: input.country,
+        timeZone: input.timeZone,
+      },
+    });
+    if (!commercialValidation.isValid) {
+      errors.phone =
+        commercialValidation.errorMessage ||
+        'Ingresá un teléfono comercial válido o dejá el campo vacío.';
+    }
   }
   return errors;
 }
@@ -352,9 +390,12 @@ export function buildSelfServiceComplexPayloads(params: {
   const cleanLocality = String(input.locality || '').trim();
   const cleanProvince = String(input.province || '').trim();
   const cleanCountry = String(input.country || '').trim();
-  const cleanCountryCode = String(input.countryCode || '').trim().toUpperCase();
+  const cleanCountryCode =
+    String(input.countryCode || '').trim().toUpperCase() ||
+    resolveComplexPhoneCountryCode({ country: cleanCountry }) ||
+    '';
   const cleanOwnerPhoneRaw = input.ownerPhone.trim();
-  const resolvedPhoneCountry =
+  const resolvedOwnerPhoneCountry =
     normalizePhoneCountryCode(input.ownerPhoneCountryCode) ??
     resolveInitialPhoneCountry({
       existingPhone: cleanOwnerPhoneRaw,
@@ -365,12 +406,23 @@ export function buildSelfServiceComplexPayloads(params: {
       },
     });
   const cleanOwnerPhone =
-    toE164Phone(cleanOwnerPhoneRaw, resolvedPhoneCountry) || cleanOwnerPhoneRaw;
+    toE164Phone(cleanOwnerPhoneRaw, resolvedOwnerPhoneCountry) || cleanOwnerPhoneRaw;
   const cleanCommercialEmail =
     String(input.email || '').trim().toLowerCase() || cleanOwnerEmail;
   const explicitCommercialPhone = String(input.phone || '').trim();
+  const resolvedCommercialPhoneCountry = explicitCommercialPhone
+    ? normalizePhoneCountryCode(input.phoneCountryCode) ??
+      resolveInitialPhoneCountry({
+        existingPhone: explicitCommercialPhone,
+        complexContext: {
+          countryCode: cleanCountryCode,
+          country: cleanCountry,
+          timeZone: input.timeZone,
+        },
+      })
+    : null;
   const cleanCommercialPhone = explicitCommercialPhone
-    ? toE164Phone(explicitCommercialPhone, resolvedPhoneCountry) || explicitCommercialPhone
+    ? toE164Phone(explicitCommercialPhone, resolvedCommercialPhoneCountry) || explicitCommercialPhone
     : environment === 'production'
       ? cleanOwnerPhone
       : '';
@@ -459,7 +511,7 @@ export function buildSelfServiceComplexPayloads(params: {
   const collaboratorBase = {
     uid: existingCollaborator?.uid || user.uid,
     email: normalizedColabEmail || cleanOwnerEmail || null,
-    name: existingCollaborator?.name || cleanOwnerName,
+    name: cleanOwnerName || existingCollaborator?.name || '',
     ...(environment === 'staging' ? { phone: cleanOwnerPhone } : {}),
     activeComplexId: complexId,
     complexIds: nextIds,

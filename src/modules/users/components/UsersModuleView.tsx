@@ -70,6 +70,7 @@ export const UsersModuleView: React.FC<UsersModuleViewProps> = ({
     const createdId = await registerComplexClientWithValidation({
       complexId,
       userData,
+      countryCode: resolveComplexPhoneCountryCode(complexDoc) || undefined,
     });
     setShowNewUserModal(false);
     return createdId;

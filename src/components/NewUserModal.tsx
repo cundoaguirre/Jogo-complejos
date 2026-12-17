@@ -237,9 +237,9 @@ export const NewUserModal = ({
         gender: formData.gender === 'femenino' ? 'femenino' : 'masculino',
         acquisitionChannel: isAcquiredByJogo ? 'Jogo' : formData.acquisitionChannel || 'WhatsApp',
         category: formData.category || 'jugador',
-        preferredFoot: '',
+        preferredFoot: isEdit ? initialData?.preferredFoot || '' : '',
         birthDate: formData.birthDate || '',
-        notes: '',
+        notes: isEdit ? initialData?.notes || '' : '',
       });
       onClose();
     } catch (err: any) {

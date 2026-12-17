@@ -15,7 +15,12 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import { PhoneInput } from './shared/PhoneInput';
-import { resolveInitialPhoneCountry } from '../shared/phone';
+import {
+  cleanRawPhoneInput,
+  normalizePhoneCountryCode,
+  resolveComplexPhoneCountryCode,
+  resolveInitialPhoneCountry,
+} from '../shared/phone';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { APP_BRANDING } from '../lib/appBranding';
 import { DEFAULT_COMPLEX_TIMEZONE } from '../shared/temporal/timezone';
@@ -166,6 +171,41 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     type: 'info' | 'warning' | 'success';
     text: string;
   } | null>(null);
+  const [phone, setPhone] = useState(() => initialDraft?.phone || '');
+  const [phoneCountryCode, setPhoneCountryCode] = useState<string>(() => {
+    const fallbackTz =
+      initialDraft?.timeZone || getBrowserDetectedTimeZone() || DEFAULT_COMPLEX_TIMEZONE;
+    return (
+      initialDraft?.phoneCountryCode ||
+      resolveInitialPhoneCountry({
+        existingPhone: initialDraft?.phone,
+        complexContext: {
+          countryCode: initialDraft?.countryCode,
+          country: initialDraft?.country,
+          timeZone: fallbackTz,
+        },
+      }) ||
+      ''
+    );
+  });
+  const [phoneCountryManual, setPhoneCountryManual] = useState<boolean>(() => {
+    if (typeof initialDraft?.phoneCountryManual === 'boolean') {
+      return initialDraft.phoneCountryManual;
+    }
+    const cleanedDraftPhone = cleanRawPhoneInput(initialDraft?.phone || '');
+    if (cleanedDraftPhone.startsWith('+') || cleanedDraftPhone.startsWith('00')) {
+      return true;
+    }
+    const draftCountry = normalizePhoneCountryCode(initialDraft?.phoneCountryCode);
+    const fallbackTz =
+      initialDraft?.timeZone || getBrowserDetectedTimeZone() || DEFAULT_COMPLEX_TIMEZONE;
+    const draftSuggested = resolveComplexPhoneCountryCode({
+      countryCode: initialDraft?.countryCode,
+      country: initialDraft?.country,
+      timeZone: fallbackTz,
+    });
+    return Boolean(draftCountry && draftSuggested && draftCountry !== draftSuggested);
+  });
 
   // Formulario 2 — Mis datos (exactamente 3 campos)
   const [ownerName, setOwnerName] = useState(
@@ -175,18 +215,40 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     () => initialDraft?.ownerEmail || user?.email?.trim() || ''
   );
   const [ownerPhone, setOwnerPhone] = useState(() => initialDraft?.ownerPhone || '');
-  const [ownerPhoneCountryCode, setOwnerPhoneCountryCode] = useState<string>(() =>
-    initialDraft?.ownerPhoneCountryCode ||
-    resolveInitialPhoneCountry({
-      existingPhone: initialDraft?.ownerPhone,
-      complexContext: {
-        countryCode: initialDraft?.countryCode,
-        country: initialDraft?.country,
-        timeZone: initialDraft?.timeZone,
-      },
-    }) ||
-    ''
-  );
+  const [ownerPhoneCountryCode, setOwnerPhoneCountryCode] = useState<string>(() => {
+    const fallbackTz =
+      initialDraft?.timeZone || getBrowserDetectedTimeZone() || DEFAULT_COMPLEX_TIMEZONE;
+    return (
+      initialDraft?.ownerPhoneCountryCode ||
+      resolveInitialPhoneCountry({
+        existingPhone: initialDraft?.ownerPhone,
+        complexContext: {
+          countryCode: initialDraft?.countryCode,
+          country: initialDraft?.country,
+          timeZone: fallbackTz,
+        },
+      }) ||
+      ''
+    );
+  });
+  const [ownerPhoneManual, setOwnerPhoneManual] = useState<boolean>(() => {
+    if (typeof initialDraft?.ownerPhoneCountryManual === 'boolean') {
+      return initialDraft.ownerPhoneCountryManual;
+    }
+    const cleanedDraftOwnerPhone = cleanRawPhoneInput(initialDraft?.ownerPhone || '');
+    if (cleanedDraftOwnerPhone.startsWith('+') || cleanedDraftOwnerPhone.startsWith('00')) {
+      return true;
+    }
+    const draftOwnerCountry = normalizePhoneCountryCode(initialDraft?.ownerPhoneCountryCode);
+    const fallbackTz =
+      initialDraft?.timeZone || getBrowserDetectedTimeZone() || DEFAULT_COMPLEX_TIMEZONE;
+    const draftSuggested = resolveComplexPhoneCountryCode({
+      countryCode: initialDraft?.countryCode,
+      country: initialDraft?.country,
+      timeZone: fallbackTz,
+    });
+    return Boolean(draftOwnerCountry && draftSuggested && draftOwnerCountry !== draftSuggested);
+  });
 
   // Máquina de estado explícita para intento Auth + verificación + envío transaccional
   const [fieldErrors, setFieldErrors] = useState<OnboardingValidationErrors>({});
@@ -228,6 +290,32 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     }
   }, [user, sessionFallbackUser]);
 
+  const suggestedComplexCountry = useMemo(
+    () =>
+      resolveComplexPhoneCountryCode({
+        countryCode,
+        country,
+        timeZone,
+      }) || '',
+    [countryCode, country, timeZone]
+  );
+
+  // Sincroniza la sugerencia inicial de prefijo según la ubicación del complejo
+  // únicamente cuando el usuario no haya elegido o modificado un prefijo manualmente.
+  useEffect(() => {
+    if (!suggestedComplexCountry) return;
+    if (!phoneCountryManual) {
+      setPhoneCountryCode((prev) =>
+        prev === suggestedComplexCountry ? prev : suggestedComplexCountry
+      );
+    }
+    if (!ownerPhoneManual) {
+      setOwnerPhoneCountryCode((prev) =>
+        prev === suggestedComplexCountry ? prev : suggestedComplexCountry
+      );
+    }
+  }, [suggestedComplexCountry, phoneCountryManual, ownerPhoneManual]);
+
   // Guardar borrador continuamente para sobrevivir a recargas, redirecciones y reintentos
   useEffect(() => {
     if (completionResolvedRef.current) return;
@@ -245,10 +333,14 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       timeZone,
       tzAutoDetected,
       isManualAddressMode,
+      phone,
+      ...(phoneCountryCode ? { phoneCountryCode } : {}),
+      phoneCountryManual,
       ownerName,
       ownerEmail,
       ownerPhone,
       ...(ownerPhoneCountryCode ? { ownerPhoneCountryCode } : {}),
+      ownerPhoneCountryManual: ownerPhoneManual,
       pendingGoogleAuthSubmit: hasPendingAuthSubmission,
       authSubmissionState,
       authMethod: selectedAuthMethod,
@@ -270,10 +362,14 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     timeZone,
     tzAutoDetected,
     isManualAddressMode,
+    phone,
+    phoneCountryCode,
+    phoneCountryManual,
     ownerName,
     ownerEmail,
     ownerPhone,
     ownerPhoneCountryCode,
+    ownerPhoneManual,
     hasPendingAuthSubmission,
     authSubmissionState,
     selectedAuthMethod,
@@ -446,6 +542,8 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       coordinates,
       locationSource,
       timeZone,
+      phone,
+      ...(phoneCountryCode ? { phoneCountryCode } : {}),
       ownerName,
       ownerEmail,
       ownerPhone,
@@ -461,6 +559,8 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       coordinates,
       locationSource,
       timeZone,
+      phone,
+      phoneCountryCode,
       ownerName,
       ownerEmail,
       ownerPhone,
@@ -475,12 +575,15 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       const errors = validateComplexOnboardingStep1({
         name,
         country,
+        countryCode,
         province,
         locality,
         address,
         timeZone,
         coordinates,
         locationSource,
+        phone,
+        phoneCountryCode,
       });
       setFieldErrors(errors);
       if (Object.keys(errors).length === 0) {
@@ -1109,7 +1212,9 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                     type="text"
                     value={country}
                     onChange={(e) => {
-                      setCountry(e.target.value);
+                      const nextCountry = e.target.value;
+                      setCountry(nextCountry);
+                      setCountryCode(resolveComplexPhoneCountryCode({ country: nextCountry }) || '');
                       if (fieldErrors.country) setFieldErrors((p) => ({ ...p, country: undefined }));
                     }}
                     placeholder="Ej. Argentina"
@@ -1241,6 +1346,57 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                 )}
               </div>
 
+              {/* Teléfono comercial del complejo (opcional) */}
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label
+                    htmlFor="onboarding-complex-phone"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300"
+                  >
+                    Teléfono del complejo
+                  </label>
+                  <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                    Opcional
+                  </span>
+                </div>
+                <PhoneInput
+                  id="onboarding-complex-phone"
+                  name="complexPhone"
+                  variant="onboarding"
+                  value={phone}
+                  countryCode={phoneCountryCode || null}
+                  complexContext={{
+                    countryCode,
+                    country,
+                    timeZone,
+                  }}
+                  onChange={(nextValue, meta) => {
+                    setPhone(nextValue);
+                    const cleaned = cleanRawPhoneInput(nextValue);
+                    if ((cleaned.startsWith('+') || cleaned.startsWith('00')) && meta.countryCode) {
+                      setPhoneCountryCode(meta.countryCode);
+                      setPhoneCountryManual(true);
+                    } else if (meta.countryCode && !phoneCountryCode) {
+                      setPhoneCountryCode(meta.countryCode);
+                    }
+                    if (fieldErrors.phone) {
+                      setFieldErrors((p) => ({ ...p, phone: undefined }));
+                    }
+                  }}
+                  onCountryChange={(nextCountryCode) => {
+                    setPhoneCountryCode(nextCountryCode);
+                    setPhoneCountryManual(true);
+                    if (fieldErrors.phone) {
+                      setFieldErrors((p) => ({ ...p, phone: undefined }));
+                    }
+                  }}
+                  error={fieldErrors.phone || null}
+                />
+                <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
+                  Número comercial de atención del complejo. Si todavía no tenés uno, podés dejarlo vacío.
+                </p>
+              </div>
+
               <div className="pt-2">
                 <button
                   type="button"
@@ -1349,7 +1505,11 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                     }}
                     onChange={(nextValue, meta) => {
                       setOwnerPhone(nextValue);
-                      if (meta.countryCode) {
+                      const cleaned = cleanRawPhoneInput(nextValue);
+                      if ((cleaned.startsWith('+') || cleaned.startsWith('00')) && meta.countryCode) {
+                        setOwnerPhoneCountryCode(meta.countryCode);
+                        setOwnerPhoneManual(true);
+                      } else if (meta.countryCode && !ownerPhoneCountryCode) {
                         setOwnerPhoneCountryCode(meta.countryCode);
                       }
                       if (fieldErrors.ownerPhone) {
@@ -1358,6 +1518,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                     }}
                     onCountryChange={(nextCountryCode) => {
                       setOwnerPhoneCountryCode(nextCountryCode);
+                      setOwnerPhoneManual(true);
                       if (fieldErrors.ownerPhone) {
                         setFieldErrors((p) => ({ ...p, ownerPhone: undefined }));
                       }

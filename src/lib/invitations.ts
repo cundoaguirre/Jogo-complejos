@@ -625,32 +625,37 @@ export async function claimSaasInvitation(
 
   let inviteDocId = knownInviteDocId;
   if (!inviteDocId) {
-    const q = query(
-      collection(db, 'saasInvitations'),
-      where('token', '==', cleanToken),
-      limit(1)
-    );
-    const snap = await instrumentedGetDocs(q, {
-      module: 'invitations',
-      operation: 'claim_invite_lookup_by_token',
-      collection: 'saasInvitations',
-      getDocsImpl: getDocs,
-    });
-    if (!snap.empty) {
-      inviteDocId = snap.docs[0].id;
-    } else {
+    try {
+      const directDoc = await instrumentedGetDoc(doc(db, 'saasInvitations', cleanToken), {
+        module: 'invitations',
+        operation: 'claim_invite_lookup_direct',
+        collection: 'saasInvitations',
+        getDocImpl: getDoc,
+      });
+      if (directDoc.exists()) {
+        inviteDocId = directDoc.id;
+      }
+    } catch {
+      // Fallback silently to query lookup if direct get failed
+    }
+    if (!inviteDocId) {
       try {
-        const directDoc = await instrumentedGetDoc(doc(db, 'saasInvitations', cleanToken), {
+        const q = query(
+          collection(db, 'saasInvitations'),
+          where('token', '==', cleanToken),
+          limit(1)
+        );
+        const snap = await instrumentedGetDocs(q, {
           module: 'invitations',
-          operation: 'claim_invite_lookup_direct',
+          operation: 'claim_invite_lookup_by_token',
           collection: 'saasInvitations',
-          getDocImpl: getDoc,
+          getDocsImpl: getDocs,
         });
-        if (directDoc.exists()) {
-          inviteDocId = directDoc.id;
+        if (!snap.empty) {
+          inviteDocId = snap.docs[0].id;
         }
       } catch {
-        // Ignored
+        // Ignored when non-owner/non-admin lacks list permission on collection
       }
     }
     if (!inviteDocId) {
@@ -699,11 +704,11 @@ export async function claimSaasInvitation(
     const complexRef = doc(db, 'complejos', invData.complexId);
     const memberRef = doc(db, 'complejos', invData.complexId, 'members', user.uid);
     const [compSnap, memberSnap, colabSnap] = await Promise.all([
-      transaction.get(complexRef),
+      isOwnerInvitation ? transaction.get(complexRef) : Promise.resolve(null),
       transaction.get(memberRef),
       transaction.get(colabRef),
     ]);
-    const compName = compSnap.exists()
+    const compName = compSnap && compSnap.exists()
       ? (compSnap.data().name || compSnap.data().company || invData.complexName || 'Mi Complejo')
       : (invData.complexName || 'Mi Complejo');
 
@@ -726,7 +731,7 @@ export async function claimSaasInvitation(
       (user.displayName || '').trim() ||
       user.email?.split('@')[0] ||
       (isOwnerInvitation ? 'Propietario' : 'Operador');
-    const cDataForPhone = compSnap.exists() ? compSnap.data() : null;
+    const cDataForPhone = compSnap && compSnap.exists() ? compSnap.data() : null;
     const resolvedPhoneCountry =
       normalizePhoneCountryCode(profile?.phoneCountryCode) ??
       resolveInitialPhoneCountry({
@@ -803,9 +808,11 @@ export async function claimSaasInvitation(
     }
 
     // 4b. Ensure canonical member doc exists inside complejos/{complexId}/members/{uid} without privilege escalation
-    if (compSnap.exists() && !memberSnap.exists()) {
-      const cData = compSnap.data();
-      const canCreateOwnerMember = isOwnerInvitation && (!cData.ownerUid || cData.ownerUid === user.uid);
+    if (!memberSnap.exists() && (!isOwnerInvitation || (compSnap && compSnap.exists()))) {
+      const cData = compSnap && compSnap.exists() ? compSnap.data() : null;
+      const canCreateOwnerMember = Boolean(
+        isOwnerInvitation && cData && (!cData.ownerUid || cData.ownerUid === user.uid)
+      );
       const resolvedMemberRole = canCreateOwnerMember
         ? 'owner'
         : invRole === 'manager'
@@ -823,9 +830,9 @@ export async function claimSaasInvitation(
       });
     }
 
-    // 5. Update complex document according to canonical business rules:
+    // 5. Update complex document according to canonical business rules (owner invitations only):
     // Identity linking is decoupled from commercial status!
-    if (compSnap.exists()) {
+    if (isOwnerInvitation && compSnap && compSnap.exists()) {
       const cData = compSnap.data();
       const rawStatus = (cData.clientStatus || 'inactive').toString().toLowerCase().trim();
       const now = new Date();

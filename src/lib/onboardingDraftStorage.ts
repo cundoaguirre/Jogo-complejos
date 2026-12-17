@@ -24,10 +24,14 @@ export interface OnboardingDraftState {
   timeZone: string;
   tzAutoDetected: boolean;
   isManualAddressMode: boolean;
+  phone?: string;
+  phoneCountryCode?: string;
+  phoneCountryManual?: boolean;
   ownerName: string;
   ownerEmail: string;
   ownerPhone: string;
   ownerPhoneCountryCode?: string;
+  ownerPhoneCountryManual?: boolean;
   pendingGoogleAuthSubmit: boolean;
   authSubmissionState?: OnboardingAuthSubmissionState;
   authMethod?: 'google' | 'email_password';
@@ -177,12 +181,23 @@ export function sanitizeOnboardingDraft(
     timeZone: typeof candidate.timeZone === 'string' ? candidate.timeZone : '',
     tzAutoDetected: Boolean(candidate.tzAutoDetected),
     isManualAddressMode: Boolean(candidate.isManualAddressMode),
+    ...(typeof candidate.phone === 'string' ? { phone: candidate.phone } : {}),
+    ...(typeof candidate.phoneCountryCode === 'string' &&
+    /^[A-Za-z]{2}$/.test(candidate.phoneCountryCode.trim())
+      ? { phoneCountryCode: candidate.phoneCountryCode.trim().toUpperCase() }
+      : {}),
+    ...(typeof candidate.phoneCountryManual === 'boolean'
+      ? { phoneCountryManual: candidate.phoneCountryManual }
+      : {}),
     ownerName: typeof candidate.ownerName === 'string' ? candidate.ownerName : '',
     ownerEmail: typeof candidate.ownerEmail === 'string' ? candidate.ownerEmail : '',
     ownerPhone: typeof candidate.ownerPhone === 'string' ? candidate.ownerPhone : '',
     ...(typeof candidate.ownerPhoneCountryCode === 'string' &&
     /^[A-Za-z]{2}$/.test(candidate.ownerPhoneCountryCode.trim())
       ? { ownerPhoneCountryCode: candidate.ownerPhoneCountryCode.trim().toUpperCase() }
+      : {}),
+    ...(typeof candidate.ownerPhoneCountryManual === 'boolean'
+      ? { ownerPhoneCountryManual: candidate.ownerPhoneCountryManual }
       : {}),
     pendingGoogleAuthSubmit,
     authSubmissionState,

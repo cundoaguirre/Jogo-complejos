@@ -19,11 +19,13 @@ import {
   doc,
   getDoc,
   getDocs,
+  query,
   runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
   updateDoc,
+  where,
   setLogLevel,
 } from 'firebase/firestore';
 import {
@@ -1164,7 +1166,9 @@ test('13. Flujo real de createSelfServiceComplexOnboarding e idempotencia (servi
     /ya tiene un complejo asociado/i
   );
 
-  const complexesAfter = await getDocs(collection(testerDb, 'complejos'));
+  const complexesAfter = await assertSucceeds(
+    getDocs(query(collection(testerDb, 'complejos'), where('ownerUid', '==', 'uid-sandbox-tester')))
+  );
   assert.equal(complexesAfter.docs.length, 2);
 
   // Operación normal del sandbox y cambio de activeComplexId siguen permitidos
@@ -1450,7 +1454,7 @@ test('16. Onboarding atómico de empleados en Staging: member-invite con staging
   ).data();
   assert.equal(newColabData?.firstName, 'Julián');
   assert.equal(newColabData?.lastName, 'Méndez');
-  assert.equal(newColabData?.phone, '+54 9 351 777-2211');
+  assert.equal(newColabData?.phone, '+5493517772211');
   assert.equal(newMemData?.displayName, 'Julián Méndez');
   assert.equal(newMemData?.role, 'staff');
 
@@ -1814,3 +1818,135 @@ test('18 (3A.2). Reglas Staging: gobernanza de ownerPhone, legacyPhoneReviewStat
   assert.equal('ownerPhone' in (compAfter || {}), false);
   assert.equal(compAfter?.legacyPhoneReviewStatus, 'moved_to_personal_cleared');
 });
+
+test('19. Privacidad de miembros y reglas Staging endurecidas: aislamiento de members, complejos, saasInvitations y allowlist de collaborators', async () => {
+  await seedDocs([
+    [
+      'staging_testers/uid-owner-p19',
+      { uid: 'uid-owner-p19', email: 'owner.p19@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-mgr-p19',
+      { uid: 'uid-mgr-p19', email: 'mgr.p19@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-staff-p19',
+      { uid: 'uid-staff-p19', email: 'staff.p19@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-other-p19',
+      { uid: 'uid-other-p19', email: 'other.p19@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'complejos/comp-p19',
+      {
+        id: 'comp-p19',
+        name: 'Club Privado 19',
+        ownerUid: 'uid-owner-p19',
+        ownerEmail: 'owner.p19@example.com',
+        isActivated: true,
+        clientStatus: 'active',
+        memberInviteEnabled: false,
+        memberInviteToken: 'secret-tok-19',
+      },
+    ],
+    [
+      'complejos/comp-p19/members/uid-owner-p19',
+      { uid: 'uid-owner-p19', email: 'owner.p19@example.com', role: 'owner' },
+    ],
+    [
+      'complejos/comp-p19/members/uid-mgr-p19',
+      { uid: 'uid-mgr-p19', email: 'mgr.p19@example.com', role: 'manager' },
+    ],
+    [
+      'complejos/comp-p19/members/uid-staff-p19',
+      { uid: 'uid-staff-p19', email: 'staff.p19@example.com', role: 'staff' },
+    ],
+    [
+      'collaborators/uid-owner-p19',
+      {
+        uid: 'uid-owner-p19',
+        email: 'owner.p19@example.com',
+        phone: '+59899000111',
+        activeComplexId: 'comp-p19',
+        complexIds: ['comp-p19'],
+        memberships: [{ complexId: 'comp-p19', complexName: 'Club Privado 19', role: 'owner' }],
+      },
+    ],
+    [
+      'collaborators/uid-staff-p19',
+      {
+        uid: 'uid-staff-p19',
+        email: 'staff.p19@example.com',
+        firstName: 'Lucía',
+        lastName: 'Pérez',
+        phone: '+59894000222',
+        activeComplexId: 'comp-p19',
+        complexIds: ['comp-p19'],
+        memberships: [{ complexId: 'comp-p19', complexName: 'Club Privado 19', role: 'staff' }],
+      },
+    ],
+    [
+      'saasInvitations/inv-p19',
+      {
+        token: 'inv-p19',
+        complexId: 'comp-p19',
+        role: 'staff',
+        status: 'pending',
+        expiresAt: null,
+      },
+    ],
+  ]);
+
+  const ownerDb = testEnv
+    .authenticatedContext('uid-owner-p19', { email: 'owner.p19@example.com', email_verified: true })
+    .firestore();
+  const mgrDb = testEnv
+    .authenticatedContext('uid-mgr-p19', { email: 'mgr.p19@example.com', email_verified: true })
+    .firestore();
+  const staffDb = testEnv
+    .authenticatedContext('uid-staff-p19', { email: 'staff.p19@example.com', email_verified: true })
+    .firestore();
+  const otherDb = testEnv
+    .authenticatedContext('uid-other-p19', { email: 'other.p19@example.com', email_verified: true })
+    .firestore();
+
+  // 1. Staff y Manager SOLO leen su propio doc en members; NO pueden leer ni listar otros miembros; Owner SÍ
+  await assertSucceeds(getDoc(doc(staffDb, 'complejos/comp-p19/members/uid-staff-p19')));
+  await assertFails(getDoc(doc(staffDb, 'complejos/comp-p19/members/uid-owner-p19')));
+  await assertFails(getDocs(collection(staffDb, 'complejos/comp-p19/members')));
+  await assertFails(getDoc(doc(mgrDb, 'complejos/comp-p19/members/uid-staff-p19')));
+  await assertFails(getDocs(collection(mgrDb, 'complejos/comp-p19/members')));
+  await assertSucceeds(getDocs(collection(ownerDb, 'complejos/comp-p19/members')));
+
+  // 2. Tercero ajeno no puede listar ni leer complejos ni listar saasInvitations de comp-p19
+  await assertFails(getDoc(doc(otherDb, 'complejos/comp-p19')));
+  await assertFails(getDocs(collection(otherDb, 'complejos')));
+  await assertFails(getDocs(collection(otherDb, 'saasInvitations')));
+  await assertSucceeds(
+    getDocs(query(collection(ownerDb, 'saasInvitations'), where('complexId', '==', 'comp-p19')))
+  );
+
+  // 3. Auto-edición estricta en collaborators/{uid}: permite campos personales autorizados y rechaza claves no permitidas
+  await assertSucceeds(
+    updateDoc(doc(staffDb, 'collaborators/uid-staff-p19'), {
+      firstName: 'Lucía Editada',
+      lastName: 'Pérez',
+      name: 'Lucía Editada Pérez',
+      phone: '+59894999888',
+      updatedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(staffDb, 'collaborators/uid-staff-p19'), {
+      email: 'spoof@example.com',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(staffDb, 'collaborators/uid-staff-p19'), {
+      arbitraryAdminFlag: true,
+    })
+  );
+  await assertFails(getDoc(doc(staffDb, 'collaborators/uid-owner-p19')));
+});
+

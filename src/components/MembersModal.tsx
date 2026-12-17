@@ -60,7 +60,7 @@ export const MembersModal: React.FC<MembersModalProps> = ({
   isOwner,
   currentUserId
 }) => {
-  const { activeComplex, billingConfig } = useFirebase();
+  const { activeComplex, billingConfig, isEnvironmentAdmin } = useFirebase();
   const [members, setMembers] = useState<ComplexMember[]>([]);
   const [loadingMembers, setLoadingMembers] = useState(true);
   const [inviteEnabled, setInviteEnabled] = useState(false);
@@ -91,6 +91,13 @@ export const MembersModal: React.FC<MembersModalProps> = ({
       return;
     }
 
+    if (!isOwner) {
+      setInviteEnabled(false);
+      setLocalToken('');
+      setInviteToken('');
+      return;
+    }
+
     const unsubComp = subscribeToComplejoDoc(complexId, ({ exists, data }) => {
       if (exists && data) {
         setInviteEnabled(Boolean(data.memberInviteEnabled));
@@ -101,11 +108,15 @@ export const MembersModal: React.FC<MembersModalProps> = ({
     });
 
     return () => unsubComp();
-  }, [isOpen, complexId, activeComplex]);
+  }, [isOpen, complexId, activeComplex, isOwner]);
 
-  // 2. Listen to members subcollection
+  // 2. Listen to members subcollection (owners only)
   useEffect(() => {
-    if (!isOpen || !complexId) return;
+    if (!isOpen || !complexId || !isOwner) {
+      setMembers([]);
+      setLoadingMembers(false);
+      return;
+    }
 
     setLoadingMembers(true);
     const membersRef = collection(db, 'complejos', complexId, 'members');
@@ -155,9 +166,9 @@ export const MembersModal: React.FC<MembersModalProps> = ({
     );
 
     return () => unsubMembers();
-  }, [isOpen, complexId]);
+  }, [isOpen, complexId, isOwner]);
 
-  if (!isOpen) return null;
+  if (!isOpen || !isOwner) return null;
 
   const effectiveToken = localToken || inviteToken;
   const origin = getPublicAppOrigin(billingConfig?.publicAppUrl || billingConfig?.appUrl);
@@ -306,39 +317,43 @@ export const MembersModal: React.FC<MembersModalProps> = ({
       const memberRef = doc(db, 'complejos', complexId, 'members', targetUid);
       await deleteDoc(memberRef);
 
-      // 2. Clean complexId from collaborators/{targetUid}
-      try {
-        const colabRef = doc(db, 'collaborators', targetUid);
-        const colabSnap = await instrumentedGetDoc(colabRef, {
-          screen: 'profile',
-          module: 'members',
-          operation: 'read_removed_member_collaborator',
-          collection: 'collaborators',
-          complexId,
-        });
-        if (colabSnap.exists()) {
-          const data = colabSnap.data() || {};
-          const currentMemberships = Array.isArray(data.memberships) ? data.memberships : [];
-          const currentComplexIds = Array.isArray(data.complexIds)
-            ? data.complexIds
-            : currentMemberships.map((m: any) => m?.complexId).filter(Boolean);
-
-          const remainingMemberships = currentMemberships.filter((m: any) => m?.complexId !== complexId);
-          const remainingComplexIds = currentComplexIds.filter((id: string) => id && id !== complexId);
-
-          const nextActiveComplexId = remainingComplexIds.length > 0
-            ? (data.activeComplexId === complexId ? remainingComplexIds[0] : (data.activeComplexId || remainingComplexIds[0]))
-            : '';
-
-          await updateDoc(colabRef, {
-            memberships: remainingMemberships,
-            complexIds: remainingComplexIds,
-            activeComplexId: nextActiveComplexId,
-            updatedAt: serverTimestamp()
+      // 2. Clean complexId from collaborators/{targetUid} only when executing as environment admin.
+      // Regular owners cannot read/write another user's collaborators/{uid} doc under Firestore rules;
+      // FirebaseContext.cleanupRevokedMemberships reconciles revoked memberships for the affected user automatically.
+      if (isEnvironmentAdmin) {
+        try {
+          const colabRef = doc(db, 'collaborators', targetUid);
+          const colabSnap = await instrumentedGetDoc(colabRef, {
+            screen: 'profile',
+            module: 'members',
+            operation: 'read_removed_member_collaborator',
+            collection: 'collaborators',
+            complexId,
           });
+          if (colabSnap.exists()) {
+            const data = colabSnap.data() || {};
+            const currentMemberships = Array.isArray(data.memberships) ? data.memberships : [];
+            const currentComplexIds = Array.isArray(data.complexIds)
+              ? data.complexIds
+              : currentMemberships.map((m: any) => m?.complexId).filter(Boolean);
+
+            const remainingMemberships = currentMemberships.filter((m: any) => m?.complexId !== complexId);
+            const remainingComplexIds = currentComplexIds.filter((id: string) => id && id !== complexId);
+
+            const nextActiveComplexId = remainingComplexIds.length > 0
+              ? (data.activeComplexId === complexId ? remainingComplexIds[0] : (data.activeComplexId || remainingComplexIds[0]))
+              : '';
+
+            await updateDoc(colabRef, {
+              memberships: remainingMemberships,
+              complexIds: remainingComplexIds,
+              activeComplexId: nextActiveComplexId,
+              updatedAt: serverTimestamp()
+            });
+          }
+        } catch (colabErr) {
+          console.warn('[MembersModal] Could not clean collaborators doc for removed member:', colabErr);
         }
-      } catch (colabErr) {
-        console.warn('[MembersModal] Could not clean collaborators doc for removed member:', colabErr);
       }
 
       setMemberToDelete(null);

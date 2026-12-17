@@ -21,6 +21,7 @@ import {
   isComplexCommerciallyAuthorized,
   isAiStudioOrLocalOrigin
 } from '../lib/invitations';
+import { sanitizeComplexDocForRole } from '../lib/complexPrivacy';
 import {
   subscribeEnvironmentAccess,
   type EnvironmentAccessDeniedReason,
@@ -706,14 +707,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         activeComplexIdRef.current = chosenId;
 
         const currentDoc = liveComplexMapRef.current[chosenId];
-        if (currentDoc) {
-          setActiveComplex({ id: chosenId, ...currentDoc });
-        }
-
         const chosenMemberState = liveMemberMapRef.current[chosenId];
         const chosenRole: ComplexUserRole | null = currentDoc?.ownerUid === user.uid
           ? 'owner'
           : (chosenMemberState?.exists ? (chosenMemberState.role || 'staff') : null);
+        if (currentDoc) {
+          setActiveComplex(sanitizeComplexDocForRole({ id: chosenId, ...currentDoc }, chosenRole));
+        }
 
         if (upcomingExpirations.length > 0) {
           const nextExpMs = Math.min(...upcomingExpirations);
@@ -857,13 +857,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     collaboratorActiveComplexIdRef.current = newId;
 
     const currentDoc = liveComplexMapRef.current[newId];
-    if (currentDoc) {
-      setActiveComplex({ id: newId, ...currentDoc });
-    }
     const chosenMemberState = liveMemberMapRef.current[newId];
     const nextRole: ComplexUserRole | null = (user && currentDoc?.ownerUid === user.uid)
       ? 'owner'
       : (chosenMemberState?.exists ? (chosenMemberState.role || 'staff') : null);
+    if (currentDoc) {
+      setActiveComplex(sanitizeComplexDocForRole({ id: newId, ...currentDoc }, nextRole));
+    }
     if (nextRole) {
       setActiveRole(nextRole);
     }
