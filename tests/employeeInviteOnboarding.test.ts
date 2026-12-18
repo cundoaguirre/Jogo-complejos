@@ -14,13 +14,18 @@ import {
   splitPersonDisplayName,
   validateEmployeeInviteProfile,
 } from '../src/lib/authValidation';
-import { resolvePostAuthActionReturnRoute } from '../src/lib/authEntryResolution';
+import {
+  resolvePostAuthActionReturnRoute,
+  shouldPreferInviteOverOnboarding,
+} from '../src/lib/authEntryResolution';
 import {
   INVITE_DRAFT_STORAGE_KEY,
   clearInviteDraft,
   getPendingInviteToken,
+  hasPendingInviteAuthSubmission,
   loadInviteDraft,
   markInviteDraftCompleted,
+  resolveInviteDraftStep,
   saveInviteDraft,
 } from '../src/lib/inviteDraftStorage';
 import {
@@ -241,6 +246,34 @@ function loadInvitationsWithMockDb(
         FIREBASE_ENVIRONMENT: options.environment || 'production',
       };
     }
+    if (specifier === './complexPrivateData' || specifier.endsWith('/complexPrivateData')) {
+      const privPath = path.join(ROOT_DIR, 'src', 'lib', 'complexPrivateData.ts');
+      const privSource = fs
+        .readFileSync(privPath, 'utf8')
+        .replace(/\(import\.meta as any\)/g, '({ env: {} })')
+        .replace(/import\.meta/g, '({ env: {} })');
+      const privTranspiled = ts.transpileModule(privSource, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          esModuleInterop: true,
+          allowSyntheticDefaultImports: true,
+        },
+        fileName: privPath,
+      });
+      const privMod = { exports: {} as any };
+      new vm.Script(
+        `(function (exports, require, module, __filename, __dirname) {\n${privTranspiled.outputText}\n})`,
+        { filename: privPath }
+      ).runInThisContext()(
+        privMod.exports,
+        customRequire,
+        privMod,
+        privPath,
+        path.dirname(privPath)
+      );
+      return privMod.exports;
+    }
     return nodeRequire(specifier);
   };
 
@@ -316,7 +349,7 @@ after(() => {
   dom.window.close();
 });
 
-test('1. Validación de perfil personal, helpers de nombres, borrador persistente y retorno /auth/action', () => {
+test('1. Validación de perfil personal, borrador sin contraseñas, pasos y prioridad sobre onboarding viejo', () => {
   assert.deepEqual(splitPersonDisplayName('Lucas Gómez'), {
     firstName: 'Lucas',
     lastName: 'Gómez',
@@ -348,9 +381,12 @@ test('1. Validación de perfil personal, helpers de nombres, borrador persistent
   });
   assert.deepEqual(okErrors, {});
 
+  // Guardar borrador incluyendo propiedades extra sensibles simuladas -> sanitize nunca persiste contraseñas
+  const nowMs = Date.now();
   saveInviteDraft({
     version: 1,
     token: 'member-comp_a-tok1',
+    step: 'auth',
     firstName: 'Lucas',
     lastName: 'Gómez',
     email: 'lucas@equipo.com',
@@ -358,14 +394,42 @@ test('1. Validación de perfil personal, helpers de nombres, borrador persistent
     authMethod: 'email_password',
     authSubmissionState: 'awaiting_email_verification',
     lastAuthError: null,
-    updatedAtMs: Date.now(),
+    updatedAtMs: nowMs,
+    ...({ password: 'SecretPassword123', confirmPassword: 'SecretPassword123' } as any),
   });
 
+  const rawStored = dom.window.localStorage.getItem(INVITE_DRAFT_STORAGE_KEY) || '';
+  assert.equal(rawStored.includes('SecretPassword123'), false, 'Nunca debe guardarse contraseña en storage');
+  assert.equal(resolveInviteDraftStep({ authSubmissionState: 'awaiting_email_verification', firstName: 'Lucas', lastName: 'Gómez', email: 'lucas@equipo.com', phone: '+5493516001122' }, 'awaiting_email_verification'), 'auth');
+  assert.equal(hasPendingInviteAuthSubmission('member-comp_a-tok1'), true);
   assert.equal(getPendingInviteToken(), 'member-comp_a-tok1');
+
+  // Prioridad de invitación frente a borrador de onboarding más viejo o ruta /invite/
+  assert.equal(
+    shouldPreferInviteOverOnboarding({
+      hasPendingOnboarding: true,
+      onboardingUpdatedAtMs: nowMs - 10_000,
+      pendingInviteToken: getPendingInviteToken(),
+      inviteUpdatedAtMs: nowMs,
+      currentPath: '/auth/action',
+    }),
+    true
+  );
+  assert.equal(
+    shouldPreferInviteOverOnboarding({
+      hasPendingOnboarding: true,
+      onboardingUpdatedAtMs: nowMs + 10_000,
+      pendingInviteToken: getPendingInviteToken(),
+      inviteUpdatedAtMs: nowMs,
+      currentPath: '/invite/member-comp_a-tok1',
+    }),
+    true
+  );
   assert.equal(
     resolvePostAuthActionReturnRoute({
-      hasPendingOnboarding: false,
+      hasPendingOnboarding: true,
       pendingInviteToken: getPendingInviteToken(),
+      preferInvite: true,
     }),
     '/invite/member-comp_a-tok1'
   );
@@ -384,10 +448,10 @@ test('1. Validación de perfil personal, helpers de nombres, borrador persistent
   assert.equal(loadInviteDraft('member-comp_a-tok1'), null);
 });
 
-test('2. InviteView Staging sin autorización ejecuta 0 lecturas a Firestore y Google popup solicita datos personales faltantes antes de reclamar', async () => {
+test('2. InviteView Staging: 0 lecturas previas, Paso 1 (Perfil) -> Paso 2 (Google popup) -> Paso 3 (Validación + Reclamo sin lectura redundante)', async () => {
   let validateCalls = 0;
 
-  // 2A. Staging sin autorizar -> 0 lecturas de Firestore
+  // 2A. Staging sin autenticar -> muestra Paso 1 (Perfil personal) con 0 lecturas a Firestore
   await act(async () => {
     root!.render(
       React.createElement(InviteView, {
@@ -408,8 +472,10 @@ test('2. InviteView Staging sin autorización ejecuta 0 lecturas a Firestore y G
     );
   });
   assert.equal(validateCalls, 0, 'En Staging sin autenticar NO se deben ejecutar lecturas');
+  assert.ok(container.querySelector('#invite-profile-firstname'), 'Paso 1 debe mostrar perfil personal antes de autenticar');
+  assert.equal(container.querySelector('[data-invite-action="google-signin"]'), null, 'No debe mostrar Google antes de completar Paso 1');
 
-  // 2B. Staging autorizado + flujo Google -> completa teléfono y entra al dashboard
+  // 2B. Flujo completo Staging: Paso 1 -> Paso 2 -> Google signIn -> Validación + Reclamo atómico sin llamar reloadCollaboratorData
   const googleUser = makeMockUser({
     uid: 'uid-google-emp',
     email: 'ana.perez@gmail.com',
@@ -476,45 +542,48 @@ test('2. InviteView Staging sin autorización ejecuta 0 lecturas a Firestore y G
   await renderWithState({ user: null });
   assert.equal(validateCalls, 0, 'En Staging con user null no debe validar token todavía');
 
+  // Intentar avanzar con teléfono vacío -> bloquea localmente en Paso 1
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#invite-profile-firstname') as HTMLInputElement, 'Ana');
+    setNativeInputValue(container.querySelector('#invite-profile-lastname') as HTMLInputElement, 'Pérez');
+    setNativeInputValue(container.querySelector('#invite-profile-email') as HTMLInputElement, 'ana.perez@gmail.com');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+  assert.equal(container.querySelector('[data-invite-action="google-signin"]'), null);
+  assert.match(container.textContent || '', /Ingresá tu teléfono personal/);
+
+  // Completar teléfono y avanzar a Paso 2
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#invite-profile-phone') as HTMLInputElement, '+54 9 11 4555-7890');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+
+  // Paso 2: resumen + botón Editar mis datos + opciones de auth
+  const summaryEl = container.querySelector('[data-invite-summary="personal-profile"]');
+  assert.ok(summaryEl, 'Paso 2 debe mostrar el resumen de datos personales');
+  assert.match(summaryEl.textContent || '', /Ana Pérez/);
+  assert.match(summaryEl.textContent || '', /ana\.perez@gmail\.com/);
+  assert.ok(container.querySelector('[data-invite-action="edit-invite-profile"]'));
+  assert.equal(validateCalls, 0, 'Antes de autenticarse en Staging deben seguir siendo 0 lecturas');
+
   const googleBtn = container.querySelector('[data-invite-action="google-signin"]') as HTMLButtonElement;
   assert.ok(googleBtn);
   await act(async () => {
     googleBtn.click();
   });
 
-  // Llega el usuario autenticado por Google -> valida token 1 vez y muestra formulario personal prellenado sin teléfono
+  // Llega el usuario autenticado por Google y autorizado -> Paso 3 valida token 1 vez y reclama automáticamente con el perfil guardado
   await renderWithState({ user: googleUser });
   assert.equal(validateCalls, 1);
-  const firstInput = container.querySelector('#invite-profile-firstname') as HTMLInputElement;
-  const lastInput = container.querySelector('#invite-profile-lastname') as HTMLInputElement;
-  const phoneInput = container.querySelector('#invite-profile-phone') as HTMLInputElement;
-  const emailInput = container.querySelector('#invite-profile-email') as HTMLInputElement;
-  assert.equal(firstInput.value, 'Ana');
-  assert.equal(lastInput.value, 'Pérez');
-  assert.equal(emailInput.value, 'ana.perez@gmail.com');
-  assert.equal(emailInput.readOnly, true);
-
-  // Enviar sin teléfono no reclama
-  const confirmBtn = container.querySelector('[data-invite-action="confirm-profile-join"]') as HTMLButtonElement;
-  await act(async () => {
-    submitClosestForm(confirmBtn);
-  });
-  assert.equal(claimPayload, null);
-  assert.match(container.textContent || '', /Ingresá tu teléfono personal/);
-
-  // Completar teléfono y confirmar
-  await act(async () => {
-    setNativeInputValue(phoneInput, '+54 9 11 4555-7890');
-  });
-  await act(async () => {
-    submitClosestForm(confirmBtn);
-  });
-
   assert.equal(claimPayload?.profile?.firstName, 'Ana');
   assert.equal(claimPayload?.profile?.lastName, 'Pérez');
   assert.equal(claimPayload?.profile?.phone, '+5491145557890');
   assert.equal(claimPayload?.profile?.email, 'ana.perez@gmail.com');
-  assert.equal(reloadedComplexId, 'comp_stg');
+  assert.equal(reloadedComplexId, undefined, 'No debe ejecutar reloadCollaboratorData redundante al reclamar (FirebaseContext usa listeners)');
 
   // Todavía no navegó hasta que FirebaseContext informe hasAccess && activeComplexId
   assert.equal(enteredComplex, null);
@@ -533,79 +602,98 @@ test('2. InviteView Staging sin autorización ejecuta 0 lecturas a Firestore y G
   assert.equal(dom.window.localStorage.getItem(INVITE_DRAFT_STORAGE_KEY), null);
 });
 
-test('3. InviteView: Google redirect fallback conserva retorno y maneja error auth/email-already-in-use al registrarse', async () => {
-  const redirectUser = makeMockUser({
-    uid: 'uid-redirect-emp',
-    email: 'redir@equipo.com',
-    displayName: 'Carlos Ruiz',
+test('3. Paso 2 Google redirect fallback, error auth/email-already-in-use sin duplicar campos y bloqueo explícito por mismatch tras redirect', async () => {
+  const wrongGoogleUser = makeMockUser({
+    uid: 'uid-redirect-wrong',
+    email: 'otra.cuenta@gmail.com',
+    displayName: 'Carlos Otro',
     emailVerified: true,
     providerData: [{ providerId: 'google.com' } as any],
   });
 
   let redirectCalled = false;
-  await act(async () => {
-    root!.render(
-      React.createElement(InviteView, {
-        token: 'member-comp_r-tokr1',
-        isStagingOverride: false,
-        firebaseOverride: {
-          user: null,
-          environmentAccessStatus: 'authorized',
-          hasAccess: false,
-          activeComplexId: null,
-          loading: false,
-        },
-        authDepsOverride: makeAuthDeps({
-          signInWithPopupFn: async () => {
-            const err: any = new Error('blocked');
-            err.code = 'auth/popup-blocked';
-            throw err;
+  let claimedCalls = 0;
+
+  const renderStep = async (fbUser: FirebaseUser | null, authOverrides: Partial<AuthServiceDependencies> = {}) => {
+    await act(async () => {
+      root!.render(
+        React.createElement(InviteView, {
+          token: 'member-comp_r-tokr1',
+          isStagingOverride: false,
+          firebaseOverride: {
+            user: fbUser,
+            environmentAccessStatus: 'authorized',
+            hasAccess: false,
+            activeComplexId: null,
+            loading: false,
+            logout: async () => {},
           },
-          signInWithRedirectFn: (async () => {
-            redirectCalled = true;
-          }) as any,
-          createUserWithEmailAndPasswordFn: async () => {
-            const err: any = new Error('already in use');
-            err.code = 'auth/email-already-in-use';
-            throw err;
+          authDepsOverride: makeAuthDeps(authOverrides),
+          validateFnOverride: async () => ({
+            valid: true,
+            isMemberInvite: true,
+            complexId: 'comp_r',
+            complexName: 'Club Sur',
+          }),
+          claimFnOverride: async () => {
+            claimedCalls += 1;
+            return {
+              success: true,
+              complexId: 'comp_r',
+              complexName: 'Club Sur',
+              role: 'staff',
+              isMemberInvite: true,
+            };
           },
-        }),
-        validateFnOverride: async () => ({
-          valid: true,
-          isMemberInvite: true,
-          complexId: 'comp_r',
-          complexName: 'Club Sur',
-        }),
-        onNavigateHome: () => {},
-        onSuccess: () => {},
-      })
-    );
+          onNavigateHome: () => {},
+          onSuccess: () => {},
+        })
+      );
+    });
+  };
+
+  await renderStep(null, {
+    signInWithPopupFn: async () => {
+      const err: any = new Error('blocked');
+      err.code = 'auth/popup-blocked';
+      throw err;
+    },
+    signInWithRedirectFn: (async () => {
+      redirectCalled = true;
+    }) as any,
+    createUserWithEmailAndPasswordFn: async () => {
+      const err: any = new Error('already in use');
+      err.code = 'auth/email-already-in-use';
+      throw err;
+    },
   });
 
-  const googleBtn = container.querySelector('[data-invite-action="google-signin"]') as HTMLButtonElement;
+  // Paso 1 completo
   await act(async () => {
-    googleBtn.click();
+    setNativeInputValue(container.querySelector('#invite-profile-firstname') as HTMLInputElement, 'Lucas');
+    setNativeInputValue(container.querySelector('#invite-profile-lastname') as HTMLInputElement, 'Gómez');
+    setNativeInputValue(container.querySelector('#invite-profile-phone') as HTMLInputElement, '+54 9 351 777-8899');
+    setNativeInputValue(container.querySelector('#invite-profile-email') as HTMLInputElement, 'existente@equipo.com');
   });
-  assert.equal(redirectCalled, true);
-
-  // Abrir registro con email/contraseña y probar auth/email-already-in-use -> sugerencia de login con correo prellenado
-  const regOpenBtn = container.querySelector('[data-invite-action="open-email-register"]') as HTMLButtonElement;
   await act(async () => {
-    regOpenBtn.click();
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
   });
 
+  // Abrir registro con email/contraseña: NO debe duplicar nombre, apellido ni teléfono
   await act(async () => {
-    setNativeInputValue(container.querySelector('#invite-reg-firstname') as HTMLInputElement, 'Lucas');
-    setNativeInputValue(container.querySelector('#invite-reg-lastname') as HTMLInputElement, 'Gómez');
-    setNativeInputValue(container.querySelector('#invite-reg-phone') as HTMLInputElement, '+54 9 351 777-8899');
-    setNativeInputValue(container.querySelector('#invite-reg-email') as HTMLInputElement, 'existente@equipo.com');
+    (container.querySelector('[data-invite-action="open-email-register"]') as HTMLButtonElement).click();
+  });
+  assert.equal(container.querySelector('#invite-reg-firstname'), null);
+  assert.equal(container.querySelector('#invite-reg-lastname'), null);
+  assert.equal(container.querySelector('#invite-reg-phone'), null);
+  assert.equal((container.querySelector('#invite-reg-email') as HTMLInputElement).value, 'existente@equipo.com');
+
+  await act(async () => {
     setNativeInputValue(container.querySelector('#invite-reg-password') as HTMLInputElement, 'ClaveSegura123');
     setNativeInputValue(container.querySelector('#invite-reg-confirm-password') as HTMLInputElement, 'ClaveSegura123');
   });
-
-  const regSubmitBtn = container.querySelector('[data-invite-action="submit-email-register"]') as HTMLButtonElement;
   await act(async () => {
-    submitClosestForm(regSubmitBtn);
+    submitClosestForm(container.querySelector('[data-invite-action="submit-email-register"]') as HTMLButtonElement);
   });
 
   assert.match(container.textContent || '', /Ya existe una cuenta con este correo/);
@@ -616,40 +704,35 @@ test('3. InviteView: Google redirect fallback conserva retorno y maneja error au
   await act(async () => {
     switchLoginBtn.click();
   });
-  const loginEmailInput = container.querySelector('#auth-login-email') as HTMLInputElement;
-  assert.equal(loginEmailInput.value, 'existente@equipo.com');
+  assert.equal((container.querySelector('#auth-login-email') as HTMLInputElement).value, 'existente@equipo.com');
 
-  // Simular retorno de redirect en nueva instancia
+  // Volver a opciones y probar Google redirect fallback -> guarda estado google_in_flight y datos personales
   await act(async () => {
-    root!.render(
-      React.createElement(InviteView, {
-        token: 'member-comp_r-tokr1',
-        isStagingOverride: false,
-        firebaseOverride: {
-          user: redirectUser,
-          environmentAccessStatus: 'authorized',
-          hasAccess: false,
-          activeComplexId: null,
-          loading: false,
-        },
-        authDepsOverride: makeAuthDeps({
-          getRedirectResultFn: async () => ({ user: redirectUser } as any),
-        }),
-        validateFnOverride: async () => ({
-          valid: true,
-          isMemberInvite: true,
-          complexId: 'comp_r',
-          complexName: 'Club Sur',
-        }),
-        onNavigateHome: () => {},
-        onSuccess: () => {},
-      })
-    );
+    const backBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent || '').includes('Volver a opciones')
+    ) as HTMLButtonElement;
+    backBtn.click();
   });
-  assert.equal((container.querySelector('#invite-profile-firstname') as HTMLInputElement).value, 'Carlos');
+  await act(async () => {
+    (container.querySelector('[data-invite-action="google-signin"]') as HTMLButtonElement).click();
+  });
+  assert.equal(redirectCalled, true);
+  assert.equal(loadInviteDraft('member-comp_r-tokr1')?.authSubmissionState, 'google_in_flight');
+  assert.equal(loadInviteDraft('member-comp_r-tokr1')?.email, 'existente@equipo.com');
+
+  // Simular retorno de redirect en nueva instancia con cuenta Google DISTINTA -> bloquea reclamo y conserva email original del borrador
+  resetRedirectConsumptionCacheForTests();
+  await renderStep(wrongGoogleUser, {
+    getRedirectResultFn: async () => ({ user: wrongGoogleUser } as any),
+  });
+  assert.equal(claimedCalls, 0, 'Mismatch de correo no debe reclamar ni sobrescribir el borrador');
+  assert.ok(container.querySelector('[data-invite-state="email-mismatch"]'));
+  assert.equal(loadInviteDraft('member-comp_r-tokr1')?.email, 'existente@equipo.com');
+  assert.ok(container.querySelector('[data-invite-action="mismatch-edit-profile"]'));
+  assert.ok(container.querySelector('[data-invite-action="mismatch-switch-account"]'));
 });
 
-test('4. Registro email/contraseña + verificación de correo + auto-reclamo sin pedir datos dos veces', async () => {
+test('4. Paso 1 -> Registro email/contraseña + verificación de correo + auto-reclamo tras verificar sin perder perfil ni repetir preguntas', async () => {
   const unverifiedUser = makeMockUser({
     uid: 'uid-email-emp',
     email: 'nuevo@equipo.com',
@@ -712,15 +795,25 @@ test('4. Registro email/contraseña + verificación de correo + auto-reclamo sin
   };
 
   await renderFlow(null);
+
+  // Paso 1: completar perfil personal
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#invite-profile-firstname') as HTMLInputElement, 'Sofía');
+    setNativeInputValue(container.querySelector('#invite-profile-lastname') as HTMLInputElement, 'Martínez');
+    setNativeInputValue(container.querySelector('#invite-profile-phone') as HTMLInputElement, '+54 9 11 5555-1010');
+    setNativeInputValue(container.querySelector('#invite-profile-email') as HTMLInputElement, 'nuevo@equipo.com');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+
+  // Paso 2: crear contraseña para el correo declarado
   await act(async () => {
     (container.querySelector('[data-invite-action="open-email-register"]') as HTMLButtonElement).click();
   });
+  assert.equal((container.querySelector('#invite-reg-email') as HTMLInputElement).value, 'nuevo@equipo.com');
 
   await act(async () => {
-    setNativeInputValue(container.querySelector('#invite-reg-firstname') as HTMLInputElement, 'Sofía');
-    setNativeInputValue(container.querySelector('#invite-reg-lastname') as HTMLInputElement, 'Martínez');
-    setNativeInputValue(container.querySelector('#invite-reg-phone') as HTMLInputElement, '+54 9 11 5555-1010');
-    setNativeInputValue(container.querySelector('#invite-reg-email') as HTMLInputElement, 'nuevo@equipo.com');
     setNativeInputValue(container.querySelector('#invite-reg-password') as HTMLInputElement, 'PassValida99');
     setNativeInputValue(container.querySelector('#invite-reg-confirm-password') as HTMLInputElement, 'PassValida99');
   });
@@ -733,16 +826,18 @@ test('4. Registro email/contraseña + verificación de correo + auto-reclamo sin
   assert.equal(claimedOpts, null);
   assert.match(container.textContent || '', /Confirmá tu casilla para completar tu incorporación al complejo/);
   assert.equal(loadInviteDraft('member-comp_em-tokem1')?.authSubmissionState, 'awaiting_email_verification');
+  assert.equal(loadInviteDraft('member-comp_em-tokem1')?.step, 'auth');
 
-  // Simular retorno verificado -> debe reclamar automáticamente SIN mostrar de nuevo el form personal
+  // Simular retorno verificado -> debe reclamar automáticamente SIN volver a pedir Paso 1
   await renderFlow(verifiedUser);
   assert.equal(claimedOpts?.profile?.firstName, 'Sofía');
   assert.equal(claimedOpts?.profile?.lastName, 'Martínez');
   assert.equal(claimedOpts?.profile?.phone, '+5491155551010');
+  assert.equal(claimedOpts?.profile?.email, 'nuevo@equipo.com');
   assert.equal(claimedOpts?.requireVerifiedEmail, true);
 });
 
-test('5. Staging AccessDeniedView preserva invitación pendiente en email_unverified y not_registered (UID allowlist)', async () => {
+test('5. Staging AccessDeniedView preserva invitación pendiente en email_unverified y not_registered incluso si existe onboarding previo', async () => {
   const unverifiedUser = makeMockUser({
     uid: 'uid-stg-emp',
     email: 'stg@equipo.com',
@@ -754,6 +849,8 @@ test('5. Staging AccessDeniedView preserva invitación pendiente en email_unveri
       React.createElement(AccessDeniedView, {
         isStagingOverride: true,
         pendingInviteToken: 'member-comp_stg-tok1',
+        hasPendingOnboardingDraft: true,
+        preferPendingInvite: true,
         onReturnToInvite: () => {},
         onCancelPendingInvite: () => {},
         firebaseOverride: {
@@ -782,6 +879,8 @@ test('5. Staging AccessDeniedView preserva invitación pendiente en email_unveri
       React.createElement(AccessDeniedView, {
         isStagingOverride: true,
         pendingInviteToken: 'member-comp_stg-tok1',
+        hasPendingOnboardingDraft: true,
+        preferPendingInvite: true,
         onReturnToInvite: () => {},
         onCancelPendingInvite: () => {},
         firebaseOverride: {
@@ -800,7 +899,7 @@ test('5. Staging AccessDeniedView preserva invitación pendiente en email_unveri
   assert.match(container.textContent || '', /Ya habilitaron mi UID/);
 });
 
-test('6. Telemetría Firestore, atomicidad, ubicación exacta de datos personales, idempotencia y protección de rol/email en claimSaasInvitation', async () => {
+test('6. Telemetría Firestore, atomicidad, Staging updates de perfil/displayName, idempotencia y protección de rol/email en claimSaasInvitation', async () => {
   const futureExp = new Date(Date.now() + 24 * 60 * 60 * 1000);
   const { invitations, docs, reads, resetMetrics } = loadInvitationsWithMockDb({
     'complejos/comp_emp': {
@@ -982,17 +1081,157 @@ test('6. Telemetría Firestore, atomicidad, ubicación exacta de datos personale
   );
   assert.equal(atomicHarness.docs.has('complejos/comp_emp/members/uid-atomic-fail'), false);
   assert.equal(atomicHarness.docs.has('collaborators/uid-atomic-fail'), false);
+
+  // G. Staging Fase 1 + Paso 1: valida vía member_invite_tokens, actualiza datos personales en collaborators/{uid} existente, sincroniza displayName en members/{uid} sin cambiar rol ni leer complejos/{cid}
+  const stgHarness = loadInvitationsWithMockDb(
+    {
+      'complejos/comp_stg/member_invite_tokens/tokstg1': {
+        complexId: 'comp_stg',
+        token: 'tokstg1',
+        enabled: true,
+        complexName: 'Club Staging Sin PII',
+        countryCode: 'AR',
+        country: 'Argentina',
+        timeZone: 'America/Argentina/Cordoba',
+      },
+      'complejos/comp_stg/member_invite_tokens/tokpaused': {
+        complexId: 'comp_stg',
+        token: 'tokpaused',
+        enabled: false,
+        complexName: 'Club Staging Sin PII',
+      },
+      'complejos/comp_stg/private/owner': {
+        complexId: 'comp_stg',
+        ownerUid: 'owner-stg',
+        ownerEmail: 'privado.dueno@club.com',
+        ownerName: 'Dueño Privado',
+        ownerPhone: '+5493510000000',
+        memberInviteEnabled: true,
+        memberInviteToken: 'tokstg1',
+      },
+      'collaborators/uid-stg-existing': {
+        uid: 'uid-stg-existing',
+        email: 'Emp.Existente@Equipo.com',
+        firstName: 'Viejo',
+        lastName: 'Nombre',
+        name: 'Viejo Nombre',
+        phone: '+5491100001111',
+        activeComplexId: 'comp_other',
+        complexIds: ['comp_other', 'comp_stg'],
+        memberships: [
+          { complexId: 'comp_other', complexName: 'Otro Club', role: 'owner' },
+          { complexId: 'comp_stg', complexName: 'Club Staging Sin PII', role: 'manager' },
+        ],
+      },
+      'complejos/comp_stg/members/uid-stg-existing': {
+        uid: 'uid-stg-existing',
+        complexId: 'comp_stg',
+        displayName: 'Viejo Nombre',
+        email: 'Emp.Existente@Equipo.com',
+        role: 'manager',
+      },
+    },
+    { environment: 'staging' }
+  );
+
+  // Token deshabilitado en Staging -> rechazado sin escrituras
+  const disabledStg = await stgHarness.invitations.validateSaasInvitation('member-comp_stg-tokpaused');
+  assert.equal(disabledStg.valid, false);
+  await assert.rejects(
+    () =>
+      stgHarness.invitations.claimSaasInvitation(
+        'member-comp_stg-tokpaused',
+        makeMockUser({ uid: 'uid-stg-emp-1', email: 'emp.stg@equipo.com', emailVerified: true }),
+        {
+          requireVerifiedEmail: true,
+          environment: 'staging',
+          profile: {
+            firstName: 'Camila',
+            lastName: 'Vega',
+            email: 'emp.stg@equipo.com',
+            phone: '+5493517776655',
+          },
+        }
+      ),
+    /no está activo|deshabilit|no encontrad/i
+  );
+  assert.equal(stgHarness.writes.length, 0);
+
+  stgHarness.resetMetrics();
+  const stgVal = await stgHarness.invitations.validateSaasInvitation('member-comp_stg-tokstg1');
+  assert.equal(stgVal.valid, true);
+  assert.equal(stgVal.complexName, 'Club Staging Sin PII');
+  assert.equal(stgVal.complexCountryCode, 'AR');
+  assert.equal(stgHarness.reads.length, 1);
+  assert.equal(stgHarness.reads[0].path, 'complejos/comp_stg/member_invite_tokens/tokstg1');
+
+  stgHarness.resetMetrics();
+  const stgClaim = await stgHarness.invitations.claimSaasInvitation(
+    'member-comp_stg-tokstg1',
+    makeMockUser({ uid: 'uid-stg-emp-1', email: 'emp.stg@equipo.com', emailVerified: true }),
+    {
+      requireVerifiedEmail: true,
+      environment: 'staging',
+      profile: {
+        firstName: 'Camila',
+        lastName: 'Vega',
+        email: 'emp.stg@equipo.com',
+        phone: '+5493517776655',
+      },
+    }
+  );
+  assert.equal(stgClaim.success, true);
+  assert.equal(stgClaim.role, 'staff');
+  assert.equal(stgClaim.complexName, 'Club Staging Sin PII');
+  assert.equal(stgHarness.reads.length, 3);
+  assert.equal(
+    stgHarness.reads.some((r) => r.path === 'complejos/comp_stg' || r.path.includes('private/owner')),
+    false,
+    'Staging member-invite no debe leer complejos/{cid} ni private/owner'
+  );
+
+  // En Staging, colaborador ya existente actualiza su perfil de Paso 1 y displayName sin alterar rol manager ni email original
+  stgHarness.resetMetrics();
+  const stgExistingClaim = await stgHarness.invitations.claimSaasInvitation(
+    'member-comp_stg-tokstg1',
+    makeMockUser({ uid: 'uid-stg-existing', email: 'emp.existente@equipo.com', emailVerified: true }),
+    {
+      requireVerifiedEmail: true,
+      environment: 'staging',
+      profile: {
+        firstName: 'Camila',
+        lastName: 'Actualizada',
+        email: 'emp.existente@equipo.com',
+        phone: '+5493519998877',
+      },
+    }
+  );
+  assert.equal(stgExistingClaim.role, 'manager');
+  const stgColabAfter = stgHarness.docs.get('collaborators/uid-stg-existing');
+  const stgMemberAfter = stgHarness.docs.get('complejos/comp_stg/members/uid-stg-existing');
+  assert.equal(stgColabAfter.firstName, 'Camila');
+  assert.equal(stgColabAfter.lastName, 'Actualizada');
+  assert.equal(stgColabAfter.name, 'Camila Actualizada');
+  assert.equal(stgColabAfter.phone, '+5493519998877');
+  assert.equal(stgColabAfter.email, 'Emp.Existente@Equipo.com');
+  assert.equal(stgColabAfter.memberships[0].role, 'owner');
+  assert.equal(stgColabAfter.memberships[1].role, 'manager');
+  assert.equal(stgMemberAfter.displayName, 'Camila Actualizada');
+  assert.equal(stgMemberAfter.role, 'manager');
+  assert.equal('phone' in stgMemberAfter, false);
 });
 
-test('7. Integración App.tsx: preserva retorno de reset/verificación, omite WelcomeCelebrationModal para empleados y mantiene login por defecto', () => {
+test('7. Integración App.tsx: preserva retorno de reset/verificación, prioriza invitación activa, omite WelcomeCelebrationModal y mantiene login por defecto', () => {
   const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'App.tsx'), 'utf8');
   assert.equal(appSrc.includes('resolvePostAuthActionReturnRoute'), true);
+  assert.equal(appSrc.includes('shouldPreferInviteOverOnboarding'), true);
+  assert.equal(appSrc.includes('preferInvite'), true);
   assert.equal(appSrc.includes('if (inviteToken) return;'), true);
   assert.equal(appSrc.includes("meta?.isMemberInvite || (meta?.role && meta.role !== 'owner')"), true);
   assert.equal(appSrc.includes('pendingInviteToken={effectivePendingInviteToken}'), true);
 });
 
-test('8. Login existente con correo/contraseña y recuperación de contraseña mantienen el token de invitación', async () => {
+test('8. Login existente, recuperación de contraseña y recuperación ante mismatch de correo en login', async () => {
   const existingUser = makeMockUser({
     uid: 'uid-existing-login',
     email: 'staff.existente@equipo.com',
@@ -1002,7 +1241,8 @@ test('8. Login existente con correo/contraseña y recuperación de contraseña m
   });
 
   let resetSentTo = '';
-  let autoClaimedOpts: any = null;
+  let claimedOpts: any = null;
+  let logoutCount = 0;
 
   const renderLoginView = async (currentUser: FirebaseUser | null) => {
     await act(async () => {
@@ -1012,27 +1252,14 @@ test('8. Login existente con correo/contraseña y recuperación de contraseña m
           isStagingOverride: false,
           firebaseOverride: {
             user: currentUser,
-            collaboratorData: currentUser
-              ? {
-                  uid: 'uid-existing-login',
-                  email: 'staff.existente@equipo.com',
-                  name: 'Martín Vera',
-                  firstName: 'Martín',
-                  lastName: 'Vera',
-                  phone: '+5491122334455',
-                  photoURL: null,
-                  activeComplexId: 'comp_old',
-                  complexIds: ['comp_old'],
-                  memberships: [
-                    { complexId: 'comp_old', complexName: 'Complejo Viejo', role: 'staff' },
-                  ],
-                }
-              : null,
+            collaboratorData: null,
             environmentAccessStatus: 'authorized',
             hasAccess: false,
             activeComplexId: null,
             loading: false,
-            reloadCollaboratorData: async () => {},
+            logout: async () => {
+              logoutCount += 1;
+            },
           },
           authDepsOverride: makeAuthDeps({
             signInWithEmailAndPasswordFn: async () => ({ user: existingUser } as any),
@@ -1047,7 +1274,7 @@ test('8. Login existente con correo/contraseña y recuperación de contraseña m
             complexName: 'Complejo Nuevo',
           }),
           claimFnOverride: async (_t, _u, opts) => {
-            autoClaimedOpts = opts;
+            claimedOpts = opts;
             return {
               success: true,
               complexId: 'comp_log',
@@ -1064,15 +1291,26 @@ test('8. Login existente con correo/contraseña y recuperación de contraseña m
   };
 
   await renderLoginView(null);
+
+  // Paso 1: completar con un correo distinto inicialmente para verificar protección de mismatch en login
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#invite-profile-firstname') as HTMLInputElement, 'Martín');
+    setNativeInputValue(container.querySelector('#invite-profile-lastname') as HTMLInputElement, 'Vera');
+    setNativeInputValue(container.querySelector('#invite-profile-phone') as HTMLInputElement, '+54 9 11 2233-4455');
+    setNativeInputValue(container.querySelector('#invite-profile-email') as HTMLInputElement, 'otro.correo@equipo.com');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+
+  // Paso 2 -> login -> recuperar contraseña conservando token
   await act(async () => {
     (container.querySelector('[data-invite-action="open-email-login"]') as HTMLButtonElement).click();
   });
-
   await act(async () => {
     setNativeInputValue(container.querySelector('#auth-login-email') as HTMLInputElement, 'staff.existente@equipo.com');
   });
 
-  // Abrir recuperación de contraseña desde la invitación
   const forgotBtn = Array.from(container.querySelectorAll('button')).find((b) =>
     (b.textContent || '').includes('¿Olvidaste tu contraseña?')
   ) as HTMLButtonElement;
@@ -1090,30 +1328,261 @@ test('8. Login existente con correo/contraseña y recuperación de contraseña m
     '/invite/member-comp_log-toklog1'
   );
 
-  const resetSubmit = container.querySelector('[data-auth-action="password-reset-submit"]') as HTMLButtonElement;
   await act(async () => {
-    submitClosestForm(resetSubmit);
+    submitClosestForm(container.querySelector('[data-auth-action="password-reset-submit"]') as HTMLButtonElement);
   });
   assert.equal(resetSentTo, 'staff.existente@equipo.com');
 
-  // Volver a login e iniciar sesión con usuario verificado que ya tiene perfil completo -> auto-claim inmediato
+  // Volver a login e iniciar sesión con correo diferente al declarado en Paso 1 -> dispara bloqueo de mismatch
   const backToLogin = Array.from(container.querySelectorAll('button')).find((b) =>
     (b.textContent || '').includes('Volver al inicio de sesión')
   ) as HTMLButtonElement;
   await act(async () => {
     backToLogin.click();
   });
-
   await act(async () => {
     setNativeInputValue(container.querySelector('#auth-login-password') as HTMLInputElement, 'ClaveExistente1');
   });
   await act(async () => {
     submitClosestForm(container.querySelector('[data-auth-action="email-login-submit"]') as HTMLButtonElement);
   });
-
   await renderLoginView(existingUser);
-  assert.equal(autoClaimedOpts?.profile?.firstName, 'Martín');
-  assert.equal(autoClaimedOpts?.profile?.lastName, 'Vera');
-  assert.equal(autoClaimedOpts?.profile?.phone, '+5491122334455');
+
+  assert.equal(claimedOpts, null, 'No debe reclamar cuando el correo autenticado difiere del declarado en Paso 1');
+  assert.ok(container.querySelector('[data-invite-state="email-mismatch"]'));
+
+  // Pulsar "Volver a editar mi perfil" debe permitir editar el correo sin quedar bloqueado ni volver a pisarse con user.email
+  await act(async () => {
+    (container.querySelector('[data-invite-action="mismatch-edit-profile"]') as HTMLButtonElement).click();
+  });
+  const editEmailInput = container.querySelector('#invite-profile-email') as HTMLInputElement;
+  assert.equal(editEmailInput.readOnly, false, 'Tras mismatch debe permitir corregir el correo en Paso 1');
+  assert.equal(editEmailInput.value, 'otro.correo@equipo.com');
+
+  await act(async () => {
+    setNativeInputValue(editEmailInput, 'staff.existente@equipo.com');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+
+  // Ya coincide -> ejecuta reclamo con los datos de Paso 1
+  assert.equal(claimedOpts?.profile?.firstName, 'Martín');
+  assert.equal(claimedOpts?.profile?.lastName, 'Vera');
+  assert.equal(claimedOpts?.profile?.phone, '+5491122334455');
+  assert.equal(claimedOpts?.profile?.email, 'staff.existente@equipo.com');
+
+  // También verificar botón "Limpiar datos e ingresar como otra persona" desde estado mismatch
+  resetRedirectConsumptionCacheForTests();
+  saveInviteDraft({
+    version: 1,
+    token: 'member-comp_clean-tok1',
+    step: 'auth',
+    firstName: 'Persona',
+    lastName: 'Uno',
+    email: 'uno@equipo.com',
+    phone: '+5491111111111',
+    authMethod: 'google',
+    authSubmissionState: 'idle',
+    lastAuthError: null,
+    updatedAtMs: Date.now(),
+  });
+  await act(async () => {
+    root!.render(
+      React.createElement(InviteView, {
+        token: 'member-comp_clean-tok1',
+        isStagingOverride: false,
+        firebaseOverride: {
+          user: existingUser,
+          environmentAccessStatus: 'authorized',
+          hasAccess: false,
+          activeComplexId: null,
+          loading: false,
+          logout: async () => {
+            logoutCount += 1;
+          },
+        },
+        authDepsOverride: makeAuthDeps(),
+        validateFnOverride: async () => ({
+          valid: true,
+          isMemberInvite: true,
+          complexId: 'comp_clean',
+          complexName: 'Club Limpio',
+        }),
+        onNavigateHome: () => {},
+        onSuccess: () => {},
+      })
+    );
+  });
+  assert.ok(container.querySelector('[data-invite-state="email-mismatch"]'));
+  await act(async () => {
+    (container.querySelector('[data-invite-action="reset-invite-profile"]') as HTMLButtonElement).click();
+  });
+  assert.equal(logoutCount, 1);
+  assert.equal(loadInviteDraft('member-comp_clean-tok1'), null);
+});
+
+test('9. Editar mis datos en Paso 2, sesión pre-autenticada (incompleta vs completa) y aislamiento entre tokens', async () => {
+  const preAuthUser = makeMockUser({
+    uid: 'uid-preauth',
+    email: 'preauth@equipo.com',
+    displayName: 'Elena Ruiz',
+    emailVerified: true,
+    providerData: [{ providerId: 'google.com' } as any],
+  });
+
+  let claimOpts: any = null;
+
+  // A. Ronda "Editar mis datos" desde Paso 2 preserva los campos y actualiza el resumen
+  await act(async () => {
+    root!.render(
+      React.createElement(InviteView, {
+        token: 'member-comp_edit-tok1',
+        isStagingOverride: true,
+        firebaseOverride: { user: null, environmentAccessStatus: 'idle' },
+        authDepsOverride: makeAuthDeps(),
+        onNavigateHome: () => {},
+        onSuccess: () => {},
+      })
+    );
+  });
+
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#invite-profile-firstname') as HTMLInputElement, 'Elena');
+    setNativeInputValue(container.querySelector('#invite-profile-lastname') as HTMLInputElement, 'Ruiz');
+    setNativeInputValue(container.querySelector('#invite-profile-phone') as HTMLInputElement, '+54 9 351 222-3344');
+    setNativeInputValue(container.querySelector('#invite-profile-email') as HTMLInputElement, 'elena@equipo.com');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+  assert.ok(container.querySelector('[data-invite-summary="personal-profile"]'));
+
+  await act(async () => {
+    (container.querySelector('[data-invite-action="edit-invite-profile"]') as HTMLButtonElement).click();
+  });
+  assert.equal((container.querySelector('#invite-profile-firstname') as HTMLInputElement).value, 'Elena');
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#invite-profile-firstname') as HTMLInputElement, 'Elena María');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+  assert.match(
+    container.querySelector('[data-invite-summary="personal-profile"]')?.textContent || '',
+    /Elena María Ruiz/
+  );
+
+  // B. Cambiar a otro token limpia estado previo
+  await act(async () => {
+    root!.render(
+      React.createElement(InviteView, {
+        token: 'member-comp_preauth-tok2',
+        isStagingOverride: true,
+        firebaseOverride: {
+          user: preAuthUser,
+          collaboratorData: {
+            uid: 'uid-preauth',
+            email: 'preauth@equipo.com',
+            name: 'Elena Ruiz',
+            firstName: 'Elena',
+            lastName: 'Ruiz',
+            phone: '',
+            photoURL: null,
+            activeComplexId: null,
+            complexIds: [],
+            memberships: [],
+          },
+          environmentAccessStatus: 'authorized',
+          hasAccess: false,
+          activeComplexId: null,
+          loading: false,
+        },
+        authDepsOverride: makeAuthDeps(),
+        validateFnOverride: async () => ({
+          valid: true,
+          isMemberInvite: true,
+          complexId: 'comp_preauth',
+          complexName: 'Club Preauth',
+        }),
+        claimFnOverride: async (_t, _u, opts) => {
+          claimOpts = opts;
+          return {
+            success: true,
+            complexId: 'comp_preauth',
+            complexName: 'Club Preauth',
+            role: 'staff',
+            isMemberInvite: true,
+          };
+        },
+        onNavigateHome: () => {},
+        onSuccess: () => {},
+      })
+    );
+  });
+
+  // Como falta el teléfono personal, pide Paso 1 con email readOnly y sin heredar datos del token anterior
+  assert.equal((container.querySelector('#invite-profile-firstname') as HTMLInputElement).value, 'Elena');
+  assert.equal((container.querySelector('#invite-profile-email') as HTMLInputElement).readOnly, true);
+  assert.equal(claimOpts, null);
+
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#invite-profile-phone') as HTMLInputElement, '+54 9 351 666-7788');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+  assert.equal(claimOpts?.profile?.phone, '+5493516667788');
+
+  // C. Usuario ya autenticado con perfil completo en collaboratorData -> auto-reclama directamente
+  claimOpts = null;
+  await act(async () => {
+    root!.render(
+      React.createElement(InviteView, {
+        token: 'member-comp_complete-tok3',
+        isStagingOverride: true,
+        firebaseOverride: {
+          user: preAuthUser,
+          collaboratorData: {
+            uid: 'uid-preauth',
+            email: 'preauth@equipo.com',
+            name: 'Elena Ruiz',
+            firstName: 'Elena',
+            lastName: 'Ruiz',
+            phone: '+5493516667788',
+            photoURL: null,
+            activeComplexId: 'comp_old',
+            complexIds: ['comp_old'],
+            memberships: [{ complexId: 'comp_old', complexName: 'Otro', role: 'staff' }],
+          },
+          environmentAccessStatus: 'authorized',
+          hasAccess: false,
+          activeComplexId: null,
+          loading: false,
+        },
+        authDepsOverride: makeAuthDeps(),
+        validateFnOverride: async () => ({
+          valid: true,
+          isMemberInvite: true,
+          complexId: 'comp_complete',
+          complexName: 'Club Completo',
+        }),
+        claimFnOverride: async (_t, _u, opts) => {
+          claimOpts = opts;
+          return {
+            success: true,
+            complexId: 'comp_complete',
+            complexName: 'Club Completo',
+            role: 'staff',
+            isMemberInvite: true,
+          };
+        },
+        onNavigateHome: () => {},
+        onSuccess: () => {},
+      })
+    );
+  });
+  assert.equal(claimOpts?.profile?.firstName, 'Elena');
+  assert.equal(claimOpts?.profile?.phone, '+5493516667788');
 });
 

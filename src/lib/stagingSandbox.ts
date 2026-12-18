@@ -2,7 +2,8 @@ import type { User as FirebaseUser } from 'firebase/auth';
 import { doc, runTransaction, serverTimestamp } from 'firebase/firestore';
 import { db, FIREBASE_ENVIRONMENT } from './firebase';
 import { normalizeUnifiedCourt, resolveUnifiedSchedule } from './complexProfileSync';
-import { parseAuthActionParams } from './authValidation';
+import { parseAuthActionParams, splitPersonDisplayName } from './authValidation';
+import { buildPrivateOwnerDocPayload } from './complexPrivateData';
 
 export interface StagingSandboxTxLike {
   get(ref: any): Promise<{ exists(): boolean; data(): any }>;
@@ -140,6 +141,7 @@ export async function ensureStagingSandboxComplex(
     user.displayName?.trim() ||
     user.email?.split('@')[0] ||
     'Tester';
+  const nameParts = splitPersonDisplayName(labelBase);
   const complexName = `Complejo Test · ${labelBase}`;
   const schedule = resolveUnifiedSchedule({
     openTime: '08:00',
@@ -147,14 +149,16 @@ export async function ensureStagingSandboxComplex(
   });
 
   const complexRef = fsAdapter.docRef('complejos', complexId);
+  const privateOwnerRef = fsAdapter.docRef('complejos', complexId, 'private', 'owner');
   const memberRef = fsAdapter.docRef('complejos', complexId, 'members', user.uid);
   const colabRef = fsAdapter.docRef('collaborators', user.uid);
 
   let created = false;
 
   await fsAdapter.runTransaction(async (tx) => {
-    const [complexSnap, memberSnap, colabSnap] = await Promise.all([
+    const [complexSnap, privateOwnerSnap, memberSnap, colabSnap] = await Promise.all([
       tx.get(complexRef),
+      tx.get(privateOwnerRef),
       tx.get(memberRef),
       tx.get(colabRef),
     ]);
@@ -169,7 +173,6 @@ export async function ensureStagingSandboxComplex(
         address: 'Complejo de pruebas — Jogo Test',
         timeZone: schedule.timeZone,
         ownerUid: user.uid,
-        ownerEmail: user.email || '',
         isActivated: true,
         isStagingSandbox: true,
         clientStatus: 'active',
@@ -179,6 +182,19 @@ export async function ensureStagingSandboxComplex(
         openTime: schedule.openTime,
         closeTime: schedule.closeTime,
         crossesMidnight: schedule.crossesMidnight,
+        createdAt: fsAdapter.serverTimestamp(),
+        updatedAt: fsAdapter.serverTimestamp(),
+      });
+    }
+
+    if (!privateOwnerSnap.exists()) {
+      tx.set(privateOwnerRef, {
+        ...buildPrivateOwnerDocPayload({
+          complexId,
+          ownerUid: user.uid,
+          ownerEmail: user.email || '',
+          ownerName: labelBase,
+        }),
         createdAt: fsAdapter.serverTimestamp(),
         updatedAt: fsAdapter.serverTimestamp(),
       });
@@ -222,6 +238,8 @@ export async function ensureStagingSandboxComplex(
         uid: user.uid,
         email: user.email || '',
         name: labelBase,
+        ...(nameParts.firstName ? { firstName: nameParts.firstName } : {}),
+        ...(nameParts.lastName ? { lastName: nameParts.lastName } : {}),
         activeComplexId: complexId,
         complexIds: nextIds,
         memberships: nextMemberships,

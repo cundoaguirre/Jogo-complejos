@@ -7,6 +7,8 @@ import {
   Timestamp,
 } from 'firebase/firestore';
 import { db, FIREBASE_ENVIRONMENT } from './firebase';
+import { splitPersonDisplayName } from './authValidation';
+import { buildPrivateOwnerDocPayload } from './complexPrivateData';
 import { resolveUnifiedSchedule } from './complexProfileSync';
 import { isValidTimeZone } from '../shared/temporal/timezone';
 import type {
@@ -428,6 +430,7 @@ export function buildSelfServiceComplexPayloads(params: {
       : '';
   const cleanOwnerName =
     input.ownerName.trim() || user.displayName?.trim() || cleanOwnerEmail.split('@')[0] || 'Propietario';
+  const ownerNameParts = splitPersonDisplayName(cleanOwnerName);
 
   const resolvedSchedule = resolveUnifiedSchedule({
     timeZone: input.timeZone,
@@ -469,9 +472,13 @@ export function buildSelfServiceComplexPayloads(params: {
     services: {},
     photos: [],
     ownerUid: user.uid,
-    ownerEmail: cleanOwnerEmail,
-    ownerName: cleanOwnerName,
-    ...(environment === 'production' ? { ownerPhone: cleanOwnerPhone } : {}),
+    ...(environment === 'production'
+      ? {
+          ownerEmail: cleanOwnerEmail,
+          ownerName: cleanOwnerName,
+          ownerPhone: cleanOwnerPhone,
+        }
+      : {}),
     isActivated: true,
     activatedAt: null,
     clientStatus: 'trial',
@@ -479,6 +486,13 @@ export function buildSelfServiceComplexPayloads(params: {
     onboardingSource: 'self_service',
     ...(cleanOperationId ? { selfServiceOperationId: cleanOperationId } : {}),
   };
+
+  const privateOwnerPayload = buildPrivateOwnerDocPayload({
+    complexId,
+    ownerUid: user.uid,
+    ownerEmail: cleanOwnerEmail,
+    ownerName: cleanOwnerName,
+  });
 
   const memberPayload = {
     uid: user.uid,
@@ -512,6 +526,12 @@ export function buildSelfServiceComplexPayloads(params: {
     uid: existingCollaborator?.uid || user.uid,
     email: normalizedColabEmail || cleanOwnerEmail || null,
     name: cleanOwnerName || existingCollaborator?.name || '',
+    ...(environment === 'staging' && ownerNameParts.firstName
+      ? { firstName: ownerNameParts.firstName }
+      : {}),
+    ...(environment === 'staging' && ownerNameParts.lastName
+      ? { lastName: ownerNameParts.lastName }
+      : {}),
     ...(environment === 'staging' ? { phone: cleanOwnerPhone } : {}),
     activeComplexId: complexId,
     complexIds: nextIds,
@@ -523,6 +543,7 @@ export function buildSelfServiceComplexPayloads(params: {
 
   return {
     complexPayload,
+    privateOwnerPayload,
     memberPayload,
     collaboratorBase,
     trialWindow,
@@ -675,6 +696,15 @@ export async function createSelfServiceComplexOnboarding(
       createdAt: fsAdapter.serverTimestamp(),
       updatedAt: fsAdapter.serverTimestamp(),
     });
+
+    if (environment === 'staging') {
+      const privateOwnerRef = fsAdapter.docRef('complejos', complexId, 'private', 'owner');
+      tx.set(privateOwnerRef, {
+        ...built.privateOwnerPayload,
+        createdAt: fsAdapter.serverTimestamp(),
+        updatedAt: fsAdapter.serverTimestamp(),
+      });
+    }
 
     tx.set(memberRef, {
       ...built.memberPayload,

@@ -211,7 +211,7 @@ test('2. CreateUserModal integra PhoneInput internacional, valida formato/email 
 
 test('3. PersonalInfoModal permite a Staff y Manager ver y editar solo sus datos personales sin acceso a terceros', async () => {
   const collabSaves: Array<{ uid: string; data: Record<string, any> }> = [];
-  let venueSaveCount = 0;
+  let privateOwnerFetchCalls = 0;
 
   // Staff con override malicioso de isOwnerOverride=true igual queda bloqueado de secciones Owner
   await act(async () => {
@@ -244,11 +244,12 @@ test('3. PersonalInfoModal permite a Staff y Manager ver y editar solo sus datos
           isOwner: true,
           isStaff: true,
         },
+        fetchPrivateOwnerFnOverride: async () => {
+          privateOwnerFetchCalls += 1;
+          return { ownerPhone: '+59899888777' };
+        },
         saveCollabFnOverride: async (uid, data) => {
           collabSaves.push({ uid, data });
-        },
-        saveVenueFnOverride: async () => {
-          venueSaveCount++;
         },
       })
     );
@@ -289,7 +290,7 @@ test('3. PersonalInfoModal permite a Staff y Manager ver y editar solo sus datos
   await act(async () => {
     saveBtn.click();
   });
-  assert.equal(venueSaveCount, 0);
+  assert.equal(privateOwnerFetchCalls, 0);
   assert.equal(collabSaves.length, 1);
   assert.equal(collabSaves[0].uid, 'uid-staff-99');
   assert.equal(collabSaves[0].data.firstName, 'Sofía');

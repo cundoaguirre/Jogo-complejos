@@ -1,6 +1,6 @@
 {
   "name": "Jogo",
   "description": "Plataforma de gestión de canchas y matchmaking deportivo",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["geolocation"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

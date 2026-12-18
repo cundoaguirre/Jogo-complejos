@@ -8,7 +8,12 @@ import {
   serverTimestamp 
 } from 'firebase/firestore';
 import { signInWithPopup } from 'firebase/auth';
-import { db, auth, googleProvider } from '../lib/firebase';
+import { db, auth, googleProvider, FIREBASE_ENVIRONMENT } from '../lib/firebase';
+import {
+  COMPLEX_PRIVATE_OWNER_DOC_ID,
+  COMPLEX_PRIVATE_SUBCOLLECTION,
+  buildPrivateOwnerDocPayload,
+} from '../lib/complexPrivateData';
 import { instrumentedGetDocs } from '../shared/data';
 import { useFirebase } from './FirebaseContext';
 import { 
@@ -154,12 +159,55 @@ export const ActivationView: React.FC<ActivationViewProps> = ({
 
       // 1. docRefComplejo = doc(db, 'complejos', complexData.id)
       const docRefComplejo = doc(db, 'complejos', complexData.id);
-      batch.update(docRefComplejo, {
-        isActivated: true,
-        ownerUid: currentUser.uid,
-        ownerEmail: currentUser.email || '',
-        activatedAt: serverTimestamp()
-      });
+      if (FIREBASE_ENVIRONMENT === 'staging') {
+        batch.update(docRefComplejo, {
+          isActivated: true,
+          ownerUid: currentUser.uid,
+          activatedAt: serverTimestamp()
+        });
+
+        const docRefPrivateOwner = doc(
+          db,
+          'complejos',
+          complexData.id,
+          COMPLEX_PRIVATE_SUBCOLLECTION,
+          COMPLEX_PRIVATE_OWNER_DOC_ID
+        );
+        batch.set(
+          docRefPrivateOwner,
+          {
+            ...buildPrivateOwnerDocPayload({
+              complexId: complexData.id,
+              ownerUid: currentUser.uid,
+              ownerEmail: currentUser.email || '',
+              ownerName: currentUser.displayName || ''
+            }),
+            updatedAt: serverTimestamp()
+          },
+          { merge: true }
+        );
+
+        const docRefMember = doc(db, 'complejos', complexData.id, 'members', currentUser.uid);
+        batch.set(
+          docRefMember,
+          {
+            uid: currentUser.uid,
+            email: currentUser.email || '',
+            displayName: currentUser.displayName || currentUser.email?.split('@')[0] || 'Propietario',
+            photoURL: currentUser.photoURL || null,
+            role: 'owner',
+            joinedAt: serverTimestamp()
+          },
+          { merge: true }
+        );
+      } else {
+        batch.update(docRefComplejo, {
+          isActivated: true,
+          ownerUid: currentUser.uid,
+          ownerEmail: currentUser.email || '',
+          activatedAt: serverTimestamp()
+        });
+      }
 
       // 2. docRefColaborador = doc(db, 'collaborators', currentUser.uid)
       const docRefColaborador = doc(db, 'collaborators', currentUser.uid);

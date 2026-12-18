@@ -6,6 +6,7 @@ import {
   resolveComplexTimeZone,
   resolveTemporalTimeZone,
 } from '../../shared/temporal';
+import { FIREBASE_ENVIRONMENT } from '../firebase';
 import { reduceProductBatchesFifo, consumeProductBatchesFifo } from '../inventoryFifo';
 import { getCourtPriceForDuration, sanitizePricesByDuration } from '../scheduleUtils';
 import type {
@@ -294,6 +295,7 @@ export interface SaveVenueProfileOptions {
   scope?: 'photos' | 'hours' | 'info' | 'manager' | 'owner_identity' | 'full';
   isOwner?: boolean;
   confirmCommercialPhone?: boolean;
+  environment?: 'staging' | 'production';
 }
 
 function isFieldDeleteSentinel(val: unknown): boolean {
@@ -315,10 +317,12 @@ export async function saveVenueProfileWithAdapter(
   options?: SaveVenueProfileOptions
 ): Promise<void> {
   const targetId = assertValidCatalogComplexId(complexId, 'mutate_catalog');
+  const isStagingEnv = (options?.environment ?? adapter.environment ?? FIREBASE_ENVIRONMENT) === 'staging';
   const nowIso = new Date().toISOString();
   const payload: Record<string, any> = {
     updatedAt: nowIso,
   };
+  const privateOwnerPayload: Record<string, any> = {};
   const cachePatch: Record<string, any> = {
     updatedAt: nowIso,
   };
@@ -458,13 +462,21 @@ export async function saveVenueProfileWithAdapter(
           cachePatch.phone = cleanPhone;
           if (scope === 'info' && options?.isOwner && options?.confirmCommercialPhone) {
             const authUid = adapter.getCurrentAuthUid?.() || null;
-            payload.legacyPhoneReviewStatus = 'confirmed_commercial';
-            payload.legacyPhoneReviewedAt = adapter.serverTimestamp();
-            cachePatch.legacyPhoneReviewStatus = 'confirmed_commercial';
-            cachePatch.legacyPhoneReviewedAt = nowIso;
-            if (authUid) {
-              payload.legacyPhoneReviewedByUid = authUid;
-              cachePatch.legacyPhoneReviewedByUid = authUid;
+            if (isStagingEnv) {
+              privateOwnerPayload.legacyPhoneReviewStatus = 'confirmed_commercial';
+              privateOwnerPayload.legacyPhoneReviewedAt = adapter.serverTimestamp();
+              if (authUid) {
+                privateOwnerPayload.legacyPhoneReviewedByUid = authUid;
+              }
+            } else {
+              payload.legacyPhoneReviewStatus = 'confirmed_commercial';
+              payload.legacyPhoneReviewedAt = adapter.serverTimestamp();
+              cachePatch.legacyPhoneReviewStatus = 'confirmed_commercial';
+              cachePatch.legacyPhoneReviewedAt = nowIso;
+              if (authUid) {
+                payload.legacyPhoneReviewedByUid = authUid;
+                cachePatch.legacyPhoneReviewedByUid = authUid;
+              }
             }
           }
         }
@@ -472,15 +484,16 @@ export async function saveVenueProfileWithAdapter(
     }
   }
 
-  // Owner identity display fields (ownerName / ownerEmail only; NEVER writes ownerPhone back)
+  // Owner identity display fields (ownerName / ownerEmail only; NEVER writes ownerPhone back; in Staging isolated to private/owner)
   if (scope === 'owner_identity' || ((!scope || scope === 'full') && (hasOwn('ownerName') || hasOwn('ownerEmail')))) {
+    const ownerTarget = isStagingEnv ? privateOwnerPayload : payload;
     if (hasOwn('ownerName')) {
-      payload.ownerName = profile.ownerName || '';
-      cachePatch.ownerName = payload.ownerName;
+      ownerTarget.ownerName = profile.ownerName || '';
+      if (!isStagingEnv) cachePatch.ownerName = ownerTarget.ownerName;
     }
     if (hasOwn('ownerEmail')) {
-      payload.ownerEmail = profile.ownerEmail || '';
-      cachePatch.ownerEmail = payload.ownerEmail;
+      ownerTarget.ownerEmail = profile.ownerEmail || '';
+      if (!isStagingEnv) cachePatch.ownerEmail = ownerTarget.ownerEmail;
     }
   }
 
@@ -490,29 +503,41 @@ export async function saveVenueProfileWithAdapter(
     deleteFields.push('ownerPhone');
   }
 
-  // Manager fields (only when saving manager scope or explicitly passed)
+  // Manager fields (in Staging never written to shared complejos/{id})
   if (scope === 'manager' || ((!scope || scope === 'full') && (hasOwn('managerName') || hasOwn('managerPhone') || hasOwn('managerEmail')))) {
+    const managerTarget = isStagingEnv ? privateOwnerPayload : payload;
     if (hasOwn('managerName')) {
-      payload.managerName = profile.managerName || '';
-      cachePatch.managerName = payload.managerName;
+      managerTarget.managerName = profile.managerName || '';
+      if (!isStagingEnv) cachePatch.managerName = managerTarget.managerName;
     }
     if (hasOwn('managerPhone')) {
       if (isFieldDeleteSentinel(profile.managerPhone)) {
-        payload.managerPhone = profile.managerPhone;
-        deleteFields.push('managerPhone');
+        managerTarget.managerPhone = profile.managerPhone;
+        if (!isStagingEnv) deleteFields.push('managerPhone');
       } else {
-        payload.managerPhone = typeof profile.managerPhone === 'string' ? profile.managerPhone.trim() : '';
-        cachePatch.managerPhone = payload.managerPhone;
+        managerTarget.managerPhone = typeof profile.managerPhone === 'string' ? profile.managerPhone.trim() : '';
+        if (!isStagingEnv) cachePatch.managerPhone = managerTarget.managerPhone;
       }
     }
     if (hasOwn('managerEmail')) {
-      payload.managerEmail = profile.managerEmail || '';
-      cachePatch.managerEmail = payload.managerEmail;
+      managerTarget.managerEmail = profile.managerEmail || '';
+      if (!isStagingEnv) cachePatch.managerEmail = managerTarget.managerEmail;
     }
   }
 
   bumpCatalogsCacheEpoch(targetId, ['complejos']);
-  await adapter.setComplejoMerge(targetId, payload);
+  if (Object.keys(payload).length > 1 || Object.keys(privateOwnerPayload).length === 0) {
+    await adapter.setComplejoMerge(targetId, payload);
+  }
+  if (isStagingEnv && Object.keys(privateOwnerPayload).length > 0 && adapter.setComplexPrivateOwnerMerge) {
+    const authUid = adapter.getCurrentAuthUid?.() || null;
+    await adapter.setComplexPrivateOwnerMerge(targetId, {
+      complexId: targetId,
+      ...(authUid ? { ownerUid: authUid } : {}),
+      ...privateOwnerPayload,
+      updatedAt: adapter.serverTimestamp(),
+    });
+  }
   patchComplejoDocInCache(targetId, cachePatch, { deleteFields });
 }
 

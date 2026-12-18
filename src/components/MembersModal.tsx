@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   ArrowLeft,
   Users, 
@@ -21,7 +21,12 @@ import {
   deleteDoc, 
   serverTimestamp 
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { db, FIREBASE_ENVIRONMENT } from '../lib/firebase';
+import {
+  fetchComplexPrivateOwnerDoc,
+  markHistoricalMemberInviteMaterialized,
+  saveMemberInviteSettingsInStaging,
+} from '../lib/complexPrivateData';
 import { instrumentedGetDoc, instrumentedOnSnapshot } from '../shared/data';
 import { subscribeToComplejoDoc } from '../lib/firestoreSync';
 import { useFirebase } from './FirebaseContext';
@@ -35,6 +40,11 @@ interface MembersModalProps {
   complexName?: string;
   isOwner: boolean;
   currentUserId?: string;
+  environmentOverride?: 'staging' | 'production';
+  activeComplexOverride?: Record<string, any> | null;
+  fetchPrivateOwnerFnOverride?: (complexId: string) => Promise<Record<string, any> | null>;
+  saveMemberInviteSettingsFnOverride?: typeof saveMemberInviteSettingsInStaging;
+  skipMembersSubscriptionOverride?: boolean;
 }
 
 function generateRandomToken(): string {
@@ -58,11 +68,26 @@ export const MembersModal: React.FC<MembersModalProps> = ({
   complexId,
   complexName,
   isOwner,
-  currentUserId
+  currentUserId,
+  environmentOverride,
+  activeComplexOverride,
+  fetchPrivateOwnerFnOverride,
+  saveMemberInviteSettingsFnOverride,
+  skipMembersSubscriptionOverride,
 }) => {
-  const { activeComplex, billingConfig, isEnvironmentAdmin } = useFirebase();
+  const { activeComplex: ctxActiveComplex, billingConfig, isEnvironmentAdmin } = useFirebase();
+  const activeComplex =
+    activeComplexOverride !== undefined ? activeComplexOverride : ctxActiveComplex;
+  const effectiveEnvironment = environmentOverride ?? FIREBASE_ENVIRONMENT;
+  const isStagingEnv = effectiveEnvironment === 'staging';
+  const activeComplexRef = useRef<Record<string, any> | null>(activeComplex ?? null);
+  activeComplexRef.current = activeComplex ?? null;
+  const fetchPrivateOwnerFnRef = useRef(fetchPrivateOwnerFnOverride);
+  fetchPrivateOwnerFnRef.current = fetchPrivateOwnerFnOverride;
+
   const [members, setMembers] = useState<ComplexMember[]>([]);
   const [loadingMembers, setLoadingMembers] = useState(true);
+  const [loadingInviteSettings, setLoadingInviteSettings] = useState(false);
   const [inviteEnabled, setInviteEnabled] = useState(false);
   const [inviteToken, setInviteToken] = useState<string>('');
   const [localToken, setLocalToken] = useState<string>('');
@@ -74,45 +99,93 @@ export const MembersModal: React.FC<MembersModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
 
-  // 1. Sync invite settings from already-subscribed activeComplex (0 extra reads), fallback to onSnapshot only if complexId differs
+  // 1. Sync invite settings:
+  //    - Staging: exclusively from complejos/{complexId}/private/owner (historical root fields remain inert)
+  //    - Production: from activeComplex / subscribeToComplejoDoc
   useEffect(() => {
     setInviteError(null);
-    if (!isOpen || !complexId) {
-      setLocalToken('');
-      setInviteToken('');
-      return;
-    }
-
-    if (activeComplex && activeComplex.id === complexId) {
-      setInviteEnabled(Boolean(activeComplex.memberInviteEnabled));
-      const remoteToken = activeComplex.memberInviteToken || '';
-      setInviteToken(remoteToken);
-      setLocalToken(remoteToken);
-      return;
-    }
-
-    if (!isOwner) {
+    if (!isOpen || !complexId || !isOwner) {
       setInviteEnabled(false);
       setLocalToken('');
       setInviteToken('');
+      setLoadingInviteSettings(false);
       return;
     }
 
-    const unsubComp = subscribeToComplejoDoc(complexId, ({ exists, data }) => {
-      if (exists && data) {
-        setInviteEnabled(Boolean(data.memberInviteEnabled));
-        const remoteToken = data.memberInviteToken || '';
-        setInviteToken(remoteToken);
-        setLocalToken(remoteToken);
-      }
-    });
+    let cancelled = false;
 
-    return () => unsubComp();
-  }, [isOpen, complexId, activeComplex, isOwner]);
+    if (isStagingEnv) {
+      setInviteEnabled(false);
+      setInviteToken('');
+      setLocalToken('');
+      setLoadingInviteSettings(true);
+
+      const fetchPrivateFn = fetchPrivateOwnerFnRef.current || fetchComplexPrivateOwnerDoc;
+      void fetchPrivateFn(complexId)
+        .then((privateDoc) => {
+          if (cancelled) return;
+          const nextEnabled = privateDoc?.memberInviteEnabled === true;
+          const nextToken =
+            typeof privateDoc?.memberInviteToken === 'string' &&
+            privateDoc.memberInviteToken.trim()
+              ? privateDoc.memberInviteToken.trim()
+              : '';
+          setInviteEnabled(nextEnabled);
+          setInviteToken(nextToken);
+          setLocalToken(nextToken);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          console.warn('[MembersModal] Error loading Staging private/owner invite config:', err);
+          setInviteEnabled(false);
+          setInviteToken('');
+          setLocalToken('');
+          setInviteError('No se pudo cargar la configuración del enlace de invitación.');
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setLoadingInviteSettings(false);
+          }
+        });
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setLoadingInviteSettings(false);
+    const prodComplexSnapshot: Record<string, any> | null =
+      activeComplex && activeComplex.id === complexId ? activeComplex : null;
+
+    if (prodComplexSnapshot) {
+      setInviteEnabled(Boolean(prodComplexSnapshot.memberInviteEnabled));
+      const remoteToken = prodComplexSnapshot.memberInviteToken || '';
+      setInviteToken(remoteToken);
+      setLocalToken(remoteToken);
+    }
+
+    let unsubComp: (() => void) | undefined;
+    if (!prodComplexSnapshot) {
+      unsubComp = subscribeToComplejoDoc(complexId, ({ exists, data }) => {
+        if (cancelled) return;
+        if (exists && data) {
+          setInviteEnabled(Boolean(data.memberInviteEnabled));
+          const remoteToken = data.memberInviteToken || '';
+          setInviteToken(remoteToken);
+          setLocalToken(remoteToken);
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      unsubComp?.();
+    };
+  }, [isOpen, complexId, isOwner, isStagingEnv, isStagingEnv ? null : activeComplex]);
 
   // 2. Listen to members subcollection (owners only)
   useEffect(() => {
-    if (!isOpen || !complexId || !isOwner) {
+    if (!isOpen || !complexId || !isOwner || skipMembersSubscriptionOverride) {
       setMembers([]);
       setLoadingMembers(false);
       return;
@@ -176,25 +249,35 @@ export const MembersModal: React.FC<MembersModalProps> = ({
 
   // Toggle invite link enabled / disabled
   const handleToggleInvite = async () => {
-    if (!isOwner || isUpdatingInvite) return;
+    if (!isOwner || isUpdatingInvite || loadingInviteSettings) return;
     setIsUpdatingInvite(true);
     setInviteError(null);
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
-      const compRef = doc(db, 'complejos', complexId);
+      const currentComplex = activeComplexRef.current;
+      const saveStagingFn = saveMemberInviteSettingsFnOverride || saveMemberInviteSettingsInStaging;
       const newEnabled = !inviteEnabled;
-      const updates: any = {
-        memberInviteEnabled: newEnabled,
-        updatedAt: serverTimestamp()
-      };
+      const freshToken =
+        newEnabled && !effectiveToken ? generateRandomToken() : '';
+      const targetToken = freshToken || effectiveToken;
 
-      if (newEnabled && !effectiveToken) {
-        const freshToken = generateRandomToken();
-        updates.memberInviteToken = freshToken;
-      }
+      const writePromise = isStagingEnv
+        ? saveStagingFn({
+            complexId,
+            ownerUid: currentUserId || currentComplex?.ownerUid,
+            complexName: complexName || currentComplex?.name,
+            complexDoc: currentComplex,
+            enabled: newEnabled,
+            token: targetToken,
+          })
+        : updateDoc(doc(db, 'complejos', complexId), {
+            memberInviteEnabled: newEnabled,
+            ...(freshToken ? { memberInviteToken: freshToken } : {}),
+            updatedAt: serverTimestamp(),
+          });
 
       await Promise.race([
-        updateDoc(compRef, updates),
+        writePromise,
         new Promise<never>((_, reject) => {
           timeoutId = setTimeout(() => {
             const timeoutErr: any = new Error('Tiempo de espera agotado (5s)');
@@ -204,9 +287,16 @@ export const MembersModal: React.FC<MembersModalProps> = ({
         })
       ]);
 
-      if (updates.memberInviteToken) {
-        setLocalToken(updates.memberInviteToken);
-        setInviteToken(updates.memberInviteToken);
+      if (isStagingEnv && targetToken) {
+        markHistoricalMemberInviteMaterialized({
+          uid: currentUserId || currentComplex?.ownerUid,
+          complexId,
+          token: targetToken,
+        });
+      }
+      if (freshToken) {
+        setLocalToken(freshToken);
+        setInviteToken(freshToken);
       }
       setInviteEnabled(newEnabled);
     } catch (err: any) {
@@ -220,23 +310,37 @@ export const MembersModal: React.FC<MembersModalProps> = ({
 
   // Reset / Regenerate invite token
   const handleResetToken = async () => {
-    if (!isOwner || isUpdatingInvite) return;
+    if (!isOwner || isUpdatingInvite || loadingInviteSettings) return;
     setIsUpdatingInvite(true);
     setInviteError(null);
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
+      const currentComplex = activeComplexRef.current;
+      const saveStagingFn = saveMemberInviteSettingsFnOverride || saveMemberInviteSettingsInStaging;
       const current = localToken || inviteToken;
       let freshToken = generateRandomToken();
       if (current && freshToken === current) {
         freshToken = `${generateRandomToken()}${Date.now().toString(36)}`;
       }
-      const compRef = doc(db, 'complejos', complexId);
+
+      const writePromise = isStagingEnv
+        ? saveStagingFn({
+            complexId,
+            ownerUid: currentUserId || currentComplex?.ownerUid,
+            complexName: complexName || currentComplex?.name,
+            complexDoc: currentComplex,
+            enabled: true,
+            token: freshToken,
+            previousToken: current,
+          })
+        : updateDoc(doc(db, 'complejos', complexId), {
+            memberInviteToken: freshToken,
+            memberInviteEnabled: true,
+            updatedAt: serverTimestamp(),
+          });
+
       await Promise.race([
-        updateDoc(compRef, {
-          memberInviteToken: freshToken,
-          memberInviteEnabled: true,
-          updatedAt: serverTimestamp()
-        }),
+        writePromise,
         new Promise<never>((_, reject) => {
           timeoutId = setTimeout(() => {
             const timeoutErr: any = new Error('Tiempo de espera agotado (5s)');
@@ -245,6 +349,13 @@ export const MembersModal: React.FC<MembersModalProps> = ({
           }, 5000);
         })
       ]);
+      if (isStagingEnv && freshToken) {
+        markHistoricalMemberInviteMaterialized({
+          uid: currentUserId || currentComplex?.ownerUid,
+          complexId,
+          token: freshToken,
+        });
+      }
       setLocalToken(freshToken);
       setInviteToken(freshToken);
       setInviteEnabled(true);
@@ -420,7 +531,7 @@ export const MembersModal: React.FC<MembersModalProps> = ({
               {/* Switch Toggle */}
               <button
                 type="button"
-                disabled={!isOwner || isUpdatingInvite}
+                disabled={!isOwner || isUpdatingInvite || loadingInviteSettings}
                 onClick={handleToggleInvite}
                 className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-50 ${
                   inviteEnabled ? 'bg-[#129D44]' : 'bg-gray-300 dark:bg-slate-700'
@@ -473,7 +584,7 @@ export const MembersModal: React.FC<MembersModalProps> = ({
                   {isOwner && (
                     <button
                       type="button"
-                      disabled={isUpdatingInvite}
+                      disabled={isUpdatingInvite || loadingInviteSettings}
                       onClick={handleResetToken}
                       className="text-[11px] text-gray-400 hover:text-red-500 transition-colors flex items-center gap-1 cursor-pointer font-medium"
                       title="Invalidar enlace actual y generar uno nuevo"
@@ -486,7 +597,9 @@ export const MembersModal: React.FC<MembersModalProps> = ({
               </div>
             ) : (
               <p className="text-[11px] text-gray-400 dark:text-slate-500 italic pt-1">
-                El enlace de invitación está pausado. Activá el interruptor para permitir que nuevos miembros se unan.
+                {loadingInviteSettings
+                  ? 'Cargando estado del enlace de invitación...'
+                  : 'El enlace de invitación está pausado. Activá el interruptor para permitir que nuevos miembros se unan.'}
               </p>
             )}
 

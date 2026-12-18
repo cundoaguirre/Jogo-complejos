@@ -4,7 +4,12 @@ import {
   runTransaction as firestoreRunTransaction,
   serverTimestamp as firestoreServerTimestamp,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { db, FIREBASE_ENVIRONMENT } from './firebase';
+import {
+  COMPLEX_PRIVATE_OWNER_DOC_ID,
+  COMPLEX_PRIVATE_SUBCOLLECTION,
+  mergeOwnerPrivateWithLegacyComplex,
+} from './complexPrivateData';
 import { bumpCatalogsCacheEpoch, patchComplejoDocInCache } from './catalogs/catalogCache';
 import {
   arePhonesEquivalent,
@@ -153,13 +158,20 @@ export function getLegacyPhoneReviewState(params: {
   isOwner: boolean;
   isStaff: boolean;
   complexDoc: Record<string, any> | null | undefined;
+  privateOwnerDoc?: Record<string, any> | null | undefined;
   collaboratorDoc: CollaboratorProfile | Record<string, any> | null | undefined;
 }): LegacyPhoneReviewState {
   const complexContext = extractComplexPhoneContext(params.complexDoc);
+  const mergedOwnerView = mergeOwnerPrivateWithLegacyComplex(
+    params.privateOwnerDoc,
+    params.complexDoc
+  );
   const complexPhone = String(params.complexDoc?.phone || '').trim();
-  const ownerPhone = String(params.complexDoc?.ownerPhone || '').trim();
+  const ownerPhone = String(mergedOwnerView.ownerPhone || '').trim();
   const collaboratorPhone = String(params.collaboratorDoc?.phone || '').trim();
-  const reviewStatus = normalizeLegacyPhoneReviewStatus(params.complexDoc?.legacyPhoneReviewStatus);
+  const reviewStatus = normalizeLegacyPhoneReviewStatus(
+    mergedOwnerView.legacyPhoneReviewStatus
+  );
   const isOwnerEligible = Boolean(params.isOwner && !params.isStaff && params.complexDoc);
 
   const needsComplexPhoneReview = isOwnerEligible && complexPhone.length > 0 && reviewStatus === null;
@@ -442,10 +454,13 @@ export async function resolveLegacyComplexPhoneAtomic(
   options?: {
     firestore?: LegacyPhoneResolutionFirestoreAdapter;
     skipCachePatch?: boolean;
+    environment?: 'staging' | 'production';
   }
 ): Promise<ResolveLegacyPhoneResult> {
   const uid = String(request.user?.uid || '').trim();
   const complexId = String(request.complexId || '').trim();
+  const effectiveEnv = options?.environment ?? FIREBASE_ENVIRONMENT;
+  const isStagingEnv = effectiveEnv === 'staging';
   if (!uid) {
     throw new LegacyPhoneResolutionError('unauthenticated', 'Sesión requerida para completar esta acción.');
   }
@@ -475,11 +490,18 @@ export async function resolveLegacyComplexPhoneAtomic(
     const complexRef = fs.docRef('complejos', complexId);
     const memberRef = fs.docRef('complejos', complexId, 'members', uid);
     const collabRef = fs.docRef('collaborators', uid);
+    const privateOwnerRef = fs.docRef(
+      'complejos',
+      complexId,
+      COMPLEX_PRIVATE_SUBCOLLECTION,
+      COMPLEX_PRIVATE_OWNER_DOC_ID
+    );
 
-    const [complexSnap, memberSnap, collabSnap] = await Promise.all([
+    const [complexSnap, memberSnap, collabSnap, privateOwnerSnap] = await Promise.all([
       tx.get(complexRef),
       tx.get(memberRef),
       tx.get(collabRef),
+      tx.get(privateOwnerRef),
     ]);
 
     if (!complexSnap.exists()) {
@@ -490,6 +512,7 @@ export async function resolveLegacyComplexPhoneAtomic(
     const memberData = memberSnap.exists() ? memberSnap.data() || {} : null;
     const collabExists = collabSnap.exists();
     const collabData = collabExists ? collabSnap.data() || {} : null;
+    const privateOwnerData = privateOwnerSnap.exists() ? privateOwnerSnap.data() || {} : null;
 
     const isOwnerInComplex =
       complexData.ownerUid === uid || memberData?.role === 'owner';
@@ -514,11 +537,14 @@ export async function resolveLegacyComplexPhoneAtomic(
       );
     }
 
+    const mergedOwnerView = mergeOwnerPrivateWithLegacyComplex(privateOwnerData, complexData);
     const complexContext = extractComplexPhoneContext(complexData);
     const liveComplexPhone = String(complexData.phone || '').trim();
-    const liveOwnerPhone = String(complexData.ownerPhone || '').trim();
+    const liveOwnerPhone = String(mergedOwnerView.ownerPhone || '').trim();
     const liveCollabPhone = String(collabData?.phone || '').trim();
-    const liveReviewStatus = normalizeLegacyPhoneReviewStatus(complexData.legacyPhoneReviewStatus);
+    const liveReviewStatus = normalizeLegacyPhoneReviewStatus(
+      mergedOwnerView.legacyPhoneReviewStatus
+    );
     const expectedComplexPhone = String(request.expectedState.complexPhone || '').trim();
     const expectedOwnerPhone = String(request.expectedState.ownerPhone || '').trim();
     const expectedCollabPhone = String(request.expectedState.collaboratorPhone || '').trim();
@@ -562,9 +588,11 @@ export async function resolveLegacyComplexPhoneAtomic(
           })
         : true;
 
+    const hasLegacyOwnerPhoneOnComplex = 'ownerPhone' in complexData;
+    const hasPrivateOwnerPhone = Boolean(privateOwnerData && 'ownerPhone' in privateOwnerData);
     const isOwnerSatisfied =
       ownerPhoneDecision === 'none' ||
-      (!('ownerPhone' in complexData) && liveOwnerPhone === '' && ownerTargetSatisfied);
+      (!hasLegacyOwnerPhoneOnComplex && !hasPrivateOwnerPhone && liveOwnerPhone === '' && ownerTargetSatisfied);
 
     if (isCommercialSatisfied && isOwnerSatisfied) {
       return {
@@ -592,9 +620,8 @@ export async function resolveLegacyComplexPhoneAtomic(
     }
     let workingPersonalPhone = liveCollabPhone;
     let nextPersonalPhoneToWrite: string | null = null;
-    const complexPatch: Record<string, any> = {
-      updatedAt: fs.serverTimestamp(),
-    };
+    const complexPatch: Record<string, any> = {};
+    const privateOwnerPatch: Record<string, any> = {};
     const nextCachePatch: Record<string, any> = {
       updatedAt: new Date().toISOString(),
     };
@@ -603,6 +630,22 @@ export async function resolveLegacyComplexPhoneAtomic(
     let resultingComplexPhone = liveComplexPhone;
     let complexPhoneCleared = false;
     let ownerPhoneCleared = false;
+
+    const writeReviewMetadata = (status: LegacyPhoneReviewStatus) => {
+      resultingReviewStatus = status;
+      if (isStagingEnv) {
+        privateOwnerPatch.legacyPhoneReviewStatus = status;
+        privateOwnerPatch.legacyPhoneReviewedAt = fs.serverTimestamp();
+        privateOwnerPatch.legacyPhoneReviewedByUid = uid;
+      } else {
+        complexPatch.legacyPhoneReviewStatus = status;
+        complexPatch.legacyPhoneReviewedAt = fs.serverTimestamp();
+        complexPatch.legacyPhoneReviewedByUid = uid;
+        nextCachePatch.legacyPhoneReviewStatus = status;
+        nextCachePatch.legacyPhoneReviewedAt = new Date().toISOString();
+        nextCachePatch.legacyPhoneReviewedByUid = uid;
+      }
+    };
 
     if (commercialDecision !== 'none') {
       if (!liveComplexPhone) {
@@ -613,13 +656,7 @@ export async function resolveLegacyComplexPhoneAtomic(
       }
 
       if (commercialDecision === 'confirm_commercial') {
-        resultingReviewStatus = 'confirmed_commercial';
-        complexPatch.legacyPhoneReviewStatus = 'confirmed_commercial';
-        complexPatch.legacyPhoneReviewedAt = fs.serverTimestamp();
-        complexPatch.legacyPhoneReviewedByUid = uid;
-        nextCachePatch.legacyPhoneReviewStatus = 'confirmed_commercial';
-        nextCachePatch.legacyPhoneReviewedAt = new Date().toISOString();
-        nextCachePatch.legacyPhoneReviewedByUid = uid;
+        writeReviewMetadata('confirmed_commercial');
       } else if (commercialDecision === 'move_to_personal_and_clear') {
         const resolved = resolvePersonalTargetPhoneForWrite({
           choice: request.commercialPersonalResolution,
@@ -638,17 +675,11 @@ export async function resolveLegacyComplexPhoneAtomic(
           nextPersonalPhoneToWrite = resolved.nextPhoneToWrite;
           workingPersonalPhone = resolved.nextPhoneToWrite;
         }
-        resultingReviewStatus = 'moved_to_personal_cleared';
         resultingComplexPhone = '';
         complexPhoneCleared = true;
         complexPatch.phone = fs.deleteField();
-        complexPatch.legacyPhoneReviewStatus = 'moved_to_personal_cleared';
-        complexPatch.legacyPhoneReviewedAt = fs.serverTimestamp();
-        complexPatch.legacyPhoneReviewedByUid = uid;
         nextDeleteFields.push('phone');
-        nextCachePatch.legacyPhoneReviewStatus = 'moved_to_personal_cleared';
-        nextCachePatch.legacyPhoneReviewedAt = new Date().toISOString();
-        nextCachePatch.legacyPhoneReviewedByUid = uid;
+        writeReviewMetadata('moved_to_personal_cleared');
       } else if (commercialDecision === 'share_explicit') {
         const resolved = resolvePersonalTargetPhoneForWrite({
           choice: request.commercialPersonalResolution,
@@ -667,13 +698,7 @@ export async function resolveLegacyComplexPhoneAtomic(
           nextPersonalPhoneToWrite = resolved.nextPhoneToWrite;
           workingPersonalPhone = resolved.nextPhoneToWrite;
         }
-        resultingReviewStatus = 'shared_explicit';
-        complexPatch.legacyPhoneReviewStatus = 'shared_explicit';
-        complexPatch.legacyPhoneReviewedAt = fs.serverTimestamp();
-        complexPatch.legacyPhoneReviewedByUid = uid;
-        nextCachePatch.legacyPhoneReviewStatus = 'shared_explicit';
-        nextCachePatch.legacyPhoneReviewedAt = new Date().toISOString();
-        nextCachePatch.legacyPhoneReviewedByUid = uid;
+        writeReviewMetadata('shared_explicit');
       }
     }
 
@@ -702,7 +727,12 @@ export async function resolveLegacyComplexPhoneAtomic(
         workingPersonalPhone = resolvedOwner.nextPhoneToWrite;
       }
       ownerPhoneCleared = true;
-      complexPatch.ownerPhone = fs.deleteField();
+      if (hasLegacyOwnerPhoneOnComplex) {
+        complexPatch.ownerPhone = fs.deleteField();
+      }
+      if (isStagingEnv && hasPrivateOwnerPhone) {
+        privateOwnerPatch.ownerPhone = fs.deleteField();
+      }
       nextDeleteFields.push('ownerPhone');
     }
 
@@ -717,9 +747,20 @@ export async function resolveLegacyComplexPhoneAtomic(
       tx.update(collabRef, collabPatch);
     }
 
-    tx.update(complexRef, complexPatch);
+    if (Object.keys(complexPatch).length > 0) {
+      complexPatch.updatedAt = fs.serverTimestamp();
+      tx.update(complexRef, complexPatch);
+    }
 
-    cachePatchPayload = nextCachePatch;
+    if (isStagingEnv && Object.keys(privateOwnerPatch).length > 0) {
+      privateOwnerPatch.complexId = complexId;
+      privateOwnerPatch.ownerUid = String(complexData.ownerUid || uid);
+      privateOwnerPatch.updatedAt = fs.serverTimestamp();
+      tx.set(privateOwnerRef, privateOwnerPatch, { merge: true });
+    }
+
+    cachePatchPayload =
+      nextDeleteFields.length > 0 || Object.keys(complexPatch).length > 0 ? nextCachePatch : null;
     cacheDeleteFields = nextDeleteFields;
 
     return {

@@ -146,11 +146,13 @@ export interface CatalogSubscriptionAdapter {
 
 export interface CatalogMutationAdapter {
   queryAdapter: CatalogQueryAdapter;
+  environment?: 'staging' | 'production';
   getCurrentAuthUid?(): string | null;
   serverTimestamp(): unknown;
   deleteField?(): unknown;
   generateId?(prefix: string): string;
   setComplejoMerge(complexId: string, payload: Record<string, any>): Promise<void>;
+  setComplexPrivateOwnerMerge?(complexId: string, payload: Record<string, any>): Promise<void>;
   updateComplejoFields(complexId: string, patch: Record<string, any>): Promise<void>;
   fetchProductDoc(productId: string): Promise<CatalogRawRecord | null>;
   setProductDocMerge(productId: string, payload: Record<string, any>): Promise<void>;

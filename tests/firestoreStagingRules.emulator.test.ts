@@ -26,6 +26,7 @@ import {
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
   setLogLevel,
 } from 'firebase/firestore';
 import {
@@ -33,6 +34,11 @@ import {
   type ComplexOnboardingInput,
   type SelfServiceOnboardingTxLike,
 } from '../src/lib/complexOnboarding';
+import {
+  materializeHistoricalMemberInviteIfNeeded,
+  resetHistoricalInviteMaterializationCache,
+  type MemberInviteMaterializeAdapter,
+} from '../src/lib/complexPrivateData';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 const STAGING_RULES_PATH = path.join(ROOT_DIR, 'firestore.staging.rules');
@@ -84,7 +90,7 @@ async function seedDocs(entries: Array<[string, Record<string, any>]>) {
 function buildValidSelfServiceComplexData(
   complexId: string,
   ownerUid: string,
-  ownerEmail: string,
+  _ownerEmail: string,
   overrides: Record<string, any> = {}
 ): Record<string, any> {
   const validEnd = Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000);
@@ -94,13 +100,29 @@ function buildValidSelfServiceComplexData(
     address: 'Av. Colón 900',
     timeZone: 'America/Argentina/Cordoba',
     ownerUid,
-    ownerEmail,
     isActivated: true,
     activatedAt: null,
     clientStatus: 'trial',
     onboardingSource: 'self_service',
     trialStartedAt: serverTimestamp(),
     trialEndsAt: validEnd,
+    ...overrides,
+  };
+}
+
+function buildValidPrivateOwnerData(
+  complexId: string,
+  ownerUid: string,
+  ownerEmail: string,
+  overrides: Record<string, any> = {}
+): Record<string, any> {
+  return {
+    complexId,
+    ownerUid,
+    ownerEmail,
+    ownerName: 'Owner Staging',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
     ...overrides,
   };
 }
@@ -338,7 +360,7 @@ test('5. Provisión normal de sandbox Staging sin onboardingSource self_service 
     })
     .firestore();
 
-  // Simula ensureStagingSandboxComplex: sin ownerPhone, sin activatedAt, sin onboardingSource y clientStatus: 'active'
+  // Simula ensureStagingSandboxComplex: sin ownerEmail en complejos/{cid}, guardado en private/owner y clientStatus: 'active'
   await assertSucceeds(
     runTransaction(testerDb, async (tx) => {
       tx.set(doc(testerDb, `complejos/${sandboxComplexId}`), {
@@ -349,13 +371,16 @@ test('5. Provisión normal de sandbox Staging sin onboardingSource self_service 
         address: 'Complejo de pruebas — Jogo Test',
         timeZone: 'America/Argentina/Buenos_Aires',
         ownerUid: 'uid-sandbox-only',
-        ownerEmail: 'sandbox-only@example.com',
         isActivated: true,
         isStagingSandbox: true,
         clientStatus: 'active',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      tx.set(
+        doc(testerDb, `complejos/${sandboxComplexId}/private/owner`),
+        buildValidPrivateOwnerData(sandboxComplexId, 'uid-sandbox-only', 'sandbox-only@example.com')
+      );
       tx.set(doc(testerDb, `complejos/${sandboxComplexId}/members/uid-sandbox-only`), {
         uid: 'uid-sandbox-only',
         email: 'sandbox-only@example.com',
@@ -367,6 +392,8 @@ test('5. Provisión normal de sandbox Staging sin onboardingSource self_service 
       tx.set(doc(testerDb, 'collaborators/uid-sandbox-only'), {
         uid: 'uid-sandbox-only',
         email: 'sandbox-only@example.com',
+        firstName: 'Sandbox',
+        lastName: 'Only',
         name: 'Sandbox Only',
         activeComplexId: sandboxComplexId,
         complexIds: [sandboxComplexId],
@@ -436,6 +463,10 @@ test('6. Alta autónoma self_service válida en Staging (con normalización case
         doc(testerDb, 'complejos/comp-self-staging'),
         buildValidSelfServiceComplexData('comp-self-staging', 'uid-tester', 'tester@example.com')
       );
+      tx.set(
+        doc(testerDb, 'complejos/comp-self-staging/private/owner'),
+        buildValidPrivateOwnerData('comp-self-staging', 'uid-tester', 'tester@example.com')
+      );
       tx.set(doc(testerDb, 'complejos/comp-self-staging/members/uid-tester'), {
         uid: 'uid-tester',
         role: 'owner',
@@ -468,7 +499,7 @@ test('6. Alta autónoma self_service válida en Staging (con normalización case
   );
 });
 
-test('7. Validaciones estrictas de campos en self_service rechazan payload incompleto, correo ajeno o activatedAt no nulo', async () => {
+test('7. Validaciones estrictas de campos en self_service rechazan payload incompleto, correo ajeno o PII en complejos/{cid}', async () => {
   await seedDocs([
     [
       'staging_testers/uid-fields',
@@ -483,27 +514,36 @@ test('7. Validaciones estrictas de campos en self_service rechazan payload incom
     })
     .firestore();
 
-  const invalidFieldMutations: Array<[string, Record<string, any>]> = [
-    ['id != complexId', { id: 'otro-id' }],
-    ['ownerUid != auth.uid', { ownerUid: 'uid-otro' }],
-    ['ownerEmail distinto del token', { ownerEmail: 'otro@example.com' }],
-    ['name < 2 chars', { name: 'A' }],
-    ['address < 3 chars', { address: 'AB' }],
-    ['timeZone vacío', { timeZone: '' }],
-    ['ownerPhone en complejos self_service prohibido', { ownerPhone: '+5493515551122' }],
-    ['activatedAt no nulo', { activatedAt: serverTimestamp() }],
-    ['isActivated false', { isActivated: false }],
+  const invalidFieldMutations: Array<{
+    label: string;
+    complexPatch?: Record<string, any>;
+    privatePatch?: Record<string, any>;
+  }> = [
+    { label: 'id != complexId', complexPatch: { id: 'otro-id' } },
+    { label: 'ownerUid != auth.uid', complexPatch: { ownerUid: 'uid-otro' } },
+    { label: 'ownerEmail distinto del token en private/owner', privatePatch: { ownerEmail: 'otro@example.com' } },
+    { label: 'ownerEmail en complejos self_service prohibido', complexPatch: { ownerEmail: 'fields@example.com' } },
+    { label: 'name < 2 chars', complexPatch: { name: 'A' } },
+    { label: 'address < 3 chars', complexPatch: { address: 'AB' } },
+    { label: 'timeZone vacío', complexPatch: { timeZone: '' } },
+    { label: 'ownerPhone en complejos self_service prohibido', complexPatch: { ownerPhone: '+5493515551122' } },
+    { label: 'activatedAt no nulo', complexPatch: { activatedAt: serverTimestamp() } },
+    { label: 'isActivated false', complexPatch: { isActivated: false } },
   ];
 
   for (let i = 0; i < invalidFieldMutations.length; i += 1) {
-    const [label, patch] = invalidFieldMutations[i];
+    const { label, complexPatch, privatePatch } = invalidFieldMutations[i];
     const cid = `comp-invalid-field-${i}`;
     try {
       await assertFails(
         runTransaction(testerDb, async (tx) => {
           tx.set(
             doc(testerDb, `complejos/${cid}`),
-            buildValidSelfServiceComplexData(cid, 'uid-fields', 'fields@example.com', patch)
+            buildValidSelfServiceComplexData(cid, 'uid-fields', 'fields@example.com', complexPatch || {})
+          );
+          tx.set(
+            doc(testerDb, `complejos/${cid}/private/owner`),
+            buildValidPrivateOwnerData(cid, 'uid-fields', 'fields@example.com', privatePatch || {})
           );
           tx.set(doc(testerDb, `complejos/${cid}/members/uid-fields`), {
             uid: 'uid-fields',
@@ -534,6 +574,10 @@ test('7. Validaciones estrictas de campos en self_service rechazan payload incom
       tx.set(
         doc(testerDb, 'complejos/comp-missing-colab-phone'),
         buildValidSelfServiceComplexData('comp-missing-colab-phone', 'uid-fields', 'fields@example.com')
+      );
+      tx.set(
+        doc(testerDb, 'complejos/comp-missing-colab-phone/private/owner'),
+        buildValidPrivateOwnerData('comp-missing-colab-phone', 'uid-fields', 'fields@example.com')
       );
       tx.set(doc(testerDb, 'complejos/comp-missing-colab-phone/members/uid-fields'), {
         uid: 'uid-fields',
@@ -590,6 +634,10 @@ test('8. Validación estricta del período de prueba de 7 días y clientStatus t
           tx.set(
             doc(testerDb, `complejos/${cid}`),
             buildValidSelfServiceComplexData(cid, 'uid-trial', 'trial@example.com', patch)
+          );
+          tx.set(
+            doc(testerDb, `complejos/${cid}/private/owner`),
+            buildValidPrivateOwnerData(cid, 'uid-trial', 'trial@example.com')
           );
           tx.set(doc(testerDb, `complejos/${cid}/members/uid-trial`), {
             uid: 'uid-trial',
@@ -953,6 +1001,10 @@ test('12. Unicidad de onboarding (1 por cuenta) e inmutabilidad de campos selfSe
         doc(testerDb, 'complejos/comp-uniq-1'),
         buildValidSelfServiceComplexData('comp-uniq-1', 'uid-uniq', 'uniq@example.com')
       );
+      tx.set(
+        doc(testerDb, 'complejos/comp-uniq-1/private/owner'),
+        buildValidPrivateOwnerData('comp-uniq-1', 'uid-uniq', 'uniq@example.com')
+      );
       tx.set(doc(testerDb, 'complejos/comp-uniq-1/members/uid-uniq'), {
         uid: 'uid-uniq',
         role: 'owner',
@@ -979,6 +1031,10 @@ test('12. Unicidad de onboarding (1 por cuenta) e inmutabilidad de campos selfSe
       tx.set(
         doc(testerDb, 'complejos/comp-uniq-2'),
         buildValidSelfServiceComplexData('comp-uniq-2', 'uid-uniq', 'uniq@example.com')
+      );
+      tx.set(
+        doc(testerDb, 'complejos/comp-uniq-2/private/owner'),
+        buildValidPrivateOwnerData('comp-uniq-2', 'uid-uniq', 'uniq@example.com')
       );
       tx.set(doc(testerDb, 'complejos/comp-uniq-2/members/uid-uniq'), {
         uid: 'uid-uniq',
@@ -1324,6 +1380,34 @@ function loadClientInvitationsForStagingEmulatorDb(emulatorDb: any) {
         FIREBASE_ENVIRONMENT: 'staging',
       };
     }
+    if (specifier === './complexPrivateData' || specifier.endsWith('/complexPrivateData')) {
+      const privPath = path.join(ROOT_DIR, 'src', 'lib', 'complexPrivateData.ts');
+      const privSource = fs
+        .readFileSync(privPath, 'utf8')
+        .replace(/\(import\.meta as any\)/g, '({ env: {} })')
+        .replace(/import\.meta/g, '({ env: {} })');
+      const privTranspiled = ts.transpileModule(privSource, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          esModuleInterop: true,
+          allowSyntheticDefaultImports: true,
+        },
+        fileName: privPath,
+      });
+      const privMod = { exports: {} as any };
+      new vm.Script(
+        `(function (exports, require, module, __filename, __dirname) {\n${privTranspiled.outputText}\n})`,
+        { filename: privPath }
+      ).runInThisContext()(
+        privMod.exports,
+        customRequire,
+        privMod,
+        privPath,
+        path.dirname(privPath)
+      );
+      return privMod.exports;
+    }
     return nodeRequire(specifier);
   };
 
@@ -1338,6 +1422,16 @@ function loadClientInvitationsForStagingEmulatorDb(emulatorDb: any) {
     path.dirname(invitationsPath)
   );
   return mod.exports as {
+    validateSaasInvitation: (
+      token: string
+    ) => Promise<{
+      valid: boolean;
+      reason?: string;
+      complexId?: string;
+      complexName?: string;
+      errorMessage?: string;
+      isMemberInvite?: boolean;
+    }>;
     claimSaasInvitation: (
       token: string,
       user: any,
@@ -1363,8 +1457,15 @@ test('16. Onboarding atómico de empleados en Staging: member-invite con staging
         name: 'Complejo Staging Equipo',
         ownerUid: 'uid-owner-stg',
         clientStatus: 'paused',
-        memberInviteEnabled: true,
-        memberInviteToken: 'tok_stg_team_1',
+      },
+    ],
+    [
+      'complejos/comp-stg-team/member_invite_tokens/tok_stg_team_1',
+      {
+        complexId: 'comp-stg-team',
+        token: 'tok_stg_team_1',
+        enabled: true,
+        complexName: 'Complejo Staging Equipo',
       },
     ],
     [
@@ -1578,7 +1679,7 @@ test('17 (3A.1). Privacidad de colaboradores y auto-edición segura de collabora
   assert.equal(updatedStaff?.uid, 'uid-staff-priv');
 });
 
-test('18 (3A.2). Reglas Staging: gobernanza de ownerPhone, legacyPhoneReviewStatus, limpieza atómica del propietario y bloqueo a Manager/Staff', async () => {
+test('18 (3A.2 -> Fase 1). Reglas Staging: gobernanza de legacyPhoneReviewStatus y ownerPhone aislada en private/owner, bloqueo en complejos/{cid} y bloqueo a Manager/Staff', async () => {
   await seedDocs([
     [
       'staging_testers/uid-owner-3a2',
@@ -1601,6 +1702,15 @@ test('18 (3A.2). Reglas Staging: gobernanza de ownerPhone, legacyPhoneReviewStat
         isActivated: true,
         clientStatus: 'active',
         phone: '+59899111222',
+        ownerPhone: '+59899111222',
+      },
+    ],
+    [
+      'complejos/comp-3a2/private/owner',
+      {
+        complexId: 'comp-3a2',
+        ownerUid: 'uid-owner-3a2',
+        ownerEmail: 'owner.3a2@example.com',
         ownerPhone: '+59899111222',
       },
     ],
@@ -1661,20 +1771,21 @@ test('18 (3A.2). Reglas Staging: gobernanza de ownerPhone, legacyPhoneReviewStat
     .authenticatedContext('uid-staff-3a2', { email: 'staff.3a2@example.com', email_verified: true })
     .firestore();
 
-  // Manager NO puede modificar ni eliminar ownerPhone ni legacyPhoneReviewStatus
+  // Manager NO puede leer/escribir private/owner ni modificar ownerPhone o campos privados en complejos
+  await assertFails(getDoc(doc(mgrDb, 'complejos/comp-3a2/private/owner')));
   await assertFails(
     updateDoc(doc(mgrDb, 'complejos/comp-3a2'), {
       ownerPhone: deleteField(),
     })
   );
   await assertFails(
-    updateDoc(doc(mgrDb, 'complejos/comp-3a2'), {
+    updateDoc(doc(mgrDb, 'complejos/comp-3a2/private/owner'), {
       legacyPhoneReviewStatus: 'confirmed_commercial',
       legacyPhoneReviewedByUid: 'uid-mgr-3a2',
       legacyPhoneReviewedAt: serverTimestamp(),
     })
   );
-  // Manager SÍ puede editar campos operativos normales como address sin tocar ownerPhone ni reviewStatus
+  // Manager SÍ puede editar campos operativos normales como address sin tocar privados
   await assertSucceeds(
     updateDoc(doc(mgrDb, 'complejos/comp-3a2'), {
       address: 'Av. Nueva 456',
@@ -1682,20 +1793,16 @@ test('18 (3A.2). Reglas Staging: gobernanza de ownerPhone, legacyPhoneReviewStat
     })
   );
 
-  // Staff NO puede editar campos institucionales ni teléfonos de terceros
+  // Staff NO puede editar complejos, leer private/owner ni leer otros colaboradores
+  await assertFails(getDoc(doc(staffDb, 'complejos/comp-3a2/private/owner')));
   await assertFails(
     updateDoc(doc(staffDb, 'complejos/comp-3a2'), {
       phone: '+59829000000',
     })
   );
-  await assertFails(
-    updateDoc(doc(staffDb, 'complejos/comp-3a2'), {
-      ownerPhone: deleteField(),
-    })
-  );
   await assertFails(getDoc(doc(staffDb, 'collaborators/uid-owner-3a2')));
 
-  // Manager y Staff SÍ pueden editar su propio teléfono personal
+  // Manager y Staff SÍ pueden editar su propio perfil personal (incluyendo teléfono)
   await assertSucceeds(
     updateDoc(doc(mgrDb, 'collaborators/uid-mgr-3a2'), {
       phone: '+59898111222',
@@ -1709,82 +1816,70 @@ test('18 (3A.2). Reglas Staging: gobernanza de ownerPhone, legacyPhoneReviewStat
     })
   );
 
-  // Pruebas negativas de coherencia de metadatos (Owner tampoco puede dejar metadatos inconsistentes)
-  // 1. Actualizar únicamente el estado
+  // En Staging tampoco el Owner puede escribir metadatos privados/revisión en complejos/{cid}
   await assertFails(
     updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
       legacyPhoneReviewStatus: 'confirmed_commercial',
-    })
-  );
-  // 2. Actualizar estado y omitir UID
-  await assertFails(
-    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
-      legacyPhoneReviewStatus: 'confirmed_commercial',
-      legacyPhoneReviewedAt: serverTimestamp(),
-    })
-  );
-  // 3. Actualizar estado y omitir timestamp
-  await assertFails(
-    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
-      legacyPhoneReviewStatus: 'confirmed_commercial',
-      legacyPhoneReviewedByUid: 'uid-owner-3a2',
-    })
-  );
-  // 4. Enviar UID de otro usuario
-  await assertFails(
-    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
-      legacyPhoneReviewStatus: 'confirmed_commercial',
-      legacyPhoneReviewedByUid: 'uid-mgr-3a2',
-      legacyPhoneReviewedAt: serverTimestamp(),
-    })
-  );
-  // 5. Enviar timestamp incorrecto (fijo en el pasado / distinto de request.time)
-  await assertFails(
-    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
-      legacyPhoneReviewStatus: 'confirmed_commercial',
-      legacyPhoneReviewedByUid: 'uid-owner-3a2',
-      legacyPhoneReviewedAt: Timestamp.fromMillis(Date.UTC(2025, 0, 1)),
-    })
-  );
-  // Estado fuera del enum y reescritura de ownerPhone también deben fallar
-  await assertFails(
-    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
-      ownerPhone: '+59899000000',
-    })
-  );
-  await assertFails(
-    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
-      legacyPhoneReviewStatus: 'invalid_status',
       legacyPhoneReviewedByUid: 'uid-owner-3a2',
       legacyPhoneReviewedAt: serverTimestamp(),
     })
   );
 
-  // Operaciones legítimas de resolución (las 3 variantes + coherencia tras transición)
-  // Op 1: confirmed_commercial
-  await assertSucceeds(
+  // Pruebas negativas de coherencia de metadatos sobre private/owner
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2/private/owner'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2/private/owner'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+      legacyPhoneReviewedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2/private/owner'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+      legacyPhoneReviewedByUid: 'uid-owner-3a2',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2/private/owner'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+      legacyPhoneReviewedByUid: 'uid-mgr-3a2',
+      legacyPhoneReviewedAt: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2/private/owner'), {
+      legacyPhoneReviewStatus: 'confirmed_commercial',
+      legacyPhoneReviewedByUid: 'uid-owner-3a2',
+      legacyPhoneReviewedAt: Timestamp.fromMillis(Date.UTC(2025, 0, 1)),
+    })
+  );
+  await assertFails(
     updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
+      ownerPhone: '+59899000000',
+    })
+  );
+
+  // Operaciones legítimas de resolución sobre private/owner + limpieza en complejos/{cid}
+  await assertSucceeds(
+    updateDoc(doc(ownerDb, 'complejos/comp-3a2/private/owner'), {
       legacyPhoneReviewStatus: 'confirmed_commercial',
       legacyPhoneReviewedByUid: 'uid-owner-3a2',
       legacyPhoneReviewedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     })
   );
-  // Tras una revisión previa, un intento parcial que cambie el estado sin timestamp fresco o UID debe seguir fallando
-  await assertFails(
-    updateDoc(doc(ownerDb, 'complejos/comp-3a2'), {
-      legacyPhoneReviewStatus: 'shared_explicit',
-    })
-  );
 
-  // Op 2: shared_explicit (guarda personal y confirma compartido con metadatos completos)
   await assertSucceeds(
     runTransaction(ownerDb, async (tx) => {
       tx.update(doc(ownerDb, 'collaborators/uid-owner-3a2'), {
         phone: '+59899111222',
         updatedAt: serverTimestamp(),
       });
-      tx.update(doc(ownerDb, 'complejos/comp-3a2'), {
+      tx.update(doc(ownerDb, 'complejos/comp-3a2/private/owner'), {
         legacyPhoneReviewStatus: 'shared_explicit',
         legacyPhoneReviewedAt: serverTimestamp(),
         legacyPhoneReviewedByUid: 'uid-owner-3a2',
@@ -1793,7 +1888,6 @@ test('18 (3A.2). Reglas Staging: gobernanza de ownerPhone, legacyPhoneReviewStat
     })
   );
 
-  // Op 3: moved_to_personal_cleared (elimina ownerPhone + phone vía deleteField() atómicamente)
   await assertSucceeds(
     runTransaction(ownerDb, async (tx) => {
       tx.update(doc(ownerDb, 'collaborators/uid-owner-3a2'), {
@@ -1802,6 +1896,10 @@ test('18 (3A.2). Reglas Staging: gobernanza de ownerPhone, legacyPhoneReviewStat
       });
       tx.update(doc(ownerDb, 'complejos/comp-3a2'), {
         phone: deleteField(),
+        ownerPhone: deleteField(),
+        updatedAt: serverTimestamp(),
+      });
+      tx.update(doc(ownerDb, 'complejos/comp-3a2/private/owner'), {
         ownerPhone: deleteField(),
         legacyPhoneReviewStatus: 'moved_to_personal_cleared',
         legacyPhoneReviewedAt: serverTimestamp(),
@@ -1812,14 +1910,16 @@ test('18 (3A.2). Reglas Staging: gobernanza de ownerPhone, legacyPhoneReviewStat
   );
 
   const compAfter = (await getDoc(doc(ownerDb, 'complejos/comp-3a2'))).data();
+  const privAfter = (await getDoc(doc(ownerDb, 'complejos/comp-3a2/private/owner'))).data();
   const ownerAfter = (await getDoc(doc(ownerDb, 'collaborators/uid-owner-3a2'))).data();
   assert.equal(ownerAfter?.phone, '+59899111222');
   assert.equal('phone' in (compAfter || {}), false);
   assert.equal('ownerPhone' in (compAfter || {}), false);
-  assert.equal(compAfter?.legacyPhoneReviewStatus, 'moved_to_personal_cleared');
+  assert.equal('ownerPhone' in (privAfter || {}), false);
+  assert.equal(privAfter?.legacyPhoneReviewStatus, 'moved_to_personal_cleared');
 });
 
-test('19. Privacidad de miembros y reglas Staging endurecidas: aislamiento de members, complejos, saasInvitations y allowlist de collaborators', async () => {
+test('19. Privacidad Fase 1 Staging: aislamiento private/owner, cierre de fuga en complejos/{cid}, member_invite_tokens y auto-edición segura de members/collaborators', async () => {
   await seedDocs([
     [
       'staging_testers/uid-owner-p19',
@@ -1843,11 +1943,31 @@ test('19. Privacidad de miembros y reglas Staging endurecidas: aislamiento de me
         id: 'comp-p19',
         name: 'Club Privado 19',
         ownerUid: 'uid-owner-p19',
-        ownerEmail: 'owner.p19@example.com',
         isActivated: true,
         clientStatus: 'active',
-        memberInviteEnabled: false,
+        memberInviteEnabled: true,
         memberInviteToken: 'secret-tok-19',
+      },
+    ],
+    [
+      'complejos/comp-p19/private/owner',
+      {
+        complexId: 'comp-p19',
+        ownerUid: 'uid-owner-p19',
+        ownerEmail: 'owner.p19@example.com',
+        ownerName: 'Dueño Secreto',
+        ownerPhone: '+59899000111',
+        memberInviteEnabled: true,
+        memberInviteToken: 'tok-p19',
+      },
+    ],
+    [
+      'complejos/comp-p19/member_invite_tokens/tok-p19',
+      {
+        complexId: 'comp-p19',
+        token: 'tok-p19',
+        enabled: true,
+        complexName: 'Club Privado 19',
       },
     ],
     [
@@ -1860,7 +1980,7 @@ test('19. Privacidad de miembros y reglas Staging endurecidas: aislamiento de me
     ],
     [
       'complejos/comp-p19/members/uid-staff-p19',
-      { uid: 'uid-staff-p19', email: 'staff.p19@example.com', role: 'staff' },
+      { uid: 'uid-staff-p19', email: 'staff.p19@example.com', displayName: 'Lucía Pérez', role: 'staff' },
     ],
     [
       'collaborators/uid-owner-p19',
@@ -1919,22 +2039,49 @@ test('19. Privacidad de miembros y reglas Staging endurecidas: aislamiento de me
   await assertFails(getDocs(collection(mgrDb, 'complejos/comp-p19/members')));
   await assertSucceeds(getDocs(collection(ownerDb, 'complejos/comp-p19/members')));
 
-  // 2. Tercero ajeno no puede listar ni leer complejos ni listar saasInvitations de comp-p19
+  // 2. private/owner exclusivo para Owner: Manager, Staff y tercero bloqueados
+  await assertSucceeds(getDoc(doc(ownerDb, 'complejos/comp-p19/private/owner')));
+  await assertFails(getDoc(doc(mgrDb, 'complejos/comp-p19/private/owner')));
+  await assertFails(getDoc(doc(staffDb, 'complejos/comp-p19/private/owner')));
+  await assertFails(getDoc(doc(otherDb, 'complejos/comp-p19/private/owner')));
+
+  // 3. Cierre de fuga en complejos/{cid}: tercero ajeno NO puede hacer get ni siquiera con memberInviteEnabled: true;
+  //    en cambio SÍ puede hacer get puntual a member_invite_tokens/{token}, sin listar ni escribir
   await assertFails(getDoc(doc(otherDb, 'complejos/comp-p19')));
   await assertFails(getDocs(collection(otherDb, 'complejos')));
+  await assertSucceeds(getDoc(doc(otherDb, 'complejos/comp-p19/member_invite_tokens/tok-p19')));
+  await assertFails(getDocs(collection(otherDb, 'complejos/comp-p19/member_invite_tokens')));
+  await assertFails(
+    setDoc(doc(otherDb, 'complejos/comp-p19/member_invite_tokens/tok-p19'), {
+      complexId: 'comp-p19',
+      token: 'tok-p19',
+      enabled: false,
+    })
+  );
   await assertFails(getDocs(collection(otherDb, 'saasInvitations')));
   await assertSucceeds(
     getDocs(query(collection(ownerDb, 'saasInvitations'), where('complexId', '==', 'comp-p19')))
   );
 
-  // 3. Auto-edición estricta en collaborators/{uid}: permite campos personales autorizados y rechaza claves no permitidas
+  // 4. Auto-edición atómica de perfil personal: collaborators/{uid} + members/{uid}.displayName únicamente
   await assertSucceeds(
-    updateDoc(doc(staffDb, 'collaborators/uid-staff-p19'), {
-      firstName: 'Lucía Editada',
-      lastName: 'Pérez',
-      name: 'Lucía Editada Pérez',
-      phone: '+59894999888',
-      updatedAt: serverTimestamp(),
+    runTransaction(staffDb, async (tx) => {
+      tx.update(doc(staffDb, 'collaborators/uid-staff-p19'), {
+        firstName: 'Lucía Editada',
+        lastName: 'Pérez',
+        name: 'Lucía Editada Pérez',
+        phone: '+59894999888',
+        updatedAt: serverTimestamp(),
+      });
+      tx.update(doc(staffDb, 'complejos/comp-p19/members/uid-staff-p19'), {
+        displayName: 'Lucía Editada Pérez',
+        updatedAt: serverTimestamp(),
+      });
+    })
+  );
+  await assertFails(
+    updateDoc(doc(staffDb, 'complejos/comp-p19/members/uid-staff-p19'), {
+      role: 'owner',
     })
   );
   await assertFails(
@@ -1944,9 +2091,448 @@ test('19. Privacidad de miembros y reglas Staging endurecidas: aislamiento de me
   );
   await assertFails(
     updateDoc(doc(staffDb, 'collaborators/uid-staff-p19'), {
+      phone: '',
+    })
+  );
+  await assertFails(
+    updateDoc(doc(staffDb, 'collaborators/uid-staff-p19'), {
       arbitraryAdminFlag: true,
     })
   );
   await assertFails(getDoc(doc(staffDb, 'collaborators/uid-owner-p19')));
 });
+
+test('20. Compatibilidad histórica member-* en Staging con reglas endurecidas: bloqueo previo en complejos/{cid}, materialización Owner y reclamo exclusivo vía member_invite_tokens', async () => {
+  resetHistoricalInviteMaterializationCache();
+
+  await seedDocs([
+    [
+      'staging_testers/uid-owner-h20',
+      { uid: 'uid-owner-h20', email: 'owner.h20@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-mgr-h20',
+      { uid: 'uid-mgr-h20', email: 'mgr.h20@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-guest-h20',
+      { uid: 'uid-guest-h20', email: 'guest.h20@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'complejos/comp-hist-20',
+      {
+        id: 'comp-hist-20',
+        name: 'Club Histórico 20',
+        countryCode: 'UY',
+        country: 'Uruguay',
+        timeZone: 'America/Montevideo',
+        ownerUid: 'uid-owner-h20',
+        ownerEmail: 'owner.privado@example.com',
+        ownerPhone: '+59899111222',
+        clientStatus: 'paused',
+        memberInviteEnabled: true,
+        memberInviteToken: 'tok_hist_20',
+      },
+    ],
+    [
+      'complejos/comp-hist-20/members/uid-owner-h20',
+      { uid: 'uid-owner-h20', email: 'owner.h20@example.com', role: 'owner' },
+    ],
+    [
+      'complejos/comp-hist-20/members/uid-mgr-h20',
+      { uid: 'uid-mgr-h20', email: 'mgr.h20@example.com', role: 'manager' },
+    ],
+    [
+      'complejos/comp-hist-20/private/owner',
+      {
+        complexId: 'comp-hist-20',
+        ownerUid: 'uid-owner-h20',
+        ownerEmail: 'owner.privado@example.com',
+        ownerPhone: '+59899111222',
+      },
+    ],
+  ]);
+
+  const ownerDb = testEnv
+    .authenticatedContext('uid-owner-h20', { email: 'owner.h20@example.com', email_verified: true })
+    .firestore();
+  const mgrDb = testEnv
+    .authenticatedContext('uid-mgr-h20', { email: 'mgr.h20@example.com', email_verified: true })
+    .firestore();
+  const guestDb = testEnv
+    .authenticatedContext('uid-guest-h20', { email: 'guest.h20@example.com', email_verified: true })
+    .firestore();
+
+  const guestInv = loadClientInvitationsForStagingEmulatorDb(guestDb);
+
+  // 1. Antes de materializar: invitado externo sigue bloqueado en complejos/{cid} y validación devuelve not_found controlado
+  await assertFails(getDoc(doc(guestDb, 'complejos/comp-hist-20')));
+  const preVal = await guestInv.validateSaasInvitation('member-comp-hist-20-tok_hist_20');
+  assert.equal(preVal.valid, false);
+  assert.equal(preVal.reason, 'not_found');
+
+  const makeEmulatorMaterializeAdapter = (targetDb: any): MemberInviteMaterializeAdapter => ({
+    docRef: (...segments: string[]) => doc(targetDb, ...(segments as [string, ...string[]])),
+    getDoc: (ref) => getDoc(ref as any),
+    serverTimestamp: () => serverTimestamp(),
+    createBatch: () => {
+      const batch = writeBatch(targetDb);
+      return {
+        set: (ref, data, opts) => batch.set(ref as any, data, opts),
+        commit: () => batch.commit(),
+      };
+    },
+  });
+
+  // 2. Manager (no Owner) NO puede escribir member_invite_tokens/{token} ni private/owner
+  await assertFails(
+    setDoc(doc(mgrDb, 'complejos/comp-hist-20/member_invite_tokens/tok_hist_20'), {
+      complexId: 'comp-hist-20',
+      token: 'tok_hist_20',
+      enabled: true,
+      complexName: 'Club Histórico 20',
+    })
+  );
+
+  // 3. Owner autenticado materializa perezosamente contra firestore.staging.rules
+  const matResult = await materializeHistoricalMemberInviteIfNeeded(
+    {
+      complexId: 'comp-hist-20',
+      currentUserUid: 'uid-owner-h20',
+      isOwner: true,
+      complexDoc: {
+        id: 'comp-hist-20',
+        name: 'Club Histórico 20',
+        countryCode: 'UY',
+        country: 'Uruguay',
+        timeZone: 'America/Montevideo',
+        ownerUid: 'uid-owner-h20',
+        memberInviteEnabled: true,
+        memberInviteToken: 'tok_hist_20',
+      },
+    },
+    { environment: 'staging', firestore: makeEmulatorMaterializeAdapter(ownerDb) }
+  );
+  assert.equal(matResult.status, 'materialized');
+  assert.equal(matResult.wroteTokenDoc, true);
+  assert.equal(matResult.wrotePrivateOwnerDoc, true);
+
+  // Re-ejecución idempotente sin escrituras adicionales
+  const repeatResult = await materializeHistoricalMemberInviteIfNeeded(
+    {
+      complexId: 'comp-hist-20',
+      currentUserUid: 'uid-owner-h20',
+      isOwner: true,
+      complexDoc: {
+        id: 'comp-hist-20',
+        name: 'Club Histórico 20',
+        countryCode: 'UY',
+        country: 'Uruguay',
+        timeZone: 'America/Montevideo',
+        ownerUid: 'uid-owner-h20',
+        memberInviteEnabled: true,
+        memberInviteToken: 'tok_hist_20',
+      },
+    },
+    { environment: 'staging', firestore: makeEmulatorMaterializeAdapter(ownerDb), bypassSessionCache: true }
+  );
+  assert.equal(repeatResult.status, 'noop_already_materialized');
+
+  // Verificar que private/owner conservó su PII previa
+  const privateSnap = await assertSucceeds(getDoc(doc(ownerDb, 'complejos/comp-hist-20/private/owner')));
+  assert.equal(privateSnap.data()?.ownerEmail, 'owner.privado@example.com');
+  assert.equal(privateSnap.data()?.ownerPhone, '+59899111222');
+  assert.equal(privateSnap.data()?.memberInviteToken, 'tok_hist_20');
+
+  // 4. Invitado externo sigue SIN permiso de lectura en complejos/{cid} ni private/owner,
+  //    pero valida y reclama rol staff vía member_invite_tokens/tok_hist_20
+  await assertFails(getDoc(doc(guestDb, 'complejos/comp-hist-20')));
+  await assertFails(getDoc(doc(guestDb, 'complejos/comp-hist-20/private/owner')));
+
+  const postVal = await guestInv.validateSaasInvitation('member-comp-hist-20-tok_hist_20');
+  assert.equal(postVal.valid, true);
+  assert.equal(postVal.complexName, 'Club Histórico 20');
+
+  const claimRes = await assertSucceeds(
+    guestInv.claimSaasInvitation(
+      'member-comp-hist-20-tok_hist_20',
+      {
+        uid: 'uid-guest-h20',
+        email: 'guest.h20@example.com',
+        emailVerified: true,
+        displayName: 'Invitado Histórico',
+      },
+      {
+        environment: 'staging',
+        requireVerifiedEmail: true,
+        profile: {
+          firstName: 'Invitado',
+          lastName: 'Histórico',
+          email: 'guest.h20@example.com',
+          phone: '+59894222333',
+        },
+      }
+    )
+  );
+  assert.equal(claimRes.success, true);
+  assert.equal(claimRes.role, 'staff');
+});
+
+test('21. Seguridad member-* en Staging: campos históricos en complejos/{cid} quedan inertes ante escrituras directas, pausado y regeneración', async () => {
+  await seedDocs([
+    [
+      'staging_testers/uid-owner-s21',
+      { uid: 'uid-owner-s21', email: 'owner.s21@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-guest-s21a',
+      { uid: 'uid-guest-s21a', email: 'guest.s21a@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-guest-s21b',
+      { uid: 'uid-guest-s21b', email: 'guest.s21b@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'staging_testers/uid-guest-s21c',
+      { uid: 'uid-guest-s21c', email: 'guest.s21c@example.com', enabled: true, role: 'tester' },
+    ],
+    [
+      'complejos/comp-sec-21',
+      {
+        id: 'comp-sec-21',
+        name: 'Club Seguridad 21',
+        ownerUid: 'uid-owner-s21',
+        clientStatus: 'active',
+        // Campos históricos congelados en raíz del complejo: jamás deben autorizar escrituras
+        memberInviteEnabled: true,
+        memberInviteToken: 'tok_legacy_frozen_21',
+      },
+    ],
+    [
+      'complejos/comp-sec-21/members/uid-owner-s21',
+      { uid: 'uid-owner-s21', email: 'owner.s21@example.com', role: 'owner' },
+    ],
+    [
+      'complejos/comp-sec-other',
+      {
+        id: 'comp-sec-other',
+        name: 'Otro Club',
+        ownerUid: 'uid-owner-s21',
+        clientStatus: 'active',
+      },
+    ],
+    [
+      'complejos/comp-sec-other/member_invite_tokens/tok_other_club_21',
+      {
+        complexId: 'comp-sec-other',
+        token: 'tok_other_club_21',
+        enabled: true,
+        complexName: 'Otro Club',
+      },
+    ],
+  ]);
+
+  const ownerDb = testEnv
+    .authenticatedContext('uid-owner-s21', { email: 'owner.s21@example.com', email_verified: true })
+    .firestore();
+  const guestADb = testEnv
+    .authenticatedContext('uid-guest-s21a', { email: 'guest.s21a@example.com', email_verified: true })
+    .firestore();
+  const guestBDb = testEnv
+    .authenticatedContext('uid-guest-s21b', { email: 'guest.s21b@example.com', email_verified: true })
+    .firestore();
+  const guestCDb = testEnv
+    .authenticatedContext('uid-guest-s21c', { email: 'guest.s21c@example.com', email_verified: true })
+    .firestore();
+
+  // 1. Sin member_invite_tokens/tok_legacy_frozen_21, escritura directa con token histórico raíz DEBE FALLAR
+  await assertFails(
+    setDoc(doc(guestADb, 'complejos/comp-sec-21/members/uid-guest-s21a'), {
+      uid: 'uid-guest-s21a',
+      email: 'guest.s21a@example.com',
+      displayName: 'Atacante Histórico',
+      role: 'staff',
+      inviteToken: 'tok_legacy_frozen_21',
+    })
+  );
+  await assertFails(
+    runTransaction(guestADb, async (tx) => {
+      tx.set(doc(guestADb, 'complejos/comp-sec-21/members/uid-guest-s21a'), {
+        uid: 'uid-guest-s21a',
+        email: 'guest.s21a@example.com',
+        displayName: 'Atacante Histórico',
+        role: 'staff',
+        inviteToken: 'tok_legacy_frozen_21',
+      });
+      tx.set(doc(guestADb, 'collaborators/uid-guest-s21a'), {
+        uid: 'uid-guest-s21a',
+        email: 'guest.s21a@example.com',
+        firstName: 'Atacante',
+        lastName: 'Histórico',
+        phone: '+59899111222',
+        activeComplexId: 'comp-sec-21',
+        complexIds: ['comp-sec-21'],
+        memberships: [{ complexId: 'comp-sec-21', complexName: 'Club Seguridad 21', role: 'staff' }],
+        claimedMemberComplexId: 'comp-sec-21',
+        claimedMemberInviteToken: 'tok_legacy_frozen_21',
+      });
+    })
+  );
+
+  // 2. Owner crea token pausado (enabled: false) para tok_legacy_frozen_21; aunque raíz siga en true, DEBE FALLAR
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'complejos/comp-sec-21/member_invite_tokens/tok_legacy_frozen_21'), {
+      complexId: 'comp-sec-21',
+      token: 'tok_legacy_frozen_21',
+      enabled: false,
+      complexName: 'Club Seguridad 21',
+    })
+  );
+  await assertFails(
+    runTransaction(guestADb, async (tx) => {
+      tx.set(doc(guestADb, 'complejos/comp-sec-21/members/uid-guest-s21a'), {
+        uid: 'uid-guest-s21a',
+        email: 'guest.s21a@example.com',
+        displayName: 'Atacante Pausado',
+        role: 'staff',
+        inviteToken: 'tok_legacy_frozen_21',
+      });
+      tx.set(doc(guestADb, 'collaborators/uid-guest-s21a'), {
+        uid: 'uid-guest-s21a',
+        email: 'guest.s21a@example.com',
+        firstName: 'Atacante',
+        lastName: 'Pausado',
+        phone: '+59899111222',
+        activeComplexId: 'comp-sec-21',
+        complexIds: ['comp-sec-21'],
+        memberships: [{ complexId: 'comp-sec-21', complexName: 'Club Seguridad 21', role: 'staff' }],
+        claimedMemberComplexId: 'comp-sec-21',
+        claimedMemberInviteToken: 'tok_legacy_frozen_21',
+      });
+    })
+  );
+
+  // 3. Token de otro complejo no sirve para comp-sec-21
+  await assertFails(
+    setDoc(doc(guestADb, 'complejos/comp-sec-21/members/uid-guest-s21a'), {
+      uid: 'uid-guest-s21a',
+      email: 'guest.s21a@example.com',
+      displayName: 'Cross Complex',
+      role: 'staff',
+      inviteToken: 'tok_other_club_21',
+    })
+  );
+
+  // 4. Owner regenera token activo tok_new_active_21: no permite escalar a manager/owner, solo staff, y luego token previo sigue bloqueado
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'complejos/comp-sec-21/member_invite_tokens/tok_new_active_21'), {
+      complexId: 'comp-sec-21',
+      token: 'tok_new_active_21',
+      enabled: true,
+      complexName: 'Club Seguridad 21',
+    })
+  );
+
+  // Intento de escalación de privilegios a manager con token nuevo válido DEBE FALLAR
+  await assertFails(
+    runTransaction(guestBDb, async (tx) => {
+      tx.set(doc(guestBDb, 'complejos/comp-sec-21/members/uid-guest-s21b'), {
+        uid: 'uid-guest-s21b',
+        email: 'guest.s21b@example.com',
+        displayName: 'Escalador',
+        role: 'manager',
+        inviteToken: 'tok_new_active_21',
+      });
+      tx.set(doc(guestBDb, 'collaborators/uid-guest-s21b'), {
+        uid: 'uid-guest-s21b',
+        email: 'guest.s21b@example.com',
+        firstName: 'Escalador',
+        lastName: 'Test',
+        phone: '+59899333444',
+        activeComplexId: 'comp-sec-21',
+        complexIds: ['comp-sec-21'],
+        memberships: [{ complexId: 'comp-sec-21', complexName: 'Club Seguridad 21', role: 'manager' }],
+        claimedMemberComplexId: 'comp-sec-21',
+        claimedMemberInviteToken: 'tok_new_active_21',
+      });
+    })
+  );
+
+  // Reclamo legítimo como staff con tok_new_active_21 DEBE PASAR
+  await assertSucceeds(
+    runTransaction(guestBDb, async (tx) => {
+      tx.set(doc(guestBDb, 'complejos/comp-sec-21/members/uid-guest-s21b'), {
+        uid: 'uid-guest-s21b',
+        email: 'guest.s21b@example.com',
+        displayName: 'Empleado Legítimo',
+        role: 'staff',
+        inviteToken: 'tok_new_active_21',
+      });
+      tx.set(doc(guestBDb, 'collaborators/uid-guest-s21b'), {
+        uid: 'uid-guest-s21b',
+        email: 'guest.s21b@example.com',
+        firstName: 'Empleado',
+        lastName: 'Legítimo',
+        phone: '+59899333444',
+        activeComplexId: 'comp-sec-21',
+        complexIds: ['comp-sec-21'],
+        memberships: [{ complexId: 'comp-sec-21', complexName: 'Club Seguridad 21', role: 'staff' }],
+        claimedMemberComplexId: 'comp-sec-21',
+        claimedMemberInviteToken: 'tok_new_active_21',
+      });
+    })
+  );
+
+  // 5. Al regenerar nuevamente (tok_new_active_21 -> disabled, tok_rotated_final_21 -> enabled),
+  //    tok_new_active_21 queda bloqueado de inmediato y solo tok_rotated_final_21 autoriza
+  await assertSucceeds(
+    updateDoc(doc(ownerDb, 'complejos/comp-sec-21/member_invite_tokens/tok_new_active_21'), {
+      enabled: false,
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'complejos/comp-sec-21/member_invite_tokens/tok_rotated_final_21'), {
+      complexId: 'comp-sec-21',
+      token: 'tok_rotated_final_21',
+      enabled: true,
+      complexName: 'Club Seguridad 21',
+    })
+  );
+
+  await assertFails(
+    setDoc(doc(guestCDb, 'complejos/comp-sec-21/members/uid-guest-s21c'), {
+      uid: 'uid-guest-s21c',
+      email: 'guest.s21c@example.com',
+      displayName: 'Token Anterior',
+      role: 'staff',
+      inviteToken: 'tok_new_active_21',
+    })
+  );
+
+  await assertSucceeds(
+    runTransaction(guestCDb, async (tx) => {
+      tx.set(doc(guestCDb, 'complejos/comp-sec-21/members/uid-guest-s21c'), {
+        uid: 'uid-guest-s21c',
+        email: 'guest.s21c@example.com',
+        displayName: 'Empleado Rotado',
+        role: 'staff',
+        inviteToken: 'tok_rotated_final_21',
+      });
+      tx.set(doc(guestCDb, 'collaborators/uid-guest-s21c'), {
+        uid: 'uid-guest-s21c',
+        email: 'guest.s21c@example.com',
+        firstName: 'Empleado',
+        lastName: 'Rotado',
+        phone: '+59899555666',
+        activeComplexId: 'comp-sec-21',
+        complexIds: ['comp-sec-21'],
+        memberships: [{ complexId: 'comp-sec-21', complexName: 'Club Seguridad 21', role: 'staff' }],
+        claimedMemberComplexId: 'comp-sec-21',
+        claimedMemberInviteToken: 'tok_rotated_final_21',
+      });
+    })
+  );
+});
+
+
 

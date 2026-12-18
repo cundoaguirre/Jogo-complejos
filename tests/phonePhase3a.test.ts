@@ -309,12 +309,11 @@ test('7. Números ambiguos o sin contexto de país NO se auto-interpretan como A
   assert.doesNotMatch(trigger.textContent || '', /\+54/);
 });
 
-test('8 & 11. PersonalInfoModal preserva teléfonos históricos inválidos sin bloquear edición de otros campos, distingue error nuevo y permite perfil personal de staff con 0 lecturas extra', async () => {
-  const venueSaves: any[] = [];
-  const collabSaves: any[] = [];
-  let subscribeCalls = 0;
+test('8 & 11. PersonalInfoModal valida teléfono personal estricto, muestra lectura histórica solo a Owner y permite perfil personal de staff con 0 lecturas extra', async () => {
+  const personalSaves: any[] = [];
+  let ownerPrivateFetchCalls = 0;
 
-  // Caso A: Dueño con teléfono histórico inválido en Encargado ("1234") edita ownerName sin tocar managerPhone -> guarda preservando "1234" y sin exponer campo activo ownerPhone
+  // Caso A: Dueño ve su propia info personal (collaborators/{uid}) y revisión histórica solo-lectura de ownerPhone
   await act(async () => {
     root!.render(
       React.createElement(PersonalInfoModal, {
@@ -329,88 +328,90 @@ test('8 & 11. PersonalInfoModal preserva teléfonos históricos inválidos sin b
             name: 'Diego Rodríguez',
             firstName: 'Diego',
             lastName: 'Rodríguez',
-            phone: '999-old',
+            phone: '+59899000111',
             photoURL: null,
             activeComplexId: 'comp_uy_hist',
             complexIds: ['comp_uy_hist'],
             memberships: [{ complexId: 'comp_uy_hist', complexName: 'Punta Pádel', role: 'owner' }],
           },
-          activeComplex: { id: 'comp_uy_hist', countryCode: 'UY', country: 'Uruguay', timeZone: 'America/Montevideo' } as any,
-          isStaff: false,
-          isOwner: true,
-        },
-        subscribeFnOverride: (_cid, cb) => {
-          subscribeCalls += 1;
-          cb({
+          activeComplex: {
             id: 'comp_uy_hist',
+            ownerUid: 'owner-1',
             countryCode: 'UY',
             country: 'Uruguay',
             timeZone: 'America/Montevideo',
-            ownerName: 'Diego Antiguo',
-            ownerPhone: '+59899000111',
+          } as any,
+          isStaff: false,
+          isOwner: true,
+        },
+        fetchPrivateOwnerFnOverride: async () => {
+          ownerPrivateFetchCalls += 1;
+          return {
+            complexId: 'comp_uy_hist',
+            ownerUid: 'owner-1',
             ownerEmail: 'owner@uy.com',
+            ownerName: 'Diego Antiguo',
+            ownerPhone: '+59899000222',
             managerName: 'Lucía',
             managerPhone: '1234',
-            managerEmail: 'lucia@uy.com',
-          });
-          return () => {};
+          };
         },
-        saveVenueFnOverride: async (_cid, prof) => {
-          venueSaves.push(prof);
-        },
-        saveCollabFnOverride: async (uid, upd) => {
-          collabSaves.push({ uid, ...upd });
+        savePersonalProfileFnOverride: async (input) => {
+          personalSaves.push(input);
+          return {
+            uid: input.uid,
+            firstName: input.firstName,
+            lastName: input.lastName,
+            name: `${input.firstName} ${input.lastName}`.trim(),
+            phone: input.phone,
+            collaboratorUpdated: true,
+            memberDisplayNameSynced: true,
+          };
         },
       })
     );
   });
 
-  assert.equal(subscribeCalls, 1, 'Debe usar únicamente la suscripción existente del modal (0 lecturas extra)');
-  assert.equal(container.querySelector('#personal-owner-phone'), null, '3A.2: ownerPhone no debe seguir como input activo editable');
-  assert.match(container.textContent || '', /Número histórico guardado/);
+  assert.equal(ownerPrivateFetchCalls, 1, 'Owner debe consultar private/owner bajo demanda 1 sola vez');
+  assert.equal(container.querySelector('#personal-owner-phone'), null, 'ownerPhone nunca debe aparecer como input editable');
+  assert.equal(container.querySelector('#personal-owner-name'), null, 'Sección Dueño eliminada de Mi perfil');
+  assert.equal(container.querySelector('#personal-manager-name'), null, 'Sección Encargado eliminada de Mi perfil');
+  assert.equal(container.querySelector('#personal-manager-phone'), null, 'managerPhone nunca debe aparecer en Mi perfil');
+  assert.equal(container.querySelector('[data-personal-role-badge="true"]')?.textContent?.trim(), 'Propietario');
+  assert.match(container.textContent || '', /Teléfono heredado en Dueño \(\+59899000222\)/);
 
-  const ownerNameInput = container.querySelector('#personal-owner-name') as HTMLInputElement;
-  await act(async () => {
-    setNativeInputValue(ownerNameInput, 'Diego Actualizado');
-  });
-
+  const firstNameInput = container.querySelector('#personal-collab-firstname') as HTMLInputElement;
+  const collabPhoneInputOwner = container.querySelector('#personal-collab-phone') as HTMLInputElement;
   const saveBtn = Array.from(container.querySelectorAll('button')).find((b) =>
     (b.textContent || '').includes('Guardar')
   ) as HTMLButtonElement;
-  await act(async () => {
-    saveBtn.click();
-  });
 
-  assert.equal(venueSaves.length, 1, 'No debe bloquear guardado de otros campos por teléfono histórico');
-  assert.equal(venueSaves[0].ownerName, 'Diego Actualizado');
-  assert.equal('ownerPhone' in venueSaves[0], false, 'Editar Dueño nombre/email no debe tocar ownerPhone');
-
-  // Caso B: Usuario reemplaza managerPhone histórico por un número nuevo INVÁLIDO -> bloquea guardado y muestra error distinto
-  const managerPhoneInput = container.querySelector('#personal-manager-phone') as HTMLInputElement;
+  // Teléfono vacío o inválido bloquea guardado de perfil personal
   await act(async () => {
-    setNativeInputValue(managerPhoneInput, '12');
+    setNativeInputValue(collabPhoneInputOwner, '12');
   });
   await act(async () => {
     saveBtn.click();
   });
-  assert.equal(venueSaves.length, 1, 'Un teléfono nuevo inválido sí debe bloquear el guardado');
+  assert.equal(personalSaves.length, 0, 'Un teléfono personal inválido debe bloquear el guardado');
   assert.match(container.textContent || '', /Faltan dígitos/);
 
-  // Caso C: Usuario corrige a teléfono uruguayo nacional válido "099 555 444" -> normaliza a E.164 "+59899555444"
+  // Teléfono uruguayo válido normaliza a E.164 y actualiza solo perfil personal + member displayName
   await act(async () => {
-    setNativeInputValue(managerPhoneInput, '099 555 444');
+    setNativeInputValue(firstNameInput, 'Diego Actualizado');
+    setNativeInputValue(collabPhoneInputOwner, '099 555 444');
   });
   await act(async () => {
     saveBtn.click();
   });
-  assert.equal(venueSaves.length, 2);
-  assert.equal(venueSaves[1].managerPhone, '+59899555444');
-  assert.equal('ownerPhone' in venueSaves[1], false);
 
-  // Caso D: Colaborador staff edita su teléfono personal en collaborators/{uid} sin escribir a complejos/{cid}, sin suscribirse a complejos y sin ver teléfonos de dueño/encargado
-  venueSaves.length = 0;
-  collabSaves.length = 0;
-  let staffSubscribeCalls = 0;
+  assert.equal(personalSaves.length, 1);
+  assert.equal(personalSaves[0].firstName, 'Diego Actualizado');
+  assert.equal(personalSaves[0].phone, '+59899555444');
+
+  // Caso B: Colaborador staff edita su teléfono personal en collaborators/{uid} con 0 lecturas de private/owner
+  personalSaves.length = 0;
+  let staffPrivateFetchCalls = 0;
 
   await act(async () => {
     root!.render(
@@ -443,28 +444,27 @@ test('8 & 11. PersonalInfoModal preserva teléfonos históricos inválidos sin b
           isStaff: true,
           isOwner: false,
         },
-        subscribeFnOverride: (_cid, cb) => {
-          staffSubscribeCalls += 1;
-          cb({
-            id: 'comp_uy_hist',
-            countryCode: 'UY',
-            ownerName: 'Diego',
-            ownerPhone: '+59899555444',
-            managerPhone: '+59899123456',
-          });
-          return () => {};
+        fetchPrivateOwnerFnOverride: async () => {
+          staffPrivateFetchCalls += 1;
+          return { ownerPhone: '+59899555444', managerPhone: '+59899123456' };
         },
-        saveVenueFnOverride: async (_cid, prof) => {
-          venueSaves.push(prof);
-        },
-        saveCollabFnOverride: async (uid, upd) => {
-          collabSaves.push({ uid, ...upd });
+        savePersonalProfileFnOverride: async (input) => {
+          personalSaves.push(input);
+          return {
+            uid: input.uid,
+            firstName: input.firstName,
+            lastName: input.lastName,
+            name: `${input.firstName} ${input.lastName}`.trim(),
+            phone: input.phone,
+            collaboratorUpdated: true,
+            memberDisplayNameSynced: true,
+          };
         },
       })
     );
   });
 
-  assert.equal(staffSubscribeCalls, 0, 'Staff no debe suscribirse a contactos del complejo desde PersonalInfoModal');
+  assert.equal(staffPrivateFetchCalls, 0, 'Staff no debe leer private/owner ni datos de terceros');
   assert.equal(container.querySelector('#personal-owner-phone'), null, 'Staff no debe ver sección Dueño');
   assert.equal(container.querySelector('#personal-manager-phone'), null, 'Staff no debe ver sección Encargado');
   assert.doesNotMatch(container.textContent || '', /\+59899555444/);
@@ -481,10 +481,9 @@ test('8 & 11. PersonalInfoModal preserva teléfonos históricos inválidos sin b
     saveStaffBtn.click();
   });
 
-  assert.equal(venueSaves.length, 0, 'Staff nunca debe intentar escribir en complejos/{cid}');
-  assert.equal(collabSaves.length, 1);
-  assert.equal(collabSaves[0].uid, 'staff-1');
-  assert.equal(collabSaves[0].phone, '+59894222333');
+  assert.equal(personalSaves.length, 1);
+  assert.equal(personalSaves[0].uid, 'staff-1');
+  assert.equal(personalSaves[0].phone, '+59894222333');
 });
 
 test('9 & 10. OnboardingComplexView hereda país del Paso 1, persiste país en draft y normaliza a E.164 en payload', async () => {
@@ -749,13 +748,13 @@ test('13 (3A.1). Onboarding autónomo en Staging guarda teléfono personal en co
   assert.equal(store.get('collaborators/uid-onb-stg')?.phone, '+59899765432');
 });
 
-test('14 (3A.1). PersonalInfoModal: owner y manager editan su propio teléfono sin escribir en complejos/{cid}, sin fallbacks y sin cruce de usuarios', async () => {
+test('14 (3A.1). PersonalInfoModal: owner y manager editan su propio perfil sin fallbacks, sin cruzar usuarios y Manager sin leer private/owner', async () => {
   for (const roleCase of [
     { role: 'owner' as const, uid: 'uid-owner-profile', isOwner: true, phoneInput: '099 111 222', expected: '+59899111222' },
     { role: 'manager' as const, uid: 'uid-manager-profile', isOwner: false, phoneInput: '098 333 444', expected: '+59898333444' },
   ]) {
-    const venueSaves: any[] = [];
     const collabSaves: any[] = [];
+    let privateOwnerFetchCalls = 0;
 
     await act(async () => {
       root!.render(
@@ -777,26 +776,21 @@ test('14 (3A.1). PersonalInfoModal: owner y manager editan su propio teléfono s
               complexIds: ['comp_uy_roles'],
               memberships: [{ complexId: 'comp_uy_roles', complexName: 'Punta', role: roleCase.role }],
             },
-            activeComplex: { id: 'comp_uy_roles', countryCode: 'UY', country: 'Uruguay', timeZone: 'America/Montevideo' } as any,
+            activeComplex: {
+              id: 'comp_uy_roles',
+              countryCode: 'UY',
+              country: 'Uruguay',
+              timeZone: 'America/Montevideo',
+              phone: '+59829001122',
+              ownerPhone: '+59899000111',
+              managerPhone: '+59899000222',
+            } as any,
             isStaff: false,
             isOwner: roleCase.isOwner,
           },
-          subscribeFnOverride: (_cid, cb) => {
-            cb({
-              id: 'comp_uy_roles',
-              countryCode: 'UY',
-              ownerName: 'Dueño',
-              ownerPhone: '+59899000111',
-              ownerEmail: 'owner@uy.com',
-              managerName: 'Encargado',
-              managerPhone: '+59899000222',
-              managerEmail: 'manager@uy.com',
-              phone: '+59829001122',
-            });
-            return () => {};
-          },
-          saveVenueFnOverride: async (_cid, prof) => {
-            venueSaves.push(prof);
+          fetchPrivateOwnerFnOverride: async () => {
+            privateOwnerFetchCalls += 1;
+            return null;
           },
           saveCollabFnOverride: async (uid, upd) => {
             collabSaves.push({ uid, ...upd });
@@ -805,6 +799,7 @@ test('14 (3A.1). PersonalInfoModal: owner y manager editan su propio teléfono s
       );
     });
 
+    assert.equal(privateOwnerFetchCalls, roleCase.isOwner ? 1 : 0);
     const collabPhoneEl = container.querySelector('#personal-collab-phone') as HTMLInputElement;
     assert.equal(collabPhoneEl.value, '', 'Nunca debe hacer fallback a ownerPhone ni managerPhone');
 
@@ -822,12 +817,10 @@ test('14 (3A.1). PersonalInfoModal: owner y manager editan su propio teléfono s
     assert.equal(collabSaves.length, 1);
     assert.equal(collabSaves[0].uid, roleCase.uid);
     assert.equal(collabSaves[0].phone, roleCase.expected);
-    assert.equal(venueSaves.length, 0, `${roleCase.role}: editar solo Mi cuenta personal debe ejecutar 0 escrituras en complejos/{cid}`);
   }
 });
 
-test('15 (3A.1 -> 3A.2). Registros históricos: valores ambiguos no se autocompletan ni migran; el asistente guiado exige país o confirmación explícita antes de resolver atómicamente', async () => {
-  const venueSaves: any[] = [];
+test('15 (3A.1 -> 3A.2). Registros históricos: valores ambiguos no se autocompletan ni migran; el asistente guiado solo para Owner lee private/owner y resuelve atómicamente', async () => {
   const collabSaves: any[] = [];
   const atomicCalls: any[] = [];
 
@@ -852,24 +845,20 @@ test('15 (3A.1 -> 3A.2). Registros históricos: valores ambiguos no se autocompl
             complexIds: ['comp_ambig'],
             memberships: [{ complexId: 'comp_ambig', complexName: 'Ambig', role: 'owner' }],
           },
-          activeComplex: { id: 'comp_ambig', ownerUid: 'owner-ambig' } as any,
+          activeComplex: {
+            id: 'comp_ambig',
+            ownerUid: 'owner-ambig',
+            phone: '+541140001111',
+          } as any,
           isStaff: false,
           isOwner: true,
         },
-        subscribeFnOverride: (_cid, cb) => {
-          cb({
-            id: 'comp_ambig',
-            ownerUid: 'owner-ambig',
-            ownerPhone: '11 5555-1234', // Sin country/timezone: ambiguo
-            managerPhone: '+5491144445555',
-            phone: '+541140001111',
-            legacyPhoneReviewStatus: 'confirmed_commercial',
-          });
-          return () => {};
-        },
-        saveVenueFnOverride: async (_cid, prof) => {
-          venueSaves.push(prof);
-        },
+        fetchPrivateOwnerFnOverride: async () => ({
+          complexId: 'comp_ambig',
+          ownerUid: 'owner-ambig',
+          ownerPhone: '11 5555-1234', // Sin country/timezone: ambiguo
+          legacyPhoneReviewStatus: 'confirmed_commercial',
+        }),
         saveCollabFnOverride: async (uid, upd) => {
           collabSaves.push({ uid, ...upd });
         },
@@ -924,29 +913,23 @@ test('15 (3A.1 -> 3A.2). Registros históricos: valores ambiguos no se autocompl
             complexIds: ['comp_legacy_valid'],
             memberships: [{ complexId: 'comp_legacy_valid', complexName: 'Club', role: 'owner' }],
           },
-          activeComplex: { id: 'comp_legacy_valid', ownerUid: 'owner-hist-1', countryCode: 'UY' } as any,
-          isStaff: false,
-          isOwner: true,
-        },
-        subscribeFnOverride: (_cid, cb) => {
-          cb({
+          activeComplex: {
             id: 'comp_legacy_valid',
             ownerUid: 'owner-hist-1',
             countryCode: 'UY',
-            ownerName: 'Diego López',
-            ownerPhone: '+59899888777',
-            ownerEmail: 'owner@club.uy',
-            managerName: 'Encargado',
-            managerPhone: '+59899111222',
-            managerEmail: 'enc@club.uy',
             phone: '+59829000000',
-            legacyPhoneReviewStatus: 'confirmed_commercial',
-          });
-          return () => {};
+          } as any,
+          isStaff: false,
+          isOwner: true,
         },
-        saveVenueFnOverride: async (_cid, prof) => {
-          venueSaves.push(prof);
-        },
+        fetchPrivateOwnerFnOverride: async () => ({
+          complexId: 'comp_legacy_valid',
+          ownerUid: 'owner-hist-1',
+          ownerName: 'Diego López',
+          ownerPhone: '+59899888777',
+          ownerEmail: 'owner@club.uy',
+          legacyPhoneReviewStatus: 'confirmed_commercial',
+        }),
         saveCollabFnOverride: async (uid, upd) => {
           collabSaves.push({ uid, ...upd });
         },
@@ -980,7 +963,6 @@ test('15 (3A.1 -> 3A.2). Registros históricos: valores ambiguos no se autocompl
   assert.equal(atomicCalls.length, 1);
   assert.equal(atomicCalls[0].ownerPhoneDecision, 'clear_after_personal_check');
   assert.equal(atomicCalls[0].ownerPersonalResolution?.personalPhone, '+59899888777');
-  assert.equal(venueSaves.length, 0);
   assert.equal(collabSaves.length, 0);
   assert.equal(container.querySelector('[data-legacy-owner-review="true"]'), null, 'Idempotencia UI: bloque desaparece tras resolverse');
 });

@@ -6,9 +6,12 @@ export type InviteAuthSubmissionState =
   | 'awaiting_email_verification'
   | 'ready_to_claim';
 
+export type InviteDraftStep = 'profile' | 'auth';
+
 export interface InviteDraftState {
   version: 1;
   token: string;
+  step?: InviteDraftStep;
   firstName: string;
   lastName: string;
   email: string;
@@ -64,6 +67,28 @@ export function resolveInviteAuthSubmissionState(
   return 'idle';
 }
 
+export function resolveInviteDraftStep(
+  candidate: Partial<InviteDraftState>,
+  resolvedAuthState: InviteAuthSubmissionState
+): InviteDraftStep {
+  if (candidate.step === 'profile' || candidate.step === 'auth') {
+    return candidate.step;
+  }
+  const hasProfileFields =
+    typeof candidate.firstName === 'string' &&
+    candidate.firstName.trim().length > 0 &&
+    typeof candidate.lastName === 'string' &&
+    candidate.lastName.trim().length > 0 &&
+    typeof candidate.email === 'string' &&
+    candidate.email.trim().length > 0 &&
+    typeof candidate.phone === 'string' &&
+    candidate.phone.trim().length > 0;
+  if (resolvedAuthState !== 'idle' && hasProfileFields) {
+    return 'auth';
+  }
+  return 'profile';
+}
+
 export function sanitizeInviteDraft(
   raw: unknown,
   nowMs: number = Date.now()
@@ -85,6 +110,8 @@ export function sanitizeInviteDraft(
 
   const authMethod: 'google' | 'email_password' =
     candidate.authMethod === 'email_password' ? 'email_password' : 'google';
+  const authSubmissionState = resolveInviteAuthSubmissionState(candidate);
+  const step = resolveInviteDraftStep(candidate, authSubmissionState);
 
   const completedComplexId =
     typeof candidate.completedComplexId === 'string' &&
@@ -101,6 +128,7 @@ export function sanitizeInviteDraft(
   return {
     version: 1,
     token: cleanToken,
+    step,
     firstName: typeof candidate.firstName === 'string' ? candidate.firstName : '',
     lastName: typeof candidate.lastName === 'string' ? candidate.lastName : '',
     email: typeof candidate.email === 'string' ? candidate.email : '',
@@ -110,7 +138,7 @@ export function sanitizeInviteDraft(
       ? { phoneCountryCode: candidate.phoneCountryCode.trim().toUpperCase() }
       : {}),
     authMethod,
-    authSubmissionState: resolveInviteAuthSubmissionState(candidate),
+    authSubmissionState,
     ...(completedComplexId ? { completedComplexId } : {}),
     ...(completedComplexName ? { completedComplexName } : {}),
     lastAuthError:
@@ -128,12 +156,31 @@ export function saveInviteDraft(
   const cleanToken = String(draft.token || '').trim();
   if (!cleanToken) return;
 
+  const nowMs = Date.now();
+  const sanitized = sanitizeInviteDraft(
+    {
+      version: 1,
+      token: cleanToken,
+      step: draft.step,
+      firstName: draft.firstName,
+      lastName: draft.lastName,
+      email: draft.email,
+      phone: draft.phone,
+      phoneCountryCode: draft.phoneCountryCode,
+      authMethod: draft.authMethod,
+      authSubmissionState: resolveInviteAuthSubmissionState(draft),
+      completedComplexId: draft.completedComplexId,
+      completedComplexName: draft.completedComplexName,
+      lastAuthError: draft.lastAuthError,
+      updatedAtMs: nowMs,
+    },
+    nowMs
+  );
+  if (!sanitized) return;
+
   const payload = JSON.stringify({
-    ...draft,
-    version: 1,
-    token: cleanToken,
-    authSubmissionState: resolveInviteAuthSubmissionState(draft),
-    updatedAtMs: Date.now(),
+    ...sanitized,
+    updatedAtMs: nowMs,
   });
 
   for (const store of storages) {
@@ -202,6 +249,7 @@ export function markInviteDraftCompleted(
   const base: InviteDraftState = existing || {
     version: 1,
     token: token.trim(),
+    step: 'auth',
     firstName: '',
     lastName: '',
     email: '',

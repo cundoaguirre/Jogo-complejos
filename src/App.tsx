@@ -31,6 +31,7 @@ import { APP_BRANDING } from './lib/appBranding';
 import {
   resolvePostAuthActionReturnRoute,
   resolvePostAuthEntryRoute,
+  shouldPreferInviteOverOnboarding,
   type AuthEntryIntent,
 } from './lib/authEntryResolution';
 import { parseAuthActionParams } from './lib/authValidation';
@@ -38,10 +39,13 @@ import {
   clearOnboardingDraft,
   clearPendingOnboardingAuthFlags,
   hasPendingOnboardingAuthSubmission,
+  loadOnboardingDraft,
 } from './lib/onboardingDraftStorage';
 import {
   clearInviteDraft,
+  clearPendingInviteAuthFlags,
   getPendingInviteToken,
+  loadInviteDraft,
 } from './lib/inviteDraftStorage';
 
 const OnboardingComplexView = lazy(() => import('./components/OnboardingComplexView'));
@@ -4738,10 +4742,20 @@ export default function App() {
           await logout();
         } catch {}
       }
+      const pendingInviteDraft = loadInviteDraft();
       const pendingInviteToken = getPendingInviteToken();
-      const returnRoute = resolvePostAuthActionReturnRoute({
-        hasPendingOnboarding: hasPendingOnboardingAuthSubmission(),
+      const hasPendingOnboarding = hasPendingOnboardingAuthSubmission();
+      const onboardingDraft = loadOnboardingDraft();
+      const preferInvite = shouldPreferInviteOverOnboarding({
+        hasPendingOnboarding,
+        onboardingUpdatedAtMs: onboardingDraft?.updatedAtMs,
         pendingInviteToken,
+        inviteUpdatedAtMs: pendingInviteDraft?.updatedAtMs,
+      });
+      const returnRoute = resolvePostAuthActionReturnRoute({
+        hasPendingOnboarding,
+        pendingInviteToken,
+        preferInvite,
       });
       if (returnRoute.startsWith('/invite/')) {
         setAuthEntryIntent(null);
@@ -4769,9 +4783,20 @@ export default function App() {
   const handleContinueAfterEmailVerification = useCallback(async () => {
     const refreshedUser = await refreshCurrentUser().catch(() => null);
     const activeUser = refreshedUser || user;
+    const pendingInviteDraft = loadInviteDraft();
+    const pendingInviteToken = getPendingInviteToken();
+    const hasPendingOnboarding = Boolean(activeUser && hasPendingOnboardingAuthSubmission());
+    const onboardingDraft = loadOnboardingDraft();
+    const preferInvite = shouldPreferInviteOverOnboarding({
+      hasPendingOnboarding,
+      onboardingUpdatedAtMs: onboardingDraft?.updatedAtMs,
+      pendingInviteToken,
+      inviteUpdatedAtMs: pendingInviteDraft?.updatedAtMs,
+    });
     const returnRoute = resolvePostAuthActionReturnRoute({
-      hasPendingOnboarding: Boolean(activeUser && hasPendingOnboardingAuthSubmission()),
-      pendingInviteToken: getPendingInviteToken(),
+      hasPendingOnboarding,
+      pendingInviteToken,
+      preferInvite,
     });
     if (returnRoute === '/onboarding') {
       setAuthEntryIntent('register');
@@ -5604,6 +5629,16 @@ export default function App() {
   }
 
   const effectivePendingInviteToken = inviteToken || getPendingInviteToken();
+  const effectivePendingInviteDraft = effectivePendingInviteToken
+    ? loadInviteDraft(effectivePendingInviteToken)
+    : null;
+  const preferPendingInvite = shouldPreferInviteOverOnboarding({
+    hasPendingOnboarding: hasPendingOnboardingAuthSubmission(),
+    onboardingUpdatedAtMs: loadOnboardingDraft()?.updatedAtMs,
+    pendingInviteToken: effectivePendingInviteToken,
+    inviteUpdatedAtMs: effectivePendingInviteDraft?.updatedAtMs,
+    currentPath,
+  });
 
   // Gate estricto de entorno Staging previo a rutas protegidas o invitaciones
   if (APP_BRANDING.isStaging && user && environmentAccessStatus !== 'authorized') {
@@ -5612,6 +5647,7 @@ export default function App() {
         isDarkMode={isDarkMode}
         hasPendingOnboardingDraft={hasPendingOnboardingAuthSubmission()}
         pendingInviteToken={effectivePendingInviteToken}
+        preferPendingInvite={preferPendingInvite}
         onReturnToOnboarding={() => {
           clearPendingOnboardingAuthFlags();
           navigateToOnboarding();
@@ -5620,6 +5656,9 @@ export default function App() {
         onPrepareSwitchAccountOnboarding={navigateToOnboarding}
         onReturnToInvite={() => {
           if (!effectivePendingInviteToken) return;
+          if (!auth.currentUser) {
+            clearPendingInviteAuthFlags(effectivePendingInviteToken);
+          }
           const nextPath = `/invite/${effectivePendingInviteToken}`;
           if (typeof window !== 'undefined') {
             window.history.pushState({}, '', nextPath);
@@ -5750,6 +5789,7 @@ export default function App() {
         isDarkMode={isDarkMode}
         hasPendingOnboardingDraft={hasPendingOnboardingAuthSubmission()}
         pendingInviteToken={effectivePendingInviteToken}
+        preferPendingInvite={preferPendingInvite}
         onStartOnboarding={navigateToOnboarding}
         onReturnToOnboarding={() => {
           clearPendingOnboardingAuthFlags();

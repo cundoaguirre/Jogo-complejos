@@ -228,8 +228,11 @@ test('4. buildSelfServiceComplexPayloads genera prueba exacta de 7 días, respet
   assert.equal(built.complexPayload.email, 'google-owner@gmail.com');
   assert.equal('phone' in built.complexPayload, false);
   assert.equal(built.complexPayload.ownerUid, 'uid-tester-1');
-  assert.equal(built.complexPayload.ownerEmail, 'google-owner@gmail.com');
+  assert.equal('ownerEmail' in built.complexPayload, false, 'En Staging no debe exponer ownerEmail en complejos/{cid}');
+  assert.equal('ownerName' in built.complexPayload, false, 'En Staging no debe exponer ownerName en complejos/{cid}');
   assert.equal('ownerPhone' in built.complexPayload, false);
+  assert.equal(built.privateOwnerPayload?.ownerEmail, 'google-owner@gmail.com');
+  assert.equal(built.privateOwnerPayload?.ownerName, 'Facundo Tester');
   assert.equal(built.complexPayload.clientStatus, 'trial');
   assert.equal(built.complexPayload.onboardingSource, 'self_service');
   assert.equal(built.complexPayload.isActivated, true);
@@ -240,6 +243,8 @@ test('4. buildSelfServiceComplexPayloads genera prueba exacta de 7 días, respet
 
   assert.equal(built.memberPayload.role, 'owner');
   assert.equal(built.collaboratorBase.phone, '+5493519998877');
+  assert.equal(built.collaboratorBase.firstName, 'Facundo');
+  assert.equal(built.collaboratorBase.lastName, 'Tester');
   assert.equal(built.collaboratorBase.activeComplexId, 'comp-onboarding-1');
   assert.deepEqual(built.collaboratorBase.complexIds, [
     'staging-sandbox-uid-tester-1',
@@ -399,6 +404,7 @@ test('8. Normalización consistente de ownerEmail (minúsculas/trim) en identida
 
   const built = buildSelfServiceComplexPayloads({
     complexId: 'comp-case-email',
+    environment: 'staging',
     user: {
       uid: 'u-case',
       email: '  Owner.Case@Gmail.COM ',
@@ -420,10 +426,36 @@ test('8. Normalización consistente de ownerEmail (minúsculas/trim) en identida
     nowMs: Date.UTC(2026, 7, 10, 12, 0, 0),
   });
 
-  assert.equal(built.complexPayload.ownerEmail, 'owner.case@gmail.com');
+  assert.equal('ownerEmail' in built.complexPayload, false);
+  assert.equal(built.privateOwnerPayload?.ownerEmail, 'owner.case@gmail.com');
   assert.equal(built.complexPayload.email, 'owner.case@gmail.com');
   assert.equal(built.memberPayload.email, 'owner.case@gmail.com');
   assert.equal(built.collaboratorBase.email, 'owner.case@gmail.com');
+
+  const builtProd = buildSelfServiceComplexPayloads({
+    complexId: 'comp-case-email-prod',
+    environment: 'production',
+    user: {
+      uid: 'u-case',
+      email: '  Owner.Case@Gmail.COM ',
+      displayName: 'Owner Case',
+      photoURL: null,
+    },
+    input: {
+      name: 'Complejo Case Prod',
+      country: 'Argentina',
+      province: 'Córdoba',
+      locality: 'Córdoba',
+      address: 'Calle 100',
+      locationSource: 'manual',
+      timeZone: 'America/Argentina/Cordoba',
+      ownerName: 'Owner Case',
+      ownerEmail: '  OWNER.CASE@GMAIL.COM  ',
+      ownerPhone: '+54 9 351 555-7777',
+    },
+    nowMs: Date.UTC(2026, 7, 10, 12, 0, 0),
+  });
+  assert.equal(builtProd.complexPayload.ownerEmail, 'owner.case@gmail.com');
 
   const prodRules = fs.readFileSync(path.join(ROOT_DIR, 'firestore.rules'), 'utf8');
   assert.equal(

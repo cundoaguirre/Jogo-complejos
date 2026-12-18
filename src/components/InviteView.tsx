@@ -9,6 +9,7 @@ import {
   Loader2,
   Lock,
   Mail,
+  Pencil,
   RefreshCw,
   User as UserIcon,
 } from 'lucide-react';
@@ -50,6 +51,7 @@ import {
   saveInviteDraft,
   type InviteAuthSubmissionState,
   type InviteDraftState,
+  type InviteDraftStep,
 } from '../lib/inviteDraftStorage';
 import type { EnvironmentAccessStatus } from '../lib/environmentAccess';
 import type { CollaboratorProfile } from '../types';
@@ -114,6 +116,29 @@ const GoogleIcon: React.FC = () => (
   </svg>
 );
 
+function hasDraftValidPersonalProfile(draft: InviteDraftState | null): boolean {
+  if (!draft) return false;
+  const errs = validateEmployeeInviteProfile({
+    firstName: draft.firstName,
+    lastName: draft.lastName,
+    email: draft.email,
+    phone: draft.phone,
+    phoneCountryCode: draft.phoneCountryCode,
+  });
+  return !errs.firstName && !errs.lastName && !errs.email && !errs.phone;
+}
+
+function resolveStepFromDraft(draft: InviteDraftState | null): InviteDraftStep {
+  if (!draft) return 'profile';
+  if (draft.step === 'auth' && hasDraftValidPersonalProfile(draft)) {
+    return 'auth';
+  }
+  if (draft.authSubmissionState !== 'idle' && hasDraftValidPersonalProfile(draft)) {
+    return 'auth';
+  }
+  return 'profile';
+}
+
 export const InviteView: React.FC<InviteViewProps> = ({
   token,
   onSuccess,
@@ -152,6 +177,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
 
   const initialDraft = useMemo(() => loadInviteDraft(token), [token]);
 
+  const [step, setStep] = useState<InviteDraftStep>(() => resolveStepFromDraft(initialDraft));
   const [loadingValidation, setLoadingValidation] = useState(!isStagingAwaitingAuth);
   const [validation, setValidation] = useState<InvitationValidationResult | null>(null);
   const [complexName, setComplexName] = useState<string>(
@@ -162,6 +188,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
   const [firstName, setFirstName] = useState<string>(initialDraft?.firstName || '');
   const [lastName, setLastName] = useState<string>(initialDraft?.lastName || '');
   const [email, setEmail] = useState<string>(initialDraft?.email || '');
+  const [registerEmail, setRegisterEmail] = useState<string>(initialDraft?.email || '');
+  const [resetTargetEmail, setResetTargetEmail] = useState<string>(initialDraft?.email || '');
   const [phone, setPhone] = useState<string>(initialDraft?.phone || '');
   const [phoneCountryCode, setPhoneCountryCode] = useState<string>(
     initialDraft?.phoneCountryCode || ''
@@ -198,6 +226,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
   const [accessResolutionTimeout, setAccessResolutionTimeout] = useState(false);
   const [legalModal, setLegalModal] = useState<'terms' | 'privacy' | null>(null);
 
+  const prevTokenRef = useRef<string>(token);
+  const hasUserEnteredProfileRef = useRef<boolean>(Boolean(initialDraft?.email?.trim()));
   const validatedKeyRef = useRef<string | null>(null);
   const redirectCheckedRef = useRef<boolean>(false);
   const claimInFlightRef = useRef<boolean>(false);
@@ -206,8 +236,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
   onSuccessRef.current = onSuccess;
 
   const isMemberInviteToken = Boolean(
-    validation?.isMemberInvite ||
-      token.startsWith('member-') ||
+    token.trim().startsWith('member-') ||
+      validation?.isMemberInvite ||
       (validation?.invitation?.role && validation.invitation.role !== 'owner')
   );
 
@@ -233,6 +263,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
       const nextDraft: InviteDraftState = {
         version: 1,
         token: token.trim(),
+        step: patch.step ?? step,
         firstName: patch.firstName ?? firstName,
         lastName: patch.lastName ?? lastName,
         email: patch.email ?? email,
@@ -254,11 +285,83 @@ export const InviteView: React.FC<InviteViewProps> = ({
       lastName,
       phone,
       phoneCountryCode,
+      step,
       token,
     ]
   );
 
-  // Validate invitation token (0 Firestore reads while Staging awaits allowlist/auth)
+  const latestDraftStateRef = useRef({
+    token,
+    step,
+    firstName,
+    lastName,
+    email,
+    phone,
+    phoneCountryCode,
+    authMethod,
+    authSubmissionState,
+    isMemberInviteToken,
+    persistDraftSnapshot,
+  });
+  latestDraftStateRef.current = {
+    token,
+    step,
+    firstName,
+    lastName,
+    email,
+    phone,
+    phoneCountryCode,
+    authMethod,
+    authSubmissionState,
+    isMemberInviteToken,
+    persistDraftSnapshot,
+  };
+
+  // Reset component state cleanly when switching between invite tokens
+  useEffect(() => {
+    if (prevTokenRef.current === token) return;
+    prevTokenRef.current = token;
+    const nextDraft = loadInviteDraft(token);
+    hasUserEnteredProfileRef.current = Boolean(nextDraft?.email?.trim());
+    validatedKeyRef.current = null;
+    redirectCheckedRef.current = false;
+    claimInFlightRef.current = false;
+    claimedForSessionKeyRef.current = null;
+
+    setStep(resolveStepFromDraft(nextDraft));
+    setValidation(null);
+    setLoadingValidation(!isStagingAwaitingAuth);
+    setComplexName(nextDraft?.completedComplexName || '');
+    setAuthPanelMode('options');
+    setFirstName(nextDraft?.firstName || '');
+    setLastName(nextDraft?.lastName || '');
+    setEmail(nextDraft?.email || '');
+    setRegisterEmail(nextDraft?.email || '');
+    setResetTargetEmail(nextDraft?.email || '');
+    setPhone(nextDraft?.phone || '');
+    setPhoneCountryCode(nextDraft?.phoneCountryCode || '');
+    setPassword('');
+    setConfirmPassword('');
+    setAuthSubmissionState(nextDraft?.authSubmissionState || 'idle');
+    setAuthMethod(nextDraft?.authMethod || 'google');
+    setProfileErrors({});
+    setRegisterAuthErrors({});
+    setVerificationSendInfo(null);
+    setRegisteredPendingUser(null);
+    setEmailInUseSuggestion(null);
+    setClaimError(nextDraft?.lastAuthError || null);
+    setClaimSuccess(false);
+    setPendingSuccessResult(null);
+    setAccessResolutionTimeout(false);
+  }, [isStagingAwaitingAuth, token]);
+
+  // Keep registerEmail synced to declared Paso 1 email whenever opening register or editing Paso 1
+  useEffect(() => {
+    setRegisterEmail(email);
+    setResetTargetEmail(email);
+  }, [email]);
+
+  // Validate invitation token (0 Firestore reads in Staging while awaiting auth/allowlist)
   useEffect(() => {
     if (isStagingAwaitingAuth) {
       validatedKeyRef.current = null;
@@ -304,9 +407,9 @@ export const InviteView: React.FC<InviteViewProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [token, isStagingAwaitingAuth, validateFnOverride]);
+  }, [token, isStagingAwaitingAuth, validateFnOverride, validation]);
 
-  // Consume Google redirect outcome once cleanly through shared authService cache
+  // Consume Google redirect outcome once without stale closures or silent email overwrite
   useEffect(() => {
     if (redirectCheckedRef.current) return;
     redirectCheckedRef.current = true;
@@ -314,19 +417,30 @@ export const InviteView: React.FC<InviteViewProps> = ({
 
     void consumeGoogleRedirectResult(authDepsOverride).then((outcome) => {
       if (!active) return;
+      const latest = latestDraftStateRef.current;
       if (outcome.status === 'signed_in') {
+        const nextState: InviteAuthSubmissionState =
+          outcome.user.emailVerified === true ? 'ready_to_claim' : 'awaiting_email_verification';
         setAuthMethod('google');
-        setAuthSubmissionState('google_in_flight');
-        persistDraftSnapshot({
+        setAuthSubmissionState(nextState);
+        const preservedEmail =
+          latest.isMemberInviteToken && latest.email.trim()
+            ? latest.email
+            : (outcome.user.email || latest.email);
+        if (!latest.isMemberInviteToken && !latest.email.trim() && outcome.user.email) {
+          setEmail(outcome.user.email);
+        }
+        latest.persistDraftSnapshot({
+          step: latest.isMemberInviteToken ? 'auth' : latest.step,
           authMethod: 'google',
-          authSubmissionState: 'google_in_flight',
-          email: outcome.user.email || email,
+          authSubmissionState: nextState,
+          email: preservedEmail,
           lastAuthError: null,
         });
       } else if (outcome.status === 'error') {
         setAuthSubmissionState('idle');
         setClaimError(outcome.error.message);
-        persistDraftSnapshot({
+        latest.persistDraftSnapshot({
           authSubmissionState: 'idle',
           lastAuthError: outcome.error.message,
         });
@@ -336,11 +450,74 @@ export const InviteView: React.FC<InviteViewProps> = ({
     return () => {
       active = false;
     };
-  }, [authDepsOverride]);
+  }, [authDepsOverride, token]);
 
-  // Hydrate missing personal fields from collaboratorData / authenticated Firebase user
   const effectiveUser = user || registeredPendingUser;
-  const resolvedProfileDefaults = useMemo(() => {
+
+  // Transition google_in_flight cleanly if FirebaseContext already restored the session after redirect
+  useEffect(() => {
+    if (!effectiveUser || isSigningIn) return;
+    if (authSubmissionState !== 'google_in_flight') return;
+    const nextState: InviteAuthSubmissionState =
+      effectiveUser.emailVerified === true ? 'ready_to_claim' : 'awaiting_email_verification';
+    setAuthSubmissionState(nextState);
+    persistDraftSnapshot({
+      step: isMemberInviteToken ? 'auth' : step,
+      authMethod: 'google',
+      authSubmissionState: nextState,
+      lastAuthError: null,
+    });
+  }, [authSubmissionState, effectiveUser, isMemberInviteToken, isSigningIn, persistDraftSnapshot, step]);
+
+  // Hydrate missing fields ONLY when user arrives already authenticated without a prior draft email
+  useEffect(() => {
+    if (!effectiveUser) return;
+    if (hasUserEnteredProfileRef.current) return;
+    const draftEmailClean = normalizeAuthEmail(email);
+    const authEmailClean = normalizeAuthEmail(effectiveUser.email || '');
+    if (draftEmailClean && authEmailClean && draftEmailClean !== authEmailClean) {
+      // NEVER overwrite entered profile email or personal data on account mismatch
+      return;
+    }
+
+    const colabNameParts = splitPersonDisplayName(collaboratorData?.name);
+    const authNameParts = splitPersonDisplayName(effectiveUser.displayName);
+
+    if (!draftEmailClean && effectiveUser.email) {
+      setEmail(effectiveUser.email);
+    }
+    if (!firstName.trim()) {
+      const candidateFirst = (
+        collaboratorData?.firstName ||
+        colabNameParts.firstName ||
+        authNameParts.firstName
+      ).trim();
+      if (candidateFirst) setFirstName(candidateFirst);
+    }
+    if (!lastName.trim()) {
+      const candidateLast = (
+        collaboratorData?.lastName ||
+        colabNameParts.lastName ||
+        authNameParts.lastName
+      ).trim();
+      if (candidateLast) setLastName(candidateLast);
+    }
+    if (!phone.trim() && (collaboratorData?.phone || '').trim()) {
+      setPhone((collaboratorData?.phone || '').trim());
+    }
+  }, [
+    collaboratorData?.firstName,
+    collaboratorData?.lastName,
+    collaboratorData?.name,
+    collaboratorData?.phone,
+    effectiveUser,
+    email,
+    firstName,
+    lastName,
+    phone,
+  ]);
+
+  const resolvedProfileSnapshot = useMemo(() => {
     const colabNameParts = splitPersonDisplayName(collaboratorData?.name);
     const authNameParts = splitPersonDisplayName(effectiveUser?.displayName);
     const resolvedFirst =
@@ -356,8 +533,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
     const resolvedPhone =
       phone.trim() || (collaboratorData?.phone || '').trim();
     const resolvedEmail =
-      (effectiveUser?.email || '').trim() ||
       email.trim() ||
+      (effectiveUser?.email || '').trim() ||
       (collaboratorData?.email || '').trim();
 
     return {
@@ -366,44 +543,39 @@ export const InviteView: React.FC<InviteViewProps> = ({
       phone: resolvedPhone,
       email: resolvedEmail,
     };
-  }, [collaboratorData, effectiveUser?.displayName, effectiveUser?.email, email, firstName, lastName, phone]);
+  }, [
+    collaboratorData?.email,
+    collaboratorData?.firstName,
+    collaboratorData?.lastName,
+    collaboratorData?.name,
+    collaboratorData?.phone,
+    effectiveUser?.displayName,
+    effectiveUser?.email,
+    email,
+    firstName,
+    lastName,
+    phone,
+  ]);
 
-  // Keep local form inputs synced cleanly when an authenticated user arrives without clobbering matching-account edits
-  useEffect(() => {
-    if (!effectiveUser) return;
-    const prevCleanEmail = normalizeAuthEmail(email);
-    const nextCleanEmail = normalizeAuthEmail(effectiveUser.email || '');
-    const switchedDifferentEmail = Boolean(
-      prevCleanEmail && nextCleanEmail && prevCleanEmail !== nextCleanEmail
-    );
+  const declaredEmailClean = normalizeAuthEmail(email);
+  const authenticatedEmailClean = normalizeAuthEmail(effectiveUser?.email || '');
 
-    if (switchedDifferentEmail) {
-      const colabNameParts = splitPersonDisplayName(collaboratorData?.name);
-      const authNameParts = splitPersonDisplayName(effectiveUser.displayName);
-      setEmail(effectiveUser.email || '');
-      setFirstName(
-        (collaboratorData?.firstName || colabNameParts.firstName || authNameParts.firstName).trim()
-      );
-      setLastName(
-        (collaboratorData?.lastName || colabNameParts.lastName || authNameParts.lastName).trim()
-      );
-      setPhone((collaboratorData?.phone || '').trim());
-      return;
-    }
+  const hasIdentityEmailMismatch = Boolean(
+    isMemberInviteToken &&
+      effectiveUser &&
+      authenticatedEmailClean &&
+      declaredEmailClean &&
+      declaredEmailClean !== authenticatedEmailClean &&
+      (step === 'auth' || Boolean(initialDraft?.email?.trim()))
+  );
 
-    if (effectiveUser.email && prevCleanEmail !== nextCleanEmail) {
-      setEmail(effectiveUser.email);
-    }
-    if (!firstName.trim() && resolvedProfileDefaults.firstName) {
-      setFirstName(resolvedProfileDefaults.firstName);
-    }
-    if (!lastName.trim() && resolvedProfileDefaults.lastName) {
-      setLastName(resolvedProfileDefaults.lastName);
-    }
-    if (!phone.trim() && resolvedProfileDefaults.phone) {
-      setPhone(resolvedProfileDefaults.phone);
-    }
-  }, [effectiveUser?.uid, effectiveUser?.email, resolvedProfileDefaults.firstName, resolvedProfileDefaults.lastName, resolvedProfileDefaults.phone]);
+  const hasCompleteExistingCollaboratorProfile = Boolean(
+    collaboratorData &&
+      (collaboratorData.phone || '').trim().length >= 7 &&
+      ((collaboratorData.firstName && collaboratorData.lastName) ||
+        (splitPersonDisplayName(collaboratorData.name).firstName.length >= 2 &&
+          splitPersonDisplayName(collaboratorData.name).lastName.length >= 2))
+  );
 
   const executeClaim = useCallback(
     async (
@@ -472,8 +644,6 @@ export const InviteView: React.FC<InviteViewProps> = ({
         setClaimSuccess(true);
         setPendingSuccessResult(result);
         setAuthSubmissionState('idle');
-
-        await reloadCollaboratorData(result.complexId);
       } catch (err: any) {
         console.warn('[InviteView] Error claiming invitation:', err);
         const rawMsg = String(err?.message || '');
@@ -500,39 +670,40 @@ export const InviteView: React.FC<InviteViewProps> = ({
       onUpdateProfileOverride,
       persistDraftSnapshot,
       phoneCountryCode,
-      reloadCollaboratorData,
       token,
       validation?.documentId,
     ]
   );
 
-  // Auto-claim ONLY when verified + authorized + valid token + complete personal data already submitted/present
-  const hasCompleteExistingCollaboratorProfile = Boolean(
-    collaboratorData &&
-      (collaboratorData.phone || '').trim().length >= 7 &&
-      ((collaboratorData.firstName && collaboratorData.lastName) ||
-        (splitPersonDisplayName(collaboratorData.name).firstName.length >= 2 &&
-          splitPersonDisplayName(collaboratorData.name).lastName.length >= 2))
-  );
+  const verifiedClaimTargetUser = useMemo(() => {
+    if (user && user.emailVerified === true) return user;
+    if (registeredPendingUser && registeredPendingUser.emailVerified === true) {
+      return registeredPendingUser;
+    }
+    return null;
+  }, [registeredPendingUser, user]);
 
+  // Step 3 eligibility: authenticated + verified + authorized + valid token + matched email + complete profile
   const shouldAutoClaimVerifiedUser = useMemo(() => {
-    if (!user || user.emailVerified !== true) return false;
+    if (!verifiedClaimTargetUser) return false;
     if (isStagingAwaitingAuth) return false;
     if (loadingValidation || !validation?.valid) return false;
     if (claimSuccess || pendingSuccessResult || isClaiming || claimError) return false;
+    if (isSigningIn || isRegistering) return false;
+    if (hasIdentityEmailMismatch) return false;
 
     if (!isMemberInviteToken) {
       return true;
     }
 
     const profileValidation = validateEmployeeInviteProfile({
-      firstName: resolvedProfileDefaults.firstName,
-      lastName: resolvedProfileDefaults.lastName,
-      email: resolvedProfileDefaults.email,
-      phone: resolvedProfileDefaults.phone,
+      firstName: resolvedProfileSnapshot.firstName,
+      lastName: resolvedProfileSnapshot.lastName,
+      email: resolvedProfileSnapshot.email,
+      phone: resolvedProfileSnapshot.phone,
       phoneCountryCode: phoneCountryCode || undefined,
       complexContext: inviteComplexContext,
-      authenticatedEmail: user.email,
+      authenticatedEmail: verifiedClaimTargetUser.email,
     });
     const hasValidProfile =
       !profileValidation.firstName &&
@@ -543,39 +714,52 @@ export const InviteView: React.FC<InviteViewProps> = ({
     if (!hasValidProfile) return false;
 
     return (
-      authSubmissionState === 'awaiting_email_verification' ||
-      authSubmissionState === 'ready_to_claim' ||
-      hasCompleteExistingCollaboratorProfile
-    );
+      step === 'auth' &&
+      (authSubmissionState === 'ready_to_claim' ||
+        authSubmissionState === 'awaiting_email_verification' ||
+        authSubmissionState === 'google_in_flight' ||
+        hasCompleteExistingCollaboratorProfile)
+    ) || (step === 'profile' && hasCompleteExistingCollaboratorProfile && !initialDraft?.email);
   }, [
     authSubmissionState,
     claimError,
     claimSuccess,
     hasCompleteExistingCollaboratorProfile,
+    hasIdentityEmailMismatch,
+    initialDraft?.email,
     inviteComplexContext,
     isClaiming,
     isMemberInviteToken,
+    isRegistering,
+    isSigningIn,
     isStagingAwaitingAuth,
     loadingValidation,
     pendingSuccessResult,
     phoneCountryCode,
-    resolvedProfileDefaults.email,
-    resolvedProfileDefaults.firstName,
-    resolvedProfileDefaults.lastName,
-    resolvedProfileDefaults.phone,
-    user,
+    resolvedProfileSnapshot.email,
+    resolvedProfileSnapshot.firstName,
+    resolvedProfileSnapshot.lastName,
+    resolvedProfileSnapshot.phone,
+    step,
     validation?.valid,
+    verifiedClaimTargetUser,
   ]);
 
   useEffect(() => {
-    if (!shouldAutoClaimVerifiedUser || !user) return;
-    void executeClaim(user, {
-      ...resolvedProfileDefaults,
+    if (!shouldAutoClaimVerifiedUser || !verifiedClaimTargetUser) return;
+    void executeClaim(verifiedClaimTargetUser, {
+      ...resolvedProfileSnapshot,
       phoneCountryCode: phoneCountryCode || undefined,
     });
-  }, [executeClaim, phoneCountryCode, resolvedProfileDefaults, shouldAutoClaimVerifiedUser, user]);
+  }, [
+    executeClaim,
+    phoneCountryCode,
+    resolvedProfileSnapshot,
+    shouldAutoClaimVerifiedUser,
+    verifiedClaimTargetUser,
+  ]);
 
-  // Confirm live authorization & activeComplexId before exiting InviteView into the main app
+  // Confirm live authorization & activeComplexId from FirebaseContext before entering dashboard
   useEffect(() => {
     if (!pendingSuccessResult) return;
 
@@ -598,165 +782,26 @@ export const InviteView: React.FC<InviteViewProps> = ({
     }
   }, [activeComplexId, contextLoading, hasAccess, pendingSuccessResult]);
 
-  const handleGoogleSignIn = async () => {
-    if (isSigningIn || isClaiming || loadingValidation) return;
-    if (validation && !validation.valid) return;
-
-    setClaimError(null);
-    setEmailInUseSuggestion(null);
-    setAuthMethod('google');
-    setAuthSubmissionState('google_in_flight');
-    persistDraftSnapshot({
-      authMethod: 'google',
-      authSubmissionState: 'google_in_flight',
-      lastAuthError: null,
-    });
-
-    setIsSigningIn(true);
-    try {
-      const outcome = await signInWithGoogleWithFallback('invite', authDepsOverride);
-      if (outcome.status === 'redirecting') {
-        return;
-      }
-      if (outcome.status === 'error') {
-        setAuthSubmissionState('idle');
-        setClaimError(outcome.error.message);
-        persistDraftSnapshot({
-          authSubmissionState: 'idle',
-          lastAuthError: outcome.error.message,
-        });
-        return;
-      }
-      setRegisteredPendingUser(null);
-      persistDraftSnapshot({
-        authMethod: 'google',
-        authSubmissionState: 'google_in_flight',
-        email: outcome.user.email || email,
-        lastAuthError: null,
-      });
-    } finally {
-      setIsSigningIn(false);
-    }
-  };
-
-  const handleRegisterSubmit = async (e: React.FormEvent) => {
+  // Step 1 handler: validate personal profile locally (0 Firestore reads) & advance to Step 2
+  const handleStep1ProfileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isRegistering || isClaiming) return;
+    if (isClaiming) return;
 
     setClaimError(null);
     setEmailInUseSuggestion(null);
 
-    const pErrors = validateEmployeeInviteProfile({
-      firstName,
-      lastName,
-      email,
-      phone,
-      phoneCountryCode: phoneCountryCode || undefined,
-      complexContext: inviteComplexContext,
-    });
-    const aErrors = validateEmailPasswordRegistration({
-      email,
-      password,
-      confirmPassword,
-    });
-
-    setProfileErrors(pErrors);
-    setRegisterAuthErrors(aErrors);
-
-    if (
-      pErrors.firstName ||
-      pErrors.lastName ||
-      pErrors.email ||
-      pErrors.phone ||
-      aErrors.email ||
-      aErrors.password ||
-      aErrors.confirmPassword
-    ) {
-      return;
-    }
-
     const cleanFirst = firstName.trim();
     const cleanLast = lastName.trim();
-    const cleanEmail = normalizeAuthEmail(email);
-    const resolvedRegCountry =
-      normalizePhoneCountryCode(phoneCountryCode) ??
-      resolveInitialPhoneCountry({
-        existingPhone: phone,
-        complexContext: inviteComplexContext,
-      });
-    const cleanPhone =
-      toE164Phone(phone.trim(), resolvedRegCountry) || phone.trim();
-    const fullName = formatPersonFullName(cleanFirst, cleanLast);
-
-    setAuthMethod('email_password');
-    setAuthSubmissionState('email_register_in_flight');
-    persistDraftSnapshot({
-      firstName: cleanFirst,
-      lastName: cleanLast,
-      email: cleanEmail,
-      phone: cleanPhone,
-      ...(resolvedRegCountry ? { phoneCountryCode: resolvedRegCountry } : {}),
-      authMethod: 'email_password',
-      authSubmissionState: 'email_register_in_flight',
-      lastAuthError: null,
-    });
-
-    setIsRegistering(true);
-    try {
-      const outcome = await registerWithEmailAndPassword(
-        {
-          email: cleanEmail,
-          password,
-          confirmPassword,
-          displayName: fullName,
-        },
-        authDepsOverride
-      );
-
-      if (outcome.status === 'error') {
-        setAuthSubmissionState('idle');
-        setClaimError(outcome.error.message);
-        if (outcome.error.category === 'email_in_use') {
-          setEmailInUseSuggestion(cleanEmail);
-        }
-        persistDraftSnapshot({
-          authSubmissionState: 'idle',
-          lastAuthError: outcome.error.message,
-        });
-        return;
-      }
-
-      setRegisteredPendingUser(outcome.user);
-      setAuthSubmissionState('awaiting_email_verification');
-      setVerificationSendInfo({
-        emailSent: outcome.verificationEmailSent,
-        error: outcome.verificationError?.message || null,
-      });
-      persistDraftSnapshot({
-        firstName: cleanFirst,
-        lastName: cleanLast,
-        email: cleanEmail,
-        phone: cleanPhone,
-        authMethod: 'email_password',
-        authSubmissionState: 'awaiting_email_verification',
-        lastAuthError: null,
-      });
-    } finally {
-      setIsRegistering(false);
+    const cleanEmail = (
+      user && !hasUserEnteredProfileRef.current ? user.email || email : email
+    ).trim();
+    if (!user) {
+      hasUserEnteredProfileRef.current = true;
     }
-  };
-
-  const handleProfileCompletionSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!user || isClaiming) return;
-
-    const cleanFirst = firstName.trim();
-    const cleanLast = lastName.trim();
-    const cleanEmail = (user.email || email).trim();
     const cleanPhone = phone.trim();
     const existingStoredPhone = (collaboratorData?.phone || '').trim();
     const isUntouchedLegacyPhone = Boolean(
-      existingStoredPhone && cleanPhone === existingStoredPhone
+      user && existingStoredPhone && cleanPhone === existingStoredPhone
     );
 
     const pErrors = validateEmployeeInviteProfile({
@@ -766,7 +811,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
       phone: cleanPhone,
       phoneCountryCode: phoneCountryCode || undefined,
       complexContext: inviteComplexContext,
-      authenticatedEmail: user.email,
+      ...(user?.email ? { authenticatedEmail: user.email } : {}),
     });
     if (isUntouchedLegacyPhone && pErrors.phone) {
       delete pErrors.phone;
@@ -786,51 +831,273 @@ export const InviteView: React.FC<InviteViewProps> = ({
     const normalizedPhone = isUntouchedLegacyPhone
       ? cleanPhone
       : toE164Phone(cleanPhone, resolvedCountry) || cleanPhone;
+    const normalizedEmail = normalizeAuthEmail(cleanEmail);
 
-    setAuthSubmissionState('ready_to_claim');
+    setFirstName(cleanFirst);
+    setLastName(cleanLast);
+    setEmail(normalizedEmail);
+    setRegisterEmail(normalizedEmail);
+    setResetTargetEmail(normalizedEmail);
+    setPhone(normalizedPhone);
+    if (resolvedCountry) {
+      setPhoneCountryCode(resolvedCountry);
+    }
+
+    if (user && user.emailVerified === true) {
+      setStep('auth');
+      setAuthSubmissionState('ready_to_claim');
+      persistDraftSnapshot({
+        step: 'auth',
+        firstName: cleanFirst,
+        lastName: cleanLast,
+        email: normalizedEmail,
+        phone: normalizedPhone,
+        ...(resolvedCountry ? { phoneCountryCode: resolvedCountry } : {}),
+        authSubmissionState: 'ready_to_claim',
+        lastAuthError: null,
+      });
+      if (!isStagingAwaitingAuth && validation?.valid) {
+        await executeClaim(user, {
+          firstName: cleanFirst,
+          lastName: cleanLast,
+          email: normalizedEmail,
+          phone: normalizedPhone,
+          ...(resolvedCountry ? { phoneCountryCode: resolvedCountry } : {}),
+        });
+      }
+      return;
+    }
+
+    setStep('auth');
+    setAuthPanelMode('options');
+    setAuthSubmissionState('idle');
     persistDraftSnapshot({
+      step: 'auth',
       firstName: cleanFirst,
       lastName: cleanLast,
-      email: cleanEmail,
+      email: normalizedEmail,
       phone: normalizedPhone,
       ...(resolvedCountry ? { phoneCountryCode: resolvedCountry } : {}),
-      authSubmissionState: 'ready_to_claim',
+      authSubmissionState: 'idle',
       lastAuthError: null,
-    });
-
-    await executeClaim(user, {
-      firstName: cleanFirst,
-      lastName: cleanLast,
-      email: cleanEmail,
-      phone: normalizedPhone,
-      ...(resolvedCountry ? { phoneCountryCode: resolvedCountry } : {}),
     });
   };
 
-  const handleSwitchAccount = async () => {
+  const handleEditProfileFromStep2 = () => {
+    setClaimError(null);
+    setEmailInUseSuggestion(null);
+    setRegisterAuthErrors({});
+    setAuthSubmissionState('idle');
+    setAuthPanelMode('options');
+    setStep('profile');
+    persistDraftSnapshot({
+      step: 'profile',
+      authSubmissionState: 'idle',
+      lastAuthError: null,
+    });
+  };
+
+  const handleGoogleSignIn = async () => {
+    if (isSigningIn || isClaiming || loadingValidation) return;
+    if (validation && !validation.valid) return;
+
+    setClaimError(null);
+    setEmailInUseSuggestion(null);
+    setAuthMethod('google');
+    setAuthSubmissionState('google_in_flight');
+    persistDraftSnapshot({
+      step: isMemberInviteToken ? 'auth' : step,
+      authMethod: 'google',
+      authSubmissionState: 'google_in_flight',
+      lastAuthError: null,
+    });
+
+    setIsSigningIn(true);
+    try {
+      const outcome = await signInWithGoogleWithFallback('invite', authDepsOverride);
+      if (outcome.status === 'redirecting') {
+        return;
+      }
+      if (outcome.status === 'error') {
+        setAuthSubmissionState('idle');
+        setClaimError(outcome.error.message);
+        persistDraftSnapshot({
+          step: isMemberInviteToken ? 'auth' : step,
+          authSubmissionState: 'idle',
+          lastAuthError: outcome.error.message,
+        });
+        return;
+      }
+      setRegisteredPendingUser(null);
+      const nextState: InviteAuthSubmissionState =
+        outcome.user.emailVerified === true ? 'ready_to_claim' : 'awaiting_email_verification';
+      setAuthSubmissionState(nextState);
+      const preservedEmail =
+        isMemberInviteToken && email.trim() ? email : (outcome.user.email || email);
+      if (!isMemberInviteToken && !email.trim() && outcome.user.email) {
+        setEmail(outcome.user.email);
+      }
+      persistDraftSnapshot({
+        step: isMemberInviteToken ? 'auth' : step,
+        authMethod: 'google',
+        authSubmissionState: nextState,
+        email: preservedEmail,
+        lastAuthError: null,
+      });
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isRegistering || isClaiming) return;
+
+    setClaimError(null);
+    setEmailInUseSuggestion(null);
+
+    const declaredClean = normalizeAuthEmail(email);
+    const pErrors = validateEmployeeInviteProfile({
+      firstName,
+      lastName,
+      email,
+      phone,
+      phoneCountryCode: phoneCountryCode || undefined,
+      complexContext: inviteComplexContext,
+    });
+    if (pErrors.firstName || pErrors.lastName || pErrors.email || pErrors.phone) {
+      setProfileErrors(pErrors);
+      setStep('profile');
+      persistDraftSnapshot({ step: 'profile', authSubmissionState: 'idle' });
+      return;
+    }
+
+    const aErrors = validateEmailPasswordRegistration({
+      email: registerEmail,
+      password,
+      confirmPassword,
+      ...(declaredClean ? { expectedEmail: email } : {}),
+    });
+
+    setRegisterAuthErrors(aErrors);
+
+    if (aErrors.email || aErrors.password || aErrors.confirmPassword) {
+      return;
+    }
+
+    const cleanFirst = firstName.trim();
+    const cleanLast = lastName.trim();
+    const cleanEmail = normalizeAuthEmail(registerEmail || email);
+    const resolvedRegCountry =
+      normalizePhoneCountryCode(phoneCountryCode) ??
+      resolveInitialPhoneCountry({
+        existingPhone: phone,
+        complexContext: inviteComplexContext,
+      });
+    const cleanPhone =
+      toE164Phone(phone.trim(), resolvedRegCountry) || phone.trim();
+    const fullName = formatPersonFullName(cleanFirst, cleanLast);
+
+    setAuthMethod('email_password');
+    setAuthSubmissionState('email_register_in_flight');
+    persistDraftSnapshot({
+      step: 'auth',
+      firstName: cleanFirst,
+      lastName: cleanLast,
+      email: cleanEmail,
+      phone: cleanPhone,
+      ...(resolvedRegCountry ? { phoneCountryCode: resolvedRegCountry } : {}),
+      authMethod: 'email_password',
+      authSubmissionState: 'email_register_in_flight',
+      lastAuthError: null,
+    });
+
+    setIsRegistering(true);
+    try {
+      const outcome = await registerWithEmailAndPassword(
+        {
+          email: cleanEmail,
+          password,
+          confirmPassword,
+          ...(declaredClean ? { expectedEmail: email } : {}),
+          displayName: fullName,
+        },
+        authDepsOverride
+      );
+
+      if (outcome.status === 'error') {
+        setAuthSubmissionState('idle');
+        setClaimError(outcome.error.message);
+        if (outcome.error.category === 'email_in_use') {
+          setEmailInUseSuggestion(cleanEmail);
+        }
+        persistDraftSnapshot({
+          step: 'auth',
+          authSubmissionState: 'idle',
+          lastAuthError: outcome.error.message,
+        });
+        return;
+      }
+
+      setPassword('');
+      setConfirmPassword('');
+      setRegisteredPendingUser(outcome.user);
+      const nextState: InviteAuthSubmissionState =
+        outcome.user.emailVerified === true ? 'ready_to_claim' : 'awaiting_email_verification';
+      setAuthSubmissionState(nextState);
+      setVerificationSendInfo({
+        emailSent: outcome.verificationEmailSent,
+        error: outcome.verificationError?.message || null,
+      });
+      persistDraftSnapshot({
+        step: 'auth',
+        firstName: cleanFirst,
+        lastName: cleanLast,
+        email: cleanEmail,
+        phone: cleanPhone,
+        authMethod: 'email_password',
+        authSubmissionState: nextState,
+        lastAuthError: null,
+      });
+    } finally {
+      setIsRegistering(false);
+    }
+  };
+
+  // Switch account keeping Paso 1 draft ready OR resetting cleanly to empty profile
+  const handleSwitchAccount = async (options?: { clearProfile?: boolean }) => {
+    const clearProfile = Boolean(options?.clearProfile);
     setClaimError(null);
     setEmailInUseSuggestion(null);
     setRegisteredPendingUser(null);
     setVerificationSendInfo(null);
     claimedForSessionKeyRef.current = null;
     setAuthSubmissionState('idle');
-    setFirstName('');
-    setLastName('');
-    setEmail('');
-    setPhone('');
-    setPhoneCountryCode('');
     setPassword('');
     setConfirmPassword('');
-    persistDraftSnapshot({
-      firstName: '',
-      lastName: '',
-      email: '',
-      phone: '',
-      phoneCountryCode: undefined,
-      authSubmissionState: 'idle',
-      lastAuthError: null,
-    });
     setAuthPanelMode('options');
+
+    if (clearProfile) {
+      hasUserEnteredProfileRef.current = false;
+      setStep('profile');
+      setFirstName('');
+      setLastName('');
+      setEmail('');
+      setRegisterEmail('');
+      setResetTargetEmail('');
+      setPhone('');
+      setPhoneCountryCode('');
+      setProfileErrors({});
+      setRegisterAuthErrors({});
+      clearInviteDraft();
+    } else {
+      persistDraftSnapshot({
+        step: isMemberInviteToken ? 'auth' : step,
+        authSubmissionState: 'idle',
+        lastAuthError: null,
+      });
+    }
+
     await logout();
   };
 
@@ -859,12 +1126,16 @@ export const InviteView: React.FC<InviteViewProps> = ({
       case 'revoked':
         return {
           title: 'Invitación revocada',
-          description: 'Este enlace fue cancelado o deshabilitado por el propietario del complejo.',
+          description:
+            validation.errorMessage ||
+            'Este enlace fue cancelado o deshabilitado por el propietario del complejo.',
         };
       case 'not_found':
         return {
           title: 'Invitación no válida',
-          description: 'El enlace ingresado no corresponde a ninguna invitación activa registrada.',
+          description:
+            validation.errorMessage ||
+            'El enlace ingresado no corresponde a ninguna invitación activa registrada.',
         };
       default:
         return {
@@ -877,45 +1148,72 @@ export const InviteView: React.FC<InviteViewProps> = ({
 
   const invalidInfo = isInvalidToken ? getInvalidReasonMessage() : null;
   const displayComplexName = validation?.complexName || complexName || '';
-  const isUnverifiedSession = Boolean(effectiveUser && effectiveUser.emailVerified !== true);
-  const needsPersonalDataForm = Boolean(
-    user &&
-      user.emailVerified === true &&
-      !isStagingAwaitingAuth &&
-      validation?.valid &&
+  const isUnverifiedSession = Boolean(
+    effectiveUser && effectiveUser.emailVerified !== true && !hasIdentityEmailMismatch
+  );
+  const showStep1ProfileForm = Boolean(
+    !loadingValidation &&
+      !isInvalidToken &&
       !claimSuccess &&
       !pendingSuccessResult &&
+      !isUnverifiedSession &&
+      !hasIdentityEmailMismatch &&
       isMemberInviteToken &&
+      step === 'profile' &&
       !shouldAutoClaimVerifiedUser
   );
+  const showStep2AuthPanel = Boolean(
+    !loadingValidation &&
+      !isInvalidToken &&
+      !claimSuccess &&
+      !pendingSuccessResult &&
+      !effectiveUser &&
+      (!isMemberInviteToken || step === 'auth')
+  );
+
+  const activeStepNumber = claimSuccess || (effectiveUser && !showStep1ProfileForm) ? 3 : step === 'auth' ? 2 : 1;
 
   const cardHeadline = claimSuccess
     ? '¡Todo listo!'
-    : isUnverifiedSession
-      ? 'Confirmá tu correo'
-      : needsPersonalDataForm
-        ? 'Completá tus datos'
-        : authPanelMode === 'register'
-          ? 'Creá tu cuenta'
-          : authPanelMode === 'login'
-            ? 'Ingresá a tu cuenta'
-            : authPanelMode === 'forgot_password'
-              ? 'Recuperá tu clave'
-              : 'Es sencillo...';
+    : hasIdentityEmailMismatch
+      ? 'El correo no coincide'
+      : isUnverifiedSession
+        ? 'Confirmá tu correo'
+        : showStep1ProfileForm
+          ? 'Completá tu perfil'
+          : authPanelMode === 'register'
+            ? 'Creá tu contraseña'
+            : authPanelMode === 'login'
+              ? 'Ingresá a tu cuenta'
+              : authPanelMode === 'forgot_password'
+                ? 'Recuperá tu clave'
+                : 'Validá tu cuenta';
 
   const cardSubtitle = claimSuccess
     ? 'Estamos preparando tu acceso al complejo'
-    : isUnverifiedSession
-      ? 'Verificá tu casilla para unirte al equipo'
-      : needsPersonalDataForm
-        ? 'Confirmá tu nombre y teléfono personal para ingresar'
-        : authPanelMode === 'register'
-          ? 'Completá tus datos personales para unirte al equipo'
-          : authPanelMode === 'login'
-            ? 'Ingresá con tu correo y contraseña para vincularte'
-            : authPanelMode === 'forgot_password'
-              ? 'Te enviaremos un enlace seguro sin perder tu invitación'
-              : 'Elegí cómo querés ingresar para aceptar la invitación';
+    : hasIdentityEmailMismatch
+      ? 'La cuenta autenticada es distinta a la que declaraste en tu perfil'
+      : isUnverifiedSession
+        ? 'Verificá tu casilla para unirte al equipo'
+        : showStep1ProfileForm
+          ? 'Primero ingresá tus datos personales para unirte al equipo'
+          : authPanelMode === 'register'
+            ? 'Creá tu contraseña para el correo que ingresaste en el paso anterior'
+            : authPanelMode === 'login'
+              ? 'Ingresá con tu contraseña para confirmar tu incorporación'
+              : authPanelMode === 'forgot_password'
+                ? 'Te enviaremos un enlace seguro sin perder tu invitación'
+                : 'Autenticate con el mismo correo que declaraste en el paso anterior';
+
+  const hasRegisterEmailMismatch = Boolean(
+    declaredEmailClean &&
+      registerEmail.trim() &&
+      normalizeAuthEmail(registerEmail) !== declaredEmailClean
+  );
+
+  const isEmailLockedForSignedInUser = Boolean(
+    user && user.email && !hasUserEnteredProfileRef.current
+  );
 
   return (
     <div translate="no" className="notranslate relative w-full min-h-[100dvh] overflow-x-hidden select-none">
@@ -1049,6 +1347,23 @@ export const InviteView: React.FC<InviteViewProps> = ({
           className="rounded-t-[34px] !bg-[#FFFFFF] w-full pt-[22px] pb-[32px] sm:pb-[38px] px-[26px] sm:px-[34px] max-w-[460px] mx-auto relative z-20 shadow-none text-left"
           style={{ backgroundColor: '#FFFFFF' }}
         >
+          {/* Indicador compacto de progreso para invitaciones de miembros */}
+          {isMemberInviteToken && !isInvalidToken && !loadingValidation && (
+            <div className="mb-3 flex items-center gap-2 text-[11px] font-semibold text-[#9CA3AF]">
+              <span className={activeStepNumber === 1 ? 'text-[#129D44] font-bold' : 'text-[#4B5563]'}>
+                1. Perfil
+              </span>
+              <span aria-hidden="true">/</span>
+              <span className={activeStepNumber === 2 ? 'text-[#129D44] font-bold' : activeStepNumber > 2 ? 'text-[#4B5563]' : ''}>
+                2. Autenticación
+              </span>
+              <span aria-hidden="true">/</span>
+              <span className={activeStepNumber === 3 ? 'text-[#129D44] font-bold' : ''}>
+                3. Ingreso
+              </span>
+            </div>
+          )}
+
           <h2 className="text-[19px] sm:text-[20px] font-bold !text-[#707070] text-left leading-[1.15] tracking-[-0.015em]">
             {cardHeadline}
           </h2>
@@ -1056,7 +1371,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
             {cardSubtitle}
           </p>
 
-          {/* Cargando validación de invitación */}
+          {/* Cargando validación de invitación (solo tras autenticar en Staging) */}
           {loadingValidation && !claimSuccess && (
             <div className="mt-5 py-6 flex flex-col items-center justify-center gap-2.5 text-center">
               <Loader2 size={24} className="animate-spin text-[#129D44]" />
@@ -1064,7 +1379,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
             </div>
           )}
 
-          {/* Banner de error */}
+          {/* Banner de error general */}
           {claimError && (
             <div
               role="alert"
@@ -1078,11 +1393,11 @@ export const InviteView: React.FC<InviteViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setEmail(emailInUseSuggestion);
                     setClaimError(null);
                     setEmailInUseSuggestion(null);
                     setAuthPanelMode('login');
                     persistDraftSnapshot({
+                      step: 'auth',
                       email: emailInUseSuggestion,
                       authMethod: 'email_password',
                       lastAuthError: null,
@@ -1118,7 +1433,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
             </div>
           )}
 
-          {/* Banner de éxito + espera de acceso efectivo al dashboard */}
+          {/* Banner de éxito + espera de acceso efectivo al dashboard vía FirebaseContext */}
           {claimSuccess && (
             <div className="mt-4 w-full space-y-3">
               <div className="w-full p-3.5 bg-emerald-50 border border-[#129D44]/30 rounded-2xl text-emerald-900 text-xs flex items-center gap-2.5 text-left">
@@ -1160,199 +1475,287 @@ export const InviteView: React.FC<InviteViewProps> = ({
             </div>
           )}
 
-          {/* Estado: Reclamando invitación automáticamente */}
-          {!loadingValidation && !isInvalidToken && !claimSuccess && isClaiming && !needsPersonalDataForm && (
-            <div className="mt-5 py-6 flex flex-col items-center justify-center gap-2.5 text-center">
-              <Loader2 size={24} className="animate-spin text-[#129D44]" />
-              <p className="text-xs font-semibold text-gray-700">
-                Vinculando tu cuenta al equipo...
-              </p>
-            </div>
-          )}
-
-          {/* Estado 1: Verificación de correo pendiente (Producción) */}
-          {!loadingValidation && !isInvalidToken && !claimSuccess && isUnverifiedSession && effectiveUser?.email && (
-            <div className="mt-4 space-y-3">
-              <EmailVerificationPendingCard
-                email={effectiveUser.email}
-                initialEmailSent={verificationSendInfo?.emailSent ?? true}
-                initialVerificationError={verificationSendInfo?.error ?? null}
-                context="invite"
-                isStaging={isStagingEnv}
-                onCheckVerification={refreshCurrentUser}
-                onVerified={async (verifiedUser) => {
-                  setRegisteredPendingUser(verifiedUser);
-                  if (!isMemberInviteToken) {
-                    await executeClaim(verifiedUser, resolvedProfileDefaults);
-                  }
-                }}
-                secondaryActionLabel="Usar otra cuenta o correo"
-                onSecondaryAction={handleSwitchAccount}
-              />
-            </div>
-          )}
-
-          {/* Estado 2: Usuario autenticado y verificado completando sus datos personales */}
+          {/* Conflicto explícito de correspondencia de correo (nunca sobrescribe ni reclama) */}
           {!loadingValidation &&
             !isInvalidToken &&
             !claimSuccess &&
-            !isUnverifiedSession &&
-            needsPersonalDataForm &&
-            user && (
-              <form onSubmit={handleProfileCompletionSubmit} noValidate className="mt-4 space-y-3 text-left">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div>
-                    <label
-                      htmlFor="invite-profile-firstname"
-                      className="block text-xs font-bold text-[#374151] mb-1"
-                    >
-                      Nombre
-                    </label>
-                    <div className="relative">
-                      <UserIcon className="w-4 h-4 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="invite-profile-firstname"
-                        type="text"
-                        autoComplete="given-name"
-                        value={firstName}
-                        onChange={(e) => {
-                          setFirstName(e.target.value);
-                          if (profileErrors.firstName) {
-                            setProfileErrors((p) => ({ ...p, firstName: undefined }));
-                          }
-                          persistDraftSnapshot({ firstName: e.target.value });
-                        }}
-                        placeholder="Ej: Lucas"
-                        disabled={isClaiming}
-                        className="w-full min-h-[44px] pl-9 pr-3 py-2 rounded-2xl border border-[#D5DAE2] bg-[#F9FAFB] text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#129D44]/35 focus:border-[#129D44]"
-                      />
-                    </div>
-                    {profileErrors.firstName && (
-                      <p className="text-[11px] text-red-600 mt-1 font-medium">
-                        {profileErrors.firstName}
-                      </p>
-                    )}
+            hasIdentityEmailMismatch &&
+            effectiveUser && (
+              <div
+                data-invite-state="email-mismatch"
+                className="mt-4 w-full space-y-3"
+              >
+                <div
+                  role="alert"
+                  className="w-full p-3.5 bg-amber-50 border border-amber-200 rounded-2xl text-left space-y-1.5"
+                >
+                  <div className="flex items-start gap-2 text-amber-900 font-bold text-xs">
+                    <AlertCircle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      Autenticaste la cuenta <strong>{effectiveUser.email}</strong>, pero en tu perfil personal declaraste{' '}
+                      <strong>{email}</strong>.
+                    </span>
                   </div>
-
-                  <div>
-                    <label
-                      htmlFor="invite-profile-lastname"
-                      className="block text-xs font-bold text-[#374151] mb-1"
-                    >
-                      Apellido
-                    </label>
-                    <input
-                      id="invite-profile-lastname"
-                      type="text"
-                      autoComplete="family-name"
-                      value={lastName}
-                      onChange={(e) => {
-                        setLastName(e.target.value);
-                        if (profileErrors.lastName) {
-                          setProfileErrors((p) => ({ ...p, lastName: undefined }));
-                        }
-                        persistDraftSnapshot({ lastName: e.target.value });
-                      }}
-                      placeholder="Ej: Gómez"
-                      disabled={isClaiming}
-                      className="w-full min-h-[44px] px-3.5 py-2 rounded-2xl border border-[#D5DAE2] bg-[#F9FAFB] text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#129D44]/35 focus:border-[#129D44]"
-                    />
-                    {profileErrors.lastName && (
-                      <p className="text-[11px] text-red-600 mt-1 font-medium">
-                        {profileErrors.lastName}
-                      </p>
-                    )}
-                  </div>
+                  <p className="text-amber-800 text-[11.5px] leading-relaxed pl-5">
+                    Por seguridad, detenemos la incorporación hasta que uses la cuenta correcta o edites el correo de tu perfil.
+                  </p>
                 </div>
 
+                <button
+                  type="button"
+                  data-invite-action="mismatch-edit-profile"
+                  onClick={handleEditProfileFromStep2}
+                  className="rounded-full w-full min-h-[46px] px-5 bg-[#129D44] hover:bg-[#0F8639] text-white text-sm font-bold flex items-center justify-center gap-2 transition-all cursor-pointer"
+                >
+                  <Pencil size={15} />
+                  <span>Volver a editar mi perfil</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-invite-action="mismatch-switch-account"
+                  onClick={() => void handleSwitchAccount({ clearProfile: false })}
+                  className="rounded-full w-full min-h-[44px] px-5 bg-white hover:bg-gray-50 text-[#374151] text-xs font-bold border border-[#D9DEE7] flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  Cambiar de cuenta
+                </button>
+
+                <button
+                  type="button"
+                  data-invite-action="reset-invite-profile"
+                  onClick={() => void handleSwitchAccount({ clearProfile: true })}
+                  className="w-full py-2 text-[11.5px] font-semibold text-gray-500 hover:text-gray-800 transition-colors cursor-pointer text-center"
+                >
+                  Limpiar datos e ingresar como otra persona
+                </button>
+              </div>
+            )}
+
+          {/* Paso 3 en curso: Reclamando invitación */}
+          {!loadingValidation &&
+            !isInvalidToken &&
+            !claimSuccess &&
+            !hasIdentityEmailMismatch &&
+            isClaiming &&
+            !showStep1ProfileForm && (
+              <div className="mt-5 py-6 flex flex-col items-center justify-center gap-2.5 text-center">
+                <Loader2 size={24} className="animate-spin text-[#129D44]" />
+                <p className="text-xs font-semibold text-gray-700">
+                  Vinculando tu cuenta al equipo...
+                </p>
+              </div>
+            )}
+
+          {/* Verificación de correo pendiente */}
+          {!loadingValidation &&
+            !isInvalidToken &&
+            !claimSuccess &&
+            !hasIdentityEmailMismatch &&
+            isUnverifiedSession &&
+            effectiveUser?.email && (
+              <div className="mt-4 space-y-3">
+                <EmailVerificationPendingCard
+                  email={effectiveUser.email}
+                  initialEmailSent={verificationSendInfo?.emailSent ?? true}
+                  initialVerificationError={verificationSendInfo?.error ?? null}
+                  context="invite"
+                  isStaging={isStagingEnv}
+                  onCheckVerification={refreshCurrentUser}
+                  onVerified={async (verifiedUser) => {
+                    setRegisteredPendingUser(verifiedUser);
+                    setAuthSubmissionState('ready_to_claim');
+                    persistDraftSnapshot({
+                      step: isMemberInviteToken ? 'auth' : step,
+                      authSubmissionState: 'ready_to_claim',
+                      lastAuthError: null,
+                    });
+                    if (!isMemberInviteToken) {
+                      await executeClaim(verifiedUser, resolvedProfileSnapshot);
+                    }
+                  }}
+                  secondaryActionLabel="Usar otra cuenta o correo"
+                  onSecondaryAction={() => handleSwitchAccount({ clearProfile: false })}
+                />
+              </div>
+            )}
+
+          {/* Paso 1: Perfil personal (Nombre, Apellido, Teléfono personal, Correo electrónico) */}
+          {showStep1ProfileForm && (
+            <form onSubmit={handleStep1ProfileSubmit} noValidate className="mt-4 space-y-3 text-left">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
                   <label
-                    htmlFor="invite-profile-phone"
+                    htmlFor="invite-profile-firstname"
                     className="block text-xs font-bold text-[#374151] mb-1"
                   >
-                    Teléfono personal
+                    Nombre
                   </label>
-                  <PhoneInput
-                    id="invite-profile-phone"
-                    variant="invite"
-                    value={phone}
-                    countryCode={phoneCountryCode || null}
-                    complexContext={inviteComplexContext}
-                    disabled={isClaiming}
-                    isHistoricalValue={Boolean((collaboratorData?.phone || '').trim())}
-                    historicalDirty={
-                      Boolean((collaboratorData?.phone || '').trim()) &&
-                      phone.trim() !== (collaboratorData?.phone || '').trim()
-                    }
-                    onChange={(nextValue, meta) => {
-                      setPhone(nextValue);
-                      if (meta.countryCode) {
-                        setPhoneCountryCode(meta.countryCode);
-                      }
-                      if (profileErrors.phone) {
-                        setProfileErrors((p) => ({ ...p, phone: undefined }));
-                      }
-                      persistDraftSnapshot({
-                        phone: nextValue,
-                        ...(meta.countryCode
-                          ? { phoneCountryCode: meta.countryCode }
-                          : {}),
-                      });
-                    }}
-                    onCountryChange={(nextCountryCode) => {
-                      setPhoneCountryCode(nextCountryCode);
-                      if (profileErrors.phone) {
-                        setProfileErrors((p) => ({ ...p, phone: undefined }));
-                      }
-                      persistDraftSnapshot({ phoneCountryCode: nextCountryCode });
-                    }}
-                    error={profileErrors.phone || null}
-                  />
-                  {!profileErrors.phone && (
-                    <p className="text-[11px] text-gray-400 mt-1">
-                      Se guarda únicamente en tu perfil personal, sin modificar los datos del complejo.
+                  <div className="relative">
+                    <UserIcon className="w-4 h-4 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="invite-profile-firstname"
+                      type="text"
+                      autoComplete="given-name"
+                      value={firstName}
+                      onChange={(e) => {
+                        setFirstName(e.target.value);
+                        if (profileErrors.firstName) {
+                          setProfileErrors((p) => ({ ...p, firstName: undefined }));
+                        }
+                        persistDraftSnapshot({ step: 'profile', firstName: e.target.value });
+                      }}
+                      placeholder="Ej: Lucas"
+                      disabled={isClaiming}
+                      className="w-full min-h-[44px] pl-9 pr-3 py-2 rounded-2xl border border-[#D5DAE2] bg-[#F9FAFB] text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#129D44]/35 focus:border-[#129D44]"
+                    />
+                  </div>
+                  {profileErrors.firstName && (
+                    <p className="text-[11px] text-red-600 mt-1 font-medium">
+                      {profileErrors.firstName}
                     </p>
                   )}
                 </div>
 
                 <div>
                   <label
-                    htmlFor="invite-profile-email"
+                    htmlFor="invite-profile-lastname"
                     className="block text-xs font-bold text-[#374151] mb-1"
                   >
-                    Correo electrónico de tu cuenta
+                    Apellido
                   </label>
-                  <div className="relative">
-                    <Mail className="w-4 h-4 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      id="invite-profile-email"
-                      type="email"
-                      value={user.email || email}
-                      readOnly
-                      className="w-full min-h-[44px] pl-9 pr-3.5 py-2 rounded-2xl border border-[#E5E7EB] bg-gray-100 text-sm text-[#4B5563] cursor-not-allowed"
-                    />
-                  </div>
-                  {profileErrors.email && (
-                    <p className="text-[11px] text-red-600 mt-1 font-medium">{profileErrors.email}</p>
+                  <input
+                    id="invite-profile-lastname"
+                    type="text"
+                    autoComplete="family-name"
+                    value={lastName}
+                    onChange={(e) => {
+                      setLastName(e.target.value);
+                      if (profileErrors.lastName) {
+                        setProfileErrors((p) => ({ ...p, lastName: undefined }));
+                      }
+                      persistDraftSnapshot({ step: 'profile', lastName: e.target.value });
+                    }}
+                    placeholder="Ej: Gómez"
+                    disabled={isClaiming}
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-2xl border border-[#D5DAE2] bg-[#F9FAFB] text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#129D44]/35 focus:border-[#129D44]"
+                  />
+                  {profileErrors.lastName && (
+                    <p className="text-[11px] text-red-600 mt-1 font-medium">
+                      {profileErrors.lastName}
+                    </p>
                   )}
                 </div>
+              </div>
 
-                <button
-                  type="submit"
-                  data-invite-action="confirm-profile-join"
-                  disabled={isClaiming}
-                  className="rounded-full w-full min-h-[48px] px-5 bg-[#129D44] hover:bg-[#0F8639] active:scale-[0.99] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-md shadow-[#129D44]/20 transition-all cursor-pointer disabled:opacity-60"
+              <div>
+                <label
+                  htmlFor="invite-profile-phone"
+                  className="block text-xs font-bold text-[#374151] mb-1"
                 >
-                  {isClaiming ? (
-                    <>
-                      <Loader2 size={17} className="animate-spin shrink-0" />
-                      <span>Uniendo al equipo...</span>
-                    </>
-                  ) : (
-                    <span>Confirmar y unirme al equipo</span>
-                  )}
-                </button>
+                  Teléfono personal
+                </label>
+                <PhoneInput
+                  id="invite-profile-phone"
+                  variant="invite"
+                  value={phone}
+                  countryCode={phoneCountryCode || null}
+                  complexContext={inviteComplexContext}
+                  disabled={isClaiming}
+                  isHistoricalValue={Boolean(user && (collaboratorData?.phone || '').trim())}
+                  historicalDirty={
+                    Boolean(user && (collaboratorData?.phone || '').trim()) &&
+                    phone.trim() !== (collaboratorData?.phone || '').trim()
+                  }
+                  onChange={(nextValue, meta) => {
+                    setPhone(nextValue);
+                    if (meta.countryCode) {
+                      setPhoneCountryCode(meta.countryCode);
+                    }
+                    if (profileErrors.phone) {
+                      setProfileErrors((p) => ({ ...p, phone: undefined }));
+                    }
+                    persistDraftSnapshot({
+                      step: 'profile',
+                      phone: nextValue,
+                      ...(meta.countryCode
+                        ? { phoneCountryCode: meta.countryCode }
+                        : {}),
+                    });
+                  }}
+                  onCountryChange={(nextCountryCode) => {
+                    setPhoneCountryCode(nextCountryCode);
+                    if (profileErrors.phone) {
+                      setProfileErrors((p) => ({ ...p, phone: undefined }));
+                    }
+                    persistDraftSnapshot({ step: 'profile', phoneCountryCode: nextCountryCode });
+                  }}
+                  error={profileErrors.phone || null}
+                />
+                {!profileErrors.phone && (
+                  <p className="text-[11px] text-gray-400 mt-1">
+                    Se guarda únicamente en tu perfil personal, sin modificar los datos del complejo.
+                  </p>
+                )}
+              </div>
 
+              <div>
+                <label
+                  htmlFor="invite-profile-email"
+                  className="block text-xs font-bold text-[#374151] mb-1"
+                >
+                  Correo electrónico
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="invite-profile-email"
+                    type="email"
+                    inputMode="email"
+                    autoComplete="email"
+                    value={isEmailLockedForSignedInUser ? (user?.email || email) : email}
+                    readOnly={isEmailLockedForSignedInUser}
+                    onChange={(e) => {
+                      if (isEmailLockedForSignedInUser) return;
+                      hasUserEnteredProfileRef.current = true;
+                      setEmail(e.target.value);
+                      if (profileErrors.email) {
+                        setProfileErrors((p) => ({ ...p, email: undefined }));
+                      }
+                      persistDraftSnapshot({ step: 'profile', email: e.target.value });
+                    }}
+                    placeholder="tu@correo.com"
+                    disabled={isClaiming}
+                    className={
+                      isEmailLockedForSignedInUser
+                        ? 'w-full min-h-[44px] pl-9 pr-3.5 py-2 rounded-2xl border border-[#E5E7EB] bg-gray-100 text-sm text-[#4B5563] cursor-not-allowed'
+                        : 'w-full min-h-[44px] pl-9 pr-3.5 py-2 rounded-2xl border border-[#D5DAE2] bg-[#F9FAFB] text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#129D44]/35 focus:border-[#129D44]'
+                    }
+                  />
+                </div>
+                {profileErrors.email && (
+                  <p className="text-[11px] text-red-600 mt-1 font-medium">{profileErrors.email}</p>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                data-invite-action="submit-invite-profile"
+                disabled={isClaiming}
+                className="rounded-full w-full min-h-[48px] px-5 bg-[#129D44] hover:bg-[#0F8639] active:scale-[0.99] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-md shadow-[#129D44]/20 transition-all cursor-pointer disabled:opacity-60"
+              >
+                {isClaiming ? (
+                  <>
+                    <Loader2 size={17} className="animate-spin shrink-0" />
+                    <span>Uniendo al equipo...</span>
+                  </>
+                ) : user && user.emailVerified === true ? (
+                  <span>Confirmar y unirme al equipo</span>
+                ) : (
+                  <span>Continuar</span>
+                )}
+              </button>
+
+              {user && (
                 <div className="flex items-center justify-between px-1 pt-1 text-[11px] text-[#6B7280]">
                   <span className="truncate max-w-[220px]">
                     Sesión: <strong className="text-[#374151]">{user.email}</strong>
@@ -1360,28 +1763,31 @@ export const InviteView: React.FC<InviteViewProps> = ({
                   <button
                     type="button"
                     disabled={isClaiming}
-                    onClick={() => void handleSwitchAccount()}
+                    onClick={() => void handleSwitchAccount({ clearProfile: true })}
                     className="text-[#129D44] font-semibold hover:underline cursor-pointer shrink-0"
                   >
                     Cambiar cuenta
                   </button>
                 </div>
-              </form>
-            )}
+              )}
+            </form>
+          )}
 
-          {/* Estado 3: Botón de reintento manual si falló el claim de usuario con datos ya completos */}
+          {/* Reintento manual si falló el reclamo con usuario ya autenticado y sin conflicto */}
           {!loadingValidation &&
             !isInvalidToken &&
             !claimSuccess &&
+            !hasIdentityEmailMismatch &&
             !isUnverifiedSession &&
-            !needsPersonalDataForm &&
+            !showStep1ProfileForm &&
             user &&
             !isClaiming &&
             claimError && (
               <div className="mt-4 space-y-2.5">
                 <button
                   type="button"
-                  onClick={() => void executeClaim(user, resolvedProfileDefaults)}
+                  data-invite-action="retry-claim"
+                  onClick={() => void executeClaim(user, resolvedProfileSnapshot)}
                   className="rounded-full w-full min-h-[48px] px-5 bg-[#129D44] hover:bg-[#0F8639] text-white text-sm font-bold flex items-center justify-center gap-2 transition-all cursor-pointer"
                 >
                   <RefreshCw size={16} />
@@ -1389,7 +1795,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void handleSwitchAccount()}
+                  onClick={() => void handleSwitchAccount({ clearProfile: false })}
                   className="w-full py-2.5 text-xs font-semibold text-gray-500 hover:text-gray-800 cursor-pointer"
                 >
                   Cambiar cuenta
@@ -1397,9 +1803,35 @@ export const InviteView: React.FC<InviteViewProps> = ({
               </div>
             )}
 
-          {/* Estado 4: Usuario NO autenticado */}
-          {!loadingValidation && !isInvalidToken && !claimSuccess && !effectiveUser && (
-            <div className="mt-4">
+          {/* Paso 2: Autenticación sin duplicar nombre, apellido ni teléfono */}
+          {showStep2AuthPanel && (
+            <div className="mt-4 space-y-3">
+              {isMemberInviteToken && (
+                <div
+                  data-invite-summary="personal-profile"
+                  className="p-3 rounded-2xl border border-[#E5E7EB] bg-[#F9FAFB] flex items-center justify-between gap-2 text-left"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="text-xs font-bold text-[#111827] truncate">
+                      {formatPersonFullName(firstName, lastName)}
+                    </div>
+                    <div className="text-[11px] text-[#4B5563] truncate">
+                      {email} · {phone}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-invite-action="edit-invite-profile"
+                    disabled={isSigningIn || isRegistering || isClaiming}
+                    onClick={handleEditProfileFromStep2}
+                    className="shrink-0 inline-flex items-center gap-1 text-[11px] font-bold text-[#129D44] hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    <Pencil size={12} />
+                    <span>Editar mis datos</span>
+                  </button>
+                </div>
+              )}
+
               {authPanelMode === 'options' && (
                 <div className="space-y-2.5">
                   <button
@@ -1434,14 +1866,19 @@ export const InviteView: React.FC<InviteViewProps> = ({
                     onClick={() => {
                       setClaimError(null);
                       setEmailInUseSuggestion(null);
+                      setRegisterAuthErrors({});
+                      setRegisterEmail(email);
                       setAuthMethod('email_password');
                       setAuthPanelMode('register');
-                      persistDraftSnapshot({ authMethod: 'email_password' });
+                      persistDraftSnapshot({
+                        step: isMemberInviteToken ? 'auth' : step,
+                        authMethod: 'email_password',
+                      });
                     }}
                     className="rounded-full w-full h-[48px] sm:h-[50px] bg-[#129D44] hover:bg-[#0F8639] active:scale-[0.99] text-white text-[14px] font-bold flex items-center justify-center gap-2 shadow-md shadow-[#129D44]/20 transition-all cursor-pointer"
                   >
                     <Mail size={16} />
-                    <span>Registrarme con correo y contraseña</span>
+                    <span>Crear cuenta con correo y contraseña</span>
                   </button>
 
                   <button
@@ -1452,7 +1889,10 @@ export const InviteView: React.FC<InviteViewProps> = ({
                       setEmailInUseSuggestion(null);
                       setAuthMethod('email_password');
                       setAuthPanelMode('login');
-                      persistDraftSnapshot({ authMethod: 'email_password' });
+                      persistDraftSnapshot({
+                        step: isMemberInviteToken ? 'auth' : step,
+                        authMethod: 'email_password',
+                      });
                     }}
                     className="rounded-full w-full h-[44px] bg-[#F3F4F6] hover:bg-[#E5E7EB] text-[#374151] text-[13px] font-semibold flex items-center justify-center transition-colors cursor-pointer"
                   >
@@ -1469,129 +1909,26 @@ export const InviteView: React.FC<InviteViewProps> = ({
                       disabled={isRegistering}
                       onClick={() => {
                         setClaimError(null);
+                        setRegisterAuthErrors({});
                         setAuthPanelMode('options');
                       }}
                       className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#4B5563] hover:text-[#111827] cursor-pointer"
                     >
                       <ArrowLeft className="w-4 h-4" />
-                      <span>Volver</span>
+                      <span>Elegir otro método</span>
                     </button>
                     <button
                       type="button"
                       disabled={isRegistering}
                       onClick={() => {
                         setClaimError(null);
+                        setRegisterAuthErrors({});
                         setAuthPanelMode('login');
                       }}
                       className="text-xs font-semibold text-[#129D44] hover:underline cursor-pointer"
                     >
                       Ya tengo cuenta
                     </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div>
-                      <label
-                        htmlFor="invite-reg-firstname"
-                        className="block text-xs font-bold text-[#374151] mb-1"
-                      >
-                        Nombre
-                      </label>
-                      <div className="relative">
-                        <UserIcon className="w-4 h-4 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          id="invite-reg-firstname"
-                          type="text"
-                          autoComplete="given-name"
-                          value={firstName}
-                          onChange={(e) => {
-                            setFirstName(e.target.value);
-                            if (profileErrors.firstName) {
-                              setProfileErrors((p) => ({ ...p, firstName: undefined }));
-                            }
-                            persistDraftSnapshot({ firstName: e.target.value });
-                          }}
-                          placeholder="Nombre"
-                          disabled={isRegistering}
-                          className="w-full min-h-[44px] pl-9 pr-3 py-2 rounded-2xl border border-[#D5DAE2] bg-[#F9FAFB] text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#129D44]/35 focus:border-[#129D44]"
-                        />
-                      </div>
-                      {profileErrors.firstName && (
-                        <p className="text-[11px] text-red-600 mt-1 font-medium">
-                          {profileErrors.firstName}
-                        </p>
-                      )}
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor="invite-reg-lastname"
-                        className="block text-xs font-bold text-[#374151] mb-1"
-                      >
-                        Apellido
-                      </label>
-                      <input
-                        id="invite-reg-lastname"
-                        type="text"
-                        autoComplete="family-name"
-                        value={lastName}
-                        onChange={(e) => {
-                          setLastName(e.target.value);
-                          if (profileErrors.lastName) {
-                            setProfileErrors((p) => ({ ...p, lastName: undefined }));
-                          }
-                          persistDraftSnapshot({ lastName: e.target.value });
-                        }}
-                        placeholder="Apellido"
-                        disabled={isRegistering}
-                        className="w-full min-h-[44px] px-3.5 py-2 rounded-2xl border border-[#D5DAE2] bg-[#F9FAFB] text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#129D44]/35 focus:border-[#129D44]"
-                      />
-                      {profileErrors.lastName && (
-                        <p className="text-[11px] text-red-600 mt-1 font-medium">
-                          {profileErrors.lastName}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="invite-reg-phone"
-                      className="block text-xs font-bold text-[#374151] mb-1"
-                    >
-                      Teléfono personal
-                    </label>
-                    <PhoneInput
-                      id="invite-reg-phone"
-                      variant="invite"
-                      value={phone}
-                      countryCode={phoneCountryCode || null}
-                      complexContext={inviteComplexContext}
-                      disabled={isRegistering}
-                      onChange={(nextValue, meta) => {
-                        setPhone(nextValue);
-                        if (meta.countryCode) {
-                          setPhoneCountryCode(meta.countryCode);
-                        }
-                        if (profileErrors.phone) {
-                          setProfileErrors((p) => ({ ...p, phone: undefined }));
-                        }
-                        persistDraftSnapshot({
-                          phone: nextValue,
-                          ...(meta.countryCode
-                            ? { phoneCountryCode: meta.countryCode }
-                            : {}),
-                        });
-                      }}
-                      onCountryChange={(nextCountryCode) => {
-                        setPhoneCountryCode(nextCountryCode);
-                        if (profileErrors.phone) {
-                          setProfileErrors((p) => ({ ...p, phone: undefined }));
-                        }
-                        persistDraftSnapshot({ phoneCountryCode: nextCountryCode });
-                      }}
-                      error={profileErrors.phone || null}
-                    />
                   </div>
 
                   <div>
@@ -1608,26 +1945,35 @@ export const InviteView: React.FC<InviteViewProps> = ({
                         type="email"
                         inputMode="email"
                         autoComplete="email"
-                        value={email}
+                        value={registerEmail}
                         onChange={(e) => {
-                          setEmail(e.target.value);
-                          if (profileErrors.email) {
-                            setProfileErrors((p) => ({ ...p, email: undefined }));
-                          }
+                          setRegisterEmail(e.target.value);
                           if (registerAuthErrors.email) {
                             setRegisterAuthErrors((p) => ({ ...p, email: undefined }));
                           }
-                          persistDraftSnapshot({ email: e.target.value });
+                          if (claimError) setClaimError(null);
                         }}
                         placeholder="tu@correo.com"
                         disabled={isRegistering}
                         className="w-full min-h-[44px] pl-9 pr-3.5 py-2 rounded-2xl border border-[#D5DAE2] bg-[#F9FAFB] text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none focus:ring-2 focus:ring-[#129D44]/35 focus:border-[#129D44]"
                       />
                     </div>
-                    {(profileErrors.email || registerAuthErrors.email) && (
-                      <p className="text-[11px] text-red-600 mt-1 font-medium">
-                        {profileErrors.email || registerAuthErrors.email}
-                      </p>
+                    {registerAuthErrors.email && (
+                      <div className="mt-1 space-y-1">
+                        <p className="text-[11px] text-red-600 font-medium">
+                          {registerAuthErrors.email}
+                        </p>
+                        {(hasRegisterEmailMismatch || registerAuthErrors.email.includes('Mis datos')) &&
+                          isMemberInviteToken && (
+                            <button
+                              type="button"
+                              onClick={handleEditProfileFromStep2}
+                              className="text-[11px] font-bold text-[#129D44] underline cursor-pointer"
+                            >
+                              Editar correo en mi perfil
+                            </button>
+                          )}
+                      </div>
                     )}
                   </div>
 
@@ -1737,7 +2083,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
 
               {authPanelMode === 'login' && (
                 <EmailPasswordLoginForm
-                  initialEmail={email}
+                  initialEmail={resetTargetEmail || email}
                   submitLabel="Ingresar y continuar"
                   backLabel="Volver a opciones"
                   authDepsOverride={authDepsOverride}
@@ -1747,10 +2093,10 @@ export const InviteView: React.FC<InviteViewProps> = ({
                   }}
                   onForgotPassword={(typedEmail) => {
                     const clean = typedEmail.trim();
-                    setEmail(clean);
+                    setResetTargetEmail(clean || email);
                     setClaimError(null);
                     persistDraftSnapshot({
-                      email: clean,
+                      step: isMemberInviteToken ? 'auth' : step,
                       authMethod: 'email_password',
                       authSubmissionState: 'idle',
                     });
@@ -1758,18 +2104,26 @@ export const InviteView: React.FC<InviteViewProps> = ({
                   }}
                   onSuccess={(signedInUser) => {
                     setAuthMethod('email_password');
-                    const nextState: InviteAuthSubmissionState =
-                      signedInUser.emailVerified === true
+                    const signedEmail = normalizeAuthEmail(signedInUser.email || '');
+                    const expectedDeclared = normalizeAuthEmail(email);
+                    const matchesDeclared =
+                      !isMemberInviteToken || !expectedDeclared || signedEmail === expectedDeclared;
+
+                    const nextState: InviteAuthSubmissionState = !matchesDeclared
+                      ? 'idle'
+                      : signedInUser.emailVerified === true
                         ? 'ready_to_claim'
                         : 'awaiting_email_verification';
+
                     setAuthSubmissionState(nextState);
                     persistDraftSnapshot({
-                      email: signedInUser.email || email,
+                      step: isMemberInviteToken ? 'auth' : step,
+                      email: isMemberInviteToken && email.trim() ? email : (signedInUser.email || email),
                       authMethod: 'email_password',
                       authSubmissionState: nextState,
                       lastAuthError: null,
                     });
-                    if (signedInUser.emailVerified !== true) {
+                    if (signedInUser.emailVerified !== true || !matchesDeclared) {
                       setRegisteredPendingUser(signedInUser);
                     }
                   }}
@@ -1778,13 +2132,13 @@ export const InviteView: React.FC<InviteViewProps> = ({
 
               {authPanelMode === 'forgot_password' && (
                 <PasswordResetForm
-                  initialEmail={email}
+                  initialEmail={resetTargetEmail || email}
                   authDepsOverride={authDepsOverride}
                   onBackToLogin={(typedEmail) => {
                     const clean = typedEmail.trim();
-                    setEmail(clean);
+                    setResetTargetEmail(clean || email);
                     persistDraftSnapshot({
-                      email: clean,
+                      step: isMemberInviteToken ? 'auth' : step,
                       authMethod: 'email_password',
                       authSubmissionState: 'idle',
                     });

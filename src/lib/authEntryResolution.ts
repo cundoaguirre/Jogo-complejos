@@ -145,6 +145,44 @@ export function resolvePostAuthEntryRoute(
 export interface PostAuthActionReturnInput {
   hasPendingOnboarding: boolean;
   pendingInviteToken?: string | null;
+  preferInvite?: boolean;
+}
+
+export interface InviteVsOnboardingPriorityInput {
+  hasPendingOnboarding: boolean;
+  onboardingUpdatedAtMs?: number | null;
+  pendingInviteToken?: string | null;
+  inviteUpdatedAtMs?: number | null;
+  currentPath?: string | null;
+}
+
+/**
+ * Determina si una invitación activa debe tener prioridad sobre un borrador
+ * de onboarding (por ejemplo cuando el invitado proviene de /invite/{token}
+ * o su borrador de invitación es más reciente que un borrador viejo de onboarding).
+ */
+export function shouldPreferInviteOverOnboarding(
+  input: InviteVsOnboardingPriorityInput
+): boolean {
+  const cleanToken = String(input.pendingInviteToken || '').trim();
+  if (!cleanToken) return false;
+  const pathStr = String(input.currentPath || '').trim();
+  if (pathStr.startsWith('/invite/')) {
+    return true;
+  }
+  if (!input.hasPendingOnboarding) {
+    return true;
+  }
+  const inviteTs =
+    typeof input.inviteUpdatedAtMs === 'number' && Number.isFinite(input.inviteUpdatedAtMs)
+      ? input.inviteUpdatedAtMs
+      : 0;
+  const onboardingTs =
+    typeof input.onboardingUpdatedAtMs === 'number' &&
+    Number.isFinite(input.onboardingUpdatedAtMs)
+      ? input.onboardingUpdatedAtMs
+      : 0;
+  return inviteTs > 0 && inviteTs >= onboardingTs;
 }
 
 /**
@@ -155,10 +193,13 @@ export interface PostAuthActionReturnInput {
 export function resolvePostAuthActionReturnRoute(
   input: PostAuthActionReturnInput
 ): string {
+  const cleanToken = String(input.pendingInviteToken || '').trim();
+  if (input.preferInvite && cleanToken) {
+    return `/invite/${cleanToken}`;
+  }
   if (input.hasPendingOnboarding) {
     return '/onboarding';
   }
-  const cleanToken = String(input.pendingInviteToken || '').trim();
   if (cleanToken) {
     return `/invite/${cleanToken}`;
   }

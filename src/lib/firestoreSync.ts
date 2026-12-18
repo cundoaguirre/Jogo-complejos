@@ -22,7 +22,17 @@ import {
   arrayRemove,
   Timestamp,
 } from 'firebase/firestore';
-import { db, auth, handleFirestoreError, OperationType as FirestoreOpType } from './firebase';
+import {
+  db,
+  auth,
+  FIREBASE_ENVIRONMENT,
+  handleFirestoreError,
+  OperationType as FirestoreOpType,
+} from './firebase';
+import {
+  COMPLEX_PRIVATE_OWNER_DOC_ID,
+  COMPLEX_PRIVATE_SUBCOLLECTION,
+} from './complexPrivateData';
 import type {
   User,
   Court,
@@ -760,12 +770,26 @@ const firestoreSyncCatalogSubscriptionAdapter: CatalogSubscriptionAdapter = {
 function getFirestoreSyncCatalogMutationAdapter(): CatalogMutationAdapter {
   return {
     queryAdapter: firestoreSyncCatalogQueryAdapter,
+    environment: FIREBASE_ENVIRONMENT,
     getCurrentAuthUid: () => auth.currentUser?.uid || null,
     serverTimestamp: () => serverTimestamp(),
     deleteField: () => deleteField(),
     generateId: (prefix) => `${prefix}_${Date.now()}_${generateUUID().slice(0, 6)}`,
     setComplejoMerge: async (complexId, payload) => {
       await setDoc(doc(db, COMPLEJOS_COLLECTION, complexId), payload, { merge: true });
+    },
+    setComplexPrivateOwnerMerge: async (complexId, payload) => {
+      await setDoc(
+        doc(
+          db,
+          COMPLEJOS_COLLECTION,
+          complexId,
+          COMPLEX_PRIVATE_SUBCOLLECTION,
+          COMPLEX_PRIVATE_OWNER_DOC_ID
+        ),
+        payload,
+        { merge: true }
+      );
     },
     updateComplejoFields: async (complexId, patch) => {
       await updateDoc(doc(db, COMPLEJOS_COLLECTION, complexId), patch);

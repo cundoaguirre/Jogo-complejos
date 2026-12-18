@@ -23,6 +23,10 @@ import {
 } from '../lib/invitations';
 import { sanitizeComplexDocForRole } from '../lib/complexPrivacy';
 import {
+  materializeHistoricalMemberInviteIfNeeded,
+  resetHistoricalInviteMaterializationCache,
+} from '../lib/complexPrivateData';
+import {
   subscribeEnvironmentAccess,
   type EnvironmentAccessDeniedReason,
   type EnvironmentAccessStatus,
@@ -274,6 +278,29 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     });
   }, [isOwner, activeComplexId, activeComplex]);
 
+  // Lazy, idempotent materialization for historical member-* invites when Owner opens complex in Staging
+  useEffect(() => {
+    if (FIREBASE_ENVIRONMENT !== 'staging') return;
+    if (!isEnvironmentAuthorized || !user?.uid) return;
+    if (activeRole !== 'owner' || !activeComplexId || !activeComplex) return;
+    if (activeComplex.memberInviteEnabled !== true) return;
+    if (typeof activeComplex.memberInviteToken !== 'string' || !activeComplex.memberInviteToken.trim()) {
+      return;
+    }
+
+    void materializeHistoricalMemberInviteIfNeeded(
+      {
+        complexId: activeComplexId,
+        currentUserUid: user.uid,
+        isOwner: activeRole === 'owner',
+        complexDoc: activeComplex,
+      },
+      { environment: FIREBASE_ENVIRONMENT }
+    ).catch((err) => {
+      console.warn('[Invitations] Lazy historical member invite materialization warning:', err);
+    });
+  }, [isEnvironmentAuthorized, user?.uid, activeComplexId, activeRole, activeComplex]);
+
   // 1. Auth State Observer (Identidad):
   // Listens to Firebase Authentication changes and isolates state across logout / account switches
   useEffect(() => {
@@ -286,6 +313,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const accountSwitched = Boolean(prevUid && nextUid && prevUid !== nextUid);
 
       if (!currentUser || accountSwitched || syncResult.resetPerformed) {
+        resetHistoricalInviteMaterializationCache();
         clearContextRefs();
         setCollaboratorData(null);
         setMemberships([]);
@@ -351,6 +379,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setIsEnvironmentAdmin(evaluation.isEnvironmentAdmin);
 
       if (evaluation.status === 'denied') {
+        resetHistoricalInviteMaterializationCache();
         resetClientSessionState('manual_reset');
         clearContextRefs();
         setCollaboratorData(null);
@@ -944,6 +973,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         clearOnboardingDraft();
       }
       lastAuthUidRef.current = null;
+      resetHistoricalInviteMaterializationCache();
       resetClientSessionState('logout');
       clearContextRefs();
       setUser(null);

@@ -1,14 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { X } from 'lucide-react';
-import { db } from '../lib/firebase';
+import { FIREBASE_ENVIRONMENT } from '../lib/firebase';
+import { splitPersonDisplayName } from '../lib/authValidation';
 import {
-  saveVenueProfileInFirestore,
-  subscribeToVenueProfile,
-} from '../lib/firestoreSync';
-import type { SaveVenueProfileOptions } from '../lib/catalogs';
-import { formatPersonFullName, splitPersonDisplayName } from '../lib/authValidation';
+  fetchComplexPrivateOwnerDoc,
+  mergeOwnerPrivateWithLegacyComplex,
+} from '../lib/complexPrivateData';
+import {
+  savePersonalProfileAtomic,
+  validatePersonalProfileInput,
+  type SavePersonalProfileAtomicInput,
+  type SavePersonalProfileAtomicResult,
+} from '../lib/personalProfile';
 import {
   getLegacyPhoneReviewState,
   type ResolveLegacyPhoneRequest,
@@ -17,12 +21,7 @@ import {
 import { useFirebase } from './FirebaseContext';
 import { PhoneInput } from './shared/PhoneInput';
 import { LegacyPhoneResolutionPanel } from './shared/LegacyPhoneResolutionPanel';
-import {
-  normalizePhoneCountryCode,
-  resolveInitialPhoneCountry,
-  toE164Phone,
-  validateStructuredPhoneInput,
-} from '../shared/phone';
+import { resolveInitialPhoneCountry } from '../shared/phone';
 import type { CollaboratorProfile } from '../types';
 
 export interface PersonalInfoFirebaseOverride {
@@ -38,15 +37,12 @@ export interface PersonalInfoModalProps {
   onClose: () => void;
   complexId: string;
   firebaseOverride?: PersonalInfoFirebaseOverride;
-  subscribeFnOverride?: (
-    complexId: string,
-    onUpdate: (profile: any) => void
-  ) => () => void;
-  saveVenueFnOverride?: (
-    complexId: string,
-    profile: any,
-    options?: SaveVenueProfileOptions
-  ) => Promise<void>;
+  fetchPrivateOwnerFnOverride?: (
+    complexId: string
+  ) => Promise<Record<string, any> | null>;
+  savePersonalProfileFnOverride?: (
+    input: SavePersonalProfileAtomicInput
+  ) => Promise<SavePersonalProfileAtomicResult>;
   saveCollabFnOverride?: (
     uid: string,
     updates: {
@@ -66,7 +62,6 @@ interface PersonalInfoErrors {
   collabFirstName?: string;
   collabLastName?: string;
   collabPhone?: string;
-  managerPhone?: string;
   submit?: string;
 }
 
@@ -75,8 +70,8 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
   onClose,
   complexId,
   firebaseOverride,
-  subscribeFnOverride,
-  saveVenueFnOverride,
+  fetchPrivateOwnerFnOverride,
+  savePersonalProfileFnOverride,
   saveCollabFnOverride,
   resolveLegacyPhoneFnOverride,
 }) => {
@@ -95,11 +90,10 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
       : firebaseCtx.activeComplex;
   const isStaff = firebaseOverride?.isStaff ?? firebaseCtx.isStaff;
 
-  const [profile, setProfile] = useState<any>({});
   const [isSaving, setIsSaving] = useState(false);
   const [errors, setErrors] = useState<PersonalInfoErrors>({});
 
-  // Perfil personal del colaborador autenticado (collaborators/{uid})
+  // Perfil personal exclusivo del usuario autenticado (collaborators/{uid})
   const [collabFirstName, setCollabFirstName] = useState('');
   const [initialCollabFirstName, setInitialCollabFirstName] = useState('');
   const [collabLastName, setCollabLastName] = useState('');
@@ -108,25 +102,22 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
   const [collabPhoneCountry, setCollabPhoneCountry] = useState('');
   const [initialCollabPhone, setInitialCollabPhone] = useState('');
 
-  // Datos institucionales visibles según rol (Owner: Dueño nombre/email + Encargado; Manager: Encargado; Staff: solo cuenta personal)
-  const [ownerName, setOwnerName] = useState('');
-  const [initialOwnerName, setInitialOwnerName] = useState('');
-  const [ownerEmail, setOwnerEmail] = useState('');
-  const [initialOwnerEmail, setInitialOwnerEmail] = useState('');
+  // Metadatos privados administrativos bajo complejos/{complexId}/private/owner (solo Owner)
+  const [privateOwnerDoc, setPrivateOwnerDoc] = useState<Record<string, any> | null>(null);
+  const [resolvedComplexOverlay, setResolvedComplexOverlay] = useState<{
+    phoneCleared?: boolean;
+    ownerPhoneCleared?: boolean;
+    reviewStatus?: string | null;
+  }>({});
 
-  const [managerName, setManagerName] = useState('');
-  const [initialManagerName, setInitialManagerName] = useState('');
-  const [managerPhone, setManagerPhone] = useState('');
-  const [managerPhoneCountry, setManagerPhoneCountry] = useState('');
-  const [initialManagerPhone, setInitialManagerPhone] = useState('');
-  const [managerEmail, setManagerEmail] = useState('');
-  const [initialManagerEmail, setInitialManagerEmail] = useState('');
-
-  const hasOwnerMembership = Boolean(
-    collaboratorData?.memberships?.some(
-      (m) => m?.complexId === complexId && m?.role === 'owner'
-    )
+  const membershipForComplex = useMemo(
+    () =>
+      collaboratorData?.memberships?.find((m) => m?.complexId === complexId) ||
+      null,
+    [collaboratorData?.memberships, complexId]
   );
+
+  const hasOwnerMembership = membershipForComplex?.role === 'owner';
   const isOwner =
     firebaseOverride && 'isOwner' in firebaseOverride
       ? Boolean(!isStaff && firebaseOverride.isOwner)
@@ -134,29 +125,26 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
         ? Boolean(
             !isStaff &&
               (hasOwnerMembership ||
-                (user?.uid &&
-                  (activeComplex?.ownerUid === user.uid ||
-                    profile?.ownerUid === user.uid)))
+                (user?.uid && activeComplex?.ownerUid === user.uid))
           )
         : !isStaff && firebaseCtx.isOwner;
 
+  const displayRoleLabel = useMemo(() => {
+    if (isStaff || membershipForComplex?.role === 'staff') return 'Staff';
+    if (isOwner || membershipForComplex?.role === 'owner') return 'Propietario';
+    return 'Encargado';
+  }, [isOwner, isStaff, membershipForComplex?.role]);
+
   const complexContext = useMemo(
     () => ({
-      countryCode: profile?.countryCode ?? activeComplex?.countryCode,
-      country: profile?.country ?? activeComplex?.country,
-      timeZone: profile?.timeZone ?? activeComplex?.timeZone,
+      countryCode: activeComplex?.countryCode,
+      country: activeComplex?.country,
+      timeZone: activeComplex?.timeZone,
     }),
-    [
-      activeComplex?.country,
-      activeComplex?.countryCode,
-      activeComplex?.timeZone,
-      profile?.country,
-      profile?.countryCode,
-      profile?.timeZone,
-    ]
+    [activeComplex?.country, activeComplex?.countryCode, activeComplex?.timeZone]
   );
 
-  // Hidratar perfil personal del colaborador desde FirebaseContext (0 lecturas extra)
+  // Hidratar perfil personal del colaborador desde collaborators/{uid} (0 lecturas extra)
   useEffect(() => {
     if (!isOpen) return;
     const colabNameParts = splitPersonDisplayName(
@@ -186,6 +174,7 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
         complexContext,
       }) || ''
     );
+    setResolvedComplexOverlay({});
     setErrors({});
   }, [
     isOpen,
@@ -196,78 +185,63 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
     user?.displayName,
   ]);
 
-  // Suscripción existente al perfil del complejo solo para roles no-Staff (0 lecturas extra y sin exposición a Staff)
+  // Carga bajo demanda de private/owner EXCLUSIVAMENTE para Owner (nunca Manager ni Staff)
   useEffect(() => {
-    if (!complexId || !isOpen || isStaff) {
-      setProfile({});
-      setOwnerName('');
-      setInitialOwnerName('');
-      setOwnerEmail('');
-      setInitialOwnerEmail('');
-      setManagerName('');
-      setInitialManagerName('');
-      setManagerPhone('');
-      setInitialManagerPhone('');
-      setManagerEmail('');
-      setInitialManagerEmail('');
+    if (!isOpen || !complexId || !isOwner || isStaff) {
+      setPrivateOwnerDoc(null);
       return;
     }
-    const subscribeFn = subscribeFnOverride || subscribeToVenueProfile;
-    const unsub = subscribeFn(complexId, (data) => {
-      if (data) {
-        setProfile(data);
-        const loadedOwnerName = String(data.ownerName || '').trim();
-        const loadedOwnerEmail = String(data.ownerEmail || '').trim();
-        const loadedManagerName = String(data.managerName || '').trim();
-        const loadedManagerPhone = String(data.managerPhone || '').trim();
-        const loadedManagerEmail = String(data.managerEmail || '').trim();
-        const loadedContext = {
-          countryCode: data.countryCode ?? activeComplex?.countryCode,
-          country: data.country ?? activeComplex?.country,
-          timeZone: data.timeZone ?? activeComplex?.timeZone,
-        };
 
-        setOwnerName(data.ownerName || '');
-        setInitialOwnerName(loadedOwnerName);
-        setOwnerEmail(data.ownerEmail || '');
-        setInitialOwnerEmail(loadedOwnerEmail);
-
-        setManagerName(data.managerName || '');
-        setInitialManagerName(loadedManagerName);
-        setManagerPhone(loadedManagerPhone);
-        setInitialManagerPhone(loadedManagerPhone);
-        setManagerPhoneCountry(
-          resolveInitialPhoneCountry({
-            existingPhone: loadedManagerPhone,
-            complexContext: loadedContext,
-          }) || ''
-        );
-        setManagerEmail(data.managerEmail || '');
-        setInitialManagerEmail(loadedManagerEmail);
-      }
-    });
-    return () => unsub();
-  }, [
-    complexId,
-    isOpen,
-    isStaff,
-    subscribeFnOverride,
-    activeComplex?.country,
-    activeComplex?.countryCode,
-    activeComplex?.timeZone,
-  ]);
-
-  // Estado de revisión histórica (exclusivo para Owner, nunca visible a Manager ni Staff)
-  const effectiveComplexDocForReview = useMemo(() => {
-    if (!isOwner || isStaff) return null;
-    if (profile && Object.keys(profile).length > 0) {
-      return {
-        ...(activeComplex || {}),
-        ...profile,
-      };
+    if (FIREBASE_ENVIRONMENT !== 'staging' && !fetchPrivateOwnerFnOverride) {
+      setPrivateOwnerDoc(null);
+      return;
     }
-    return activeComplex || null;
-  }, [isOwner, isStaff, profile, activeComplex]);
+
+    let cancelled = false;
+    const fetchFn = fetchPrivateOwnerFnOverride || fetchComplexPrivateOwnerDoc;
+    fetchFn(complexId)
+      .then((docData) => {
+        if (!cancelled) {
+          setPrivateOwnerDoc(docData || null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPrivateOwnerDoc(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, complexId, isOwner, isStaff, fetchPrivateOwnerFnOverride]);
+
+  const effectiveComplexDocForReview = useMemo(() => {
+    if (!isOwner || isStaff || !activeComplex) return null;
+    const next = { ...activeComplex };
+    if (resolvedComplexOverlay.phoneCleared) {
+      delete next.phone;
+    }
+    if (resolvedComplexOverlay.ownerPhoneCleared) {
+      delete next.ownerPhone;
+    }
+    return next;
+  }, [isOwner, isStaff, activeComplex, resolvedComplexOverlay]);
+
+  const effectivePrivateOwnerForReview = useMemo(() => {
+    if (!isOwner || isStaff) return null;
+    const merged = mergeOwnerPrivateWithLegacyComplex(
+      privateOwnerDoc,
+      effectiveComplexDocForReview
+    );
+    if (resolvedComplexOverlay.ownerPhoneCleared) {
+      delete merged.ownerPhone;
+    }
+    if (resolvedComplexOverlay.reviewStatus) {
+      merged.legacyPhoneReviewStatus = resolvedComplexOverlay.reviewStatus as any;
+    }
+    return merged;
+  }, [isOwner, isStaff, privateOwnerDoc, effectiveComplexDocForReview, resolvedComplexOverlay]);
 
   const legacyReviewState = useMemo(
     () =>
@@ -275,25 +249,29 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
         isOwner,
         isStaff,
         complexDoc: effectiveComplexDocForReview,
+        privateOwnerDoc: effectivePrivateOwnerForReview,
         collaboratorDoc: {
           ...(collaboratorData || {}),
           phone: initialCollabPhone,
         },
       }),
-    [isOwner, isStaff, effectiveComplexDocForReview, collaboratorData, initialCollabPhone]
+    [
+      isOwner,
+      isStaff,
+      effectiveComplexDocForReview,
+      effectivePrivateOwnerForReview,
+      collaboratorData,
+      initialCollabPhone,
+    ]
   );
 
   if (!isOpen) return null;
 
-  const isCollabPhoneUntouchedLegacy = Boolean(
-    initialCollabPhone && collabPhone.trim() === initialCollabPhone
-  );
-  const isManagerPhoneUntouchedLegacy = Boolean(
-    initialManagerPhone && managerPhone.trim() === initialManagerPhone
-  );
-
   const handleLegacyResolved = (result: ResolveLegacyPhoneResult) => {
-    if (result.resultingCollaboratorPhone && result.resultingCollaboratorPhone !== initialCollabPhone) {
+    if (
+      result.resultingCollaboratorPhone &&
+      result.resultingCollaboratorPhone !== initialCollabPhone
+    ) {
       setCollabPhone(result.resultingCollaboratorPhone);
       setInitialCollabPhone(result.resultingCollaboratorPhone);
       const nextCc = resolveInitialPhoneCountry({
@@ -303,11 +281,15 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
       if (nextCc) setCollabPhoneCountry(nextCc);
     }
 
-    setProfile((prev: any) => {
+    setResolvedComplexOverlay((prev) => ({
+      phoneCleared: prev.phoneCleared || result.complexPhoneCleared,
+      ownerPhoneCleared: prev.ownerPhoneCleared || result.ownerPhoneCleared,
+      reviewStatus: result.reviewStatus ?? prev.reviewStatus ?? null,
+    }));
+
+    setPrivateOwnerDoc((prev) => {
+      if (!prev && !result.reviewStatus && !result.ownerPhoneCleared) return prev;
       const next = { ...(prev || {}) };
-      if (result.complexPhoneCleared) {
-        delete next.phone;
-      }
       if (result.ownerPhoneCleared) {
         delete next.ownerPhone;
       }
@@ -319,163 +301,70 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
   };
 
   const handleSave = async () => {
-    const nextErrors: PersonalInfoErrors = {};
-
-    const cleanCollabPhone = collabPhone.trim();
-    const collabPhoneChanged = cleanCollabPhone !== initialCollabPhone;
-    let persistedCollabPhone = cleanCollabPhone;
-
-    if (user && cleanCollabPhone && !isCollabPhoneUntouchedLegacy) {
-      const collabValidation = validateStructuredPhoneInput({
-        rawInput: cleanCollabPhone,
-        countryCode: collabPhoneCountry || null,
-        complexContext,
-      });
-      if (!collabValidation.isValid) {
-        nextErrors.collabPhone =
-          collabValidation.errorMessage || 'Ingresá un número de teléfono válido.';
-      } else {
-        persistedCollabPhone = collabValidation.normalizedE164 || cleanCollabPhone;
-      }
-    }
-
-    const cleanFirst = collabFirstName.trim();
-    const cleanLast = collabLastName.trim();
-    if (user) {
-      if (initialCollabFirstName && cleanFirst.length === 0) {
-        nextErrors.collabFirstName = 'Ingresá tu nombre.';
-      } else if (cleanFirst.length > 120) {
-        nextErrors.collabFirstName = 'El nombre no puede superar los 120 caracteres.';
-      }
-      if (cleanLast.length > 120) {
-        nextErrors.collabLastName = 'El apellido no puede superar los 120 caracteres.';
-      }
-    }
-
-    const cleanManagerPhone = managerPhone.trim();
-    const managerPhoneChanged = cleanManagerPhone !== initialManagerPhone;
-    let persistedManagerPhone = cleanManagerPhone;
-    if (!isStaff && cleanManagerPhone && !isManagerPhoneUntouchedLegacy) {
-      const managerValidation = validateStructuredPhoneInput({
-        rawInput: cleanManagerPhone,
-        countryCode: managerPhoneCountry || null,
-        complexContext,
-      });
-      if (!managerValidation.isValid) {
-        nextErrors.managerPhone =
-          managerValidation.errorMessage || 'Ingresá un número de teléfono válido.';
-      } else {
-        persistedManagerPhone =
-          managerValidation.normalizedE164 || cleanManagerPhone;
-      }
-    } else if (!isStaff && isManagerPhoneUntouchedLegacy) {
-      persistedManagerPhone = initialManagerPhone;
-    }
-
-    if (
-      nextErrors.collabFirstName ||
-      nextErrors.collabLastName ||
-      nextErrors.collabPhone ||
-      nextErrors.managerPhone
-    ) {
-      setErrors(nextErrors);
+    if (!user) {
+      onClose();
       return;
     }
 
+    const validation = validatePersonalProfileInput({
+      firstName: collabFirstName,
+      lastName: collabLastName,
+      phone: collabPhone,
+      phoneCountryCode: collabPhoneCountry || null,
+      complexContext,
+    });
+
+    if (!validation.isValid) {
+      setErrors({
+        collabFirstName: validation.errors.firstName,
+        collabLastName: validation.errors.lastName,
+        collabPhone: validation.errors.phone,
+      });
+      return;
+    }
+
+    const colabInfoChanged =
+      validation.cleanFirstName !== initialCollabFirstName ||
+      validation.cleanLastName !== initialCollabLastName ||
+      validation.normalizedPhone !== initialCollabPhone;
+
     setErrors({});
+    if (!colabInfoChanged) {
+      onClose();
+      return;
+    }
+
     setIsSaving(true);
     try {
-      const fullCollabName = formatPersonFullName(cleanFirst, cleanLast);
-      const colabInfoChanged = Boolean(
-        user &&
-          (cleanFirst !== initialCollabFirstName ||
-            cleanLast !== initialCollabLastName ||
-            collabPhoneChanged)
-      );
-
-      if (user && colabInfoChanged) {
-        const colabUpdate = {
+      if (savePersonalProfileFnOverride) {
+        await savePersonalProfileFnOverride({
+          uid: user.uid,
+          complexId: complexId || null,
+          firstName: validation.cleanFirstName,
+          lastName: validation.cleanLastName,
+          phone: validation.normalizedPhone,
+        });
+      } else if (saveCollabFnOverride) {
+        await saveCollabFnOverride(user.uid, {
           uid: collaboratorData?.uid || user.uid,
-          firstName: cleanFirst,
-          lastName: cleanLast,
-          ...(fullCollabName ? { name: fullCollabName } : {}),
-          phone: persistedCollabPhone,
-        };
-        if (saveCollabFnOverride) {
-          await saveCollabFnOverride(user.uid, colabUpdate);
-        } else {
-          await setDoc(
-            doc(db, 'collaborators', user.uid),
-            {
-              ...colabUpdate,
-              updatedAt: serverTimestamp(),
-            },
-            { merge: true }
-          );
-        }
-        setInitialCollabFirstName(cleanFirst);
-        setInitialCollabLastName(cleanLast);
-        setInitialCollabPhone(persistedCollabPhone);
+          firstName: validation.cleanFirstName,
+          lastName: validation.cleanLastName,
+          ...(validation.fullName ? { name: validation.fullName } : {}),
+          phone: validation.normalizedPhone,
+        });
+      } else {
+        await savePersonalProfileAtomic({
+          uid: user.uid,
+          complexId: complexId || null,
+          firstName: validation.cleanFirstName,
+          lastName: validation.cleanLastName,
+          phone: validation.normalizedPhone,
+        });
       }
 
-      const saveVenueFn = saveVenueFnOverride || saveVenueProfileInFirestore;
-
-      // Owner puede editar únicamente nombre y email en Dueño (nunca ownerPhone ni phone)
-      const ownerIdentityChanged = Boolean(
-        !isStaff &&
-          isOwner &&
-          complexId &&
-          (ownerName.trim() !== initialOwnerName ||
-            ownerEmail.trim() !== initialOwnerEmail)
-      );
-      if (ownerIdentityChanged) {
-        await saveVenueFn(
-          complexId,
-          {
-            ownerName,
-            ownerEmail,
-          },
-          { scope: 'owner_identity', isOwner: true }
-        );
-        setInitialOwnerName(ownerName.trim());
-        setInitialOwnerEmail(ownerEmail.trim());
-      }
-
-      // Owner y Manager pueden editar Encargado sin tocar ownerPhone, phone ni metadata de revisión
-      const managerInfoChanged = Boolean(
-        !isStaff &&
-          complexId &&
-          (managerName.trim() !== initialManagerName ||
-            managerEmail.trim() !== initialManagerEmail ||
-            managerPhoneChanged)
-      );
-      if (managerInfoChanged) {
-        const resolvedManagerCountry =
-          normalizePhoneCountryCode(managerPhoneCountry) ??
-          resolveInitialPhoneCountry({
-            existingPhone: persistedManagerPhone,
-            complexContext,
-          });
-        const finalManagerPhone =
-          !isManagerPhoneUntouchedLegacy && persistedManagerPhone
-            ? toE164Phone(persistedManagerPhone, resolvedManagerCountry) ||
-              persistedManagerPhone
-            : persistedManagerPhone;
-
-        await saveVenueFn(
-          complexId,
-          {
-            managerName,
-            managerPhone: finalManagerPhone,
-            managerEmail,
-          },
-          { scope: 'manager', isOwner }
-        );
-        setInitialManagerName(managerName.trim());
-        setInitialManagerPhone(finalManagerPhone);
-        setInitialManagerEmail(managerEmail.trim());
-      }
-
+      setInitialCollabFirstName(validation.cleanFirstName);
+      setInitialCollabLastName(validation.cleanLastName);
+      setInitialCollabPhone(validation.normalizedPhone);
       onClose();
     } catch (e: any) {
       console.error('Error al guardar información personal:', e);
@@ -505,14 +394,10 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
         <div className="flex items-center justify-between pb-2 border-b border-gray-100 dark:border-slate-800">
           <div>
             <h3 className="text-xl font-bold text-slate-800 dark:text-slate-100 tracking-tight">
-              Información personal
+              Mi perfil
             </h3>
             <p className="text-xs text-slate-400 mt-0.5">
-              {isStaff
-                ? 'Tu cuenta personal'
-                : isOwner
-                  ? 'Tu cuenta personal y datos de dueño / encargado'
-                  : 'Tu cuenta personal y datos de encargado'}
+              Tu cuenta personal y datos de contacto
             </p>
           </div>
           <button
@@ -526,7 +411,6 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
         </div>
 
         <div className="space-y-4 max-h-[65vh] overflow-y-auto pr-1">
-          {/* Mi perfil personal (collaborators/{uid}) */}
           {user && (
             <div className="space-y-2.5" data-personal-self-section="true">
               <div className="flex items-center justify-between gap-2">
@@ -537,7 +421,7 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
                   data-personal-role-badge="true"
                   className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
                 >
-                  {isOwner ? 'Propietario' : isStaff ? 'Staff' : 'Encargado'}
+                  {displayRoleLabel}
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-2.5">
@@ -556,7 +440,10 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
                     onChange={(e) => {
                       setCollabFirstName(e.target.value);
                       if (errors.collabFirstName) {
-                        setErrors((prev) => ({ ...prev, collabFirstName: undefined }));
+                        setErrors((prev) => ({
+                          ...prev,
+                          collabFirstName: undefined,
+                        }));
                       }
                     }}
                     placeholder="Tu nombre"
@@ -583,7 +470,10 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
                     onChange={(e) => {
                       setCollabLastName(e.target.value);
                       if (errors.collabLastName) {
-                        setErrors((prev) => ({ ...prev, collabLastName: undefined }));
+                        setErrors((prev) => ({
+                          ...prev,
+                          collabLastName: undefined,
+                        }));
                       }
                     }}
                     placeholder="Tu apellido"
@@ -639,13 +529,19 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
                       setCollabPhoneCountry(meta.countryCode);
                     }
                     if (errors.collabPhone) {
-                      setErrors((prev) => ({ ...prev, collabPhone: undefined }));
+                      setErrors((prev) => ({
+                        ...prev,
+                        collabPhone: undefined,
+                      }));
                     }
                   }}
                   onCountryChange={(nextCountryCode) => {
                     setCollabPhoneCountry(nextCountryCode);
                     if (errors.collabPhone) {
-                      setErrors((prev) => ({ ...prev, collabPhone: undefined }));
+                      setErrors((prev) => ({
+                        ...prev,
+                        collabPhone: undefined,
+                      }));
                     }
                   }}
                   error={errors.collabPhone || null}
@@ -663,139 +559,6 @@ export const PersonalInfoModal: React.FC<PersonalInfoModalProps> = ({
                   resolveFnOverride={resolveLegacyPhoneFnOverride}
                 />
               )}
-            </div>
-          )}
-
-          {/* Sección Dueño: visible exclusivamente para Owner (sin campo editable ownerPhone; Manager y Staff nunca la ven) */}
-          {!isStaff && isOwner && (
-            <div
-              data-personal-owner-section="true"
-              className={`space-y-2.5 ${
-                user ? 'pt-3 border-t border-gray-100 dark:border-slate-800' : ''
-              }`}
-            >
-              <div className="flex items-center justify-between">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Dueño
-                </h4>
-              </div>
-              <div>
-                <label
-                  htmlFor="personal-owner-name"
-                  className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1"
-                >
-                  Nombre y apellido
-                </label>
-                <input
-                  id="personal-owner-name"
-                  type="text"
-                  value={ownerName}
-                  onChange={(e) => setOwnerName(e.target.value)}
-                  placeholder="Nombre del dueño"
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="personal-owner-email"
-                  className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1"
-                >
-                  Email
-                </label>
-                <input
-                  id="personal-owner-email"
-                  type="email"
-                  value={ownerEmail}
-                  onChange={(e) => setOwnerEmail(e.target.value)}
-                  placeholder="dueno@complejo.com"
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
-                />
-              </div>
-            </div>
-          )}
-
-          {/* Sección Encargado: oculta por privacidad para Staff; visible para Owner y Manager */}
-          {!isStaff && (
-            <div className="space-y-2.5 pt-3 border-t border-gray-100 dark:border-slate-800">
-              <div className="flex items-center justify-between">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Encargado
-                </h4>
-              </div>
-              <div>
-                <label
-                  htmlFor="personal-manager-name"
-                  className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1"
-                >
-                  Nombre y apellido
-                </label>
-                <input
-                  id="personal-manager-name"
-                  type="text"
-                  value={managerName}
-                  onChange={(e) => setManagerName(e.target.value)}
-                  placeholder="Nombre del encargado"
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="personal-manager-phone"
-                  className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1"
-                >
-                  Teléfono
-                </label>
-                <PhoneInput
-                  id="personal-manager-phone"
-                  variant="modal"
-                  value={managerPhone}
-                  countryCode={managerPhoneCountry || null}
-                  complexContext={complexContext}
-                  isHistoricalValue={Boolean(initialManagerPhone)}
-                  historicalDirty={
-                    Boolean(initialManagerPhone) &&
-                    managerPhone.trim() !== initialManagerPhone
-                  }
-                  onChange={(nextValue, meta) => {
-                    setManagerPhone(nextValue);
-                    if (meta.countryCode) {
-                      setManagerPhoneCountry(meta.countryCode);
-                    }
-                    if (errors.managerPhone) {
-                      setErrors((prev) => ({
-                        ...prev,
-                        managerPhone: undefined,
-                      }));
-                    }
-                  }}
-                  onCountryChange={(nextCountryCode) => {
-                    setManagerPhoneCountry(nextCountryCode);
-                    if (errors.managerPhone) {
-                      setErrors((prev) => ({
-                        ...prev,
-                        managerPhone: undefined,
-                      }));
-                    }
-                  }}
-                  error={errors.managerPhone || null}
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="personal-manager-email"
-                  className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1"
-                >
-                  Email
-                </label>
-                <input
-                  id="personal-manager-email"
-                  type="email"
-                  value={managerEmail}
-                  onChange={(e) => setManagerEmail(e.target.value)}
-                  placeholder="encargado@complejo.com"
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/80 rounded-xl border border-gray-200 dark:border-slate-700 text-sm font-medium text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-[#129D44]"
-                />
-              </div>
             </div>
           )}
         </div>

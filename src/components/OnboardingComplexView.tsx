@@ -25,17 +25,25 @@ import type { User as FirebaseUser } from 'firebase/auth';
 import { APP_BRANDING } from '../lib/appBranding';
 import { DEFAULT_COMPLEX_TIMEZONE } from '../shared/temporal/timezone';
 import {
+  requestBrowserGeolocation,
+  type GeolocationProviderDependencies,
+  type GeoCoordinates,
+} from '../lib/geolocationProvider';
+import {
   DEFAULT_MAP_CENTER,
   areValidCoordinates,
   formatTimeZoneWithOffset,
   getBrowserDetectedTimeZone,
   getSelectableTimeZones,
   preloadTimezoneLookup,
-  requestBrowserGeolocation,
-  reverseGeocodeCoordinates,
   resolveTimeZoneFromCoordinates,
-  type GeoCoordinates,
+  type TimeZoneResolutionResult,
 } from '../lib/geolocationTimezone';
+import {
+  resolveLocationFromCoordinates,
+  type ResolveLocationOptions,
+  type ResolvedComplexLocation,
+} from '../lib/locationResolution';
 import {
   ONBOARDING_TRIAL_DURATION_MS,
   createSelfServiceComplexOnboarding,
@@ -89,6 +97,25 @@ const GoogleIcon: React.FC = () => (
   </svg>
 );
 
+export interface OnboardingLocationDepsOverride {
+  requestGeolocation?: (
+    options?: PositionOptions,
+    deps?: GeolocationProviderDependencies
+  ) => ReturnType<typeof requestBrowserGeolocation>;
+  resolveTimeZone?: (
+    coords: GeoCoordinates
+  ) => Promise<TimeZoneResolutionResult>;
+  resolveLocation?: (
+    coords: GeoCoordinates,
+    options?: ResolveLocationOptions
+  ) => Promise<ResolvedComplexLocation>;
+  mapComponent?: React.ComponentType<{
+    coordinates: GeoCoordinates | null;
+    onChangeCoordinates: (coords: GeoCoordinates) => void;
+    heightClassName?: string;
+  }>;
+}
+
 interface OnboardingComplexViewProps {
   user: FirebaseUser | null;
   environment: 'staging' | 'production';
@@ -112,6 +139,7 @@ interface OnboardingComplexViewProps {
     expectedEmail?: string;
     displayName?: string;
   }) => Promise<EmailRegisterOutcome>;
+  locationDepsOverride?: OnboardingLocationDepsOverride;
 }
 
 const STEP_META: Array<{ id: OnboardingWizardStep; label: string }> = [
@@ -137,6 +165,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   onSuccess,
   createComplexFn = createSelfServiceComplexOnboarding,
   registerWithEmailFn,
+  locationDepsOverride,
 }) => {
   const initialDraft = useMemo(() => loadOnboardingDraft(), []);
   const [onboardingOperationId] = useState<string>(
@@ -419,52 +448,77 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         ?.selfServiceOperationId !== onboardingOperationId
   );
 
-  const runReverseGeocoding = useCallback(async (coords: GeoCoordinates) => {
-    if (geocodeAbortRef.current) {
-      geocodeAbortRef.current.abort();
-    }
-    const controller = new AbortController();
-    geocodeAbortRef.current = controller;
-    setIsReverseGeocoding(true);
-
-    try {
-      const res = await reverseGeocodeCoordinates(coords, {
-        signal: controller.signal,
-        language: 'es',
-      });
-      if (controller.signal.aborted) return;
-
-      if (res.ok && res.data) {
-        if (res.data.country) setCountry(res.data.country);
-        if (res.data.countryCode) setCountryCode(res.data.countryCode);
-        if (res.data.province) setProvince(res.data.province);
-        if (res.data.locality) setLocality(res.data.locality);
-        if (res.data.address) setAddress(res.data.address);
-        setFieldErrors((prev) => ({
-          ...prev,
-          country: res.data?.country ? undefined : prev.country,
-          province: res.data?.province ? undefined : prev.province,
-          locality: res.data?.locality ? undefined : prev.locality,
-          address: res.data?.address ? undefined : prev.address,
-        }));
-        setLocationFeedback({
-          type: 'success',
-          text: 'Ubicación, datos geográficos y zona horaria completados. Podés ajustar el marcador o editar cualquier campo si hace falta.',
-        });
-      } else if (res.errorCode !== 'timeout') {
-        setLocationFeedback({
-          type: 'warning',
-          text:
-            res.message ||
-            'No pudimos resolver la dirección exacta, pero ya detectamos tu zona horaria. Completá los datos geográficos manualmente.',
-        });
+  const runReverseGeocoding = useCallback(
+    async (
+      coords: GeoCoordinates,
+      coordSource: 'gps' | 'map',
+      preResolvedTimeZone?: TimeZoneResolutionResult
+    ) => {
+      if (geocodeAbortRef.current) {
+        geocodeAbortRef.current.abort();
       }
-    } finally {
-      if (!controller.signal.aborted) {
-        setIsReverseGeocoding(false);
+      const controller = new AbortController();
+      geocodeAbortRef.current = controller;
+      setIsReverseGeocoding(true);
+
+      try {
+        const resolver = locationDepsOverride?.resolveLocation || resolveLocationFromCoordinates;
+        const resolved = await resolver(coords, {
+          coordinateSource: coordSource,
+          signal: controller.signal,
+          language: 'es',
+          preResolvedTimeZone,
+        });
+        if (controller.signal.aborted || resolved.reverseGeocodeErrorCode === 'aborted') {
+          return;
+        }
+
+        if (resolved.timeZone) {
+          setTimeZone(resolved.timeZone);
+          setTzAutoDetected(resolved.timeZoneSource === 'coordinates');
+          setFieldErrors((prev) => ({ ...prev, timeZone: undefined }));
+        }
+
+        if (resolved.reverseGeocodeOk) {
+          if (resolved.country) setCountry(resolved.country);
+          if (resolved.countryCode) setCountryCode(resolved.countryCode);
+          if (resolved.province) setProvince(resolved.province);
+          if (resolved.locality) setLocality(resolved.locality);
+          if (resolved.address) setAddress(resolved.address);
+          setFieldErrors((prev) => ({
+            ...prev,
+            country: resolved.country ? undefined : prev.country,
+            province: resolved.province ? undefined : prev.province,
+            locality: resolved.locality ? undefined : prev.locality,
+            address: resolved.address ? undefined : prev.address,
+          }));
+          setLocationFeedback(
+            resolved.completeness === 'complete'
+              ? {
+                  type: 'success',
+                  text: 'Ubicación, datos geográficos y zona horaria completados. Podés ajustar el marcador o editar cualquier campo si hace falta.',
+                }
+              : {
+                  type: 'warning',
+                  text: 'Ubicación y zona horaria detectadas, pero algunos datos de dirección no vinieron completos. Revisá o completá los campos faltantes manualmente.',
+                }
+          );
+        } else {
+          setLocationFeedback({
+            type: 'warning',
+            text:
+              resolved.reverseGeocodeMessage ||
+              'No pudimos completar la dirección automáticamente, pero conservamos tus coordenadas y zona horaria. Podés completar los datos manualmente.',
+          });
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsReverseGeocoding(false);
+        }
       }
-    }
-  }, []);
+    },
+    [locationDepsOverride?.resolveLocation]
+  );
 
   const handleCoordinatesSelected = useCallback(
     async (
@@ -472,11 +526,13 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       source: ComplexLocationSource,
       options: { immediateGeocode?: boolean } = {}
     ) => {
+      if (!areValidCoordinates(coords)) return;
       setCoordinates(coords);
       setLocationSource(source);
       setIsManualAddressMode(false);
 
-      const tzResult = await resolveTimeZoneFromCoordinates(coords);
+      const tzResolver = locationDepsOverride?.resolveTimeZone || resolveTimeZoneFromCoordinates;
+      const tzResult = await tzResolver(coords);
       setTimeZone(tzResult.timeZone);
       setTzAutoDetected(tzResult.source === 'coordinates');
       setFieldErrors((prev) => ({ ...prev, timeZone: undefined }));
@@ -486,21 +542,23 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         geocodeTimerRef.current = null;
       }
 
+      const geocodeSource: 'gps' | 'map' = source === 'gps' ? 'gps' : 'map';
       if (options.immediateGeocode) {
-        void runReverseGeocoding(coords);
+        void runReverseGeocoding(coords, geocodeSource, tzResult);
       } else {
         geocodeTimerRef.current = window.setTimeout(() => {
-          void runReverseGeocoding(coords);
+          void runReverseGeocoding(coords, geocodeSource, tzResult);
         }, 550);
       }
     },
-    [runReverseGeocoding]
+    [locationDepsOverride?.resolveTimeZone, runReverseGeocoding]
   );
 
   const handleRequestGps = async () => {
     setIsLocating(true);
     setLocationFeedback(null);
-    const geo = await requestBrowserGeolocation();
+    const requestGps = locationDepsOverride?.requestGeolocation || requestBrowserGeolocation;
+    const geo = await requestGps();
     setIsLocating(false);
 
     if (geo.ok && geo.coordinates) {
@@ -515,7 +573,8 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         'No pudimos acceder a tu ubicación. Mové el marcador en el mapa o completá los datos manualmente.',
     });
     if (!areValidCoordinates(coordinates)) {
-      const tzRes = await resolveTimeZoneFromCoordinates(DEFAULT_MAP_CENTER);
+      const tzResolver = locationDepsOverride?.resolveTimeZone || resolveTimeZoneFromCoordinates;
+      const tzRes = await tzResolver(DEFAULT_MAP_CENTER);
       setTimeZone(tzRes.timeZone);
       setTzAutoDetected(false);
     }
@@ -1160,15 +1219,8 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
 
                 {!isManualAddressMode && (
                   <div className="space-y-2">
-                    <Suspense
-                      fallback={
-                        <div className="w-full h-60 sm:h-68 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-xs text-slate-500 gap-2">
-                          <Loader2 className="w-4 h-4 animate-spin text-[#129D44]" />
-                          <span>Cargando mapa...</span>
-                        </div>
-                      }
-                    >
-                      <OnboardingLocationMap
+                    {locationDepsOverride?.mapComponent ? (
+                      <locationDepsOverride.mapComponent
                         coordinates={coordinates}
                         heightClassName="h-60 sm:h-68"
                         onChangeCoordinates={(nextCoords) => {
@@ -1179,7 +1231,28 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
                           );
                         }}
                       />
-                    </Suspense>
+                    ) : (
+                      <Suspense
+                        fallback={
+                          <div className="w-full h-60 sm:h-68 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-xs text-slate-500 gap-2">
+                            <Loader2 className="w-4 h-4 animate-spin text-[#129D44]" />
+                            <span>Cargando mapa...</span>
+                          </div>
+                        }
+                      >
+                        <OnboardingLocationMap
+                          coordinates={coordinates}
+                          heightClassName="h-60 sm:h-68"
+                          onChangeCoordinates={(nextCoords) => {
+                            void handleCoordinatesSelected(
+                              nextCoords,
+                              locationSource === 'gps' ? 'gps' : 'map',
+                              { immediateGeocode: false }
+                            );
+                          }}
+                        />
+                      </Suspense>
+                    )}
 
                     <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 px-1">
                       <span>

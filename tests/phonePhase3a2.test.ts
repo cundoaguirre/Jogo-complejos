@@ -139,14 +139,18 @@ function createTxStore(initialDocs: Record<string, Record<string, any>>) {
 
 function createMockCatalogMutationAdapter(initialComplexDoc: Record<string, any>, authUid = 'uid-owner-3a2'): {
   complejoWrites: Array<{ op: 'setMerge' | 'update'; payload: Record<string, any>; deletedKeys: string[] }>;
+  privateOwnerWrites: Array<{ payload: Record<string, any>; deletedKeys: string[] }>;
   liveDoc: () => Record<string, any>;
+  livePrivateOwnerDoc: () => Record<string, any>;
   adapter: CatalogMutationAdapter;
 } {
   let currentDoc = clone(initialComplexDoc);
+  let currentPrivateOwnerDoc: Record<string, any> = {};
   const complejoWrites: Array<{ op: 'setMerge' | 'update'; payload: Record<string, any>; deletedKeys: string[] }> = [];
+  const privateOwnerWrites: Array<{ payload: Record<string, any>; deletedKeys: string[] }> = [];
 
-  const applyDocPatch = (patch: Record<string, any>, merge: boolean) => {
-    const next = merge ? clone(currentDoc) : {};
+  const applyPatchTo = (base: Record<string, any>, patch: Record<string, any>, merge: boolean) => {
+    const next = merge ? clone(base) : {};
     const deletedKeys: string[] = [];
     for (const [k, v] of Object.entries(patch)) {
       if (v && typeof v === 'object' && v.__fieldOp === 'delete') {
@@ -158,11 +162,11 @@ function createMockCatalogMutationAdapter(initialComplexDoc: Record<string, any>
         next[k] = clone(v);
       }
     }
-    currentDoc = next;
-    return deletedKeys;
+    return { next, deletedKeys };
   };
 
   const adapter: CatalogMutationAdapter = {
+    environment: 'staging',
     queryAdapter: {
       fetchComplejoDoc: async (cid: string) => ({
         id: String(currentDoc.id || cid),
@@ -177,12 +181,19 @@ function createMockCatalogMutationAdapter(initialComplexDoc: Record<string, any>
     serverTimestamp: () => ({ __fieldOp: 'serverTimestamp' }),
     deleteField: () => ({ __fieldOp: 'delete' }),
     setComplejoMerge: async (_cid, payload) => {
-      const deletedKeys = applyDocPatch(payload, true);
-      complejoWrites.push({ op: 'setMerge', payload: { ...payload }, deletedKeys });
+      const applied = applyPatchTo(currentDoc, payload, true);
+      currentDoc = applied.next;
+      complejoWrites.push({ op: 'setMerge', payload: { ...payload }, deletedKeys: applied.deletedKeys });
     },
     updateComplejoFields: async (_cid, patch) => {
-      const deletedKeys = applyDocPatch(patch, true);
-      complejoWrites.push({ op: 'update', payload: { ...patch }, deletedKeys });
+      const applied = applyPatchTo(currentDoc, patch, true);
+      currentDoc = applied.next;
+      complejoWrites.push({ op: 'update', payload: { ...patch }, deletedKeys: applied.deletedKeys });
+    },
+    setComplexPrivateOwnerMerge: async (_cid, payload) => {
+      const applied = applyPatchTo(currentPrivateOwnerDoc, payload, true);
+      currentPrivateOwnerDoc = applied.next;
+      privateOwnerWrites.push({ payload: { ...payload }, deletedKeys: applied.deletedKeys });
     },
     fetchProductDoc: async () => null,
     setProductDocMerge: async () => {},
@@ -199,7 +210,9 @@ function createMockCatalogMutationAdapter(initialComplexDoc: Record<string, any>
 
   return {
     complejoWrites,
+    privateOwnerWrites,
     liveDoc: () => clone(currentDoc),
+    livePrivateOwnerDoc: () => clone(currentPrivateOwnerDoc),
     adapter,
   };
 }
@@ -286,8 +299,9 @@ test('15.1 (3A.2). Clasificación completa de complejos.phone: confirmed_commerc
     assert.equal(res.alreadyApplied, false);
     assert.equal(res.reviewStatus, 'confirmed_commercial');
     assert.equal(txEnv.store.get('complejos/c_a')?.phone, '+59829001122');
-    assert.equal(txEnv.store.get('complejos/c_a')?.legacyPhoneReviewStatus, 'confirmed_commercial');
-    assert.equal(txEnv.store.get('complejos/c_a')?.legacyPhoneReviewedByUid, 'uid-owner-a');
+    assert.equal('legacyPhoneReviewStatus' in (txEnv.store.get('complejos/c_a') || {}), false, 'En Staging reviewStatus va a private/owner');
+    assert.equal(txEnv.store.get('complejos/c_a/private/owner')?.legacyPhoneReviewStatus, 'confirmed_commercial');
+    assert.equal(txEnv.store.get('complejos/c_a/private/owner')?.legacyPhoneReviewedByUid, 'uid-owner-a');
     assert.equal(txEnv.store.get('collaborators/uid-owner-a')?.phone, '');
     assert.equal(txEnv.txWrites.filter((w) => w.path.startsWith('collaborators/')).length, 0);
 
@@ -349,8 +363,10 @@ test('15.1 (3A.2). Clasificación completa de complejos.phone: confirmed_commerc
     assert.equal(res.resultingCollaboratorPhone, '+59899555333');
     assert.equal(txEnv.store.get('collaborators/uid-owner-b')?.phone, '+59899555333');
     const compAfter = txEnv.store.get('complejos/c_b')!;
+    const privAfter = txEnv.store.get('complejos/c_b/private/owner')!;
     assert.equal('phone' in compAfter, false, 'Debe eliminar complejos.phone con deleteField, nunca escribir ""');
-    assert.equal(compAfter.legacyPhoneReviewStatus, 'moved_to_personal_cleared');
+    assert.equal('legacyPhoneReviewStatus' in compAfter, false);
+    assert.equal(privAfter.legacyPhoneReviewStatus, 'moved_to_personal_cleared');
 
     // Idempotencia al reintentar
     const resRetry = await resolveLegacyComplexPhoneAtomic(
@@ -374,10 +390,10 @@ test('15.1 (3A.2). Clasificación completa de complejos.phone: confirmed_commerc
       { firestore: txEnv.firestore, skipCachePatch: true }
     );
     assert.equal(resRetry.alreadyApplied, true);
-    assert.equal(txEnv.txWrites.length, 2, 'Solo las 2 escrituras de la tx original');
+    assert.equal(txEnv.txWrites.length, 3, 'Solo las 3 escrituras de la tx original en Staging (collaborators, complejos, private/owner)');
   }
 
-  // C) Confirmar compartido explícito (guarda en collaborators y conserva complejos.phone)
+  // C) Confirmar compartido explícito (guarda en collaborators y conserva complejos.phone) + paridad Producción
   {
     const txEnv = createTxStore({
       'complejos/c_c': {
@@ -413,10 +429,39 @@ test('15.1 (3A.2). Clasificación completa de complejos.phone: confirmed_commerc
     assert.equal(res.reviewStatus, 'shared_explicit');
     assert.equal(txEnv.store.get('collaborators/uid-owner-c')?.phone, '+5491155558888');
     assert.equal(txEnv.store.get('complejos/c_c')?.phone, '+5491155558888');
-    assert.equal(txEnv.store.get('complejos/c_c')?.legacyPhoneReviewStatus, 'shared_explicit');
+    assert.equal(txEnv.store.get('complejos/c_c/private/owner')?.legacyPhoneReviewStatus, 'shared_explicit');
+
+    // En Producción explícito sigue guardando metadata en complejos/{id}
+    const txProd = createTxStore({
+      'complejos/c_prod': {
+        id: 'c_prod',
+        ownerUid: 'uid-owner-p',
+        countryCode: 'AR',
+        phone: '+5491155558888',
+      },
+      'complejos/c_prod/members/uid-owner-p': { uid: 'uid-owner-p', role: 'owner' },
+      'collaborators/uid-owner-p': { uid: 'uid-owner-p', email: 'p@ar.com', phone: '' },
+    });
+    const resProd = await resolveLegacyComplexPhoneAtomic(
+      {
+        complexId: 'c_prod',
+        user: { uid: 'uid-owner-p', email: 'p@ar.com' },
+        expectedState: {
+          complexPhone: '+5491155558888',
+          ownerPhone: '',
+          collaboratorPhone: '',
+          reviewStatus: null,
+        },
+        commercialDecision: 'confirm_commercial',
+      },
+      { firestore: txProd.firestore, skipCachePatch: true, environment: 'production' }
+    );
+    assert.equal(resProd.reviewStatus, 'confirmed_commercial');
+    assert.equal(txProd.store.get('complejos/c_prod')?.legacyPhoneReviewStatus, 'confirmed_commercial');
+    assert.equal(txProd.store.has('complejos/c_prod/private/owner'), false);
   }
 
-  // D) Detección de visibilidad: sin teléfono ni ownerPhone o ya revisado -> no muestra asistente
+  // D) Detección de visibilidad: sin teléfono ni ownerPhone o ya revisado (incluso en private/owner) -> no muestra asistente
   assert.equal(
     getLegacyPhoneReviewState({
       isOwner: true,
@@ -434,6 +479,8 @@ test('15.1 (3A.2). Clasificación completa de complejos.phone: confirmed_commerc
         id: 'c_rev',
         ownerUid: 'u1',
         phone: '+59829001122',
+      },
+      privateOwnerDoc: {
         legacyPhoneReviewStatus: 'confirmed_commercial',
       },
       collaboratorDoc: { uid: 'u1', phone: '+59899111222' },
@@ -448,13 +495,15 @@ test('15.1 (3A.2). Clasificación completa de complejos.phone: confirmed_commerc
         id: 'c_owner_pending',
         ownerUid: 'u1',
         phone: '+59829001122',
+      },
+      privateOwnerDoc: {
         legacyPhoneReviewStatus: 'confirmed_commercial',
         ownerPhone: '+59899111222',
       },
       collaboratorDoc: { uid: 'u1', phone: '+59899111222' },
     }).needsReview,
     true,
-    'ownerPhone pendiente debe activar revisión independiente aunque complejos.phone ya esté revisado'
+    'ownerPhone pendiente en private/owner debe activar revisión independiente aunque complejos.phone ya esté revisado'
   );
 });
 
@@ -489,19 +538,12 @@ test('15.1 UI & 15.2. Conflicto con teléfono personal diferente exige elección
             id: 'comp_conflict',
             ownerUid: 'uid-conflict',
             countryCode: 'UY',
+            phone: '+59899111222',
           } as any,
           isStaff: false,
           isOwner: true,
         },
-        subscribeFnOverride: (_cid, cb) => {
-          cb({
-            id: 'comp_conflict',
-            ownerUid: 'uid-conflict',
-            countryCode: 'UY',
-            phone: '+59899111222',
-          });
-          return () => {};
-        },
+        fetchPrivateOwnerFnOverride: async () => null,
         resolveLegacyPhoneFnOverride: async (req) => {
           atomicCalls.push(req);
           return {
@@ -572,19 +614,12 @@ test('15.1 UI & 15.2. Conflicto con teléfono personal diferente exige elección
             id: 'comp_conflict',
             ownerUid: 'uid-conflict',
             countryCode: 'UY',
+            phone: '+59899111222',
           } as any,
           isStaff: false,
           isOwner: true,
         },
-        subscribeFnOverride: (_cid, cb) => {
-          cb({
-            id: 'comp_conflict',
-            ownerUid: 'uid-conflict',
-            countryCode: 'UY',
-            phone: '+59899111222',
-          });
-          return () => {};
-        },
+        fetchPrivateOwnerFnOverride: async () => null,
         resolveLegacyPhoneFnOverride: async (req) => {
           atomicCalls.push(req);
           return {
@@ -814,7 +849,7 @@ test('15.3 (3A.2). Anti-recontaminación en ProfileView / catalogMutations y ais
   assert.equal('phone' in mockEnv.complejoWrites[1].payload, false);
   assert.equal(mockEnv.liveDoc().legacyPhoneReviewStatus, 'confirmed_commercial');
 
-  // Owner edita manualmente Teléfono general en Editar Información -> guarda phone y marca confirmed_commercial
+  // Owner edita manualmente Teléfono general en Editar Información -> guarda phone en complejos y marca confirmed_commercial en private/owner (Staging)
   await saveVenueProfileWithAdapter(
     'comp_clean',
     {
@@ -826,9 +861,11 @@ test('15.3 (3A.2). Anti-recontaminación en ProfileView / catalogMutations y ais
     { scope: 'info', isOwner: true, confirmCommercialPhone: true }
   );
   assert.equal(mockEnv.complejoWrites[2].payload.phone, '+59829009999');
-  assert.equal(mockEnv.complejoWrites[2].payload.legacyPhoneReviewStatus, 'confirmed_commercial');
-  assert.equal(mockEnv.complejoWrites[2].payload.legacyPhoneReviewedByUid, 'uid-owner-3a2');
+  assert.equal('legacyPhoneReviewStatus' in mockEnv.complejoWrites[2].payload, false);
   assert.equal('ownerPhone' in mockEnv.complejoWrites[2].payload, false);
+  assert.equal(mockEnv.privateOwnerWrites.length, 1);
+  assert.equal(mockEnv.privateOwnerWrites[0].payload.legacyPhoneReviewStatus, 'confirmed_commercial');
+  assert.equal(mockEnv.privateOwnerWrites[0].payload.legacyPhoneReviewedByUid, 'uid-owner-3a2');
 
   // Owner deja vacío Teléfono general explícitamente -> elimina complejos.phone con deleteField (sin fallback)
   await saveVenueProfileWithAdapter(
@@ -844,9 +881,9 @@ test('15.3 (3A.2). Anti-recontaminación en ProfileView / catalogMutations y ais
   assert.equal(mockEnv.complejoWrites[3].deletedKeys.includes('phone'), true);
   assert.equal('phone' in mockEnv.liveDoc(), false);
 
-  // 2. Privacidad por rol en PersonalInfoModal: Manager NO ve Dueño, ownerPhone ni asistente histórico
-  const managerVenueSaves: any[] = [];
+  // 2. Privacidad por rol en PersonalInfoModal: Manager solo edita su perfil personal, NO lee private/owner y NO ve Dueño/Encargado ni asistente histórico
   const managerCollabSaves: any[] = [];
+  let managerPrivateOwnerFetchCalls = 0;
   await act(async () => {
     root!.render(
       React.createElement(PersonalInfoModal, {
@@ -876,23 +913,9 @@ test('15.3 (3A.2). Anti-recontaminación en ProfileView / catalogMutations y ais
           isStaff: false,
           isOwner: false,
         },
-        subscribeFnOverride: (_cid, cb) => {
-          cb({
-            id: 'comp_roles',
-            ownerUid: 'uid-owner-real',
-            countryCode: 'UY',
-            ownerName: 'Dueño Privado',
-            ownerPhone: '+59899777666',
-            ownerEmail: 'dueno@club.uy',
-            managerName: 'Marcos Encargado',
-            managerPhone: '+59898999000',
-            managerEmail: 'mgr@club.uy',
-            phone: '+59829001122',
-          });
-          return () => {};
-        },
-        saveVenueFnOverride: async (_cid, prof, opts) => {
-          managerVenueSaves.push({ prof, opts });
+        fetchPrivateOwnerFnOverride: async () => {
+          managerPrivateOwnerFetchCalls += 1;
+          return { ownerPhone: '+59899777666', ownerEmail: 'dueno@club.uy' };
         },
         saveCollabFnOverride: async (uid, upd) => {
           managerCollabSaves.push({ uid, ...upd });
@@ -901,15 +924,19 @@ test('15.3 (3A.2). Anti-recontaminación en ProfileView / catalogMutations y ais
     );
   });
 
+  assert.equal(managerPrivateOwnerFetchCalls, 0, 'Manager no debe consultar private/owner');
   assert.equal(container.querySelector('[data-personal-owner-section="true"]'), null, 'Manager no debe ver sección Dueño');
+  assert.equal(container.querySelector('[data-personal-manager-section="true"]'), null, 'Manager no debe ver sección Encargado');
   assert.equal(container.querySelector('#personal-owner-phone'), null, 'Manager no debe ver ownerPhone');
+  assert.equal(container.querySelector('#personal-manager-name'), null, 'Manager no debe editar managerName del complejo');
   assert.equal(container.querySelector('[data-legacy-phone-wizard="true"]'), null, 'Manager no debe ver asistente histórico del dueño');
+  assert.equal(container.querySelector('[data-personal-role-badge="true"]')?.textContent?.trim(), 'Encargado');
   assert.doesNotMatch(container.textContent || '', /\+59899777666/, 'Teléfono histórico del dueño no debe filtrarse al Manager');
 
-  // Manager edita Encargado y su teléfono personal -> escribe scope: 'manager' sin ownerPhone ni metadata
+  // Manager edita exclusivamente su nombre personal en collaborators/{uid}
   await act(async () => {
     setNativeInputValue(
-      container.querySelector('#personal-manager-name') as HTMLInputElement,
+      container.querySelector('#personal-collab-firstname') as HTMLInputElement,
       'Marcos Actualizado'
     );
   });
@@ -919,11 +946,9 @@ test('15.3 (3A.2). Anti-recontaminación en ProfileView / catalogMutations y ais
     ) as HTMLButtonElement;
     saveBtn.click();
   });
-  assert.equal(managerVenueSaves.length, 1);
-  assert.equal(managerVenueSaves[0].opts?.scope, 'manager');
-  assert.equal('ownerPhone' in managerVenueSaves[0].prof, false);
-  assert.equal('phone' in managerVenueSaves[0].prof, false);
-  assert.equal(managerCollabSaves.length, 0);
+  assert.equal(managerCollabSaves.length, 1);
+  assert.equal(managerCollabSaves[0].uid, 'uid-mgr-1');
+  assert.equal(managerCollabSaves[0].firstName, 'Marcos Actualizado');
 });
 
 test('15.3b (3A.2). Verificación estática: comprobantes sin fallback a ownerPhone/collaborators, ProfileView limpio y Producción intacta', () => {
@@ -987,7 +1012,7 @@ test('15.4 (3A.2 corrección focalizada). Idempotencia exacta vs conflicto por t
     assert.equal(res1.alreadyApplied, false);
     assert.equal(res1.resultingCollaboratorPhone, '+59899111222');
     const writesAfterFirst = txEnv.txWrites.length;
-    assert.equal(writesAfterFirst, 2);
+    assert.equal(writesAfterFirst, 3);
 
     // Sesión B (mismo estado inicial y mismo teléfono solicitado en formato E.164 equivalente)
     const res2 = await resolveLegacyComplexPhoneAtomic(

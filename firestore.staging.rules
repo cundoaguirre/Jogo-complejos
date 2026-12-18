@@ -264,16 +264,33 @@ service cloud.firestore {
 
     function isValidSelfServiceComplexCreate(complexId) {
       let memAfter = /databases/$(database)/documents/complejos/$(complexId)/members/$(request.auth.uid);
+      let privateOwnerAfter = /databases/$(database)/documents/complejos/$(complexId)/private/owner;
       let colabPath = /databases/$(database)/documents/collaborators/$(request.auth.uid);
       return isAuthorizedStagingTester() &&
         isValidId(complexId) &&
         request.resource.data.id == complexId &&
         request.resource.data.ownerUid == request.auth.uid &&
-        'ownerEmail' in request.resource.data &&
-        request.resource.data.ownerEmail is string &&
+        !request.resource.data.keys().hasAny([
+          'ownerEmail',
+          'ownerName',
+          'ownerPhone',
+          'managerName',
+          'managerPhone',
+          'managerEmail',
+          'memberInviteToken',
+          'memberInviteEnabled',
+          'legacyPhoneReviewStatus',
+          'legacyPhoneReviewedAt',
+          'legacyPhoneReviewedByUid'
+        ]) &&
+        existsAfter(privateOwnerAfter) &&
+        getAfter(privateOwnerAfter).data.complexId == complexId &&
+        getAfter(privateOwnerAfter).data.ownerUid == request.auth.uid &&
+        'ownerEmail' in getAfter(privateOwnerAfter).data &&
+        getAfter(privateOwnerAfter).data.ownerEmail is string &&
         'email' in request.auth.token &&
         request.auth.token.email is string &&
-        request.resource.data.ownerEmail.lower() == request.auth.token.email.lower() &&
+        getAfter(privateOwnerAfter).data.ownerEmail.lower() == request.auth.token.email.lower() &&
         'name' in request.resource.data &&
         request.resource.data.name is string &&
         request.resource.data.name.size() >= 2 &&
@@ -283,7 +300,6 @@ service cloud.firestore {
         'timeZone' in request.resource.data &&
         request.resource.data.timeZone is string &&
         request.resource.data.timeZone.size() > 0 &&
-        !('ownerPhone' in request.resource.data) &&
         request.resource.data.isActivated == true &&
         (!('activatedAt' in request.resource.data) || request.resource.data.activatedAt == null) &&
         (!exists(colabPath) ||
@@ -329,6 +345,8 @@ service cloud.firestore {
           'uid',
           'email',
           'name',
+          'firstName',
+          'lastName',
           'phone',
           'memberships',
           'complexIds',
@@ -339,6 +357,8 @@ service cloud.firestore {
           'updatedAt'
         ]) &&
         (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40)) &&
+        (!('firstName' in request.resource.data) || (request.resource.data.firstName is string && request.resource.data.firstName.size() <= 120)) &&
+        (!('lastName' in request.resource.data) || (request.resource.data.lastName is string && request.resource.data.lastName.size() <= 120)) &&
         targetCid is string &&
         targetCid.size() > 0 &&
         existsAfter(compAfter) &&
@@ -456,8 +476,8 @@ service cloud.firestore {
           'memberships',
           'updatedAt'
         ]) &&
-        (!affected.hasAny(['phone']) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40)) &&
-        (!affected.hasAny(['firstName']) || (request.resource.data.firstName is string && request.resource.data.firstName.size() <= 120)) &&
+        (!affected.hasAny(['phone']) || (request.resource.data.phone is string && request.resource.data.phone.size() >= 7 && request.resource.data.phone.size() <= 40)) &&
+        (!affected.hasAny(['firstName']) || (request.resource.data.firstName is string && request.resource.data.firstName.size() >= 1 && request.resource.data.firstName.size() <= 120)) &&
         (!affected.hasAny(['lastName']) || (request.resource.data.lastName is string && request.resource.data.lastName.size() <= 120)) &&
         (!affected.hasAny(['name']) || (request.resource.data.name is string && request.resource.data.name.size() <= 160)) &&
         (!affected.hasAny(['photoURL']) || request.resource.data.photoURL == null || (request.resource.data.photoURL is string && request.resource.data.photoURL.size() <= 1024)) &&
@@ -534,18 +554,23 @@ service cloud.firestore {
         isLegitimateCollaboratorClaimUpdateData(userId);
     }
 
-    function isMemberInviteComplexAuthorizedData(compData, userId, targetCid, inviteToken) {
+    function isMemberInviteTokenAuthorized(targetCid, inviteToken) {
+      let tokenPath = /databases/$(database)/documents/complejos/$(targetCid)/member_invite_tokens/$(inviteToken);
+      return isValidId(targetCid) &&
+        isValidId(inviteToken) &&
+        exists(tokenPath) &&
+        get(tokenPath).data.enabled == true &&
+        get(tokenPath).data.token == inviteToken &&
+        get(tokenPath).data.complexId == targetCid;
+    }
+
+    function isMemberInviteComplexAuthorizedData(userId, targetCid, inviteToken) {
+      let compPath = /databases/$(database)/documents/complejos/$(targetCid);
       let memPath = /databases/$(database)/documents/complejos/$(targetCid)/members/$(userId);
       let afterMemData = getAfter(memPath).data;
-      return isDocCommerciallyActive(compData) &&
-        'memberInviteEnabled' in compData &&
-        compData.memberInviteEnabled == true &&
-        'memberInviteToken' in compData &&
-        compData.memberInviteToken is string &&
-        compData.memberInviteToken.size() > 0 &&
-        compData.memberInviteToken == inviteToken &&
+      return isMemberInviteTokenAuthorized(targetCid, inviteToken) &&
         (
-          ('ownerUid' in compData && compData.ownerUid == userId) ||
+          (exists(compPath) && 'ownerUid' in get(compPath).data && get(compPath).data.ownerUid == userId) ||
           exists(memPath) ||
           (
             existsAfter(memPath) &&
@@ -556,12 +581,13 @@ service cloud.firestore {
         );
     }
 
-    function resolveMemberInviteRole(compData, userId, targetCid) {
+    function resolveMemberInviteRole(userId, targetCid) {
+      let compPath = /databases/$(database)/documents/complejos/$(targetCid);
       let memPath = /databases/$(database)/documents/complejos/$(targetCid)/members/$(userId);
       let hasMem = exists(memPath);
       let memData = get(memPath).data;
       return (
-        ('ownerUid' in compData && compData.ownerUid == userId) ||
+        (exists(compPath) && 'ownerUid' in get(compPath).data && get(compPath).data.ownerUid == userId) ||
         (hasMem && 'role' in memData && memData.role == 'owner')
       ) ? 'owner' : (
         (hasMem && 'role' in memData && memData.role in ['manager', 'staff'])
@@ -574,15 +600,14 @@ service cloud.firestore {
       let targetCid = request.resource.data.claimedMemberComplexId;
       let inviteToken = request.resource.data.claimedMemberInviteToken;
       let compPath = /databases/$(database)/documents/complejos/$(targetCid);
-      let compData = get(compPath).data;
-      let expectedRole = resolveMemberInviteRole(compData, userId, targetCid);
+      let expectedRole = resolveMemberInviteRole(userId, targetCid);
       return request.resource.data.uid == request.auth.uid &&
         targetCid is string &&
         targetCid.size() > 0 &&
         inviteToken is string &&
         inviteToken.size() > 0 &&
         exists(compPath) &&
-        isMemberInviteComplexAuthorizedData(compData, userId, targetCid, inviteToken) &&
+        isMemberInviteComplexAuthorizedData(userId, targetCid, inviteToken) &&
         request.resource.data.complexIds == [targetCid] &&
         request.resource.data.activeComplexId == targetCid &&
         request.resource.data.memberships is list &&
@@ -614,8 +639,7 @@ service cloud.firestore {
       let targetCid = request.resource.data.claimedMemberComplexId;
       let inviteToken = request.resource.data.claimedMemberInviteToken;
       let compPath = /databases/$(database)/documents/complejos/$(targetCid);
-      let compData = get(compPath).data;
-      let expectedRole = resolveMemberInviteRole(compData, userId, targetCid);
+      let expectedRole = resolveMemberInviteRole(userId, targetCid);
       let existingIds = ('complexIds' in resource.data && resource.data.complexIds is list) ? resource.data.complexIds : [];
       let newIds = request.resource.data.complexIds;
       let oldMem = ('memberships' in resource.data && resource.data.memberships is list) ? resource.data.memberships : [];
@@ -644,7 +668,7 @@ service cloud.firestore {
         inviteToken is string &&
         inviteToken.size() > 0 &&
         exists(compPath) &&
-        isMemberInviteComplexAuthorizedData(compData, userId, targetCid, inviteToken) &&
+        isMemberInviteComplexAuthorizedData(userId, targetCid, inviteToken) &&
         newIds is list &&
         targetCid in newIds &&
         newIds.hasAll(existingIds) &&
@@ -703,15 +727,8 @@ service cloud.firestore {
 
     function isCollaboratorOperationalUpdate(complexId) {
       let affected = request.resource.data.diff(resource.data).affectedKeys();
-      let touchesInvite = affected.hasAny([
-        'memberInviteEnabled',
-        'memberInviteToken'
-      ]);
-      let touchesOwnerPhoneGovernance = affected.hasAny([
-        'ownerPhone',
-        'legacyPhoneReviewStatus',
-        'legacyPhoneReviewedAt',
-        'legacyPhoneReviewedByUid'
+      let touchesOwnerPhoneCleanup = affected.hasAny([
+        'ownerPhone'
       ]);
       let ownerPhoneDeleteOnly = (
         !affected.hasAny(['ownerPhone']) ||
@@ -727,17 +744,25 @@ service cloud.firestore {
           (
             isActiveComplexMember(complexId) &&
             (
-              (touchesInvite || touchesOwnerPhoneGovernance)
+              touchesOwnerPhoneCleanup
                 ? isComplexOwner(complexId)
                 : isComplexManagerOrOwner(complexId)
             ) &&
-            ownerPhoneDeleteOnly &&
-            isValidLegacyPhoneReviewWrite()
+            ownerPhoneDeleteOnly
           )
         ) &&
         !affected.hasAny([
           'ownerUid',
           'ownerEmail',
+          'ownerName',
+          'managerName',
+          'managerPhone',
+          'managerEmail',
+          'memberInviteEnabled',
+          'memberInviteToken',
+          'legacyPhoneReviewStatus',
+          'legacyPhoneReviewedAt',
+          'legacyPhoneReviewedByUid',
           'id'
         ]);
     }
@@ -751,8 +776,7 @@ service cloud.firestore {
         (
           'ownerUid' in resource.data &&
           'ownerUid' in request.resource.data &&
-          request.resource.data.ownerUid == resource.data.ownerUid &&
-          (!('ownerEmail' in resource.data) ? !('ownerEmail' in request.resource.data) : ('ownerEmail' in request.resource.data && request.resource.data.ownerEmail == resource.data.ownerEmail))
+          request.resource.data.ownerUid == resource.data.ownerUid
         )
       );
       let ownerInitialClaim = (
@@ -776,7 +800,6 @@ service cloud.firestore {
           'claimedInvitationToken',
           'isActivated',
           'ownerUid',
-          'ownerEmail',
           'clientStatus',
           'trialStartedAt',
           'trialEndsAt'
@@ -794,14 +817,8 @@ service cloud.firestore {
 
     function isValidMemberInviteMemberDocCreate(complexId, inviteToken) {
       let compPath = /databases/$(database)/documents/complejos/$(complexId);
-      let compData = get(compPath).data;
       return exists(compPath) &&
-        'memberInviteEnabled' in compData &&
-        compData.memberInviteEnabled == true &&
-        'memberInviteToken' in compData &&
-        compData.memberInviteToken is string &&
-        compData.memberInviteToken.size() > 0 &&
-        compData.memberInviteToken == inviteToken;
+        isMemberInviteTokenAuthorized(complexId, inviteToken);
     }
 
     function isValidSaasInviteMemberDocCreate(complexId, inviteToken) {
@@ -924,12 +941,7 @@ service cloud.firestore {
         hasComplexAccess(complexId) ||
         !('ownerUid' in resource.data) ||
         resource.data.ownerUid == null ||
-        resource.data.ownerUid == '' ||
-        (
-          isDocCommerciallyActive(resource.data) &&
-          'memberInviteEnabled' in resource.data &&
-          resource.data.memberInviteEnabled == true
-        )
+        resource.data.ownerUid == ''
       );
       allow list: if isAuthorizedStagingTester() && (
         isStagingAdmin() ||
@@ -943,6 +955,19 @@ service cloud.firestore {
           (
             request.resource.data.ownerUid == request.auth.uid &&
             request.resource.data.isActivated == true &&
+            !request.resource.data.keys().hasAny([
+              'ownerEmail',
+              'ownerName',
+              'ownerPhone',
+              'managerName',
+              'managerPhone',
+              'managerEmail',
+              'memberInviteToken',
+              'memberInviteEnabled',
+              'legacyPhoneReviewStatus',
+              'legacyPhoneReviewedAt',
+              'legacyPhoneReviewedByUid'
+            ]) &&
             (
               !('onboardingSource' in request.resource.data) ||
               request.resource.data.onboardingSource != 'self_service' ||
@@ -956,6 +981,72 @@ service cloud.firestore {
         isLegitimateComplexClaimUpdate(complexId)
       );
       allow delete: if isAuthorizedStagingTester() && (isStagingAdmin() || isComplexOwner(complexId));
+
+      match /private/{docId} {
+        allow get, list: if isAuthorizedStagingTester() && (isStagingAdminRole() || isComplexOwnerRole(complexId));
+        allow create: if isAuthorizedStagingTester() && (
+          isStagingAdminRole() ||
+          isComplexOwnerRole(complexId) ||
+          (
+            docId == 'owner' &&
+            isSelfServiceOwnerMemberCreate(complexId) &&
+            request.resource.data.complexId == complexId &&
+            request.resource.data.ownerUid == request.auth.uid &&
+            !('ownerPhone' in request.resource.data) &&
+            (
+              !('ownerEmail' in request.resource.data) ||
+              request.resource.data.ownerEmail == null ||
+              (
+                request.resource.data.ownerEmail is string &&
+                'email' in request.auth.token &&
+                request.auth.token.email is string &&
+                request.resource.data.ownerEmail.lower() == request.auth.token.email.lower()
+              )
+            )
+          )
+        );
+        allow update: if isAuthorizedStagingTester() && (
+          isStagingAdminRole() ||
+          (
+            (
+              isComplexOwnerRole(complexId) ||
+              (
+                docId == 'owner' &&
+                isSelfServiceOwnerMemberCreate(complexId) &&
+                request.resource.data.complexId == complexId &&
+                request.resource.data.ownerUid == request.auth.uid
+              )
+            ) &&
+            (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['ownerPhone']) || !('ownerPhone' in request.resource.data)) &&
+            isValidLegacyPhoneReviewWrite()
+          )
+        );
+        allow delete: if isAuthorizedStagingTester() && (isStagingAdminRole() || isComplexOwnerRole(complexId));
+      }
+
+      match /member_invite_tokens/{inviteToken} {
+        allow get: if isAuthorizedStagingTester() && isValidId(inviteToken);
+        allow list: if isAuthorizedStagingTester() && (isStagingAdminRole() || isComplexOwnerRole(complexId));
+        allow create, update: if isAuthorizedStagingTester() &&
+          isValidId(complexId) &&
+          isValidId(inviteToken) &&
+          (isStagingAdminRole() || isComplexOwnerRole(complexId)) &&
+          request.resource.data.complexId == complexId &&
+          request.resource.data.token == inviteToken &&
+          request.resource.data.enabled is bool &&
+          !request.resource.data.keys().hasAny([
+            'ownerEmail',
+            'ownerName',
+            'ownerPhone',
+            'managerName',
+            'managerPhone',
+            'managerEmail',
+            'legacyPhoneReviewStatus',
+            'legacyPhoneReviewedAt',
+            'legacyPhoneReviewedByUid'
+          ]);
+        allow delete: if isAuthorizedStagingTester() && (isStagingAdminRole() || isComplexOwnerRole(complexId));
+      }
 
       match /members/{memberUid} {
         allow get: if isAuthorizedStagingTester() && (request.auth.uid == memberUid || isStagingAdminRole() || isComplexOwnerRole(complexId));
@@ -991,7 +1082,19 @@ service cloud.firestore {
             isValidSaasInviteMemberDocCreate(complexId, request.resource.data.inviteToken)
           )
         );
-        allow update, delete: if isAuthorizedStagingTester() && (isStagingAdminRole() || isComplexOwnerRole(complexId));
+        allow update: if isAuthorizedStagingTester() && (
+          isStagingAdminRole() ||
+          isComplexOwnerRole(complexId) ||
+          (
+            request.auth.uid == memberUid &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'updatedAt']) &&
+            request.resource.data.displayName is string &&
+            request.resource.data.displayName.size() >= 1 &&
+            request.resource.data.displayName.size() <= 160 &&
+            request.resource.data.updatedAt == request.time
+          )
+        );
+        allow delete: if isAuthorizedStagingTester() && (isStagingAdminRole() || isComplexOwnerRole(complexId));
       }
 
       match /fcm_tokens/{tokenId} {

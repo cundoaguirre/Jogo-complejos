@@ -60,6 +60,7 @@ interface AccessDeniedViewProps {
   onContinuePendingOnboarding?: () => void;
   onPrepareSwitchAccountOnboarding?: () => void;
   pendingInviteToken?: string | null;
+  preferPendingInvite?: boolean;
   onReturnToInvite?: () => void;
   onCancelPendingInvite?: () => void;
   isStagingOverride?: boolean;
@@ -83,6 +84,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
   onContinuePendingOnboarding,
   onPrepareSwitchAccountOnboarding,
   pendingInviteToken = null,
+  preferPendingInvite = false,
   onReturnToInvite,
   onCancelPendingInvite,
   isStagingOverride,
@@ -114,7 +116,10 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
   const hasPendingInvite = Boolean(
     typeof pendingInviteToken === 'string' &&
       pendingInviteToken.trim().length > 0 &&
-      !hasPendingOnboardingDraft
+      (!hasPendingOnboardingDraft || preferPendingInvite)
+  );
+  const effectivePendingOnboardingDraft = Boolean(
+    hasPendingOnboardingDraft && !hasPendingInvite
   );
 
   const handleReturnToEditOnboarding = async () => {
@@ -129,7 +134,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
 
   const handleSwitchGoogleAccount = async () => {
     try {
-      if (hasPendingOnboardingDraft) {
+      if (effectivePendingOnboardingDraft) {
         await logout({ preserveOnboardingDraft: true });
         onPrepareSwitchAccountOnboarding?.();
         await signInWithGoogle('onboarding');
@@ -149,10 +154,11 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
 
   if (isStagingEnv) {
     const isUnverifiedEmail = environmentAccessDeniedReason === 'email_unverified';
-    const isPendingOnboardingVerification = isUnverifiedEmail && hasPendingOnboardingDraft;
+    const isPendingOnboardingVerification =
+      isUnverifiedEmail && effectivePendingOnboardingDraft;
     const isPendingInviteVerification = isUnverifiedEmail && hasPendingInvite;
     const isPendingOnboardingAllowlist =
-      environmentAccessDeniedReason === 'not_registered' && hasPendingOnboardingDraft;
+      environmentAccessDeniedReason === 'not_registered' && effectivePendingOnboardingDraft;
     const isPendingInviteAllowlist =
       environmentAccessDeniedReason === 'not_registered' && hasPendingInvite;
     const isPendingFlowAllowlist = isPendingOnboardingAllowlist || isPendingInviteAllowlist;
@@ -214,7 +220,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
           <button
             type="button"
             onClick={() => {
-              if (hasPendingOnboardingDraft && onReturnToOnboarding) {
+              if (effectivePendingOnboardingDraft && onReturnToOnboarding) {
                 void handleReturnToEditOnboarding();
                 return;
               }
@@ -226,7 +232,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
               onExitToLanding?.();
               void logout();
             }}
-            aria-label={hasPendingOnboardingDraft && onReturnToOnboarding ? 'Volver al registro' : 'Cerrar sesión'}
+            aria-label={effectivePendingOnboardingDraft && onReturnToOnboarding ? 'Volver al registro' : 'Cerrar sesión'}
             className="p-2 -ml-2 rounded-full text-gray-700 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
           >
             <ArrowLeft className="w-6 h-6" />
@@ -307,7 +313,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
                   }
                 />
               )}
-              {hasPendingOnboardingDraft && onExitToLanding && (
+              {effectivePendingOnboardingDraft && onExitToLanding && (
                 <button
                   type="button"
                   onClick={() => {
@@ -416,7 +422,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
                   <span>Probar con otra cuenta Google</span>
                 </button>
 
-                {hasPendingOnboardingDraft && onReturnToOnboarding && (
+                {effectivePendingOnboardingDraft && onReturnToOnboarding && (
                   <button
                     type="button"
                     onClick={() => void handleReturnToEditOnboarding()}
@@ -451,7 +457,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
                   }}
                   className="w-full py-3 px-6 rounded-full bg-white hover:bg-gray-50 text-gray-700 font-semibold text-xs border border-gray-200 transition-colors cursor-pointer"
                 >
-                  {hasPendingOnboardingDraft
+                  {effectivePendingOnboardingDraft
                     ? 'Cancelar alta y salir'
                     : hasPendingInvite
                       ? 'Cancelar invitación y salir'
@@ -790,14 +796,14 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
           <button
             type="button"
             onClick={() => {
-              if (hasPendingOnboardingDraft && onReturnToOnboarding) {
+              if (effectivePendingOnboardingDraft && onReturnToOnboarding) {
                 void handleReturnToEditOnboarding();
                 return;
               }
               onExitToLanding?.();
               void logout();
             }}
-            aria-label={hasPendingOnboardingDraft && onReturnToOnboarding ? 'Volver al registro' : 'Volver al inicio'}
+            aria-label={effectivePendingOnboardingDraft && onReturnToOnboarding ? 'Volver al registro' : 'Volver al inicio'}
             className="p-2 -ml-2 rounded-full text-gray-700 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
           >
             <ArrowLeft className="w-6 h-6" />
@@ -810,14 +816,14 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
           </div>
 
           <h1 className="text-2xl sm:text-3xl font-extrabold text-gray-900 tracking-tight mb-2">
-            {hasPendingOnboardingDraft
+            {effectivePendingOnboardingDraft
               ? 'Confirmá tu correo para continuar tu alta'
               : hasPendingInvite
                 ? 'Confirmá tu correo para unirte al equipo'
                 : 'Confirmá tu correo para continuar'}
           </h1>
           <p className="text-sm text-gray-600 leading-relaxed mb-6">
-            {hasPendingOnboardingDraft
+            {effectivePendingOnboardingDraft
               ? 'Tu cuenta fue creada y los datos de tu complejo siguen guardados. Verificá tu correo para activar tu prueba gratuita de 7 días.'
               : hasPendingInvite
                 ? 'Tu cuenta fue creada y tu invitación al equipo sigue guardada. Verificá tu correo para completar tu incorporación.'
@@ -863,7 +869,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
               />
             )}
 
-            {hasPendingOnboardingDraft && onExitToLanding && (
+            {effectivePendingOnboardingDraft && onExitToLanding && (
               <button
                 type="button"
                 onClick={() => {
