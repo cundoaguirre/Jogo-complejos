@@ -1586,3 +1586,319 @@ test('9. Editar mis datos en Paso 2, sesión pre-autenticada (incompleta vs comp
   assert.equal(claimOpts?.profile?.phone, '+5493516667788');
 });
 
+test('10. Defecto #2: Recuperación real de Paso 1 tras email-mismatch con initialDraft (recarga, Google redirect, retorno de AccessDeniedView y sesión no verificada)', async () => {
+  const token = 'member-comp_mismatch-tok1';
+  const googleMismatchUser = makeMockUser({
+    uid: 'uid-google-mismatch',
+    email: 'otro.google@gmail.com',
+    displayName: 'Carlos Otro',
+    emailVerified: true,
+    providerData: [{ providerId: 'google.com' } as any],
+  });
+
+  // Simular borrador persistido antes de recarga / Google redirect / retorno desde AccessDeniedView
+  saveInviteDraft({
+    version: 1,
+    token,
+    step: 'auth',
+    firstName: 'Lucía',
+    lastName: 'Fernández',
+    email: 'declarado@equipo.com',
+    phone: '+5491133445566',
+    phoneCountryCode: 'AR',
+    authMethod: 'google',
+    authSubmissionState: 'ready_to_claim',
+    lastAuthError: null,
+    updatedAtMs: Date.now(),
+  });
+
+  let claimCalls = 0;
+  let lastClaimOpts: any = null;
+  let reloadCalls = 0;
+
+  const renderMismatchInvite = async (targetUser: FirebaseUser | null) => {
+    await act(async () => {
+      root!.render(
+        React.createElement(InviteView, {
+          token,
+          isStagingOverride: true,
+          firebaseOverride: {
+            user: targetUser,
+            collaboratorData: targetUser
+              ? {
+                  uid: targetUser.uid,
+                  email: targetUser.email || '',
+                  firstName: 'Carlos',
+                  lastName: 'Otro',
+                  name: 'Carlos Otro',
+                  phone: '+5491199998888',
+                  photoURL: null,
+                  activeComplexId: 'staging-sandbox-uid-google-mismatch',
+                  complexIds: ['staging-sandbox-uid-google-mismatch'],
+                  memberships: [
+                    {
+                      complexId: 'staging-sandbox-uid-google-mismatch',
+                      complexName: 'Sandbox',
+                      role: 'owner',
+                    },
+                  ],
+                }
+              : null,
+            environmentAccessStatus: 'authorized',
+            hasAccess: true,
+            activeComplexId: 'staging-sandbox-uid-google-mismatch',
+            loading: false,
+            reloadCollaboratorData: async () => {
+              reloadCalls += 1;
+            },
+          },
+          authDepsOverride: makeAuthDeps(),
+          validateFnOverride: async () => ({
+            valid: true,
+            isMemberInvite: true,
+            complexId: 'comp_mismatch',
+            complexName: 'Complejo Equipo',
+            complexCountryCode: 'AR',
+          }),
+          claimFnOverride: async (_t, _u, opts) => {
+            claimCalls += 1;
+            lastClaimOpts = opts;
+            return {
+              success: true,
+              complexId: 'comp_mismatch',
+              complexName: 'Complejo Equipo',
+              role: 'staff',
+              isMemberInvite: true,
+            };
+          },
+          onNavigateHome: () => {},
+          onSuccess: () => {},
+        })
+      );
+    });
+  };
+
+  // A. Montaje tras recarga / redirect / retorno de AccessDeniedView -> detecta email-mismatch y NO reclama
+  await renderMismatchInvite(googleMismatchUser);
+  assert.equal(claimCalls, 0);
+  assert.ok(container.querySelector('[data-invite-state="email-mismatch"]'));
+  assert.equal(container.querySelector('#invite-profile-firstname'), null);
+
+  // B. Pulsar "Volver a editar mi perfil" -> habilita formulario Paso 1, preserva nombre/apellido/teléfono/correo y token
+  await act(async () => {
+    (container.querySelector('[data-invite-action="mismatch-edit-profile"]') as HTMLButtonElement).click();
+  });
+
+  assert.equal(container.querySelector('[data-invite-state="email-mismatch"]'), null);
+  const firstInput = container.querySelector('#invite-profile-firstname') as HTMLInputElement;
+  const lastInput = container.querySelector('#invite-profile-lastname') as HTMLInputElement;
+  const emailInput = container.querySelector('#invite-profile-email') as HTMLInputElement;
+  const phoneInput = container.querySelector('#invite-profile-phone') as HTMLInputElement;
+  assert.ok(firstInput && lastInput && emailInput && phoneInput, 'Paso 1 debe quedar visible y editable');
+  assert.equal(firstInput.value, 'Lucía');
+  assert.equal(lastInput.value, 'Fernández');
+  assert.equal(emailInput.value, 'declarado@equipo.com');
+  assert.equal(emailInput.readOnly, false);
+  assert.equal(loadInviteDraft(token)?.step, 'profile');
+  assert.equal(getPendingInviteToken(), token);
+
+  // C. Simular otra recarga con el draft ya en step='profile' -> debe seguir en Paso 1 editable sin volver a bloquear ni auto-reclamar
+  await act(async () => {
+    root!.unmount();
+  });
+  root = createRootFn(container);
+  await renderMismatchInvite(googleMismatchUser);
+
+  assert.equal(claimCalls, 0);
+  assert.equal(container.querySelector('[data-invite-state="email-mismatch"]'), null);
+  const reloadedEmailInput = container.querySelector('#invite-profile-email') as HTMLInputElement;
+  assert.ok(reloadedEmailInput);
+  assert.equal(reloadedEmailInput.readOnly, false);
+  assert.equal((container.querySelector('#invite-profile-firstname') as HTMLInputElement).value, 'Lucía');
+
+  // D. Intentar enviar con un tercer correo que sigue sin coincidir -> permanece bloqueado
+  await act(async () => {
+    setNativeInputValue(reloadedEmailInput, 'tercero@equipo.com');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+  assert.equal(claimCalls, 0);
+  assert.match(container.textContent || '', /coincid/i);
+  assert.ok(container.querySelector('#invite-profile-email'));
+
+  // E. Corregir correo para que coincida con otro.google@gmail.com y enviar -> reclama con datos personales preservados
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#invite-profile-email') as HTMLInputElement, 'otro.google@gmail.com');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+
+  assert.equal(claimCalls, 1);
+  assert.equal(lastClaimOpts?.profile?.firstName, 'Lucía');
+  assert.equal(lastClaimOpts?.profile?.lastName, 'Fernández');
+  assert.equal(lastClaimOpts?.profile?.phone, '+5491133445566');
+  assert.equal(lastClaimOpts?.profile?.email, 'otro.google@gmail.com');
+  assert.equal(reloadCalls, 0);
+
+  // F. Mismo escenario con sesión NO verificada (emailVerified: false) -> "Volver a editar mi perfil" NO debe quedar oculto por isUnverifiedSession
+  const unverifiedToken = 'member-comp_unverified_mismatch-tok2';
+  saveInviteDraft({
+    version: 1,
+    token: unverifiedToken,
+    step: 'auth',
+    firstName: 'Sofía',
+    lastName: 'Paz',
+    email: 'sofia.declarada@equipo.com',
+    phone: '+5493514445566',
+    authMethod: 'email_password',
+    authSubmissionState: 'awaiting_email_verification',
+    lastAuthError: null,
+    updatedAtMs: Date.now(),
+  });
+  const unverifiedUser = makeMockUser({
+    uid: 'uid-unverified-mismatch',
+    email: 'otra.noverificada@equipo.com',
+    emailVerified: false,
+  });
+
+  await act(async () => {
+    root!.render(
+      React.createElement(InviteView, {
+        token: unverifiedToken,
+        isStagingOverride: false,
+        firebaseOverride: {
+          user: unverifiedUser,
+          environmentAccessStatus: 'authorized',
+          hasAccess: false,
+          activeComplexId: null,
+          loading: false,
+        },
+        authDepsOverride: makeAuthDeps(),
+        validateFnOverride: async () => ({
+          valid: true,
+          isMemberInvite: true,
+          complexId: 'comp_unverified_mismatch',
+          complexName: 'Club Verificación',
+        }),
+        claimFnOverride: async () => {
+          throw new Error('No debe reclamar con correo no verificado');
+        },
+        onNavigateHome: () => {},
+        onSuccess: () => {},
+      })
+    );
+  });
+
+  assert.ok(container.querySelector('[data-invite-state="email-mismatch"]'));
+  await act(async () => {
+    (container.querySelector('[data-invite-action="mismatch-edit-profile"]') as HTMLButtonElement).click();
+  });
+
+  assert.equal(container.querySelector('[data-invite-state="email-mismatch"]'), null);
+  assert.ok(container.querySelector('#invite-profile-email'), 'Debe abrir Paso 1 editable aún con sesión no verificada');
+  assert.equal(
+    (container.querySelector('#invite-profile-email') as HTMLInputElement).value,
+    'sofia.declarada@equipo.com'
+  );
+
+  // Corregir correo al de la sesión no verificada y enviar -> pasa limpiamente a confirmación de correo sin reclamar
+  await act(async () => {
+    setNativeInputValue(
+      container.querySelector('#invite-profile-email') as HTMLInputElement,
+      'otra.noverificada@equipo.com'
+    );
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+  assert.equal(container.querySelector('#invite-profile-email'), null);
+  assert.match(container.textContent || '', /Confirmá tu correo/i);
+});
+
+test('11. Defecto #1 Integración InviteView: espera transición del complejo previo/sandbox al nuevo complejo y entra sin timeout ni reloadCollaboratorData', async () => {
+  const token = 'member-comp_stg-toksync1';
+  const empUser = makeMockUser({
+    uid: 'uid-sync-emp',
+    email: 'sync.emp@equipo.com',
+    displayName: 'Mateo Ríos',
+    emailVerified: true,
+  });
+
+  saveInviteDraft({
+    version: 1,
+    token,
+    step: 'auth',
+    firstName: 'Mateo',
+    lastName: 'Ríos',
+    email: 'sync.emp@equipo.com',
+    phone: '+5491155667788',
+    authMethod: 'google',
+    authSubmissionState: 'ready_to_claim',
+    lastAuthError: null,
+    updatedAtMs: Date.now(),
+  });
+
+  let reloadCalls = 0;
+  let successPayload: { cid: string; name: string; meta: any } | null = null;
+
+  const renderWithActiveComplex = async (activeComplexId: string, hasAccess = true) => {
+    await act(async () => {
+      root!.render(
+        React.createElement(InviteView, {
+          token,
+          isStagingOverride: true,
+          firebaseOverride: {
+            user: empUser,
+            environmentAccessStatus: 'authorized',
+            hasAccess,
+            activeComplexId,
+            loading: false,
+            reloadCollaboratorData: async () => {
+              reloadCalls += 1;
+            },
+          },
+          authDepsOverride: makeAuthDeps(),
+          validateFnOverride: async () => ({
+            valid: true,
+            isMemberInvite: true,
+            complexId: 'comp_stg',
+            complexName: 'Complejo Destino',
+          }),
+          claimFnOverride: async () => ({
+            success: true,
+            complexId: 'comp_stg',
+            complexName: 'Complejo Destino',
+            role: 'staff',
+            isMemberInvite: true,
+          }),
+          onNavigateHome: () => {},
+          onSuccess: (cid, name, meta) => {
+            successPayload = { cid, name, meta };
+          },
+        })
+      );
+    });
+  };
+
+  // Inicialmente el usuario tenía activo su sandbox previo -> reclama comp_stg
+  await renderWithActiveComplex('staging-sandbox-uid-sync-emp', true);
+  assert.equal(successPayload, null, 'No debe redirigir mientras activeComplexId siga siendo el complejo previo');
+  assert.equal(reloadCalls, 0);
+
+  // FirebaseContext sincroniza activeComplexId a comp_stg
+  await renderWithActiveComplex('comp_stg', true);
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 420));
+  });
+
+  assert.deepEqual(successPayload, {
+    cid: 'comp_stg',
+    name: 'Complejo Destino',
+    meta: { role: 'staff', isMemberInvite: true },
+  });
+  assert.equal(reloadCalls, 0, 'No debe necesitar reloadCollaboratorData ni clic de reintento');
+});
+
+

@@ -175,6 +175,7 @@ function createFirebaseContextHarness() {
   const mockAuth: any = { currentUser: null };
   const snapshotSubscribers: SnapshotSubscriber[] = [];
   const complejoSubscribers: ComplejoSubscriber[] = [];
+  const getDocCalls: Array<{ path: string }> = [];
   const setDocCalls: Array<{ path: string; data: any; deferred: Deferred<void> }> = [];
   const deleteDocCalls: Array<{ path: string }> = [];
 
@@ -280,7 +281,10 @@ function createFirebaseContextHarness() {
     if (specifier === 'firebase/firestore') {
       return {
         doc: (_db: any, ...segments: string[]) => ({ path: segments.join('/') }),
-        getDoc: async () => ({ exists: () => false, data: () => ({}) }),
+        getDoc: async (ref: { path: string }) => {
+          getDocCalls.push({ path: ref.path });
+          return { exists: () => false, data: () => ({}) };
+        },
         setDoc: (ref: { path: string }, data: any) => {
           const deferred = createDeferred<void>();
           setDocCalls.push({ path: ref.path, data, deferred });
@@ -337,6 +341,12 @@ function createFirebaseContextHarness() {
       return {
         shouldAutoProvisionStagingSandbox: () => false,
         ensureStagingSandboxComplex: async () => {},
+      };
+    }
+    if (specifier === '../lib/complexPrivateData') {
+      return {
+        materializeHistoricalMemberInviteIfNeeded: async () => {},
+        resetHistoricalInviteMaterializationCache: () => {},
       };
     }
     if (specifier === '../lib/firestoreSync') {
@@ -444,8 +454,10 @@ function createFirebaseContextHarness() {
     localStorageStore,
     snapshotSubscribers,
     complejoSubscribers,
+    getDocCalls,
     setDocCalls,
     deleteDocCalls,
+    resolveAuthorizedComplexSelection: mod.exports.resolveAuthorizedComplexSelection,
     renderOnly,
     flushEffects,
     renderAndFlush,
@@ -667,6 +679,260 @@ test('C1.4: Late rejection/completion of owner auto-provision setDoc from invali
       2,
       'Stale setDoc rejection from previous session must not delete active session provisionedOwnerRefs entry and cause duplicate setDoc'
     );
+  } finally {
+    h.unmount();
+  }
+});
+
+test('C1.5 (Defecto #1): Invitación reclamada sincroniza activeComplexId aunque sandbox/complejo previo responda antes que el nuevo, sin lecturas extra', () => {
+  const h = createFirebaseContextHarness();
+  try {
+    h.renderAndFlush();
+    h.emitAuth({ uid: 'uid_emp', email: 'emp@test.com' });
+
+    const sandboxId = 'staging-sandbox-uid_emp';
+    const colabSub = h.latestColabSub('uid_emp');
+    colabSub.onData({
+      exists: () => true,
+      data: () => ({
+        activeComplexId: sandboxId,
+        memberships: [{ complexId: sandboxId, complexName: 'Sandbox', role: 'owner' }],
+      }),
+    });
+    h.renderAndFlush();
+
+    h.latestComplejoSub(sandboxId).cb({
+      exists: true,
+      data: { name: 'Sandbox', ownerUid: 'uid_emp', clientStatus: 'active' },
+    });
+    h.latestMemberSub(sandboxId, 'uid_emp').onData({
+      exists: () => true,
+      data: () => ({ role: 'owner' }),
+    });
+    h.renderAndFlush();
+
+    assert.equal(h.state.activeComplexId, sandboxId);
+    assert.equal(h.localStorageStore.get('activeComplexId'), sandboxId);
+
+    // Reclamo transaccional agrega comp_new y setea activeComplexId = 'comp_new'
+    colabSub.onData({
+      exists: () => true,
+      data: () => ({
+        activeComplexId: 'comp_new',
+        memberships: [
+          { complexId: sandboxId, complexName: 'Sandbox', role: 'owner' },
+          { complexId: 'comp_new', complexName: 'Club Invitado', role: 'staff' },
+        ],
+      }),
+    });
+    h.renderAndFlush();
+
+    // Carrera típica de cache: el complejo previo responde ANTES que comp_new
+    h.latestComplejoSub(sandboxId).cb({
+      exists: true,
+      data: { name: 'Sandbox', ownerUid: 'uid_emp', clientStatus: 'active' },
+    });
+    h.latestMemberSub(sandboxId, 'uid_emp').onData({
+      exists: () => true,
+      data: () => ({ role: 'owner' }),
+    });
+    h.renderAndFlush();
+
+    // Invariante: NO revierte a sandbox ni pisa localStorage con sandbox mientras espera a comp_new
+    assert.notEqual(h.localStorageStore.get('activeComplexId'), 'comp_wrong');
+    assert.equal(h.state.activeComplexId, sandboxId);
+    assert.equal(h.localStorageStore.get('activeComplexId'), sandboxId);
+
+    // Llega la autorización real de comp_new
+    h.latestComplejoSub('comp_new').cb({
+      exists: true,
+      data: { name: 'Club Invitado', ownerUid: 'owner_other', clientStatus: 'active' },
+    });
+    h.latestMemberSub('comp_new', 'uid_emp').onData({
+      exists: () => true,
+      data: () => ({ role: 'staff' }),
+    });
+    h.renderAndFlush();
+
+    assert.equal(h.state.hasAccess, true);
+    assert.equal(h.state.activeComplexId, 'comp_new');
+    assert.equal(h.state.activeRole, 'staff');
+    assert.equal(h.state.activeComplexName, 'Club Invitado');
+    assert.equal(h.localStorageStore.get('activeComplexId'), 'comp_new');
+    assert.equal(h.getDocCalls.length, 0, 'Sincronización tras reclamo no debe disparar getDoc extra');
+  } finally {
+    h.unmount();
+  }
+});
+
+test('C1.6 (Defecto #1): Re-reclamo con membresías sin cambios (areMembershipsEqual=true) cambia activeComplexId en vivo sin lecturas extra', () => {
+  const h = createFirebaseContextHarness();
+  try {
+    h.renderAndFlush();
+    h.emitAuth({ uid: 'uid_emp', email: 'emp@test.com' });
+
+    const memberships = [
+      { complexId: 'comp_a', complexName: 'Complejo A', role: 'owner' },
+      { complexId: 'comp_b', complexName: 'Complejo B', role: 'staff' },
+    ];
+    const colabSub = h.latestColabSub('uid_emp');
+    colabSub.onData({
+      exists: () => true,
+      data: () => ({ activeComplexId: 'comp_a', memberships }),
+    });
+    h.renderAndFlush();
+
+    h.latestComplejoSub('comp_a').cb({
+      exists: true,
+      data: { name: 'Complejo A', ownerUid: 'uid_emp', clientStatus: 'active' },
+    });
+    h.latestMemberSub('comp_a', 'uid_emp').onData({ exists: () => true, data: () => ({ role: 'owner' }) });
+    h.latestComplejoSub('comp_b').cb({
+      exists: true,
+      data: { name: 'Complejo B', ownerUid: 'owner_b', clientStatus: 'active' },
+    });
+    h.latestMemberSub('comp_b', 'uid_emp').onData({ exists: () => true, data: () => ({ role: 'staff' }) });
+    h.renderAndFlush();
+
+    assert.equal(h.state.activeComplexId, 'comp_a');
+    assert.equal(h.state.activeRole, 'owner');
+
+    // Re-reclamo de comp_b mantiene mismas membresías pero cambia activeComplexId a comp_b
+    colabSub.onData({
+      exists: () => true,
+      data: () => ({ activeComplexId: 'comp_b', memberships }),
+    });
+    h.renderAndFlush();
+
+    assert.equal(h.state.activeComplexId, 'comp_b');
+    assert.equal(h.state.activeRole, 'staff');
+    assert.equal(h.localStorageStore.get('activeComplexId'), 'comp_b');
+    assert.equal(h.getDocCalls.length, 0);
+  } finally {
+    h.unmount();
+  }
+});
+
+test('C1.7 (Defecto #1): Arranque con localStorage obsoleto respeta servidor y setActiveComplexId manual evita escrituras redundantes', () => {
+  const h = createFirebaseContextHarness();
+  try {
+    h.localStorageStore.set('activeComplexId', 'comp_a');
+    h.renderAndFlush();
+    h.emitAuth({ uid: 'uid_u', email: 'u@test.com' });
+
+    const colabSub = h.latestColabSub('uid_u');
+    colabSub.onData({
+      exists: () => true,
+      data: () => ({
+        activeComplexId: 'comp_b',
+        memberships: [
+          { complexId: 'comp_a', complexName: 'Complejo A', role: 'owner' },
+          { complexId: 'comp_b', complexName: 'Complejo B', role: 'manager' },
+        ],
+      }),
+    });
+    h.renderAndFlush();
+
+    // Responde primero comp_a (coincidente con localStorage obsoleto)
+    h.latestComplejoSub('comp_a').cb({
+      exists: true,
+      data: { name: 'Complejo A', ownerUid: 'uid_u', clientStatus: 'active' },
+    });
+    h.latestMemberSub('comp_a', 'uid_u').onData({ exists: () => true, data: () => ({ role: 'owner' }) });
+    h.renderAndFlush();
+
+    // Debe esperar a comp_b antes de fijar comp_a
+    assert.equal(h.state.hasAccess, false);
+    assert.equal(h.state.activeComplexId, null);
+
+    h.latestComplejoSub('comp_b').cb({
+      exists: true,
+      data: { name: 'Complejo B', ownerUid: 'other', clientStatus: 'active' },
+    });
+    h.latestMemberSub('comp_b', 'uid_u').onData({ exists: () => true, data: () => ({ role: 'manager' }) });
+    h.renderAndFlush();
+
+    assert.equal(h.state.hasAccess, true);
+    assert.equal(h.state.activeComplexId, 'comp_b');
+    assert.equal(h.state.activeRole, 'manager');
+    assert.equal(h.localStorageStore.get('activeComplexId'), 'comp_b');
+
+    // Cambio manual a comp_a escribe setDoc una vez; repetir comp_a no escribe otra vez
+    const writesBefore = h.setDocCalls.length;
+    h.state.setActiveComplexId('comp_a');
+    h.renderAndFlush();
+    assert.equal(h.state.activeComplexId, 'comp_a');
+    assert.equal(h.localStorageStore.get('activeComplexId'), 'comp_a');
+    assert.equal(h.setDocCalls.length, writesBefore + 1);
+
+    h.state.setActiveComplexId('comp_a');
+    h.renderAndFlush();
+    assert.equal(h.setDocCalls.length, writesBefore + 1);
+  } finally {
+    h.unmount();
+  }
+});
+
+test('C1.8 (Defecto #1 Seguridad): activeComplexId no autorizado/revocado nunca se activa y cae a complejo autorizado', () => {
+  const h = createFirebaseContextHarness();
+  try {
+    // Verificación directa del selector puro
+    const pendingWaiting = h.resolveAuthorizedComplexSelection({
+      authorizedComplexIds: ['comp_a'],
+      membershipComplexIds: ['comp_a', 'comp_b'],
+      respondedComplexIds: new Set(['comp_a']),
+      respondedMemberIds: new Set(['comp_a']),
+      pendingExternalComplexId: 'comp_b',
+      currentActiveComplexId: 'comp_a',
+      collaboratorActiveComplexId: 'comp_b',
+      savedPreferenceComplexId: 'comp_a',
+    });
+    assert.equal(pendingWaiting.status, 'awaiting_pending');
+
+    const resolvedRevoked = h.resolveAuthorizedComplexSelection({
+      authorizedComplexIds: ['comp_a'],
+      membershipComplexIds: ['comp_a', 'comp_b'],
+      respondedComplexIds: new Set(['comp_a', 'comp_b']),
+      respondedMemberIds: new Set(['comp_a', 'comp_b']),
+      pendingExternalComplexId: 'comp_b',
+      currentActiveComplexId: null,
+      collaboratorActiveComplexId: 'comp_b',
+      savedPreferenceComplexId: 'comp_b',
+    });
+    assert.equal(resolvedRevoked.status, 'resolved');
+    assert.equal(resolvedRevoked.chosenComplexId, 'comp_a');
+    assert.equal(resolvedRevoked.nextPendingExternalComplexId, null);
+
+    // Verificación integrada en FirebaseProvider
+    h.renderAndFlush();
+    h.emitAuth({ uid: 'uid_u', email: 'u@test.com' });
+    h.latestColabSub('uid_u').onData({
+      exists: () => true,
+      data: () => ({
+        activeComplexId: 'comp_revoked',
+        memberships: [
+          { complexId: 'comp_a', complexName: 'Complejo A', role: 'owner' },
+          { complexId: 'comp_revoked', complexName: 'Complejo Revocado', role: 'staff' },
+        ],
+      }),
+    });
+    h.renderAndFlush();
+
+    h.latestComplejoSub('comp_a').cb({
+      exists: true,
+      data: { name: 'Complejo A', ownerUid: 'uid_u', clientStatus: 'active' },
+    });
+    h.latestMemberSub('comp_a', 'uid_u').onData({ exists: () => true, data: () => ({ role: 'owner' }) });
+    h.latestComplejoSub('comp_revoked').cb({
+      exists: true,
+      data: { name: 'Complejo Revocado', ownerUid: 'other', clientStatus: 'active' },
+    });
+    h.latestMemberSub('comp_revoked', 'uid_u').onData({ exists: () => false, data: () => null });
+    h.renderAndFlush();
+
+    assert.equal(h.state.hasAccess, true);
+    assert.equal(h.state.activeComplexId, 'comp_a');
+    assert.equal(h.localStorageStore.get('activeComplexId'), 'comp_a');
   } finally {
     h.unmount();
   }

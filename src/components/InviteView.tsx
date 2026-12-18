@@ -560,13 +560,16 @@ export const InviteView: React.FC<InviteViewProps> = ({
   const declaredEmailClean = normalizeAuthEmail(email);
   const authenticatedEmailClean = normalizeAuthEmail(effectiveUser?.email || '');
 
-  const hasIdentityEmailMismatch = Boolean(
+  const hasDeclaredVsAuthEmailDiff = Boolean(
     isMemberInviteToken &&
       effectiveUser &&
       authenticatedEmailClean &&
       declaredEmailClean &&
-      declaredEmailClean !== authenticatedEmailClean &&
-      (step === 'auth' || Boolean(initialDraft?.email?.trim()))
+      declaredEmailClean !== authenticatedEmailClean
+  );
+
+  const hasIdentityEmailMismatch = Boolean(
+    hasDeclaredVsAuthEmailDiff && step === 'auth'
   );
 
   const hasCompleteExistingCollaboratorProfile = Boolean(
@@ -690,7 +693,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
     if (loadingValidation || !validation?.valid) return false;
     if (claimSuccess || pendingSuccessResult || isClaiming || claimError) return false;
     if (isSigningIn || isRegistering) return false;
-    if (hasIdentityEmailMismatch) return false;
+    if (hasDeclaredVsAuthEmailDiff) return false;
 
     if (!isMemberInviteToken) {
       return true;
@@ -719,14 +722,13 @@ export const InviteView: React.FC<InviteViewProps> = ({
         authSubmissionState === 'awaiting_email_verification' ||
         authSubmissionState === 'google_in_flight' ||
         hasCompleteExistingCollaboratorProfile)
-    ) || (step === 'profile' && hasCompleteExistingCollaboratorProfile && !initialDraft?.email);
+    ) || (step === 'profile' && hasCompleteExistingCollaboratorProfile && !hasUserEnteredProfileRef.current);
   }, [
     authSubmissionState,
     claimError,
     claimSuccess,
     hasCompleteExistingCollaboratorProfile,
-    hasIdentityEmailMismatch,
-    initialDraft?.email,
+    hasDeclaredVsAuthEmailDiff,
     inviteComplexContext,
     isClaiming,
     isMemberInviteToken,
@@ -811,7 +813,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
       phone: cleanPhone,
       phoneCountryCode: phoneCountryCode || undefined,
       complexContext: inviteComplexContext,
-      ...(user?.email ? { authenticatedEmail: user.email } : {}),
+      ...(effectiveUser?.email ? { authenticatedEmail: effectiveUser.email } : {}),
     });
     if (isUntouchedLegacyPhone && pErrors.phone) {
       delete pErrors.phone;
@@ -884,6 +886,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
   };
 
   const handleEditProfileFromStep2 = () => {
+    hasUserEnteredProfileRef.current = true;
     setClaimError(null);
     setEmailInUseSuggestion(null);
     setRegisterAuthErrors({});
@@ -1149,7 +1152,10 @@ export const InviteView: React.FC<InviteViewProps> = ({
   const invalidInfo = isInvalidToken ? getInvalidReasonMessage() : null;
   const displayComplexName = validation?.complexName || complexName || '';
   const isUnverifiedSession = Boolean(
-    effectiveUser && effectiveUser.emailVerified !== true && !hasIdentityEmailMismatch
+    effectiveUser &&
+      effectiveUser.emailVerified !== true &&
+      !hasDeclaredVsAuthEmailDiff &&
+      !(isMemberInviteToken && step === 'profile')
   );
   const showStep1ProfileForm = Boolean(
     !loadingValidation &&
@@ -1755,10 +1761,10 @@ export const InviteView: React.FC<InviteViewProps> = ({
                 )}
               </button>
 
-              {user && (
+              {effectiveUser && (
                 <div className="flex items-center justify-between px-1 pt-1 text-[11px] text-[#6B7280]">
                   <span className="truncate max-w-[220px]">
-                    Sesión: <strong className="text-[#374151]">{user.email}</strong>
+                    Sesión: <strong className="text-[#374151]">{effectiveUser.email}</strong>
                   </span>
                   <button
                     type="button"

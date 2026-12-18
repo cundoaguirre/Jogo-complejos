@@ -137,6 +137,91 @@ function areMembershipsEqual(a: ComplexMembership[], b: ComplexMembership[]): bo
   return true;
 }
 
+export interface ResolveAuthorizedComplexSelectionParams {
+  authorizedComplexIds: string[];
+  membershipComplexIds: string[];
+  respondedComplexIds: ReadonlySet<string>;
+  respondedMemberIds: ReadonlySet<string>;
+  pendingExternalComplexId: string | null;
+  currentActiveComplexId: string | null;
+  collaboratorActiveComplexId: string | null;
+  savedPreferenceComplexId: string | null;
+}
+
+export interface ResolveAuthorizedComplexSelectionResult {
+  status: 'awaiting_pending' | 'resolved';
+  chosenComplexId: string | null;
+  nextPendingExternalComplexId: string | null;
+  shouldPersistLocalPreference: boolean;
+}
+
+export function resolveAuthorizedComplexSelection(
+  params: ResolveAuthorizedComplexSelectionParams
+): ResolveAuthorizedComplexSelectionResult {
+  const {
+    authorizedComplexIds,
+    membershipComplexIds,
+    respondedComplexIds,
+    respondedMemberIds,
+    pendingExternalComplexId,
+    currentActiveComplexId,
+    collaboratorActiveComplexId,
+    savedPreferenceComplexId,
+  } = params;
+
+  const authorizedSet = new Set(authorizedComplexIds);
+  const pending = pendingExternalComplexId?.trim() || null;
+  let resolvedPending: string | null = null;
+  let nextPending: string | null = pending;
+
+  if (pending) {
+    if (authorizedSet.has(pending)) {
+      resolvedPending = pending;
+      nextPending = null;
+    } else {
+      const inMemberships = membershipComplexIds.includes(pending);
+      const hasResponded =
+        respondedComplexIds.has(pending) && respondedMemberIds.has(pending);
+      if (inMemberships && !hasResponded) {
+        return {
+          status: 'awaiting_pending',
+          chosenComplexId: null,
+          nextPendingExternalComplexId: pending,
+          shouldPersistLocalPreference: false,
+        };
+      }
+      nextPending = null;
+    }
+  }
+
+  if (authorizedComplexIds.length === 0) {
+    return {
+      status: 'resolved',
+      chosenComplexId: null,
+      nextPendingExternalComplexId: nextPending,
+      shouldPersistLocalPreference: false,
+    };
+  }
+
+  const candidate =
+    resolvedPending ||
+    currentActiveComplexId ||
+    collaboratorActiveComplexId ||
+    savedPreferenceComplexId;
+
+  const chosenComplexId =
+    candidate && authorizedSet.has(candidate)
+      ? candidate
+      : authorizedComplexIds[0];
+
+  return {
+    status: 'resolved',
+    chosenComplexId,
+    nextPendingExternalComplexId: nextPending,
+    shouldPersistLocalPreference: savedPreferenceComplexId !== chosenComplexId,
+  };
+}
+
 // Super admin email list for support purposes
 const SUPER_ADMIN_EMAILS = [
   'aguirrecundo@gmail.com', 
@@ -156,6 +241,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [activeComplexId, setActiveComplexIdState] = useState<string | null>(null);
   const activeComplexIdRef = useRef<string | null>(null);
   const collaboratorActiveComplexIdRef = useRef<string | null>(null);
+  const lastObservedCollaboratorActiveIdRef = useRef<string | null>(null);
+  const pendingExternalComplexSelectionRef = useRef<string | null>(null);
+  const recomputeAuthorizationRef = useRef<(() => void) | null>(null);
   const [activeComplex, setActiveComplex] = useState<any | null>(null);
   const [collaboratorData, setCollaboratorData] = useState<CollaboratorProfile | null>(null);
   const [memberships, setMemberships] = useState<ComplexMembership[]>([]);
@@ -187,6 +275,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       expirationTimerRef.current = null;
     }
     collaboratorActiveComplexIdRef.current = null;
+    lastObservedCollaboratorActiveIdRef.current = null;
+    pendingExternalComplexSelectionRef.current = null;
+    recomputeAuthorizationRef.current = null;
     membershipsRef.current = [];
     liveComplexMapRef.current = {};
     liveMemberMapRef.current = {};
@@ -428,6 +519,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         console.log('[Auth] Collaborator document does not exist for UID:', capturedUid);
         setCollaboratorData(null);
         collaboratorActiveComplexIdRef.current = null;
+        lastObservedCollaboratorActiveIdRef.current = null;
+        pendingExternalComplexSelectionRef.current = null;
         if (membershipsRef.current.length > 0) {
           membershipsRef.current = [];
           setMemberships([]);
@@ -464,15 +557,32 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const data = colabSnap.data() as CollaboratorProfile;
       setCollaboratorData(data);
-      collaboratorActiveComplexIdRef.current = data.activeComplexId || null;
+      const prevServerActiveId = lastObservedCollaboratorActiveIdRef.current;
+      const nextServerActiveId =
+        typeof data.activeComplexId === 'string' && data.activeComplexId.trim()
+          ? data.activeComplexId.trim()
+          : null;
+      lastObservedCollaboratorActiveIdRef.current = nextServerActiveId;
+      collaboratorActiveComplexIdRef.current = nextServerActiveId;
+
+      const serverActiveComplexChanged = Boolean(
+        nextServerActiveId && nextServerActiveId !== prevServerActiveId
+      );
+      if (serverActiveComplexChanged) {
+        pendingExternalComplexSelectionRef.current = nextServerActiveId;
+      }
+
       const mList = Array.isArray(data.memberships) ? data.memberships : [];
       if (!areMembershipsEqual(membershipsRef.current, mList)) {
         membershipsRef.current = mList;
         setMemberships(mList);
+      } else if (serverActiveComplexChanged && mList.length > 0) {
+        recomputeAuthorizationRef.current?.();
       }
 
       if (mList.length === 0) {
         console.log('[Auth] Collaborator has 0 memberships for UID:', capturedUid);
+        pendingExternalComplexSelectionRef.current = null;
         liveComplexMapRef.current = {};
         liveMemberMapRef.current = {};
         setAuthorizedComplexes([]);
@@ -508,6 +618,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       console.warn('[Collaborators] Real-time listener error:', err);
       setCollaboratorData(null);
       collaboratorActiveComplexIdRef.current = null;
+      lastObservedCollaboratorActiveIdRef.current = null;
+      pendingExternalComplexSelectionRef.current = null;
       membershipsRef.current = [];
       liveComplexMapRef.current = {};
       liveMemberMapRef.current = {};
@@ -717,21 +829,34 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       if (authorized.length > 0) {
-        // Select or retain activeComplexId strictly among verified & authorized complexes
-        let chosenId = authorized[0].complexId;
         let savedPref: string | null = null;
         try {
           savedPref = localStorage.getItem('activeComplexId');
         } catch (e) {}
 
-        const candidate = activeComplexIdRef.current || collaboratorActiveComplexIdRef.current || savedPref;
-        if (candidate && authorized.some(c => c.complexId === candidate)) {
-          chosenId = candidate;
+        const selection = resolveAuthorizedComplexSelection({
+          authorizedComplexIds: authorized.map((c) => c.complexId),
+          membershipComplexIds: complexIds,
+          respondedComplexIds,
+          respondedMemberIds,
+          pendingExternalComplexId: pendingExternalComplexSelectionRef.current,
+          currentActiveComplexId: activeComplexIdRef.current,
+          collaboratorActiveComplexId: collaboratorActiveComplexIdRef.current,
+          savedPreferenceComplexId: savedPref,
+        });
+
+        pendingExternalComplexSelectionRef.current = selection.nextPendingExternalComplexId;
+
+        if (selection.status === 'awaiting_pending' || !selection.chosenComplexId) {
+          return;
         }
 
-        try {
-          localStorage.setItem('activeComplexId', chosenId);
-        } catch (e) {}
+        const chosenId = selection.chosenComplexId;
+        if (selection.shouldPersistLocalPreference) {
+          try {
+            localStorage.setItem('activeComplexId', chosenId);
+          } catch (e) {}
+        }
 
         activeComplexIdRef.current = chosenId;
 
@@ -767,6 +892,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const allResponded = complexIds.every(
           id => respondedComplexIds.has(id) && respondedMemberIds.has(id)
         );
+        if (allResponded) {
+          pendingExternalComplexSelectionRef.current = null;
+        }
         if (allResponded && !isInviteRoute && !isOnboardingRoute) {
           if (
             shouldAutoProvisionStagingSandbox({ environment: FIREBASE_ENVIRONMENT }) &&
@@ -798,6 +926,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
     };
+
+    recomputeAuthorizationRef.current = recomputeAuthorization;
 
     // Attach onSnapshot to every complex document AND member document in memberships
     const unsubs: Array<() => void> = [];
@@ -860,6 +990,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     return () => {
       disposed = true;
+      if (recomputeAuthorizationRef.current === recomputeAuthorization) {
+        recomputeAuthorizationRef.current = null;
+      }
       if (expirationTimerRef.current) {
         clearTimeout(expirationTimerRef.current);
         expirationTimerRef.current = null;
@@ -882,6 +1015,19 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return;
     }
 
+    if (
+      activeComplexIdRef.current === newId &&
+      collaboratorActiveComplexIdRef.current === newId
+    ) {
+      try {
+        if (localStorage.getItem('activeComplexId') !== newId) {
+          localStorage.setItem('activeComplexId', newId);
+        }
+      } catch (e) {}
+      return;
+    }
+
+    pendingExternalComplexSelectionRef.current = null;
     activeComplexIdRef.current = newId;
     collaboratorActiveComplexIdRef.current = newId;
 
@@ -899,7 +1045,9 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     setActiveComplexIdState(newId);
     try {
-      localStorage.setItem('activeComplexId', newId);
+      if (localStorage.getItem('activeComplexId') !== newId) {
+        localStorage.setItem('activeComplexId', newId);
+      }
     } catch (e) {}
 
     // Persist UI selection in collaborator profile
@@ -998,6 +1146,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const reloadCollaboratorData = useCallback(async (preferredComplexId?: string) => {
     if (preferredComplexId) {
+      pendingExternalComplexSelectionRef.current = preferredComplexId;
       activeComplexIdRef.current = preferredComplexId;
       collaboratorActiveComplexIdRef.current = preferredComplexId;
       try {
@@ -1031,6 +1180,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (!colabSnap.exists()) {
         setCollaboratorData(null);
         collaboratorActiveComplexIdRef.current = null;
+        lastObservedCollaboratorActiveIdRef.current = null;
+        pendingExternalComplexSelectionRef.current = null;
         membershipsRef.current = [];
         setMemberships([]);
         setLoading(false);
@@ -1039,15 +1190,27 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const data = colabSnap.data() as CollaboratorProfile;
       setCollaboratorData(data);
-      collaboratorActiveComplexIdRef.current = preferredComplexId || data.activeComplexId || null;
+      const nextServerActiveId =
+        typeof data.activeComplexId === 'string' && data.activeComplexId.trim()
+          ? data.activeComplexId.trim()
+          : null;
+      lastObservedCollaboratorActiveIdRef.current = nextServerActiveId;
+      const effectivePreferredId = preferredComplexId || nextServerActiveId;
+      collaboratorActiveComplexIdRef.current = effectivePreferredId;
+      if (effectivePreferredId && effectivePreferredId !== activeComplexIdRef.current) {
+        pendingExternalComplexSelectionRef.current = effectivePreferredId;
+      }
       const mList = Array.isArray(data.memberships) ? data.memberships : [];
       if (!areMembershipsEqual(membershipsRef.current, mList)) {
         membershipsRef.current = mList;
         setMemberships(mList);
+      } else if (pendingExternalComplexSelectionRef.current && mList.length > 0) {
+        recomputeAuthorizationRef.current?.();
       } else {
         setLoading(false);
       }
       if (mList.length === 0) {
+        pendingExternalComplexSelectionRef.current = null;
         setLoading(false);
       }
     } catch (err) {
