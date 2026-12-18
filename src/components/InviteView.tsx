@@ -116,7 +116,9 @@ const GoogleIcon: React.FC = () => (
   </svg>
 );
 
-function hasDraftValidPersonalProfile(draft: InviteDraftState | null): boolean {
+function hasDraftValidPersonalProfile(
+  draft: Pick<InviteDraftState, 'firstName' | 'lastName' | 'email' | 'phone' | 'phoneCountryCode'> | null
+): boolean {
   if (!draft) return false;
   const errs = validateEmployeeInviteProfile({
     firstName: draft.firstName,
@@ -430,6 +432,19 @@ export const InviteView: React.FC<InviteViewProps> = ({
         if (!latest.isMemberInviteToken && !latest.email.trim() && outcome.user.email) {
           setEmail(outcome.user.email);
         }
+        if (
+          latest.isMemberInviteToken &&
+          (latest.step === 'auth' ||
+            hasDraftValidPersonalProfile({
+              firstName: latest.firstName,
+              lastName: latest.lastName,
+              email: preservedEmail,
+              phone: latest.phone,
+              phoneCountryCode: latest.phoneCountryCode || undefined,
+            }))
+        ) {
+          setStep('auth');
+        }
         latest.persistDraftSnapshot({
           step: latest.isMemberInviteToken ? 'auth' : latest.step,
           authMethod: 'google',
@@ -461,13 +476,38 @@ export const InviteView: React.FC<InviteViewProps> = ({
     const nextState: InviteAuthSubmissionState =
       effectiveUser.emailVerified === true ? 'ready_to_claim' : 'awaiting_email_verification';
     setAuthSubmissionState(nextState);
+    if (
+      isMemberInviteToken &&
+      (step === 'auth' ||
+        hasDraftValidPersonalProfile({
+          firstName,
+          lastName,
+          email,
+          phone,
+          phoneCountryCode: phoneCountryCode || undefined,
+        }))
+    ) {
+      setStep('auth');
+    }
     persistDraftSnapshot({
       step: isMemberInviteToken ? 'auth' : step,
       authMethod: 'google',
       authSubmissionState: nextState,
       lastAuthError: null,
     });
-  }, [authSubmissionState, effectiveUser, isMemberInviteToken, isSigningIn, persistDraftSnapshot, step]);
+  }, [
+    authSubmissionState,
+    effectiveUser,
+    email,
+    firstName,
+    isMemberInviteToken,
+    isSigningIn,
+    lastName,
+    persistDraftSnapshot,
+    phone,
+    phoneCountryCode,
+    step,
+  ]);
 
   // Hydrate missing fields ONLY when user arrives already authenticated without a prior draft email
   useEffect(() => {
@@ -686,7 +726,37 @@ export const InviteView: React.FC<InviteViewProps> = ({
     return null;
   }, [registeredPendingUser, user]);
 
-  // Step 3 eligibility: authenticated + verified + authorized + valid token + matched email + complete profile
+  const stepAuthProfileValidation = useMemo(() => {
+    if (!isMemberInviteToken || !verifiedClaimTargetUser) return null;
+    return validateEmployeeInviteProfile({
+      firstName: resolvedProfileSnapshot.firstName,
+      lastName: resolvedProfileSnapshot.lastName,
+      email: resolvedProfileSnapshot.email,
+      phone: resolvedProfileSnapshot.phone,
+      phoneCountryCode: phoneCountryCode || undefined,
+      complexContext: inviteComplexContext,
+      authenticatedEmail: verifiedClaimTargetUser.email,
+    });
+  }, [
+    inviteComplexContext,
+    isMemberInviteToken,
+    phoneCountryCode,
+    resolvedProfileSnapshot.email,
+    resolvedProfileSnapshot.firstName,
+    resolvedProfileSnapshot.lastName,
+    resolvedProfileSnapshot.phone,
+    verifiedClaimTargetUser,
+  ]);
+
+  const hasValidStepAuthProfile = Boolean(
+    stepAuthProfileValidation &&
+      !stepAuthProfileValidation.firstName &&
+      !stepAuthProfileValidation.lastName &&
+      !stepAuthProfileValidation.email &&
+      !stepAuthProfileValidation.phone
+  );
+
+  // Automatic finalization eligibility: authenticated + verified + authorized + valid token + matched email + complete profile
   const shouldAutoClaimVerifiedUser = useMemo(() => {
     if (!verifiedClaimTargetUser) return false;
     if (isStagingAwaitingAuth) return false;
@@ -699,37 +769,20 @@ export const InviteView: React.FC<InviteViewProps> = ({
       return true;
     }
 
-    const profileValidation = validateEmployeeInviteProfile({
-      firstName: resolvedProfileSnapshot.firstName,
-      lastName: resolvedProfileSnapshot.lastName,
-      email: resolvedProfileSnapshot.email,
-      phone: resolvedProfileSnapshot.phone,
-      phoneCountryCode: phoneCountryCode || undefined,
-      complexContext: inviteComplexContext,
-      authenticatedEmail: verifiedClaimTargetUser.email,
-    });
-    const hasValidProfile =
-      !profileValidation.firstName &&
-      !profileValidation.lastName &&
-      !profileValidation.email &&
-      !profileValidation.phone;
-
-    if (!hasValidProfile) return false;
+    if (!hasValidStepAuthProfile) return false;
 
     return (
-      step === 'auth' &&
-      (authSubmissionState === 'ready_to_claim' ||
-        authSubmissionState === 'awaiting_email_verification' ||
-        authSubmissionState === 'google_in_flight' ||
-        hasCompleteExistingCollaboratorProfile)
-    ) || (step === 'profile' && hasCompleteExistingCollaboratorProfile && !hasUserEnteredProfileRef.current);
+      step === 'auth' ||
+      (step === 'profile' &&
+        hasCompleteExistingCollaboratorProfile &&
+        !hasUserEnteredProfileRef.current)
+    );
   }, [
-    authSubmissionState,
     claimError,
     claimSuccess,
     hasCompleteExistingCollaboratorProfile,
     hasDeclaredVsAuthEmailDiff,
-    inviteComplexContext,
+    hasValidStepAuthProfile,
     isClaiming,
     isMemberInviteToken,
     isRegistering,
@@ -737,11 +790,6 @@ export const InviteView: React.FC<InviteViewProps> = ({
     isStagingAwaitingAuth,
     loadingValidation,
     pendingSuccessResult,
-    phoneCountryCode,
-    resolvedProfileSnapshot.email,
-    resolvedProfileSnapshot.firstName,
-    resolvedProfileSnapshot.lastName,
-    resolvedProfileSnapshot.phone,
     step,
     validation?.valid,
     verifiedClaimTargetUser,
@@ -758,6 +806,43 @@ export const InviteView: React.FC<InviteViewProps> = ({
     phoneCountryCode,
     resolvedProfileSnapshot,
     shouldAutoClaimVerifiedUser,
+    verifiedClaimTargetUser,
+  ]);
+
+  // Safety guard: never leave a verified matching user stranded on an empty auth card if profile data is incomplete/invalid
+  useEffect(() => {
+    if (!isMemberInviteToken || step !== 'auth') return;
+    if (!verifiedClaimTargetUser) return;
+    if (isStagingAwaitingAuth || loadingValidation || !validation?.valid) return;
+    if (claimSuccess || pendingSuccessResult || isClaiming || claimError) return;
+    if (isSigningIn || isRegistering) return;
+    if (hasDeclaredVsAuthEmailDiff) return;
+    if (!stepAuthProfileValidation || hasValidStepAuthProfile) return;
+
+    hasUserEnteredProfileRef.current = true;
+    setProfileErrors(stepAuthProfileValidation);
+    setAuthSubmissionState('idle');
+    setStep('profile');
+    persistDraftSnapshot({
+      step: 'profile',
+      authSubmissionState: 'idle',
+    });
+  }, [
+    claimError,
+    claimSuccess,
+    hasDeclaredVsAuthEmailDiff,
+    hasValidStepAuthProfile,
+    isClaiming,
+    isMemberInviteToken,
+    isRegistering,
+    isSigningIn,
+    isStagingAwaitingAuth,
+    loadingValidation,
+    pendingSuccessResult,
+    persistDraftSnapshot,
+    step,
+    stepAuthProfileValidation,
+    validation?.valid,
     verifiedClaimTargetUser,
   ]);
 
@@ -845,7 +930,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
       setPhoneCountryCode(resolvedCountry);
     }
 
-    if (user && user.emailVerified === true) {
+    if (verifiedClaimTargetUser) {
       setStep('auth');
       setAuthSubmissionState('ready_to_claim');
       persistDraftSnapshot({
@@ -859,7 +944,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
         lastAuthError: null,
       });
       if (!isStagingAwaitingAuth && validation?.valid) {
-        await executeClaim(user, {
+        await executeClaim(verifiedClaimTargetUser, {
           firstName: cleanFirst,
           lastName: cleanLast,
           email: normalizedEmail,
@@ -1177,7 +1262,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
       (!isMemberInviteToken || step === 'auth')
   );
 
-  const activeStepNumber = claimSuccess || (effectiveUser && !showStep1ProfileForm) ? 3 : step === 'auth' ? 2 : 1;
+  const activeStepNumber =
+    claimSuccess || step === 'auth' || (effectiveUser && !showStep1ProfileForm) ? 2 : 1;
 
   const cardHeadline = claimSuccess
     ? '¡Todo listo!'
@@ -1360,12 +1446,8 @@ export const InviteView: React.FC<InviteViewProps> = ({
                 1. Perfil
               </span>
               <span aria-hidden="true">/</span>
-              <span className={activeStepNumber === 2 ? 'text-[#129D44] font-bold' : activeStepNumber > 2 ? 'text-[#4B5563]' : ''}>
+              <span className={activeStepNumber === 2 ? 'text-[#129D44] font-bold' : ''}>
                 2. Autenticación
-              </span>
-              <span aria-hidden="true">/</span>
-              <span className={activeStepNumber === 3 ? 'text-[#129D44] font-bold' : ''}>
-                3. Ingreso
               </span>
             </div>
           )}
@@ -1569,6 +1651,9 @@ export const InviteView: React.FC<InviteViewProps> = ({
                   onCheckVerification={refreshCurrentUser}
                   onVerified={async (verifiedUser) => {
                     setRegisteredPendingUser(verifiedUser);
+                    if (isMemberInviteToken) {
+                      setStep('auth');
+                    }
                     setAuthSubmissionState('ready_to_claim');
                     persistDraftSnapshot({
                       step: isMemberInviteToken ? 'auth' : step,
@@ -1786,14 +1871,19 @@ export const InviteView: React.FC<InviteViewProps> = ({
             !hasIdentityEmailMismatch &&
             !isUnverifiedSession &&
             !showStep1ProfileForm &&
-            user &&
+            verifiedClaimTargetUser &&
             !isClaiming &&
             claimError && (
               <div className="mt-4 space-y-2.5">
                 <button
                   type="button"
                   data-invite-action="retry-claim"
-                  onClick={() => void executeClaim(user, resolvedProfileSnapshot)}
+                  onClick={() =>
+                    void executeClaim(verifiedClaimTargetUser, {
+                      ...resolvedProfileSnapshot,
+                      phoneCountryCode: phoneCountryCode || undefined,
+                    })
+                  }
                   className="rounded-full w-full min-h-[48px] px-5 bg-[#129D44] hover:bg-[#0F8639] text-white text-sm font-bold flex items-center justify-center gap-2 transition-all cursor-pointer"
                 >
                   <RefreshCw size={16} />
@@ -2108,7 +2198,31 @@ export const InviteView: React.FC<InviteViewProps> = ({
                     });
                     setAuthPanelMode('forgot_password');
                   }}
+                  onBeforeSubmit={() => {
+                    setClaimError(null);
+                    setAuthMethod('email_password');
+                    setAuthSubmissionState('email_login_in_flight');
+                    persistDraftSnapshot({
+                      step: isMemberInviteToken ? 'auth' : step,
+                      authMethod: 'email_password',
+                      authSubmissionState: 'email_login_in_flight',
+                      lastAuthError: null,
+                    });
+                  }}
+                  onError={() => {
+                    setAuthSubmissionState('idle');
+                    persistDraftSnapshot({
+                      step: isMemberInviteToken ? 'auth' : step,
+                      authSubmissionState: 'idle',
+                    });
+                  }}
                   onSuccess={(signedInUser) => {
+                    if (
+                      claimInFlightRef.current ||
+                      claimedForSessionKeyRef.current === `${signedInUser.uid}::${token}`
+                    ) {
+                      return;
+                    }
                     setAuthMethod('email_password');
                     const signedEmail = normalizeAuthEmail(signedInUser.email || '');
                     const expectedDeclared = normalizeAuthEmail(email);

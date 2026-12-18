@@ -6,7 +6,9 @@ import { validateEmailPasswordLogin, type AuthFormErrors } from '../../lib/authV
 
 interface EmailPasswordLoginFormProps {
   initialEmail?: string;
+  onBeforeSubmit?: (email: string) => void;
   onSuccess?: (user: FirebaseUser) => void | Promise<void>;
+  onError?: () => void;
   onForgotPassword: (currentEmail: string) => void;
   onBack: () => void;
   onClearGlobalError?: () => void;
@@ -17,7 +19,9 @@ interface EmailPasswordLoginFormProps {
 
 export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
   initialEmail = '',
+  onBeforeSubmit,
   onSuccess,
+  onError,
   onForgotPassword,
   onBack,
   onClearGlobalError,
@@ -45,11 +49,13 @@ export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
       return;
     }
 
+    onBeforeSubmit?.(email.trim());
     setIsSubmitting(true);
     try {
       const outcome = await loginWithEmailAndPassword({ email, password }, authDepsOverride);
       if (outcome.status === 'error') {
         setSubmitError(outcome.error.message);
+        onError?.();
         return;
       }
       await onSuccess?.(outcome.user);

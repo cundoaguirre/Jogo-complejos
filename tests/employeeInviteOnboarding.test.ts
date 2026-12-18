@@ -1901,4 +1901,460 @@ test('11. Defecto #1 Integración InviteView: espera transición del complejo pr
   assert.equal(reloadCalls, 0, 'No debe necesitar reloadCollaboratorData ni clic de reintento');
 });
 
+test('12. Cierre 2 pasos: sin paso "3. Ingreso", sin tarjeta vacía ante race de login email/password ni recarga en idle/email_login_in_flight', async () => {
+  const token = 'member-comp_stg-tok2step';
+  const verifiedLoginUser = makeMockUser({
+    uid: 'uid-login-race',
+    email: 'race.login@equipo.com',
+    displayName: 'Valentina Gómez',
+    emailVerified: true,
+    providerData: [{ providerId: 'password' } as any],
+  });
+
+  // A. Paso 1 y Paso 2 solo muestran "1. Perfil" y "2. Autenticación" (nunca "3. Ingreso")
+  let claimCalls = 0;
+  let beforeSubmitDraftState: string | null = null;
+  let successMeta: any = null;
+
+  const renderRaceInvite = async (
+    currentUser: FirebaseUser | null,
+    activeComplexId: string | null,
+    hasAccess: boolean,
+    authDepsOverride = makeAuthDeps()
+  ) => {
+    await act(async () => {
+      root!.render(
+        React.createElement(InviteView, {
+          token,
+          isStagingOverride: true,
+          firebaseOverride: {
+            user: currentUser,
+            environmentAccessStatus: 'authorized',
+            hasAccess,
+            activeComplexId,
+            loading: false,
+          },
+          authDepsOverride,
+          validateFnOverride: async () => ({
+            valid: true,
+            isMemberInvite: true,
+            complexId: 'comp_stg',
+            complexName: 'Club Dos Pasos',
+            complexCountryCode: 'AR',
+          }),
+          claimFnOverride: async () => {
+            claimCalls += 1;
+            return {
+              success: true,
+              complexId: 'comp_stg',
+              complexName: 'Club Dos Pasos',
+              role: 'staff',
+              isMemberInvite: true,
+            };
+          },
+          onNavigateHome: () => {},
+          onSuccess: (cid, name, meta) => {
+            successMeta = { cid, name, meta };
+          },
+        })
+      );
+    });
+  };
+
+  await renderRaceInvite(null, null, false);
+  assert.match(container.textContent || '', /1\. Perfil/);
+  assert.match(container.textContent || '', /2\. Autenticación/);
+  assert.equal((container.textContent || '').includes('3. Ingreso'), false);
+
+  // Completar Paso 1
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#invite-profile-firstname') as HTMLInputElement, 'Valentina');
+    setNativeInputValue(container.querySelector('#invite-profile-lastname') as HTMLInputElement, 'Gómez');
+    setNativeInputValue(container.querySelector('#invite-profile-phone') as HTMLInputElement, '+54 9 11 4455-6677');
+    setNativeInputValue(container.querySelector('#invite-profile-email') as HTMLInputElement, 'race.login@equipo.com');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-invite-action="submit-invite-profile"]') as HTMLButtonElement);
+  });
+  assert.equal((container.textContent || '').includes('3. Ingreso'), false);
+
+  // Abrir login email/password -> probar error primero (resetea a idle preservando datos)
+  let resolveLogin!: (val: any) => void;
+  const loginAuthDeps = makeAuthDeps({
+    signInWithEmailAndPasswordFn: async () => {
+      beforeSubmitDraftState = loadInviteDraft(token)?.authSubmissionState ?? null;
+      return { user: verifiedLoginUser } as any;
+    },
+  });
+  const failingAuthDeps = makeAuthDeps({
+    signInWithEmailAndPasswordFn: async () => {
+      beforeSubmitDraftState = loadInviteDraft(token)?.authSubmissionState ?? null;
+      const err: any = new Error('auth/wrong-password');
+      err.code = 'auth/wrong-password';
+      throw err;
+    },
+  });
+
+  await renderRaceInvite(null, null, false, failingAuthDeps);
+  await act(async () => {
+    (container.querySelector('[data-invite-action="open-email-login"]') as HTMLButtonElement).click();
+  });
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#auth-login-password') as HTMLInputElement, 'ClaveIncorrecta1');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-auth-action="email-login-submit"]') as HTMLButtonElement);
+  });
+  assert.equal(beforeSubmitDraftState, 'email_login_in_flight');
+  assert.equal(loadInviteDraft(token)?.authSubmissionState, 'idle');
+  assert.equal(loadInviteDraft(token)?.email, 'race.login@equipo.com');
+  assert.equal(claimCalls, 0);
+
+  // B. Simular race real: Firebase dispara onAuthStateChanged ANTES de que onSuccess escriba ready_to_claim
+  const pendingAuthDeps = makeAuthDeps({
+    signInWithEmailAndPasswordFn: () =>
+      new Promise((resolve) => {
+        beforeSubmitDraftState = loadInviteDraft(token)?.authSubmissionState ?? null;
+        resolveLogin = resolve;
+      }),
+  });
+  await renderRaceInvite(null, null, false, pendingAuthDeps);
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#auth-login-password') as HTMLInputElement, 'ClaveCorrecta1');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-auth-action="email-login-submit"]') as HTMLButtonElement);
+  });
+  assert.equal(beforeSubmitDraftState, 'email_login_in_flight');
+
+  // FirebaseContext entrega el usuario verificado con el draft aún en email_login_in_flight
+  await renderRaceInvite(verifiedLoginUser, null, false, loginAuthDeps);
+  assert.equal(claimCalls, 1, 'Debe reclamar automáticamente sin esperar ready_to_claim ni quedar en tarjeta vacía');
+  assert.equal((container.textContent || '').includes('3. Ingreso'), false);
+
+  await renderRaceInvite(verifiedLoginUser, 'comp_stg', true, loginAuthDeps);
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 420));
+  });
+  assert.deepEqual(successMeta, {
+    cid: 'comp_stg',
+    name: 'Club Dos Pasos',
+    meta: { role: 'staff', isMemberInvite: true },
+  });
+  await act(async () => {
+    resolveLogin({ user: verifiedLoginUser });
+  });
+
+  // C. Simular recarga con step='auth' y authSubmissionState='idle' (usuario ya autenticado y verificado)
+  const reloadToken = 'member-comp_stg-tokidle';
+  saveInviteDraft({
+    version: 1,
+    token: reloadToken,
+    step: 'auth',
+    firstName: 'Valentina',
+    lastName: 'Gómez',
+    email: 'race.login@equipo.com',
+    phone: '+5491144556677',
+    authMethod: 'email_password',
+    authSubmissionState: 'idle',
+    lastAuthError: null,
+    updatedAtMs: Date.now(),
+  });
+  let idleReloadClaims = 0;
+  await act(async () => {
+    root!.unmount();
+  });
+  root = createRootFn(container);
+  await act(async () => {
+    root!.render(
+      React.createElement(InviteView, {
+        token: reloadToken,
+        isStagingOverride: true,
+        firebaseOverride: {
+          user: verifiedLoginUser,
+          environmentAccessStatus: 'authorized',
+          hasAccess: true,
+          activeComplexId: 'comp_stg',
+          loading: false,
+        },
+        authDepsOverride: makeAuthDeps(),
+        validateFnOverride: async () => ({
+          valid: true,
+          isMemberInvite: true,
+          complexId: 'comp_stg',
+          complexName: 'Club Dos Pasos',
+          complexCountryCode: 'AR',
+        }),
+        claimFnOverride: async () => {
+          idleReloadClaims += 1;
+          return {
+            success: true,
+            complexId: 'comp_stg',
+            complexName: 'Club Dos Pasos',
+            role: 'staff',
+            isMemberInvite: true,
+          };
+        },
+        onNavigateHome: () => {},
+        onSuccess: () => {},
+      })
+    );
+  });
+  assert.equal(idleReloadClaims, 1, 'Recarga en step=auth + idle con usuario verificado debe reclamar automáticamente');
+  assert.equal((container.textContent || '').includes('3. Ingreso'), false);
+});
+
+test('13. Retorno de Google Redirect desde step=profile y resguardo ante perfil inválido en step=auth', async () => {
+  // A. Google Redirect retorna con draft válido pero estado inicial en profile -> pasa a auth y reclama
+  const redirectToken = 'member-comp_stg-tokredir';
+  const redirectUser = makeMockUser({
+    uid: 'uid-google-redir',
+    email: 'redir.user@gmail.com',
+    displayName: 'Tomás Díaz',
+    emailVerified: true,
+  });
+  saveInviteDraft({
+    version: 1,
+    token: redirectToken,
+    step: 'profile',
+    firstName: 'Tomás',
+    lastName: 'Díaz',
+    email: 'redir.user@gmail.com',
+    phone: '+5491166778899',
+    authMethod: 'google',
+    authSubmissionState: 'idle',
+    lastAuthError: null,
+    updatedAtMs: Date.now(),
+  });
+
+  let redirectClaimCalls = 0;
+  await act(async () => {
+    root!.render(
+      React.createElement(InviteView, {
+        token: redirectToken,
+        isStagingOverride: true,
+        firebaseOverride: {
+          user: redirectUser,
+          environmentAccessStatus: 'authorized',
+          hasAccess: false,
+          activeComplexId: null,
+          loading: false,
+        },
+        authDepsOverride: makeAuthDeps({
+          getRedirectResultFn: async () => ({ user: redirectUser } as any),
+        }),
+        validateFnOverride: async () => ({
+          valid: true,
+          isMemberInvite: true,
+          complexId: 'comp_stg',
+          complexName: 'Club Redirect',
+          complexCountryCode: 'AR',
+        }),
+        claimFnOverride: async () => {
+          redirectClaimCalls += 1;
+          return {
+            success: true,
+            complexId: 'comp_stg',
+            complexName: 'Club Redirect',
+            role: 'staff',
+            isMemberInvite: true,
+          };
+        },
+        onNavigateHome: () => {},
+        onSuccess: () => {},
+      })
+    );
+  });
+  assert.equal(redirectClaimCalls, 1, 'Al regresar de Google Redirect con perfil completo debe pasar a auth y reclamar');
+
+  // B. Usuario verificado en step=auth pero con teléfono inválido -> regresa a Paso 1 editable en vez de tarjeta vacía
+  const badProfileToken = 'member-comp_stg-tokbad';
+  const badProfileUser = makeMockUser({
+    uid: 'uid-bad-phone',
+    email: 'bad.phone@equipo.com',
+    emailVerified: true,
+  });
+  saveInviteDraft({
+    version: 1,
+    token: badProfileToken,
+    step: 'auth',
+    firstName: 'Ana',
+    lastName: 'Ruiz',
+    email: 'bad.phone@equipo.com',
+    phone: '123',
+    authMethod: 'email_password',
+    authSubmissionState: 'idle',
+    lastAuthError: null,
+    updatedAtMs: Date.now(),
+  });
+  let badProfileClaims = 0;
+  await act(async () => {
+    root!.unmount();
+  });
+  root = createRootFn(container);
+  await act(async () => {
+    root!.render(
+      React.createElement(InviteView, {
+        token: badProfileToken,
+        isStagingOverride: true,
+        firebaseOverride: {
+          user: badProfileUser,
+          environmentAccessStatus: 'authorized',
+          hasAccess: false,
+          activeComplexId: null,
+          loading: false,
+        },
+        authDepsOverride: makeAuthDeps(),
+        validateFnOverride: async () => ({
+          valid: true,
+          isMemberInvite: true,
+          complexId: 'comp_stg',
+          complexName: 'Club Guard',
+          complexCountryCode: 'AR',
+        }),
+        claimFnOverride: async () => {
+          badProfileClaims += 1;
+          return {
+            success: true,
+            complexId: 'comp_stg',
+            complexName: 'Club Guard',
+            role: 'staff',
+            isMemberInvite: true,
+          };
+        },
+        onNavigateHome: () => {},
+        onSuccess: () => {},
+      })
+    );
+  });
+  assert.equal(badProfileClaims, 0);
+  assert.ok(container.querySelector('#invite-profile-phone'), 'Debe volver a Paso 1 editable y nunca quedar en pantalla vacía');
+});
+
+test('14. Reintento ante fallo de red con usuario verificado (registeredPendingUser): preserva phoneCountryCode y entra sin duplicar', async () => {
+  const token = 'member-comp_uy-tokretry';
+  const verifiedPending = makeMockUser({
+    uid: 'uid-retry-pending',
+    email: 'uy.retry@equipo.com',
+    displayName: 'Diego Silva',
+    emailVerified: false,
+  });
+  const verifiedReloaded = makeMockUser({
+    uid: 'uid-retry-pending',
+    email: 'uy.retry@equipo.com',
+    displayName: 'Diego Silva',
+    emailVerified: true,
+  });
+
+  saveInviteDraft({
+    version: 1,
+    token,
+    step: 'auth',
+    firstName: 'Diego',
+    lastName: 'Silva',
+    email: 'uy.retry@equipo.com',
+    phone: '+59899123456',
+    phoneCountryCode: 'UY',
+    authMethod: 'email_password',
+    authSubmissionState: 'ready_to_claim',
+    lastAuthError: null,
+    updatedAtMs: Date.now(),
+  });
+
+  const claimAttempts: any[] = [];
+  let shouldFail = true;
+  let successPayload: any = null;
+
+  const renderRetry = async (activeComplexId: string | null, hasAccess: boolean) => {
+    await act(async () => {
+      root!.render(
+        React.createElement(InviteView, {
+          token,
+          isStagingOverride: false,
+          firebaseOverride: {
+            user: null,
+            environmentAccessStatus: 'authorized',
+            hasAccess,
+            activeComplexId,
+            loading: false,
+            refreshCurrentUser: async () => verifiedReloaded,
+          },
+          authDepsOverride: makeAuthDeps({
+            signInWithEmailAndPasswordFn: async () => ({ user: verifiedPending } as any),
+          }),
+          validateFnOverride: async () => ({
+            valid: true,
+            isMemberInvite: true,
+            complexId: 'comp_uy',
+            complexName: 'Complejo Montevideo',
+            complexCountryCode: 'UY',
+          }),
+          claimFnOverride: async (_t, _u, opts) => {
+            claimAttempts.push(opts);
+            if (shouldFail) {
+              throw new Error('Error de red temporal al conectar.');
+            }
+            return {
+              success: true,
+              complexId: 'comp_uy',
+              complexName: 'Complejo Montevideo',
+              role: 'staff',
+              isMemberInvite: true,
+            };
+          },
+          onNavigateHome: () => {},
+          onSuccess: (cid, name, meta) => {
+            successPayload = { cid, name, meta };
+          },
+        })
+      );
+    });
+  };
+
+  // Inicia sesión no verificado en registeredPendingUser (user de FirebaseContext sigue null)
+  await renderRetry(null, false);
+  await act(async () => {
+    (container.querySelector('[data-invite-action="open-email-login"]') as HTMLButtonElement).click();
+  });
+  await act(async () => {
+    setNativeInputValue(container.querySelector('#auth-login-password') as HTMLInputElement, 'ClaveUy123');
+  });
+  await act(async () => {
+    submitClosestForm(container.querySelector('[data-auth-action="email-login-submit"]') as HTMLButtonElement);
+  });
+
+  // Simular clic en "Ya verifiqué mi correo" -> pasa a verifiedReloaded -> primer reclamo falla por red
+  const checkVerifiedBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+    (b.textContent || '').match(/ya verifiqu|comprobar/i)
+  ) as HTMLButtonElement;
+  assert.ok(checkVerifiedBtn, 'Debe renderizarse el botón para verificar el correo');
+  await act(async () => {
+    checkVerifiedBtn.click();
+  });
+
+  assert.equal(claimAttempts.length, 1, 'No debe entrar en bucle infinito ante fallo de red');
+  assert.match(container.textContent || '', /Error de red temporal/);
+  const retryBtn = container.querySelector('[data-invite-action="retry-claim"]') as HTMLButtonElement;
+  assert.ok(retryBtn, 'Debe mostrar botón Reintentar vinculación incluso cuando solo registeredPendingUser está verificado');
+
+  // Reintentar con éxito -> conserva phoneCountryCode 'UY' y entra automáticamente
+  shouldFail = false;
+  await act(async () => {
+    retryBtn.click();
+  });
+  assert.equal(claimAttempts.length, 2);
+  assert.equal(claimAttempts[1]?.profile?.phoneCountryCode, 'UY');
+  assert.equal(claimAttempts[1]?.profile?.phone, '+59899123456');
+
+  await renderRetry('comp_uy', true);
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 420));
+  });
+  assert.deepEqual(successPayload, {
+    cid: 'comp_uy',
+    name: 'Complejo Montevideo',
+    meta: { role: 'staff', isMemberInvite: true },
+  });
+});
+
 
