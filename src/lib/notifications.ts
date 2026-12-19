@@ -38,8 +38,15 @@ export async function requestNotificationPermissionAndGetToken(complexId: string
       return null;
     }
 
-    // Registrar el service worker correspondiente al entorno compilado
-    const registration = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
+    // Registrar el service worker correspondiente al entorno compilado evitando caché HTTP obsoleto
+    const registration = await navigator.serviceWorker.register('/firebase-messaging-sw.js', {
+      updateViaCache: 'none',
+    });
+    try {
+      await registration.update();
+    } catch {
+      // Actualización en segundo plano no bloqueante
+    }
     const messaging = getMessaging(app);
 
     const token = await getToken(messaging, {

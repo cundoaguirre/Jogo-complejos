@@ -326,9 +326,10 @@ service cloud.firestore {
           exists(memPath) ||
           (
             existsAfter(memPath) &&
+            afterMemData.keys().hasAll(['uid', 'role', 'inviteToken']) &&
             afterMemData.uid == userId &&
             afterMemData.inviteToken == inviteToken &&
-            afterMemData.role in ['owner', 'manager', 'staff']
+            afterMemData.role == 'staff'
           )
         );
     }
@@ -839,7 +840,19 @@ service cloud.firestore {
             isValidSaasInviteMemberDocCreate(complexId, request.resource.data.inviteToken)
           )
         );
-        allow update, delete: if isSignedIn() && (isSuperAdmin() || isComplexOwnerRole(complexId));
+        allow update: if isSignedIn() && (
+          isSuperAdmin() ||
+          isComplexOwnerRole(complexId) ||
+          (
+            request.auth.uid == memberUid &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'updatedAt']) &&
+            request.resource.data.displayName is string &&
+            request.resource.data.displayName.size() >= 1 &&
+            request.resource.data.displayName.size() <= 160 &&
+            request.resource.data.updatedAt == request.time
+          )
+        );
+        allow delete: if isSignedIn() && (isSuperAdmin() || isComplexOwnerRole(complexId));
       }
 
       match /payment_obligations/{obligationId} {

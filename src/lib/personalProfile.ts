@@ -202,9 +202,10 @@ export async function savePersonalProfileAtomic(
     if (syncMemberDisplayName && memberRef && memberSnap && memberSnap.exists()) {
       const existingMemberData = memberSnap.data() || {};
       const currentDisplayName = String(existingMemberData.displayName || '').trim();
-      if (currentDisplayName !== fullName) {
+      const targetDisplayName = fullName.slice(0, 160);
+      if (targetDisplayName && currentDisplayName !== targetDisplayName) {
         tx.update(memberRef, {
-          displayName: fullName,
+          displayName: targetDisplayName,
           updatedAt: fs.serverTimestamp(),
         });
         memberDisplayNameSynced = true;

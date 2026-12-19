@@ -360,6 +360,11 @@ function createFirebaseContextHarness() {
         },
       };
     }
+    if (specifier === '../lib/publicOrigin') {
+      return {
+        isAllowedPublicHostnameForEnvironment: () => false,
+      };
+    }
     if (specifier === '../lib/invitations') {
       return {
         parseTrialExpiration: () => null,

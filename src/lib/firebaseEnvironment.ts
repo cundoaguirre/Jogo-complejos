@@ -1,3 +1,17 @@
+import {
+  isAiStudioOrLocalHostname,
+  isAllowedPublicHostnameForEnvironment,
+  isStagingHostingHostname,
+  normalizeOriginUrl,
+} from './publicOrigin';
+
+export {
+  isAiStudioOrLocalHostname,
+  isAllowedPublicHostnameForEnvironment,
+  isStagingHostingHostname,
+  normalizeOriginUrl,
+};
+
 export const PRODUCTION_FIREBASE_PROJECT_ID = 'crm-jogo-76af9' as const;
 export const PRODUCTION_FIRESTORE_DATABASE_ID =
   'ai-studio-apidegestindecli-29cae824-e5de-47b3-b428-1f598e3f8424' as const;
@@ -6,6 +20,9 @@ export const PRODUCTION_MESSAGING_SENDER_ID = '942487451950' as const;
 export const STAGING_FIREBASE_PROJECT_ID = 'jogo-complejos-staging' as const;
 export const STAGING_FIREBASE_PROJECT_NUMBER = '143294753141' as const;
 export const STAGING_FIRESTORE_DATABASE_ID = '(default)' as const;
+
+export const STAGING_PUBLIC_APP_URL = 'https://jogo-complejos-staging.web.app' as const;
+export const PRODUCTION_PUBLIC_APP_URL = 'https://jogo-complejos.vercel.app' as const;
 
 export const REQUIRED_STAGING_FIREBASE_ENV_KEYS = [
   'VITE_FIREBASE_API_KEY',
@@ -76,6 +93,102 @@ function isPlaceholderValue(value: string): boolean {
   return PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(clean));
 }
 
+export function isProductionHostingHostname(hostname?: string): boolean {
+  const host = (hostname || '').toLowerCase().trim();
+  if (!host) return false;
+  return (
+    host === 'jogo-complejos.vercel.app' ||
+    host.endsWith('.vercel.app') ||
+    host === `${PRODUCTION_FIREBASE_PROJECT_ID}.web.app` ||
+    host === `${PRODUCTION_FIREBASE_PROJECT_ID}.firebaseapp.com` ||
+    host.includes(PRODUCTION_FIREBASE_PROJECT_ID)
+  );
+}
+
+function validateProductionPublicAppUrl(publicAppUrl?: string | null): string | null {
+  const raw = typeof publicAppUrl === 'string' ? publicAppUrl.trim() : '';
+  if (!raw || isPlaceholderValue(raw)) {
+    return null;
+  }
+
+  const normalized = normalizeOriginUrl(raw);
+  if (!normalized) {
+    throw new Error(`[PublicUrl] VITE_PUBLIC_APP_URL inválida para production ("${raw}").`);
+  }
+
+  const hostname = new URL(normalized).hostname;
+  if (isAiStudioOrLocalHostname(hostname)) {
+    throw new Error(
+      `[PublicUrl] VITE_PUBLIC_APP_URL no puede apuntar a localhost ni AI Studio Preview ("${normalized}").`
+    );
+  }
+
+  if (isStagingHostingHostname(hostname)) {
+    throw new Error(
+      `[PublicUrl] Protección contra conexión cruzada: Producción no puede usar una URL pública de Staging ("${normalized}").`
+    );
+  }
+
+  return normalized;
+}
+
+export function validatePublicAppUrlForEnvironment(input: {
+  environment: FirebaseAppEnvironment;
+  publicAppUrl?: string | null;
+  required?: boolean;
+}): string | null {
+  if (input.environment === 'production' && !input.required) {
+    return validateProductionPublicAppUrl(input.publicAppUrl);
+  }
+
+  const raw = typeof input.publicAppUrl === 'string' ? input.publicAppUrl.trim() : '';
+  if (!raw || isPlaceholderValue(raw)) {
+    if (input.required) {
+      const hint =
+        input.environment === 'staging'
+          ? STAGING_PUBLIC_APP_URL
+          : PRODUCTION_PUBLIC_APP_URL;
+      throw new Error(
+        `[PublicUrl] Falta VITE_PUBLIC_APP_URL obligatoria para ${input.environment} (ejemplo: ${hint}).`
+      );
+    }
+    return null;
+  }
+
+  const normalized = normalizeOriginUrl(raw);
+  if (!normalized) {
+    throw new Error(
+      `[PublicUrl] VITE_PUBLIC_APP_URL inválida para ${input.environment} ("${raw}").`
+    );
+  }
+
+  const hostname = new URL(normalized).hostname;
+  if (isAiStudioOrLocalHostname(hostname)) {
+    throw new Error(
+      `[PublicUrl] VITE_PUBLIC_APP_URL no puede apuntar a localhost ni AI Studio Preview ("${normalized}").`
+    );
+  }
+
+  if (input.environment === 'staging') {
+    if (isProductionHostingHostname(hostname)) {
+      throw new Error(
+        `[PublicUrl] Protección contra conexión cruzada: Staging no puede usar una URL pública de Producción/Vercel ("${normalized}").`
+      );
+    }
+    if (!isStagingHostingHostname(hostname)) {
+      throw new Error(
+        `[PublicUrl] URL pública inválida para Staging ("${normalized}"). Se requiere el dominio de "${STAGING_FIREBASE_PROJECT_ID}" (ej: ${STAGING_PUBLIC_APP_URL}).`
+      );
+    }
+  } else if (isStagingHostingHostname(hostname)) {
+    throw new Error(
+      `[PublicUrl] Protección contra conexión cruzada: Producción no puede usar una URL pública de Staging ("${normalized}").`
+    );
+  }
+
+  return normalized;
+}
+
 export function resolveTargetFirebaseEnvironment(
   mode?: string,
   env?: Record<string, string | boolean | undefined>,
@@ -124,9 +237,21 @@ export function resolveTargetFirebaseEnvironment(
         `[FirebaseEnv] Contradicción de entorno: mode="production" pero VITE_APP_ENV="${explicitAppEnv}".`
       );
     }
-    if (envProjectId === STAGING_FIREBASE_PROJECT_ID) {
+    const envDatabaseId = readTrimmedEnv(env, 'VITE_FIREBASE_DATABASE_ID');
+    const envAuthDomain = readTrimmedEnv(env, 'VITE_FIREBASE_AUTH_DOMAIN');
+    const envStorageBucket = readTrimmedEnv(env, 'VITE_FIREBASE_STORAGE_BUCKET');
+    const envSenderId = readTrimmedEnv(env, 'VITE_FIREBASE_MESSAGING_SENDER_ID');
+    const envAppId = readTrimmedEnv(env, 'VITE_FIREBASE_APP_ID');
+    if (
+      envProjectId === STAGING_FIREBASE_PROJECT_ID ||
+      envDatabaseId === STAGING_FIRESTORE_DATABASE_ID ||
+      envSenderId === STAGING_FIREBASE_PROJECT_NUMBER ||
+      envAuthDomain.includes(STAGING_FIREBASE_PROJECT_ID) ||
+      envStorageBucket.includes(STAGING_FIREBASE_PROJECT_ID) ||
+      envAppId.startsWith(`1:${STAGING_FIREBASE_PROJECT_NUMBER}:`)
+    ) {
       throw new Error(
-        '[FirebaseEnv] Contradicción de entorno: variables de staging detectadas durante compilación de producción.'
+        '[FirebaseEnv] Contradicción de entorno: parámetros de staging detectados durante compilación de producción.'
       );
     }
     return 'production';
@@ -239,6 +364,8 @@ export function resolveFirebaseEnvironment(
       `[FirebaseEnv] Configuración productiva inválida: firestoreDatabaseId="${prodDbId}" no coincide con "${PRODUCTION_FIRESTORE_DATABASE_ID}".`
     );
   }
+
+  validateProductionPublicAppUrl(readTrimmedEnv(input.env, 'VITE_PUBLIC_APP_URL'));
 
   return {
     environment: 'production',

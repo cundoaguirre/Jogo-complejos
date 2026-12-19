@@ -29,7 +29,7 @@ import {
 } from '../lib/complexPrivateData';
 import { instrumentedGetDoc, instrumentedOnSnapshot } from '../shared/data';
 import { subscribeToComplejoDoc } from '../lib/firestoreSync';
-import { useFirebase } from './FirebaseContext';
+import { normalizeMemberRole, useFirebase } from './FirebaseContext';
 import { getPublicAppOrigin } from '../lib/invitations';
 import type { ComplexMember, ComplexUserRole } from '../types';
 
@@ -199,12 +199,7 @@ export const MembersModal: React.FC<MembersModalProps> = ({
         const list: ComplexMember[] = [];
         snap.forEach((d) => {
           const data = d.data();
-          const rawRole = (data.role || '').toString().toLowerCase().trim();
-          const role: ComplexUserRole = (rawRole === 'manager' || rawRole === 'encargado')
-            ? 'manager'
-            : (rawRole === 'staff')
-              ? 'staff'
-              : 'owner';
+          const role: ComplexUserRole = normalizeMemberRole(data.role);
 
           list.push({
             uid: d.id,
@@ -244,8 +239,16 @@ export const MembersModal: React.FC<MembersModalProps> = ({
   if (!isOpen || !isOwner) return null;
 
   const effectiveToken = localToken || inviteToken;
-  const origin = getPublicAppOrigin(billingConfig?.publicAppUrl || billingConfig?.appUrl);
-  const inviteUrl = effectiveToken ? `${origin}/invite/member-${complexId}-${effectiveToken}` : '';
+  let origin = '';
+  let originResolutionError: string | null = null;
+  try {
+    origin = getPublicAppOrigin(billingConfig?.publicAppUrl || billingConfig?.appUrl);
+  } catch (err: any) {
+    originResolutionError =
+      err?.message || 'No se pudo resolver la URL pública del entorno para generar invitaciones.';
+  }
+  const inviteUrl =
+    effectiveToken && origin ? `${origin}/invite/member-${complexId}-${effectiveToken}` : '';
 
   // Toggle invite link enabled / disabled
   const handleToggleInvite = async () => {
@@ -603,10 +606,10 @@ export const MembersModal: React.FC<MembersModalProps> = ({
               </p>
             )}
 
-            {inviteError && (
+            {(inviteError || originResolutionError) && (
               <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 rounded-xl text-red-600 dark:text-red-400 text-xs flex items-center gap-2">
                 <AlertCircle size={15} className="shrink-0 text-red-500" />
-                <span className="break-all">{inviteError}</span>
+                <span className="break-all">{inviteError || originResolutionError}</span>
               </div>
             )}
           </div>

@@ -165,6 +165,31 @@ function loadInvitationsHarness(
       );
       return privMod.exports;
     }
+    if (specifier === './publicOrigin' || specifier.endsWith('/publicOrigin')) {
+      const originPath = path.join(ROOT_DIR, 'src', 'lib', 'publicOrigin.ts');
+      const originSource = fs.readFileSync(originPath, 'utf8');
+      const originTranspiled = ts.transpileModule(originSource, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          esModuleInterop: true,
+          allowSyntheticDefaultImports: true,
+        },
+        fileName: originPath,
+      });
+      const originMod = { exports: {} as any };
+      new vm.Script(
+        `(function (exports, require, module, __filename, __dirname) {\n${originTranspiled.outputText}\n})`,
+        { filename: originPath }
+      ).runInThisContext()(
+        originMod.exports,
+        customRequire,
+        originMod,
+        originPath,
+        path.dirname(originPath)
+      );
+      return originMod.exports;
+    }
     return nodeRequire(specifier);
   };
 
@@ -195,7 +220,7 @@ let MembersModal: typeof import('../src/components/MembersModal').MembersModal;
 
 before(async () => {
   dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
-    url: 'https://staging.jogo.app/',
+    url: 'https://jogo-complejos-staging.web.app/',
   });
   (globalThis as any).window = dom.window;
   (globalThis as any).document = dom.window.document;

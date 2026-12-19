@@ -7,6 +7,7 @@ import {
 } from 'firebase/auth';
 import { doc, getDoc, onSnapshot, setDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { auth, testConnection, db, FIREBASE_ENVIRONMENT } from '../lib/firebase';
+import { isAllowedPublicHostnameForEnvironment } from '../lib/publicOrigin';
 import {
   consumeGoogleRedirectResult,
   refreshEmailVerificationStatus,
@@ -116,7 +117,7 @@ const FirebaseContext = createContext<FirebaseContextType>({
   reloadCollaboratorData: async () => {},
 });
 
-function normalizeMemberRole(rawRoleValue: any): ComplexUserRole {
+export function normalizeMemberRole(rawRoleValue: any): ComplexUserRole {
   const raw = (rawRoleValue || '').toString().toLowerCase().trim();
   if (raw === 'owner' || raw === 'propietario') return 'owner';
   if (raw === 'manager' || raw === 'encargado') return 'manager';
@@ -354,6 +355,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!isOwner || !activeComplexId || !activeComplex) return;
     const currentOrigin = window.location.origin;
     if (isAiStudioOrLocalOrigin(window.location.hostname)) return;
+    if (!isAllowedPublicHostnameForEnvironment(window.location.hostname, FIREBASE_ENVIRONMENT)) return;
 
     if (activeComplex.publicAppUrl === currentOrigin) return;
 

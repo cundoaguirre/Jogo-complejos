@@ -1819,6 +1819,304 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
     assert.equal(claimedSaasColab?.activeComplexId, 'comp_saas_auth');
     assert.equal(claimedSaasMem?.role, 'owner');
   });
+
+  test('members/{memberUid}: staff y manager solo pueden actualizar su propio displayName y updatedAt en Producción', async () => {
+    await seedDocs([
+      [
+        'complejos/comp_self_upd',
+        {
+          id: 'comp_self_upd',
+          name: 'Complejo Self Update',
+          ownerUid: 'uid_owner_su',
+          clientStatus: 'active',
+          isActivated: true,
+        },
+      ],
+      [
+        'complejos/comp_self_upd/members/uid_owner_su',
+        {
+          uid: 'uid_owner_su',
+          email: 'owner.su@jogo.test',
+          displayName: 'Owner SU',
+          role: 'owner',
+        },
+      ],
+      [
+        'complejos/comp_self_upd/members/uid_staff_su',
+        {
+          uid: 'uid_staff_su',
+          email: 'staff.su@jogo.test',
+          displayName: 'Staff Inicial',
+          role: 'staff',
+        },
+      ],
+      [
+        'complejos/comp_self_upd/members/uid_mgr_su',
+        {
+          uid: 'uid_mgr_su',
+          email: 'mgr.su@jogo.test',
+          displayName: 'Manager Inicial',
+          role: 'manager',
+        },
+      ],
+    ]);
+
+    const staffDb = testEnv.authenticatedContext('uid_staff_su', {
+      email: 'staff.su@jogo.test',
+      email_verified: true,
+    }).firestore();
+    const mgrDb = testEnv.authenticatedContext('uid_mgr_su', {
+      email: 'mgr.su@jogo.test',
+      email_verified: true,
+    }).firestore();
+
+    // 1. staff puede actualizar su propio displayName y updatedAt
+    await assertSucceeds(updateDoc(doc(staffDb, 'complejos/comp_self_upd/members/uid_staff_su'), {
+      displayName: 'Staff Actualizado',
+      updatedAt: serverTimestamp(),
+    }));
+
+    // 2. manager puede actualizar su propio displayName y updatedAt
+    await assertSucceeds(updateDoc(doc(mgrDb, 'complejos/comp_self_upd/members/uid_mgr_su'), {
+      displayName: 'Manager Actualizado',
+      updatedAt: serverTimestamp(),
+    }));
+
+    // 3. No pueden modificar displayName vacío, >160 chars ni updatedAt arbitrario
+    await assertFails(updateDoc(doc(staffDb, 'complejos/comp_self_upd/members/uid_staff_su'), {
+      displayName: '',
+      updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(staffDb, 'complejos/comp_self_upd/members/uid_staff_su'), {
+      displayName: 'A'.repeat(161),
+      updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(staffDb, 'complejos/comp_self_upd/members/uid_staff_su'), {
+      displayName: 'Staff Fecha Falsa',
+      updatedAt: Timestamp.fromMillis(1700000000000),
+    }));
+
+    // 4. Ninguno puede modificar su rol ni otros campos protegidos
+    await assertFails(updateDoc(doc(staffDb, 'complejos/comp_self_upd/members/uid_staff_su'), {
+      role: 'owner',
+      updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(staffDb, 'complejos/comp_self_upd/members/uid_mgr_su'), {
+      role: 'owner',
+      updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(staffDb, 'complejos/comp_self_upd/members/uid_staff_su'), {
+      displayName: 'Staff Con Email',
+      email: 'hack@jogo.test',
+      updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(staffDb, 'complejos/comp_self_upd/members/uid_mgr_su'), {
+      displayName: 'Manager Con Phone',
+      phone: '+5491112345678',
+      updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(staffDb, 'complejos/comp_self_upd/members/uid_staff_su'), {
+      inviteToken: 'otro_token',
+      updatedAt: serverTimestamp(),
+    }));
+
+    // 5. Ninguno puede modificar el documento de otro integrante ni borrar
+    await assertFails(updateDoc(doc(staffDb, 'complejos/comp_self_upd/members/uid_mgr_su'), {
+      displayName: 'Modificado Por Staff',
+      updatedAt: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(doc(mgrDb, 'complejos/comp_self_upd/members/uid_staff_su'), {
+      displayName: 'Modificado Por Manager',
+      updatedAt: serverTimestamp(),
+    }));
+    await assertFails(deleteDoc(doc(mgrDb, 'complejos/comp_self_upd/members/uid_staff_su')));
+  });
+
+  test('member-* Producción: usuario nuevo (existsAfter), colaborador con otras membresías, rol protegido y rechazos de seguridad', async () => {
+    await seedDocs([
+      [
+        'complejos/comp_mi_ok',
+        {
+          id: 'comp_mi_ok',
+          name: 'Complejo Invitación OK',
+          ownerUid: 'uid_mi_owner',
+          clientStatus: 'active',
+          isActivated: true,
+          memberInviteEnabled: true,
+          memberInviteToken: 'tok_mi_ok',
+        },
+      ],
+      [
+        'complejos/comp_mi_other',
+        {
+          id: 'comp_mi_other',
+          name: 'Otro Complejo',
+          ownerUid: 'uid_mi_existing',
+          clientStatus: 'active',
+          isActivated: true,
+        },
+      ],
+      [
+        'complejos/comp_mi_paused',
+        {
+          id: 'comp_mi_paused',
+          name: 'Complejo Pausado',
+          ownerUid: 'uid_mi_owner',
+          clientStatus: 'paused',
+          memberInviteEnabled: true,
+          memberInviteToken: 'tok_mi_paused',
+        },
+      ],
+      [
+        'collaborators/uid_mi_existing',
+        {
+          uid: 'uid_mi_existing',
+          email: 'existing.mi@jogo.test',
+          name: 'Existente MI',
+          activeComplexId: 'comp_mi_other',
+          complexIds: ['comp_mi_other'],
+          memberships: [
+            { complexId: 'comp_mi_other', complexName: 'Otro Complejo', role: 'owner' },
+          ],
+        },
+      ],
+    ]);
+
+    const newUserDb = testEnv.authenticatedContext('uid_mi_new', {
+      email: 'new.mi@jogo.test',
+      email_verified: true,
+    }).firestore();
+
+    // 1. Usuario nuevo crea atómicamente members/{uid} + collaborators/{uid}
+    await assertSucceeds(runTransaction(newUserDb, async (tx) => {
+      tx.set(doc(newUserDb, 'complejos/comp_mi_ok/members/uid_mi_new'), {
+        uid: 'uid_mi_new',
+        email: 'new.mi@jogo.test',
+        displayName: 'Nuevo Miembro',
+        photoURL: null,
+        role: 'staff',
+        inviteToken: 'tok_mi_ok',
+        joinedAt: serverTimestamp(),
+      });
+      tx.set(doc(newUserDb, 'collaborators/uid_mi_new'), {
+        uid: 'uid_mi_new',
+        email: 'new.mi@jogo.test',
+        name: 'Nuevo Miembro',
+        firstName: 'Nuevo',
+        lastName: 'Miembro',
+        phone: '+5491155550000',
+        activeComplexId: 'comp_mi_ok',
+        complexIds: ['comp_mi_ok'],
+        memberships: [
+          { complexId: 'comp_mi_ok', complexName: 'Complejo Invitación OK', role: 'staff' },
+        ],
+        claimedMemberInviteToken: 'tok_mi_ok',
+        claimedMemberComplexId: 'comp_mi_ok',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }));
+
+    // 2. Usuario existente con otra membresía se incorpora preservando la anterior y actualizando perfil
+    const existingDb = testEnv.authenticatedContext('uid_mi_existing', {
+      email: 'existing.mi@jogo.test',
+      email_verified: true,
+    }).firestore();
+
+    await assertSucceeds(runTransaction(existingDb, async (tx) => {
+      tx.set(doc(existingDb, 'complejos/comp_mi_ok/members/uid_mi_existing'), {
+        uid: 'uid_mi_existing',
+        email: 'existing.mi@jogo.test',
+        displayName: 'Existente Actualizado',
+        photoURL: null,
+        role: 'staff',
+        inviteToken: 'tok_mi_ok',
+        joinedAt: serverTimestamp(),
+      });
+      tx.update(doc(existingDb, 'collaborators/uid_mi_existing'), {
+        name: 'Existente Actualizado',
+        firstName: 'Existente',
+        lastName: 'Actualizado',
+        phone: '+5493514445566',
+        complexIds: ['comp_mi_other', 'comp_mi_ok'],
+        memberships: [
+          { complexId: 'comp_mi_other', complexName: 'Otro Complejo', role: 'owner' },
+          { complexId: 'comp_mi_ok', complexName: 'Complejo Invitación OK', role: 'staff' },
+        ],
+        activeComplexId: 'comp_mi_ok',
+        claimedMemberInviteToken: 'tok_mi_ok',
+        claimedMemberComplexId: 'comp_mi_ok',
+        updatedAt: serverTimestamp(),
+      });
+    }));
+
+    // 3. Rechaza elevar rol a manager/owner mediante enlace member-*
+    const hackerDb = testEnv.authenticatedContext('uid_mi_hacker', {
+      email: 'hacker.mi@jogo.test',
+      email_verified: true,
+    }).firestore();
+
+    await assertFails(runTransaction(hackerDb, async (tx) => {
+      tx.set(doc(hackerDb, 'complejos/comp_mi_ok/members/uid_mi_hacker'), {
+        uid: 'uid_mi_hacker',
+        email: 'hacker.mi@jogo.test',
+        displayName: 'Hacker',
+        photoURL: null,
+        role: 'manager',
+        inviteToken: 'tok_mi_ok',
+        joinedAt: serverTimestamp(),
+      });
+      tx.set(doc(hackerDb, 'collaborators/uid_mi_hacker'), {
+        uid: 'uid_mi_hacker',
+        email: 'hacker.mi@jogo.test',
+        name: 'Hacker',
+        activeComplexId: 'comp_mi_ok',
+        complexIds: ['comp_mi_ok'],
+        memberships: [
+          { complexId: 'comp_mi_ok', complexName: 'Complejo Invitación OK', role: 'manager' },
+        ],
+        claimedMemberInviteToken: 'tok_mi_ok',
+        claimedMemberComplexId: 'comp_mi_ok',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }));
+
+    // 4. Rechaza token inválido o complejo comercialmente pausado
+    await assertFails(setDoc(doc(hackerDb, 'complejos/comp_mi_ok/members/uid_mi_hacker'), {
+      uid: 'uid_mi_hacker',
+      email: 'hacker.mi@jogo.test',
+      displayName: 'Hacker',
+      role: 'staff',
+      inviteToken: 'tok_falso',
+      joinedAt: serverTimestamp(),
+    }));
+    await assertFails(setDoc(doc(hackerDb, 'complejos/comp_mi_paused/members/uid_mi_hacker'), {
+      uid: 'uid_mi_hacker',
+      email: 'hacker.mi@jogo.test',
+      displayName: 'Hacker',
+      role: 'staff',
+      inviteToken: 'tok_mi_paused',
+      joinedAt: serverTimestamp(),
+    }));
+
+    // 5. Rechaza crear collaborators/{uid} suelto sin crear members/{uid} en la misma transacción
+    await assertFails(setDoc(doc(hackerDb, 'collaborators/uid_mi_hacker'), {
+      uid: 'uid_mi_hacker',
+      email: 'hacker.mi@jogo.test',
+      name: 'Hacker',
+      activeComplexId: 'comp_mi_ok',
+      complexIds: ['comp_mi_ok'],
+      memberships: [
+        { complexId: 'comp_mi_ok', complexName: 'Complejo Invitación OK', role: 'staff' },
+      ],
+      claimedMemberInviteToken: 'tok_mi_ok',
+      claimedMemberComplexId: 'comp_mi_ok',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }));
+  });
 });
+
 
 

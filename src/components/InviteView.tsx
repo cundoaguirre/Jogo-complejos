@@ -17,6 +17,7 @@ import { updateProfile, type User as FirebaseUser } from 'firebase/auth';
 import { PhoneInput } from './shared/PhoneInput';
 import {
   normalizePhoneCountryCode,
+  resolveComplexPhoneCountryCode,
   resolveInitialPhoneCountry,
   toE164Phone,
 } from '../shared/phone';
@@ -255,6 +256,17 @@ export const InviteView: React.FC<InviteViewProps> = ({
       validation?.complexTimeZone,
     ]
   );
+
+  // Sync phone country prefix strictly from canonical complex geography when no explicit choice exists
+  useEffect(() => {
+    if (phoneCountryCode) return;
+    const trimmedPhone = phone.trim();
+    if (trimmedPhone.startsWith('+') || trimmedPhone.startsWith('00')) return;
+    const resolvedFromComplex = resolveComplexPhoneCountryCode(inviteComplexContext);
+    if (resolvedFromComplex) {
+      setPhoneCountryCode(resolvedFromComplex);
+    }
+  }, [inviteComplexContext, phone, phoneCountryCode]);
 
   const persistDraftSnapshot = useCallback(
     (patch: Partial<InviteDraftState> = {}) => {
@@ -2243,9 +2255,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
                       authSubmissionState: nextState,
                       lastAuthError: null,
                     });
-                    if (signedInUser.emailVerified !== true || !matchesDeclared) {
-                      setRegisteredPendingUser(signedInUser);
-                    }
+                    setRegisteredPendingUser(signedInUser);
                   }}
                 />
               )}

@@ -1,0 +1,110 @@
+name: Deploy Firestore Rules (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Entorno destino exacto (staging o production)'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      confirm:
+        description: 'Escribí exactamente DEPLOY-STAGING o DEPLOY-PRODUCTION'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-firestore-rules-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging-rules:
+    name: Deploy Firestore Rules → Staging (jogo-complejos-staging)
+    if: inputs.target == 'staging' && github.ref == 'refs/heads/staging'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Validate explicit confirmation phrase and service account project
+        env:
+          CONFIRM_PHRASE: ${{ inputs.confirm }}
+          SA_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_STAGING }}
+        run: |
+          if [ "$CONFIRM_PHRASE" != "DEPLOY-STAGING" ]; then
+            echo "Confirmación inválida. Se requiere exactamente DEPLOY-STAGING."
+            exit 1
+          fi
+          node -e '
+            if (!process.env.SA_JSON || !process.env.SA_JSON.trim()) {
+              console.error("Falta secret obligatorio FIREBASE_SERVICE_ACCOUNT_STAGING.");
+              process.exit(1);
+            }
+            let sa;
+            try { sa = JSON.parse(process.env.SA_JSON); } catch {
+              console.error("FIREBASE_SERVICE_ACCOUNT_STAGING no es JSON válido.");
+              process.exit(1);
+            }
+            if (sa.project_id !== "jogo-complejos-staging") {
+              console.error("FIREBASE_SERVICE_ACCOUNT_STAGING no pertenece a jogo-complejos-staging.");
+              process.exit(1);
+            }
+          '
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Staging only)
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: jogo-complejos-staging
+          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_STAGING }}
+
+      - name: Deploy Firestore rules and indexes to Staging
+        run: npx firebase-tools@15 deploy --project jogo-complejos-staging --only firestore:staging --non-interactive
+
+  deploy-production-rules:
+    name: Deploy Firestore Rules → Production (crm-jogo-76af9)
+    if: inputs.target == 'production' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Validate explicit confirmation phrase and service account project
+        env:
+          CONFIRM_PHRASE: ${{ inputs.confirm }}
+          SA_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_PRODUCTION }}
+        run: |
+          if [ "$CONFIRM_PHRASE" != "DEPLOY-PRODUCTION" ]; then
+            echo "Confirmación inválida. Se requiere exactamente DEPLOY-PRODUCTION."
+            exit 1
+          fi
+          node -e '
+            if (!process.env.SA_JSON || !process.env.SA_JSON.trim()) {
+              console.error("Falta secret obligatorio FIREBASE_SERVICE_ACCOUNT_PRODUCTION.");
+              process.exit(1);
+            }
+            let sa;
+            try { sa = JSON.parse(process.env.SA_JSON); } catch {
+              console.error("FIREBASE_SERVICE_ACCOUNT_PRODUCTION no es JSON válido.");
+              process.exit(1);
+            }
+            if (sa.project_id !== "crm-jogo-76af9") {
+              console.error("FIREBASE_SERVICE_ACCOUNT_PRODUCTION no pertenece a crm-jogo-76af9.");
+              process.exit(1);
+            }
+          '
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Production only)
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: crm-jogo-76af9
+          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_PRODUCTION }}
+
+      - name: Deploy Firestore rules and indexes to Production
+        run: npx firebase-tools@15 deploy --project crm-jogo-76af9 --only firestore:production --non-interactive

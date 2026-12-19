@@ -34,6 +34,7 @@ function makeSyntheticValidStagingEnv(overrides: Record<string, string> = {}) {
     VITE_FIREBASE_MESSAGING_SENDER_ID: STAGING_FIREBASE_PROJECT_NUMBER,
     VITE_FIREBASE_APP_ID: `1:${STAGING_FIREBASE_PROJECT_NUMBER}:web:testonlysynthetic001`,
     VITE_FIREBASE_DATABASE_ID: STAGING_FIRESTORE_DATABASE_ID,
+    VITE_PUBLIC_APP_URL: 'https://jogo-complejos-staging.web.app',
     ...overrides,
   };
 }

@@ -9,9 +9,13 @@ import {
   PRODUCTION_FIREBASE_PROJECT_ID,
   PRODUCTION_FIRESTORE_DATABASE_ID,
   PRODUCTION_MESSAGING_SENDER_ID,
+  PRODUCTION_PUBLIC_APP_URL,
   resolveFirebaseEnvironment,
   STAGING_FIREBASE_PROJECT_ID,
+  STAGING_FIREBASE_PROJECT_NUMBER,
   STAGING_FIRESTORE_DATABASE_ID,
+  STAGING_PUBLIC_APP_URL,
+  validatePublicAppUrlForEnvironment,
   type ProductionAppletConfig,
   type ResolvedFirebaseEnvironment,
 } from './src/lib/firebaseEnvironment';
@@ -187,7 +191,8 @@ function assertPublicOutputSanitized(outDirAbsolute: string): void {
 function createFirebaseEnvironmentIsolationPlugin(
   resolved: ResolvedFirebaseEnvironment,
   outDirAbsolute: string,
-  productionConfig: ProductionAppletConfig | null
+  productionConfig: ProductionAppletConfig | null,
+  envVars: Record<string, string>
 ): Plugin {
   const isStaging = resolved.environment === 'staging';
   const stagingSwBranding = {
@@ -256,7 +261,92 @@ function createFirebaseEnvironmentIsolationPlugin(
     },
     closeBundle() {
       assertPublicOutputSanitized(outDirAbsolute);
-      if (!isStaging) return;
+      if (!isStaging) {
+        const emittedIndexHtml = fs.readFileSync(path.join(outDirAbsolute, 'index.html'), 'utf8');
+        const emittedManifestRaw = fs.readFileSync(path.join(outDirAbsolute, 'manifest.json'), 'utf8');
+        const emittedManifest = JSON.parse(emittedManifestRaw) as { name?: string; short_name?: string };
+        const emittedSw = fs.readFileSync(path.join(outDirAbsolute, 'firebase-messaging-sw.js'), 'utf8');
+
+        for (const [label, content] of [
+          ['dist/index.html', emittedIndexHtml],
+          ['dist/manifest.json', emittedManifestRaw],
+          ['dist/firebase-messaging-sw.js', emittedSw],
+        ] as const) {
+          for (const forbidden of [
+            STAGING_FIREBASE_PROJECT_ID,
+            STAGING_FIREBASE_PROJECT_NUMBER,
+            STAGING_APP_TITLE,
+            '/jogo-staging-',
+            STAGING_PUBLIC_APP_URL,
+          ]) {
+            if (content.includes(forbidden)) {
+              throw new Error(
+                `[FirebaseIsolation] Fuga staging detectada en artefacto productivo (${label}): contiene "${forbidden}".`
+              );
+            }
+          }
+        }
+
+        if (
+          !emittedIndexHtml.includes('<title>Jogo -') ||
+          !emittedIndexHtml.includes('/Logo-jogo-verde.jpg') ||
+          emittedManifest.name !== 'Jogo' ||
+          emittedManifest.short_name !== 'Jogo' ||
+          !emittedSw.includes(PRODUCTION_FIREBASE_PROJECT_ID) ||
+          !productionConfig ||
+          !emittedSw.includes(productionConfig.appId) ||
+          !emittedSw.includes(productionConfig.apiKey)
+        ) {
+          throw new Error(
+            '[FirebaseIsolation] Validación positiva fallida: dist/ no contiene la identidad o Service Worker productivos esperados.'
+          );
+        }
+
+        const emittedCodeFiles = collectCodeFiles(outDirAbsolute);
+        const stagingAppIdHint = envVars.VITE_FIREBASE_APP_ID?.startsWith(`1:${STAGING_FIREBASE_PROJECT_NUMBER}:`)
+          ? envVars.VITE_FIREBASE_APP_ID
+          : null;
+        const forbiddenInProdCode = [
+          '/jogo-staging-',
+          STAGING_PUBLIC_APP_URL,
+          `${STAGING_FIREBASE_PROJECT_ID}.web.app`,
+          `${STAGING_FIREBASE_PROJECT_ID}.firebaseapp.com`,
+          `${STAGING_FIREBASE_PROJECT_ID}.firebasestorage.app`,
+          ...(stagingAppIdHint ? [stagingAppIdHint] : []),
+        ];
+        let foundProdAppBundle = false;
+        for (const filePath of emittedCodeFiles) {
+          const content = fs.readFileSync(filePath, 'utf8');
+          for (const forbidden of forbiddenInProdCode) {
+            if (content.includes(forbidden)) {
+              throw new Error(
+                `[FirebaseIsolation] Fuga staging detectada en artefacto productivo (${path.relative(
+                  process.cwd(),
+                  filePath
+                )}): contiene "${forbidden}".`
+              );
+            }
+          }
+          const isAppJsAsset =
+            filePath.startsWith(path.join(outDirAbsolute, 'assets') + path.sep) &&
+            /\.m?js$/i.test(filePath);
+          if (
+            isAppJsAsset &&
+            content.includes(PRODUCTION_FIREBASE_PROJECT_ID) &&
+            content.includes(PRODUCTION_FIRESTORE_DATABASE_ID) &&
+            content.includes(productionConfig.appId) &&
+            content.includes(productionConfig.apiKey)
+          ) {
+            foundProdAppBundle = true;
+          }
+        }
+        if (!foundProdAppBundle) {
+          throw new Error(
+            '[FirebaseIsolation] Validación positiva fallida: el bundle principal de producción no contiene la configuración completa de crm-jogo-76af9.'
+          );
+        }
+        return;
+      }
 
       // Copiar íconos diferenciados exclusivos de Staging hacia dist-staging
       for (const iconFile of STAGING_ICON_FILES) {
@@ -299,6 +389,8 @@ function createFirebaseEnvironmentIsolationPlugin(
             productionConfig?.oAuthClientId,
             productionConfig?.measurementId,
             productionConfig?.recaptchaSiteKey,
+            PRODUCTION_PUBLIC_APP_URL,
+            'jogo-complejos.vercel.app',
           ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
         )
       );
@@ -404,6 +496,20 @@ export default defineConfig(({mode, command}) => {
     productionConfig,
   });
 
+  if (command === 'build' && resolvedFirebase.environment === 'staging') {
+    validatePublicAppUrlForEnvironment({
+      environment: 'staging',
+      publicAppUrl: env.VITE_PUBLIC_APP_URL,
+      required: true,
+    });
+  } else if (resolvedFirebase.environment === 'staging') {
+    validatePublicAppUrlForEnvironment({
+      environment: 'staging',
+      publicAppUrl: env.VITE_PUBLIC_APP_URL,
+      required: false,
+    });
+  }
+
   const outDirName = resolvedFirebase.environment === 'staging' ? 'dist-staging' : 'dist';
   const outDirAbsolute = path.resolve(CONFIG_ROOT_DIR, outDirName);
 
@@ -415,7 +521,7 @@ export default defineConfig(({mode, command}) => {
     plugins: [
       react(),
       tailwindcss(),
-      createFirebaseEnvironmentIsolationPlugin(resolvedFirebase, outDirAbsolute, productionConfig),
+      createFirebaseEnvironmentIsolationPlugin(resolvedFirebase, outDirAbsolute, productionConfig, env),
     ],
     build: {
       outDir: outDirName,

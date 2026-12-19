@@ -15,6 +15,12 @@ import {
 import { User as FirebaseUser } from 'firebase/auth';
 import { db, FIREBASE_ENVIRONMENT } from './firebase';
 import {
+  isAiStudioOrLocalHostname,
+  isAllowedPublicHostnameForEnvironment,
+  normalizeOriginUrl,
+  type PublicOriginEnvironment,
+} from './publicOrigin';
+import {
   COMPLEX_PRIVATE_OWNER_DOC_ID,
   COMPLEX_PRIVATE_SUBCOLLECTION,
   MEMBER_INVITE_TOKENS_SUBCOLLECTION,
@@ -24,10 +30,13 @@ import {
 import { instrumentedGetDoc, instrumentedGetDocs } from '../shared/data';
 import {
   normalizePhoneCountryCode,
+  resolveComplexPhoneCountryCode,
   resolveInitialPhoneCountry,
   toE164Phone,
 } from '../shared/phone';
 import type { SaaSInvitation, ComplexMembership, CollaboratorProfile } from '../types';
+
+declare const __JOGO_FIREBASE_BUILD_ENV__: 'staging' | 'production' | undefined;
 
 export interface InvitationValidationResult {
   valid: boolean;
@@ -66,62 +75,88 @@ export interface ClaimSaasInvitationResult {
   isMemberInvite?: boolean;
 }
 
-export const DEFAULT_PUBLIC_APP_URL = 'https://jogo-complejos.vercel.app';
+const PRODUCTION_FALLBACK_ORIGIN =
+  typeof __JOGO_FIREBASE_BUILD_ENV__ !== 'undefined' && __JOGO_FIREBASE_BUILD_ENV__ === 'staging'
+    ? ''
+    : 'https://jogo-complejos.vercel.app';
 
-function normalizeOriginUrl(raw?: string | null): string {
-  const val = (raw || '').trim();
-  if (!val) return '';
-  try {
-    const withProtocol = /^https?:\/\//i.test(val) ? val : `https://${val}`;
-    const parsed = new URL(withProtocol);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
-    return parsed.origin.replace(/\/+$/, '');
-  } catch {
-    return '';
-  }
-}
+export const DEFAULT_PUBLIC_APP_URL =
+  FIREBASE_ENVIRONMENT === 'staging' ? '' : PRODUCTION_FALLBACK_ORIGIN;
 
 export function isAiStudioOrLocalOrigin(hostname?: string): boolean {
-  const host = (
-    hostname ??
-    (typeof window !== 'undefined' ? window.location.hostname : '')
-  )
-    .toLowerCase()
-    .trim();
-  if (!host) return true;
-  return (
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host.endsWith('.run.app') ||
-    host.endsWith('aistudio.google.com') ||
-    host.endsWith('.googleusercontent.com') ||
-    (!host.endsWith('.web.app') && host.includes('ais-'))
-  );
+  return isAiStudioOrLocalHostname(hostname);
+}
+
+export interface GetPublicAppOriginOptions {
+  environment?: PublicOriginEnvironment;
+  envPublicAppUrl?: string | null;
+  windowOrigin?: string | null;
 }
 
 /**
- * Resolves the canonical public web/PWA origin (Vercel/custom domain) for invitation links.
- * Prioritizes billingConfig / VITE_PUBLIC_APP_URL / production origin, and falls back to DEFAULT_PUBLIC_APP_URL
- * when generated from AI Studio preview (*.run.app) or localhost.
+ * Resolves the canonical public web/PWA origin isolated by environment.
+ * - Staging: accepts only Staging hosting origins, ignores Vercel/Production URLs,
+ *   never falls back to Production, and throws explicitly if no valid URL is available.
+ * - Production: prioritizes configuredUrl / VITE_PUBLIC_APP_URL / window.origin (ignoring
+ *   Staging, localhost, and AI Studio Preview) and falls back to the Production Vercel origin.
  */
-export function getPublicAppOrigin(configuredUrl?: string | null): string {
+export function getPublicAppOrigin(
+  configuredUrl?: string | null,
+  options?: GetPublicAppOriginOptions
+): string {
+  const env: PublicOriginEnvironment = options?.environment ?? FIREBASE_ENVIRONMENT;
+  const isAllowed = (origin: string): boolean => {
+    try {
+      return isAllowedPublicHostnameForEnvironment(new URL(origin).hostname, env);
+    } catch {
+      return false;
+    }
+  };
+
   const fromConfig = normalizeOriginUrl(configuredUrl);
-  if (fromConfig && !isAiStudioOrLocalOrigin(new URL(fromConfig).hostname)) {
+  if (fromConfig && isAllowed(fromConfig)) {
     return fromConfig;
   }
 
-  const fromEnv = normalizeOriginUrl(
-    (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_PUBLIC_APP_URL) || ''
-  );
-  if (fromEnv && !isAiStudioOrLocalOrigin(new URL(fromEnv).hostname)) {
+  const rawEnvUrl =
+    options && 'envPublicAppUrl' in options
+      ? options.envPublicAppUrl
+      : typeof import.meta !== 'undefined'
+        ? (import.meta as any).env?.VITE_PUBLIC_APP_URL
+        : '';
+  const trimmedEnvUrl = typeof rawEnvUrl === 'string' ? rawEnvUrl.trim() : '';
+  if (trimmedEnvUrl) {
+    const fromEnv = normalizeOriginUrl(trimmedEnvUrl);
+    if (!fromEnv || !isAllowed(fromEnv)) {
+      throw new Error(
+        `[InviteOrigin] VITE_PUBLIC_APP_URL inválida o cruzada para entorno ${env}: "${trimmedEnvUrl}".`
+      );
+    }
     return fromEnv;
   }
 
-  if (typeof window !== 'undefined' && !isAiStudioOrLocalOrigin(window.location.hostname)) {
-    return window.location.origin.replace(/\/+$/, '');
+  const rawWindowOrigin =
+    options && 'windowOrigin' in options
+      ? options.windowOrigin
+      : typeof window !== 'undefined'
+        ? window.location.origin
+        : '';
+  const fromWindow = normalizeOriginUrl(rawWindowOrigin);
+  if (fromWindow && isAllowed(fromWindow)) {
+    return fromWindow;
   }
 
-  return DEFAULT_PUBLIC_APP_URL;
+  if (env === 'staging') {
+    const exampleHint =
+      typeof __JOGO_FIREBASE_BUILD_ENV__ !== 'undefined' && __JOGO_FIREBASE_BUILD_ENV__ === 'production'
+        ? ''
+        : ' (ej: https://jogo-complejos-staging.web.app)';
+    throw new Error(
+      `[InviteOrigin] Falta VITE_PUBLIC_APP_URL obligatoria para Staging${exampleHint}. Se bloqueó cualquier fallback a Producción.`
+    );
+  }
+
+  return PRODUCTION_FALLBACK_ORIGIN;
 }
 
 /**
@@ -155,11 +190,38 @@ export function parseTrialExpiration(val: any): number | null {
   return null;
 }
 
+function extractComplexPhoneContext(data: any): {
+  complexCountryCode?: string;
+  complexCountry?: string;
+  complexTimeZone?: string;
+} {
+  if (!data || typeof data !== 'object') return {};
+
+  const resolvedIso = resolveComplexPhoneCountryCode(data);
+  const rawCountry = [
+    data.country,
+    data.pais,
+    data.location?.country,
+    data.address?.country,
+  ].find((v) => typeof v === 'string' && v.trim().length > 0);
+  const rawTimeZone = [
+    data.timeZone,
+    data.timezone,
+    data.schedule?.timeZone,
+  ].find((v) => typeof v === 'string' && v.trim().length > 0);
+
+  return {
+    ...(resolvedIso ? { complexCountryCode: resolvedIso } : {}),
+    ...(typeof rawCountry === 'string' ? { complexCountry: rawCountry.trim() } : {}),
+    ...(typeof rawTimeZone === 'string' ? { complexTimeZone: rawTimeZone.trim() } : {}),
+  };
+}
+
 /**
  * Evaluates whether a complex is commercially authorized:
  * active -> true
- * trial && now < trialEndsAt -> true
- * trial && now >= trialEndsAt -> false (DENIED)
+ * trial && all present trial end fields (trialEndsAt, trialEndDate) > now -> true
+ * trial && missing/invalid/expired -> false (DENIED)
  * paused -> false (DENIED)
  * inactive -> false (DENIED)
  */
@@ -177,11 +239,34 @@ export function isComplexCommerciallyAuthorized(
     return true;
   }
   if (rawStatus === 'trial') {
-    const trialEndsMs = parseTrialExpiration(complexData.trialEndsAt || complexData.trialEndDate);
-    if (trialEndsMs === null) {
+    const hasTrialEndsAt =
+      'trialEndsAt' in complexData &&
+      complexData.trialEndsAt !== undefined &&
+      complexData.trialEndsAt !== null;
+    const hasTrialEndDate =
+      'trialEndDate' in complexData &&
+      complexData.trialEndDate !== undefined &&
+      complexData.trialEndDate !== null;
+
+    if (!hasTrialEndsAt && !hasTrialEndDate) {
       return false;
     }
-    return nowMs < trialEndsMs;
+
+    if (hasTrialEndsAt) {
+      const endsAtMs = parseTrialExpiration(complexData.trialEndsAt);
+      if (endsAtMs === null || nowMs >= endsAtMs) {
+        return false;
+      }
+    }
+
+    if (hasTrialEndDate) {
+      const endDateMs = parseTrialExpiration(complexData.trialEndDate);
+      if (endDateMs === null || nowMs >= endDateMs) {
+        return false;
+      }
+    }
+
+    return true;
   }
   return false;
 }
@@ -263,15 +348,7 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
           isMemberInvite: true,
           complexId,
           complexName: compName,
-          ...(typeof tData.countryCode === 'string' && tData.countryCode.trim()
-            ? { complexCountryCode: tData.countryCode.trim().toUpperCase() }
-            : {}),
-          ...(typeof tData.country === 'string' && tData.country.trim()
-            ? { complexCountry: tData.country.trim() }
-            : {}),
-          ...(typeof tData.timeZone === 'string' && tData.timeZone.trim()
-            ? { complexTimeZone: tData.timeZone.trim() }
-            : {}),
+          ...extractComplexPhoneContext(tData),
           invitation: {
             token: cleanToken,
             complexId,
@@ -325,15 +402,7 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
         isMemberInvite: true,
         complexId,
         complexName: compName,
-        ...(typeof cData.countryCode === 'string' && cData.countryCode.trim()
-          ? { complexCountryCode: cData.countryCode.trim().toUpperCase() }
-          : {}),
-        ...(typeof cData.country === 'string' && cData.country.trim()
-          ? { complexCountry: cData.country.trim() }
-          : {}),
-        ...(typeof cData.timeZone === 'string' && cData.timeZone.trim()
-          ? { complexTimeZone: cData.timeZone.trim() }
-          : {}),
+        ...extractComplexPhoneContext(cData),
         invitation: {
           token: cleanToken,
           complexId,
@@ -449,15 +518,10 @@ export async function validateSaasInvitation(token: string): Promise<InvitationV
         if (compSnap.exists()) {
           const compData = compSnap.data();
           complexName = compData.name || compData.company || complexName;
-          if (typeof compData.countryCode === 'string' && compData.countryCode.trim()) {
-            complexCountryCode = compData.countryCode.trim().toUpperCase();
-          }
-          if (typeof compData.country === 'string' && compData.country.trim()) {
-            complexCountry = compData.country.trim();
-          }
-          if (typeof compData.timeZone === 'string' && compData.timeZone.trim()) {
-            complexTimeZone = compData.timeZone.trim();
-          }
+          const phoneCtx = extractComplexPhoneContext(compData);
+          complexCountryCode = phoneCtx.complexCountryCode;
+          complexCountry = phoneCtx.complexCountry;
+          complexTimeZone = phoneCtx.complexTimeZone;
         }
       } catch (e) {
         console.warn('[Invitations] Could not read complex metadata:', e);
@@ -629,33 +693,20 @@ export async function claimSaasInvitation(
       const existingName = (existingColab?.name || '').trim();
       const existingPhone = (existingColab?.phone || '').trim();
 
-      const isStagingEnv = effectiveEnv === 'staging';
-      const resolvedFirstName = isStagingEnv
-        ? (cleanFirstNameInput || existingFirstName).slice(0, 120)
-        : (existingFirstName || cleanFirstNameInput);
-      const resolvedLastName = isStagingEnv
-        ? (cleanLastNameInput || existingLastName).slice(0, 120)
-        : (existingLastName || cleanLastNameInput);
+      const resolvedFirstName = (cleanFirstNameInput || existingFirstName).slice(0, 120);
+      const resolvedLastName = (cleanLastNameInput || existingLastName).slice(0, 120);
       const combinedName = [resolvedFirstName, resolvedLastName]
         .filter(Boolean)
         .join(' ')
         .replace(/\s+/g, ' ')
         .trim();
-      const resolvedFullName = isStagingEnv
-        ? (
-            combinedName ||
-            existingName ||
-            (user.displayName || '').trim() ||
-            user.email?.split('@')[0] ||
-            'Miembro'
-          ).slice(0, 160)
-        : (
-            existingName ||
-            combinedName ||
-            (user.displayName || '').trim() ||
-            user.email?.split('@')[0] ||
-            'Miembro'
-          );
+      const resolvedFullName = (
+        combinedName ||
+        existingName ||
+        (user.displayName || '').trim() ||
+        user.email?.split('@')[0] ||
+        'Miembro'
+      ).slice(0, 160);
       const resolvedPhoneCountry =
         normalizePhoneCountryCode(profile?.phoneCountryCode) ??
         resolveInitialPhoneCountry({
@@ -665,24 +716,20 @@ export async function claimSaasInvitation(
       const normalizedPhoneInput = cleanPhoneInput
         ? toE164Phone(cleanPhoneInput, resolvedPhoneCountry) || cleanPhoneInput
         : '';
-      const resolvedPhone = isStagingEnv
-        ? (normalizedPhoneInput || existingPhone).slice(0, 40)
-        : (existingPhone || normalizedPhoneInput);
+      const resolvedPhone = (normalizedPhoneInput || existingPhone).slice(0, 40);
 
-      // 1. Create canonical membership doc if absent; in Staging sync displayName if changed (never store phone or alter role)
+      // 1. Create canonical membership doc if absent; sync displayName if changed (never store phone or alter role)
       if (!memberSnap.exists()) {
         transaction.set(memberRef, {
           uid: user.uid,
           email: user.email || '',
           displayName: resolvedFullName,
           photoURL: user.photoURL || null,
-          role: isStagingEnv
-            ? (resolvedMemberRole === 'owner' ? 'owner' : 'staff')
-            : (resolvedMemberRole === 'owner' ? 'owner' : 'staff'),
+          role: resolvedMemberRole === 'owner' ? 'owner' : 'staff',
           inviteToken,
           joinedAt: serverTimestamp(),
         });
-      } else if (isStagingEnv && combinedName) {
+      } else if (combinedName) {
         const existingMemberDisplayName = (memberSnap.data()?.displayName || '').toString().trim();
         const targetDisplayName = combinedName.slice(0, 160);
         if (targetDisplayName && targetDisplayName !== existingMemberDisplayName) {
@@ -722,8 +769,10 @@ export async function claimSaasInvitation(
           ? existingColab.memberships
           : [];
         const existingComplexIds = Array.isArray(existingColab?.complexIds)
-          ? existingColab.complexIds
-          : existingMemberships.map((m) => m.complexId);
+          ? existingColab.complexIds.filter(
+              (id): id is string => typeof id === 'string' && id.trim().length > 0
+            )
+          : [];
 
         const alreadyHas = existingMemberships.some((m) => m.complexId === complexId);
         const updatedMemberships = alreadyHas
@@ -734,35 +783,20 @@ export async function claimSaasInvitation(
         const hasExistingEmail =
           typeof existingColab?.email === 'string' && existingColab.email.trim().length > 0;
 
-        const colabUpdates: Record<string, any> = isStagingEnv
-          ? {
-              uid: existingColab?.uid || user.uid,
-              ...(!hasExistingEmail && user.email ? { email: user.email } : {}),
-              ...(combinedName ? { name: combinedName } : (!existingName ? {} : {})),
-              ...(cleanFirstNameInput ? { firstName: cleanFirstNameInput.slice(0, 120) } : {}),
-              ...(cleanLastNameInput ? { lastName: cleanLastNameInput.slice(0, 120) } : {}),
-              ...(normalizedPhoneInput ? { phone: normalizedPhoneInput.slice(0, 40) } : {}),
-              memberships: updatedMemberships,
-              complexIds: updatedComplexIds,
-              activeComplexId: complexId,
-              claimedMemberInviteToken: inviteToken,
-              claimedMemberComplexId: complexId,
-              updatedAt: serverTimestamp(),
-            }
-          : {
-              uid: existingColab?.uid || user.uid,
-              ...(!hasExistingEmail && user.email ? { email: user.email } : {}),
-              ...(!existingName && combinedName ? { name: combinedName } : {}),
-              ...(!existingFirstName && cleanFirstNameInput ? { firstName: cleanFirstNameInput } : {}),
-              ...(!existingLastName && cleanLastNameInput ? { lastName: cleanLastNameInput } : {}),
-              ...(!existingPhone && normalizedPhoneInput ? { phone: normalizedPhoneInput } : {}),
-              memberships: updatedMemberships,
-              complexIds: updatedComplexIds,
-              activeComplexId: complexId,
-              claimedMemberInviteToken: inviteToken,
-              claimedMemberComplexId: complexId,
-              updatedAt: serverTimestamp(),
-            };
+        const colabUpdates: Record<string, any> = {
+          uid: existingColab?.uid || user.uid,
+          ...(!hasExistingEmail && user.email ? { email: user.email } : {}),
+          ...(combinedName ? { name: combinedName.slice(0, 160) } : {}),
+          ...(cleanFirstNameInput ? { firstName: cleanFirstNameInput.slice(0, 120) } : {}),
+          ...(cleanLastNameInput ? { lastName: cleanLastNameInput.slice(0, 120) } : {}),
+          ...(normalizedPhoneInput ? { phone: normalizedPhoneInput.slice(0, 40) } : {}),
+          memberships: updatedMemberships,
+          complexIds: updatedComplexIds,
+          activeComplexId: complexId,
+          claimedMemberInviteToken: inviteToken,
+          claimedMemberComplexId: complexId,
+          updatedAt: serverTimestamp(),
+        };
 
         transaction.update(colabRef, colabUpdates);
       }
@@ -1135,6 +1169,10 @@ export async function createSaasInvitation(params: {
   cryptoObj.getRandomValues(randomBytes);
   const token = Array.from(randomBytes).map(b => b.toString(16).padStart(2, '0')).join('');
 
+  const resolvedOrigin = getPublicAppOrigin();
+  const baseUrl = resolvedOrigin || (typeof window !== 'undefined' ? window.location.origin : '');
+  const inviteUrl = `${baseUrl}/invite/${token}`;
+
   const now = new Date();
   const expiresAt = new Date(now.getTime() + durationHours * 60 * 60 * 1000); // 24 hours
 
@@ -1151,10 +1189,6 @@ export async function createSaasInvitation(params: {
     claimedByEmail: null,
     claimedAt: null
   });
-
-  const resolvedOrigin = getPublicAppOrigin();
-  const baseUrl = resolvedOrigin || (typeof window !== 'undefined' ? window.location.origin : '');
-  const inviteUrl = `${baseUrl}/invite/${token}`;
 
   return {
     token,

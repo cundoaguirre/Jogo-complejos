@@ -382,9 +382,11 @@ test('10. Scripts de build, .gitignore, .env.staging.example, .firebaserc y fire
   assert.equal(pkg.scripts['build:staging'], 'rm -rf dist-staging && vite build --mode staging');
   assert.equal(typeof pkg.scripts['test:rules'], 'string');
 
+  assert.equal(pkg.scripts['build:production'], 'vite build --mode production');
   const vercelJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'vercel.json'), 'utf8'));
-  assert.equal(vercelJson.buildCommand, 'npm run build:web');
+  assert.equal(vercelJson.buildCommand, 'npm run build:production');
   assert.equal(vercelJson.outputDirectory, 'dist');
+  assert.equal(Array.isArray(vercelJson.headers), true);
 
   const gitignore = fs.readFileSync(path.join(ROOT_DIR, '.gitignore'), 'utf8');
   assert.equal(gitignore.includes('.env*'), true);
