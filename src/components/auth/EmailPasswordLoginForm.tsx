@@ -14,6 +14,7 @@ interface EmailPasswordLoginFormProps {
   onClearGlobalError?: () => void;
   submitLabel?: string;
   backLabel?: string;
+  variant?: 'default' | 'loginScreen';
   authDepsOverride?: Partial<AuthServiceDependencies>;
 }
 
@@ -27,6 +28,7 @@ export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
   onClearGlobalError,
   submitLabel = 'Iniciar sesión',
   backLabel = 'Volver a las opciones de ingreso',
+  variant = 'default',
   authDepsOverride,
 }) => {
   const [email, setEmail] = useState(initialEmail);
@@ -35,6 +37,9 @@ export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
   const [fieldErrors, setFieldErrors] = useState<AuthFormErrors>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const liveValidation = validateEmailPasswordLogin({ email, password });
+  const isFormValid = !liveValidation.email && !liveValidation.password;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -63,6 +68,124 @@ export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
       setIsSubmitting(false);
     }
   };
+
+  if (variant === 'loginScreen') {
+    const canSubmit = isFormValid && !isSubmitting;
+
+    return (
+      <form onSubmit={handleSubmit} noValidate className="w-full text-left">
+        {submitError && (
+          <div
+            role="alert"
+            className="mb-4 w-full p-3 bg-red-50 border border-red-200 rounded-[8px] text-red-700 text-[12px] flex flex-col gap-1.5"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle size={15} className="shrink-0 text-red-500 mt-0.5" />
+              <span className="font-medium leading-snug">{submitError}</span>
+            </div>
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={() => onForgotPassword(email)}
+              className="self-start ml-[23px] text-[12px] font-semibold text-[#019F3A] underline underline-offset-2 cursor-pointer disabled:opacity-50"
+            >
+              Recuperar contraseña
+            </button>
+          </div>
+        )}
+
+        <div>
+          <label
+            htmlFor="auth-login-email"
+            className="block text-[14px] font-bold leading-[1.25] text-[#535353] mb-[7px]"
+          >
+            Correo electrónico*
+          </label>
+          <input
+            id="auth-login-email"
+            type="email"
+            inputMode="email"
+            autoComplete="email"
+            value={email}
+            onChange={(e) => {
+              setEmail(e.target.value);
+              if (fieldErrors.email) setFieldErrors((p) => ({ ...p, email: undefined }));
+              if (submitError) setSubmitError(null);
+            }}
+            placeholder="Escribe tu correo"
+            disabled={isSubmitting}
+            style={{ backgroundColor: '#F4F5F7', color: '#535353' }}
+            className="w-full h-[50px] px-4 rounded-[8px] border border-transparent bg-[#F4F5F7] text-[14px] font-normal text-[#535353] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20 disabled:opacity-60 transition-[border-color,box-shadow]"
+          />
+          {fieldErrors.email && (
+            <p className="text-[12px] text-red-600 mt-1 font-medium">{fieldErrors.email}</p>
+          )}
+        </div>
+
+        <div className="mt-[18px]">
+          <label
+            htmlFor="auth-login-password"
+            className="block text-[14px] font-bold leading-[1.25] text-[#535353] mb-[7px]"
+          >
+            Contraseña*
+          </label>
+          <div className="relative">
+            <input
+              id="auth-login-password"
+              type={showPassword ? 'text' : 'password'}
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                if (fieldErrors.password) setFieldErrors((p) => ({ ...p, password: undefined }));
+                if (submitError) setSubmitError(null);
+              }}
+              placeholder="Ingresa tu contraseña"
+              disabled={isSubmitting}
+              style={{ backgroundColor: '#F4F5F7', color: '#535353' }}
+              className="w-full h-[50px] pl-4 pr-12 rounded-[8px] border border-transparent bg-[#F4F5F7] text-[14px] font-normal text-[#535353] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20 disabled:opacity-60 transition-[border-color,box-shadow]"
+            />
+            <button
+              type="button"
+              aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+              onClick={() => setShowPassword((prev) => !prev)}
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full flex items-center justify-center text-[#8C8C8C] hover:text-[#535353] cursor-pointer"
+            >
+              {showPassword ? (
+                <Eye className="w-[19px] h-[19px]" strokeWidth={1.65} />
+              ) : (
+                <EyeOff className="w-[19px] h-[19px]" strokeWidth={1.65} />
+              )}
+            </button>
+          </div>
+          {fieldErrors.password && (
+            <p className="text-[12px] text-red-600 mt-1 font-medium">{fieldErrors.password}</p>
+          )}
+        </div>
+
+        <button
+          type="submit"
+          data-auth-action="email-login-submit"
+          disabled={!canSubmit}
+          style={{ backgroundColor: isFormValid ? '#019F3A' : '#999494' }}
+          className={`mt-[22px] w-full h-[clamp(48px,7dvh,54px)] rounded-[7px] text-white font-normal text-[clamp(18px,5vw,20px)] leading-none flex items-center justify-center gap-2 transition-[background-color,transform] ${
+            canSubmit
+              ? 'hover:!bg-[#018A33] active:scale-[0.99] cursor-pointer'
+              : 'cursor-not-allowed'
+          }`}
+        >
+          {isSubmitting ? (
+            <>
+              <Loader2 size={18} className="animate-spin shrink-0" />
+              <span>Ingresando...</span>
+            </>
+          ) : (
+            <span>Continuar</span>
+          )}
+        </button>
+      </form>
+    );
+  }
 
   return (
     <form onSubmit={handleSubmit} noValidate className="w-full space-y-3.5 text-left">

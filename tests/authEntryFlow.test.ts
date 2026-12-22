@@ -40,11 +40,13 @@ test('1. Pantalla inicial: exactamente 2 botones verticales, Registrarme primero
   // Apilado verticalmente
   assert.equal(landingSrc.includes('flex-col'), true);
 
-  // Botones exactos y orden
-  const registerPos = landingSrc.indexOf('Registrarme');
-  const loginPos = landingSrc.indexOf('Iniciar sesión con Google');
-  assert.ok(registerPos > 0);
-  assert.ok(loginPos > registerPos, 'Registrarme debe aparecer arriba de Iniciar sesión con Google');
+  // Pantalla de acceso rediseñada con formulario, botón Continuar, acceso con Google y enlace Soy nuevo
+  const loginFormPos = landingSrc.indexOf('<EmailPasswordLoginForm');
+  const googlePos = landingSrc.indexOf('data-entry-action="login"');
+  const registerPos = landingSrc.indexOf('Soy nuevo');
+  assert.ok(loginFormPos > 0);
+  assert.ok(googlePos > loginFormPos, 'Google debe aparecer debajo del formulario principal');
+  assert.ok(registerPos > googlePos, 'Soy nuevo debe aparecer debajo de los botones');
 
   // Textos redundantes eliminados
   for (const redundant of [
@@ -127,32 +129,39 @@ test('2. Iniciar sesión con Google conserva flujo de existentes y nunca inicia 
   assert.equal(newUserLoginProd, 'access_denied');
 });
 
-test('3. Primer formulario (Mi complejo): nombre, país, provincia, ciudad, ubicación exacta, mapa, geocodificación y zona horaria', () => {
+test('3. Paso 2 (Datos del complejo): 2A ubicación (país, provincia, ciudad, ubicación, GPS, sin mapa permanente) y 2B nombre y teléfono comercial', () => {
   const onboardingSrc = fs.readFileSync(
     path.join(ROOT_DIR, 'src', 'components', 'OnboardingComplexView.tsx'),
     'utf8'
   );
-  const step1Match = onboardingSrc.match(/\{\/\* FORMULARIO 1: MI COMPLEJO \*\/\}([\s\S]*?)\{\/\* FORMULARIO 2: MIS DATOS/);
-  assert.ok(step1Match);
-  const s1 = step1Match[1];
+  const locationSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'components', 'onboarding', 'ComplexLocationStep.tsx'),
+    'utf8'
+  );
+  const detailsSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'components', 'onboarding', 'ComplexDetailsStep.tsx'),
+    'utf8'
+  );
 
-  assert.equal(s1.includes('onboarding-complex-name'), true);
-  assert.equal(s1.includes('onboarding-country'), true);
-  assert.equal(s1.includes('onboarding-province'), true);
-  assert.equal(s1.includes('onboarding-locality'), true);
-  assert.equal(s1.includes('onboarding-address'), true);
-  assert.equal(s1.includes('onboarding-timezone'), true);
-  assert.equal(s1.includes('<OnboardingLocationMap'), true);
-  assert.equal(s1.includes('handleRequestGps'), true);
-  assert.equal(s1.includes('handleToggleManualMode'), true);
-  assert.equal(s1.includes('Continuar'), true);
+  assert.equal(onboardingSrc.includes('<ComplexLocationStep'), true);
+  assert.equal(onboardingSrc.includes('<ComplexDetailsStep'), true);
+  assert.equal(onboardingSrc.includes('<OnboardingLocationMap'), false);
 
-  // No pide correo/teléfono comercial ni datos personales en Formulario 1
-  assert.equal(s1.includes('onboarding-owner-name'), false);
-  assert.equal(s1.includes('onboarding-owner-email'), false);
-  assert.equal(s1.includes('onboarding-owner-phone'), false);
+  assert.equal(locationSrc.includes('onboarding-country'), true);
+  assert.equal(locationSrc.includes('onboarding-province'), true);
+  assert.equal(locationSrc.includes('onboarding-locality'), true);
+  assert.equal(locationSrc.includes('onboarding-address'), true);
+  assert.equal(locationSrc.includes('Usar mi ubicación actual'), true);
+  assert.equal(locationSrc.includes('Continuar'), true);
+  assert.equal(locationSrc.includes('onboarding-owner-phone'), false);
 
-  // Debounce y cancelación presentes
+  assert.equal(detailsSrc.includes('onboarding-complex-name'), true);
+  assert.equal(detailsSrc.includes('onboarding-complex-phone'), true);
+  assert.equal(detailsSrc.includes('El Bernabela'), true);
+  assert.equal(detailsSrc.includes('variant="onboardingMinimal"'), true);
+  assert.equal(detailsSrc.includes('Avanzar'), true);
+
+  // Debounce y cancelación de geocodificación inversa siguen presentes
   assert.equal(onboardingSrc.includes('new AbortController()'), true);
   assert.equal(onboardingSrc.includes('550'), true);
 });
@@ -162,49 +171,62 @@ test('4. Segundo formulario (Mis datos): exactamente tres campos (nombre y apell
     path.join(ROOT_DIR, 'src', 'components', 'OnboardingComplexView.tsx'),
     'utf8'
   );
-  const step2Match = onboardingSrc.match(/\{\/\* FORMULARIO 2: MIS DATOS[\s\S]*?\*\/\}([\s\S]*?)\{\/\* PANTALLA 3: BIENVENIDA/);
-  assert.ok(step2Match);
-  const s2 = step2Match[1];
+  const personalSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'components', 'onboarding', 'PersonalDataStep.tsx'),
+    'utf8'
+  );
 
-  const inputMatches = s2.match(/<(?:input|PhoneInput)\b/g) || [];
-  assert.equal(inputMatches.length, 3, 'El segundo formulario debe tener exactamente 3 campos <input> / <PhoneInput>');
+  assert.equal(onboardingSrc.includes('<PersonalDataStep'), true);
 
-  assert.equal(s2.includes('onboarding-owner-name'), true);
-  assert.equal(s2.includes('Nombre y apellido'), true);
-  assert.equal(s2.includes('onboarding-owner-email'), true);
-  assert.equal(s2.includes('Correo electrónico'), true);
-  assert.equal(s2.includes('onboarding-owner-phone'), true);
-  assert.equal(s2.includes('Número de teléfono'), true);
-  assert.equal(s2.includes('Continuar'), true);
+  const inputMatches = personalSrc.match(/<(?:input|PhoneInput)\b/g) || [];
+  assert.equal(inputMatches.length, 3, 'El formulario de datos personales debe tener exactamente 3 campos <input> / <PhoneInput>');
+
+  const namePos = personalSrc.indexOf('onboarding-owner-name');
+  const phonePos = personalSrc.indexOf('onboarding-owner-phone');
+  const emailPos = personalSrc.indexOf('onboarding-owner-email');
+  assert.ok(namePos > 0 && phonePos > namePos && emailPos > phonePos);
+
+  assert.equal(personalSrc.includes('Nombre y apellido*'), true);
+  assert.equal(personalSrc.includes('Teléfono personal*'), true);
+  assert.equal(personalSrc.includes('Correo electrónico*'), true);
+  assert.equal(personalSrc.includes('Avanzar'), true);
 
   // No solicita nuevamente datos del complejo
-  assert.equal(s2.includes('onboarding-complex-name'), false);
-  assert.equal(s2.includes('onboarding-address'), false);
+  assert.equal(personalSrc.includes('onboarding-complex-name'), false);
+  assert.equal(personalSrc.includes('onboarding-address'), false);
 });
 
-test('5. Pantalla de bienvenida: aparece después del Formulario 2, conserva textos aprobados, no auto-ejecuta Google y usa Continuar con Google', () => {
+test('5. Nuevo Paso 3: FinalizeRegistrationStep expone correo/contraseña directo, Google en la misma pantalla y pie legal reutilizable', () => {
   const onboardingSrc = fs.readFileSync(
     path.join(ROOT_DIR, 'src', 'components', 'OnboardingComplexView.tsx'),
     'utf8'
   );
-  const step3Match = onboardingSrc.match(/\{\/\* PANTALLA 3: BIENVENIDA[\s\S]*?\*\/\}([\s\S]*?)\n\s*<\/div>\s*<\/main>/);
-  assert.ok(step3Match);
-  const s3 = step3Match[1];
-
-  assert.equal(s3.includes('¡Tu complejo ya es parte de Jogo!'), true);
-  assert.equal(s3.includes('¡Bienvenido!'), true);
-  assert.equal(
-    s3.includes('Acabás de dar un paso importante hacia una gestión más organizada y profesional'),
-    true
+  const step3Src = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'components', 'onboarding', 'FinalizeRegistrationStep.tsx'),
+    'utf8'
   );
-  assert.equal(s3.includes('Organizar reservas'), true);
-  assert.equal(s3.includes('Gestionar finanzas'), true);
-  assert.equal(s3.includes('Administrar clientes y equipo'), true);
-  assert.equal(s3.includes('Seguir la actividad del complejo'), true);
-  assert.equal(s3.includes('Siete días gratuitos'), true);
-  assert.equal(s3.includes('comenzará recién cuando completes tu alta'), true);
-  assert.equal(s3.includes('Continuar con Google'), true);
-  assert.equal(s3.includes('handleContinueWithGoogleClick'), true);
+  const registerSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'components', 'auth', 'EmailPasswordRegisterSection.tsx'),
+    'utf8'
+  );
+
+  assert.equal(onboardingSrc.includes('<FinalizeRegistrationStep'), true);
+  assert.equal(onboardingSrc.includes('handleContinueWithGoogleClick'), true);
+  assert.match(step3Src, /¡Un último paso\{' '\}\s*<br \/>\s*y un nuevo comienzo!/);
+  assert.equal(step3Src.includes('Nos alegra ser parte de lo que viene 🥹'), true);
+  assert.equal(step3Src.includes('variant="onboardingStep3"'), true);
+  assert.equal(step3Src.includes('Continuar con '), true);
+  assert.equal(step3Src.includes('Google'), true);
+  assert.equal(step3Src.includes('Términos y Condiciones'), true);
+  assert.equal(step3Src.includes('Políticas de Privacidad'), true);
+
+  assert.equal(registerSrc.includes('Correo electrónico*'), true);
+  assert.equal(registerSrc.includes('Escribí tu correo'), true);
+  assert.equal(registerSrc.includes('Contraseña*'), true);
+  assert.equal(registerSrc.includes('Ingresá tu contraseña'), true);
+  assert.equal(registerSrc.includes('Repetir contraseña*'), true);
+  assert.equal(registerSrc.includes('Confirmá tu contraseña'), true);
+  assert.equal(registerSrc.includes('Crear cuenta'), true);
 });
 
 test('6. Persistencia del borrador sobrevive recargas, redirecciones, cancelaciones y se limpia al completar', () => {
@@ -417,6 +439,5 @@ test('10. Staging mantiene gate estricto de staging_testers/{uid} con continuida
   assert.equal(accessDeniedSrc.includes("context={hasPendingOnboardingDraft ? 'onboarding' : 'access_denied'}"), true);
   assert.equal(accessDeniedSrc.includes('Falta habilitar tu UID en Jogo Test'), true);
   assert.equal(accessDeniedSrc.includes('Ya habilitaron mi UID'), true);
-  assert.equal(onboardingSrc.includes('placeholder="tu@correo.com"'), true);
-  assert.equal(onboardingSrc.includes('(Google o correo y contraseña)'), true);
+  assert.equal(onboardingSrc.includes('<PersonalDataStep'), true);
 });

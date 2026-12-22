@@ -70,6 +70,8 @@ function buildSeededDraft(overrides: Partial<OnboardingDraftState> = {}): Onboar
     timeZone: 'America/Argentina/Cordoba',
     tzAutoDetected: false,
     isManualAddressMode: true,
+    phone: '351 555-0000',
+    phoneCountryCode: 'AR',
     ownerName: 'Facundo Aguirre',
     ownerEmail: 'facundo@complejo.com',
     ownerPhone: '+54 9 351 600-1122',
@@ -477,6 +479,8 @@ test('5. Verificación en segunda pestaña: dos llamadas concurrentes con mismo 
     coordinates: null,
     locationSource: 'manual',
     timeZone: 'America/Argentina/Cordoba',
+    phone: '+54 351 555-0000',
+    phoneCountryCode: 'AR',
     ownerName: 'Facundo Aguirre',
     ownerEmail: 'facundo@complejo.com',
     ownerPhone: '+54 9 351 600-1122',
@@ -579,6 +583,8 @@ test('6. Reingreso después de completar: cuenta con selfServiceOnboardingConsum
     coordinates: null,
     locationSource: 'manual',
     timeZone: 'America/Argentina/Cordoba',
+    phone: '+54 351 555-0000',
+    phoneCountryCode: 'AR',
     ownerName: 'Facundo Aguirre',
     ownerEmail: 'facundo@complejo.com',
     ownerPhone: '+54 9 351 600-1122',
@@ -633,7 +639,7 @@ test('6. Reingreso después de completar: cuenta con selfServiceOnboardingConsum
   );
 });
 
-test('7. AccessDeniedView -> "Volver a editar mis datos": espera logout, conserva datos y vuelve al paso 2 (Staging y Producción)', async () => {
+test('7. AccessDeniedView -> "Volver a editar mis datos": espera logout, conserva datos y vuelve al paso 1 (Staging y Producción)', async () => {
   for (const isStagingEnv of [true, false]) {
     saveOnboardingDraft(
       buildSeededDraft({
@@ -687,7 +693,7 @@ test('7. AccessDeniedView -> "Volver a editar mis datos": espera logout, conserv
 
     const recovered = loadOnboardingDraft();
     assert.ok(recovered);
-    assert.equal(recovered.step, 2);
+    assert.equal(recovered.step, 1);
     assert.equal(recovered.name, 'Complejo Central Pádel');
     assert.equal(recovered.ownerEmail, 'facundo@complejo.com');
     assert.equal(recovered.authSubmissionState, 'idle');

@@ -15,9 +15,11 @@ interface EmailPasswordRegisterSectionProps {
   declaredEmail: string;
   ownerName: string;
   disabled?: boolean;
+  variant?: 'default' | 'onboardingStep3';
+  onSubModeChange?: (subMode: 'register' | 'existing_login' | 'forgot_password') => void;
   onSyncDeclaredEmail?: (email: string) => void;
   onEditOwnerData: () => void;
-  onBeforeCreateAccount: () => void;
+  onBeforeCreateAccount: () => boolean | void;
   onAuthRequestError?: (message?: string | null) => void;
   onRegisteredPendingVerification: (params: {
     user: FirebaseUser;
@@ -41,6 +43,8 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
   declaredEmail,
   ownerName,
   disabled = false,
+  variant = 'default',
+  onSubModeChange,
   onEditOwnerData,
   onBeforeCreateAccount,
   onAuthRequestError,
@@ -60,10 +64,16 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
   const [offerExistingLogin, setOfferExistingLogin] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const isOnboardingStep3 = variant === 'onboardingStep3';
+
   useEffect(() => {
     setEmail(declaredEmail);
     setFieldErrors((prev) => ({ ...prev, email: undefined }));
   }, [declaredEmail]);
+
+  useEffect(() => {
+    onSubModeChange?.(subMode);
+  }, [subMode, onSubModeChange]);
 
   const hasDeclaredEmailMismatch =
     Boolean(declaredEmail.trim()) &&
@@ -88,7 +98,9 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
       return;
     }
 
-    onBeforeCreateAccount();
+    if (onBeforeCreateAccount() === false) {
+      return;
+    }
     setIsSubmitting(true);
 
     try {
@@ -154,11 +166,228 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
             setSubMode('forgot_password');
           }}
           onSuccess={(signedInUser) => {
-            onBeforeCreateAccount();
+            if (onBeforeCreateAccount() === false) {
+              return;
+            }
             onSignedInExistingUser(signedInUser);
           }}
         />
       </div>
+    );
+  }
+
+  if (isOnboardingStep3) {
+    return (
+      <form
+        onSubmit={handleRegisterSubmit}
+        noValidate
+        className="w-full text-left space-y-[16px] font-['Source_Sans_3',system-ui,sans-serif]"
+      >
+        {submitError && (
+          <div
+            role="alert"
+            className="p-3 rounded-[10px] bg-red-50 border border-red-200 text-[12px] text-red-700 space-y-1.5"
+          >
+            <div className="flex items-start gap-2 font-medium">
+              <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+              <span>{submitError}</span>
+            </div>
+            {offerExistingLogin && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSubmitError(null);
+                  setSubMode('existing_login');
+                }}
+                className="text-[12px] font-bold text-[#019F3A] underline cursor-pointer"
+              >
+                Ingresar con mi contraseña existente
+              </button>
+            )}
+          </div>
+        )}
+
+        <div>
+          <label
+            htmlFor="onboarding-register-email"
+            className="block text-[12px] font-bold leading-[1.25] text-[#545454] mb-[7px]"
+            style={{ color: '#545454' }}
+          >
+            Correo electrónico*
+          </label>
+          <input
+            id="onboarding-register-email"
+            type="email"
+            inputMode="email"
+            autoComplete="email"
+            value={email}
+            onChange={(e) => {
+              setEmail(e.target.value);
+              if (fieldErrors.email) setFieldErrors((p) => ({ ...p, email: undefined }));
+              if (submitError) setSubmitError(null);
+            }}
+            placeholder="Escribí tu correo"
+            disabled={isSubmitting || disabled}
+            style={{ backgroundColor: '#F4F5F7', color: '#545454' }}
+            className={`w-full h-[50px] px-4 rounded-[10px] border bg-[#F4F5F7] text-[12px] font-normal text-[#545454] placeholder:text-[#A3A3A3] focus:outline-none transition-[border-color,box-shadow] disabled:opacity-60 disabled:cursor-not-allowed ${
+              fieldErrors.email
+                ? 'border-red-400 ring-2 ring-red-500/15'
+                : 'border-transparent focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20'
+            }`}
+          />
+          {fieldErrors.email && (
+            <div className="mt-1 space-y-1">
+              <p className="text-[12px] text-red-600 font-medium">{fieldErrors.email}</p>
+              {(hasDeclaredEmailMismatch || fieldErrors.email.includes('Mis datos')) && (
+                <button
+                  type="button"
+                  onClick={onEditOwnerData}
+                  className="text-[12px] font-bold text-[#019F3A] underline cursor-pointer"
+                >
+                  Editar correo en Mis datos
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div>
+          <label
+            htmlFor="onboarding-register-password"
+            className="block text-[12px] font-bold leading-[1.25] text-[#545454] mb-[7px]"
+            style={{ color: '#545454' }}
+          >
+            Contraseña*
+          </label>
+          <div className="relative">
+            <input
+              id="onboarding-register-password"
+              type={showPassword ? 'text' : 'password'}
+              autoComplete="new-password"
+              value={password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                if (fieldErrors.password) setFieldErrors((p) => ({ ...p, password: undefined }));
+                if (submitError) setSubmitError(null);
+              }}
+              placeholder="Ingresá tu contraseña"
+              disabled={isSubmitting || disabled}
+              style={{ backgroundColor: '#F4F5F7', color: '#545454' }}
+              className={`w-full h-[50px] pl-4 pr-12 rounded-[10px] border bg-[#F4F5F7] text-[12px] font-normal text-[#545454] placeholder:text-[#A3A3A3] focus:outline-none transition-[border-color,box-shadow] disabled:opacity-60 disabled:cursor-not-allowed ${
+                fieldErrors.password
+                  ? 'border-red-400 ring-2 ring-red-500/15'
+                  : 'border-transparent focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20'
+              }`}
+            />
+            <button
+              type="button"
+              data-onboarding-toggle="password"
+              aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+              onClick={() => setShowPassword((p) => !p)}
+              disabled={isSubmitting || disabled}
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center text-[#999494] hover:text-[#545454] transition-colors cursor-pointer disabled:opacity-60"
+            >
+              {showPassword ? <Eye className="w-[19px] h-[19px]" /> : <EyeOff className="w-[19px] h-[19px]" />}
+            </button>
+          </div>
+          {fieldErrors.password && (
+            <p className="text-[12px] text-red-600 mt-1 font-medium">{fieldErrors.password}</p>
+          )}
+        </div>
+
+        <div>
+          <label
+            htmlFor="onboarding-register-confirm-password"
+            className="block text-[12px] font-bold leading-[1.25] text-[#545454] mb-[7px]"
+            style={{ color: '#545454' }}
+          >
+            Repetir contraseña*
+          </label>
+          <div className="relative">
+            <input
+              id="onboarding-register-confirm-password"
+              type={showConfirmPassword ? 'text' : 'password'}
+              autoComplete="new-password"
+              value={confirmPassword}
+              onChange={(e) => {
+                setConfirmPassword(e.target.value);
+                if (fieldErrors.confirmPassword) {
+                  setFieldErrors((p) => ({ ...p, confirmPassword: undefined }));
+                }
+                if (submitError) setSubmitError(null);
+              }}
+              placeholder="Confirmá tu contraseña"
+              disabled={isSubmitting || disabled}
+              style={{ backgroundColor: '#F4F5F7', color: '#545454' }}
+              className={`w-full h-[50px] pl-4 pr-12 rounded-[10px] border bg-[#F4F5F7] text-[12px] font-normal text-[#545454] placeholder:text-[#A3A3A3] focus:outline-none transition-[border-color,box-shadow] disabled:opacity-60 disabled:cursor-not-allowed ${
+                fieldErrors.confirmPassword
+                  ? 'border-red-400 ring-2 ring-red-500/15'
+                  : 'border-transparent focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20'
+              }`}
+            />
+            <button
+              type="button"
+              data-onboarding-toggle="confirm-password"
+              aria-label={
+                showConfirmPassword
+                  ? 'Ocultar confirmación de contraseña'
+                  : 'Mostrar confirmación de contraseña'
+              }
+              onClick={() => setShowConfirmPassword((p) => !p)}
+              disabled={isSubmitting || disabled}
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full flex items-center justify-center text-[#999494] hover:text-[#545454] transition-colors cursor-pointer disabled:opacity-60"
+            >
+              {showConfirmPassword ? (
+                <Eye className="w-[19px] h-[19px]" />
+              ) : (
+                <EyeOff className="w-[19px] h-[19px]" />
+              )}
+            </button>
+          </div>
+          {fieldErrors.confirmPassword && (
+            <p className="text-[12px] text-red-600 mt-1 font-medium">
+              {fieldErrors.confirmPassword}
+            </p>
+          )}
+        </div>
+
+        <div className="pt-2">
+          <button
+            type="submit"
+            data-onboarding-submit="email-password"
+            disabled={isSubmitting || disabled}
+            style={{ backgroundColor: isSubmitting || disabled ? '#999494' : '#019F3A' }}
+            className={`w-full h-[clamp(48px,7dvh,54px)] rounded-[7px] text-white font-normal text-[clamp(18px,5vw,20px)] leading-none flex items-center justify-center gap-2 transition-[background-color,transform] ${
+              isSubmitting || disabled
+                ? 'cursor-not-allowed opacity-90'
+                : 'hover:!bg-[#018A33] active:scale-[0.99] cursor-pointer'
+            }`}
+          >
+            {isSubmitting ? (
+              <>
+                <Loader2 className="w-5 h-5 animate-spin shrink-0" />
+                <span>Creando cuenta...</span>
+              </>
+            ) : (
+              <span>Crear cuenta</span>
+            )}
+          </button>
+        </div>
+
+        <div className="text-center">
+          <button
+            type="button"
+            disabled={isSubmitting || disabled}
+            onClick={() => {
+              setSubmitError(null);
+              setSubMode('existing_login');
+            }}
+            className="text-[11px] font-normal text-[#999494] hover:text-[#019F3A] underline underline-offset-2 cursor-pointer disabled:opacity-60"
+          >
+            ¿Ya tenés cuenta con correo y contraseña? Ingresá acá
+          </button>
+        </div>
+      </form>
     );
   }
 

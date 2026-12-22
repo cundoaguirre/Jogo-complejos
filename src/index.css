@@ -72,3 +72,63 @@
     outline: none !important;
   }
 }
+
+@keyframes jogoEllipsisWave {
+  0%, 10% {
+    opacity: 0;
+    transform: translateY(0);
+  }
+  24% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+  42% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  62% {
+    opacity: 0.92;
+    transform: translateY(-1.2px);
+  }
+  78% {
+    opacity: 0.85;
+    transform: translateY(0);
+  }
+  92%, 100% {
+    opacity: 0;
+    transform: translateY(0);
+  }
+}
+
+.jogo-ellipsis-dot {
+  display: inline-block;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  color: inherit;
+  vertical-align: baseline;
+  will-change: opacity, transform;
+  animation: jogoEllipsisWave 1.95s ease-in-out infinite;
+}
+
+.jogo-ellipsis-dot-1 {
+  animation-delay: 0s;
+}
+
+.jogo-ellipsis-dot-2 {
+  animation-delay: 0.2s;
+}
+
+.jogo-ellipsis-dot-3 {
+  animation-delay: 0.4s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jogo-ellipsis-dot {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+}
+

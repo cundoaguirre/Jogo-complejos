@@ -582,25 +582,39 @@ test('6. Resolución geográfica mantiene timezone offline cuando Nominatim fall
     });
   };
 
+  saveOnboardingDraft({
+    version: 2,
+    step: 2,
+    complexSubStep: 'location',
+    name: '',
+    country: '',
+    countryCode: '',
+    province: '',
+    locality: '',
+    address: '',
+    coordinates: null,
+    locationSource: 'manual',
+    timeZone: 'America/Argentina/Buenos_Aires',
+    tzAutoDetected: false,
+    isManualAddressMode: false,
+    phone: '',
+    phoneCountryCode: 'CL',
+    phoneCountryManual: true,
+    ownerName: 'Juan Pérez',
+    ownerEmail: 'juan@club.com',
+    ownerPhone: '11 5555-6666',
+    ownerPhoneCountryCode: 'AR',
+    ownerPhoneCountryManual: true,
+    pendingGoogleAuthSubmit: false,
+    lastAuthError: null,
+    updatedAtMs: Date.now(),
+  });
+
   await renderOnboarding();
   assert.equal(gpsCalls, 0);
   assert.equal(resolveLocationCalls, 0);
 
-  // Elegir manualmente prefijo de Chile (+56) en el teléfono del complejo antes de usar GPS
-  const complexCountryTrigger = container.querySelector(
-    '[data-phone-country-trigger="true"]'
-  ) as HTMLButtonElement;
-  assert.ok(complexCountryTrigger);
-  await act(async () => {
-    complexCountryTrigger.click();
-  });
-  const chileOpt = container.querySelector('[data-phone-country-option="CL"]') as HTMLButtonElement;
-  assert.ok(chileOpt);
-  await act(async () => {
-    chileOpt.click();
-  });
-
-  // Pulsar «Usar mi ubicación actual» -> completa marcador, timezone y formulario (Uruguay) sin pisar elección manual CL
+  // Pulsar «Usar mi ubicación actual» -> completa campos y timezone (Uruguay) sin pisar elección manual CL ni teléfono personal AR
   const gpsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
     (b.textContent || '').includes('Usar mi ubicación actual')
   ) as HTMLButtonElement;
@@ -609,31 +623,25 @@ test('6. Resolución geográfica mantiene timezone offline cuando Nominatim fall
   await act(async () => {
     gpsBtn.click();
   });
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 40));
 
   assert.equal(gpsCalls, 1);
   assert.equal(resolveLocationCalls, 1);
-  assert.deepEqual(renderedMarkerCoords[renderedMarkerCoords.length - 1], {
-    lat: -34.9011,
-    lng: -56.1645,
-  });
-  assert.equal((container.querySelector('#onboarding-country') as HTMLInputElement).value, 'Uruguay');
-  assert.equal((container.querySelector('#onboarding-province') as HTMLInputElement).value, 'Montevideo');
-  assert.equal((container.querySelector('#onboarding-locality') as HTMLInputElement).value, 'Montevideo');
+  assert.match(container.querySelector('#onboarding-country')?.textContent || '', /Uruguay/);
+  assert.match(container.querySelector('#onboarding-province')?.textContent || '', /Montevideo/);
+  assert.match(container.querySelector('#onboarding-locality')?.textContent || '', /Montevideo/);
   assert.equal((container.querySelector('#onboarding-address') as HTMLInputElement).value, 'Av. 18 de Julio 1234');
-  assert.equal(
-    (container.querySelector('#onboarding-timezone') as HTMLSelectElement).value,
-    'America/Montevideo'
-  );
 
-  // El prefijo elegido manualmente (CL) se mantiene, mientras que el borrador guarda UY para ownerPhone (no manual)
+  // El prefijo elegido manualmente (CL) y el personal (AR) se mantienen intactos
   const draftAfterGps = loadOnboardingDraft();
   assert.equal(draftAfterGps?.country, 'Uruguay');
   assert.equal(draftAfterGps?.countryCode, 'UY');
+  assert.equal(draftAfterGps?.timeZone, 'America/Montevideo');
+  assert.equal(draftAfterGps?.tzAutoDetected, true);
   assert.equal(draftAfterGps?.phoneCountryCode, 'CL');
   assert.equal(draftAfterGps?.phoneCountryManual, true);
-  assert.equal(draftAfterGps?.ownerPhoneCountryCode, 'UY');
-  assert.equal(draftAfterGps?.ownerPhoneCountryManual, false);
+  assert.equal(draftAfterGps?.ownerPhoneCountryCode, 'AR');
+  assert.equal(draftAfterGps?.ownerPhoneCountryManual, true);
   assert.deepEqual(draftAfterGps?.coordinates, { lat: -34.9011, lng: -56.1645 });
 
   // Si vuelve a fallar el GPS después de tener coordenadas válidas, NO borra las coordenadas existentes
@@ -680,10 +688,7 @@ test('6. Resolución geográfica mantiene timezone offline cuando Nominatim fall
   });
   await new Promise((r) => setTimeout(r, 20));
 
-  assert.equal(
-    (container.querySelector('#onboarding-timezone') as HTMLSelectElement).value,
-    'America/Argentina/Cordoba'
-  );
+  assert.equal(loadOnboardingDraft()?.timeZone, 'America/Argentina/Cordoba');
   assert.deepEqual(loadOnboardingDraft()?.coordinates, { lat: -31.4201, lng: -64.1888 });
   assert.match(container.textContent || '', /Sin respuesta del servicio de direcciones/);
 
@@ -701,7 +706,12 @@ test('6. Resolución geográfica mantiene timezone offline cuando Nominatim fall
     callsBeforeRestore.loc,
     'Restaurar borrador no debe duplicar geocodificación inversa'
   );
-  assert.deepEqual(renderedMarkerCoords[renderedMarkerCoords.length - 1], {
+  assert.equal(
+    container.querySelector('[data-testid="stub-map"]'),
+    null,
+    'Pantalla 2A no debe renderizar mapa permanente'
+  );
+  assert.deepEqual(loadOnboardingDraft()?.coordinates, {
     lat: -31.4201,
     lng: -64.1888,
   });

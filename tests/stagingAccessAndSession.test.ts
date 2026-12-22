@@ -283,10 +283,8 @@ test('7. Identidad visual y aislamiento respecto a Producción permanecen intact
   // El logo de Staging debe renderizarse limpio sin etiquetas "Jogo Test" ni "Staging" adheridas
   const landingSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'components', 'LandingAuthView.tsx'), 'utf8');
   assert.equal(landingSrc.includes('alt="Jogo"'), true);
-  const landingWhiteCardMatch = landingSrc.match(/loginLogoHasWhiteCard\s*\?\s*\(([\s\S]*?)\)\s*:\s*\(/);
-  assert.ok(landingWhiteCardMatch, 'Debe existir el bloque condicional de logo con tarjeta blanca');
-  assert.equal(landingWhiteCardMatch[1].includes('APP_BRANDING.appName'), false);
-  assert.equal(landingWhiteCardMatch[1].includes('Jogo Test'), false);
+  assert.equal(landingSrc.includes('APP_BRANDING.appName'), false);
+  assert.equal(landingSrc.includes('Jogo Test'), false);
 
   const accessDeniedSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'components', 'AccessDeniedView.tsx'), 'utf8');
   const accessHeaderMatch = accessDeniedSrc.match(/<header[\s\S]*?<\/header>/);

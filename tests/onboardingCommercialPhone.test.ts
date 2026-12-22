@@ -269,44 +269,8 @@ test('1, 2, 3, 4 y 5. Complejo AR sugiere +54 en ambos teléfonos, cambios manua
     );
   });
 
-  // Completar Paso 1 con complejo ubicado en Argentina
-  await act(async () => {
-    setNativeInputValue(
-      container.querySelector('#onboarding-complex-name') as HTMLInputElement,
-      'Complejo Sur AR'
-    );
-    setNativeInputValue(
-      container.querySelector('#onboarding-country') as HTMLInputElement,
-      'Argentina'
-    );
-    setNativeInputValue(
-      container.querySelector('#onboarding-province') as HTMLInputElement,
-      'Buenos Aires'
-    );
-    setNativeInputValue(
-      container.querySelector('#onboarding-locality') as HTMLInputElement,
-      'La Plata'
-    );
-    setNativeInputValue(
-      container.querySelector('#onboarding-address') as HTMLInputElement,
-      'Calle 50 nro 420'
-    );
-  });
-
-  // 1. Complejo en Argentina -> Paso 1 sugiere +54 para teléfono comercial
-  assert.match(getPhoneTriggerText('#onboarding-complex-phone'), /\+54/);
-
-  // Pasar primero a Paso 2 para comprobar que ambos teléfonos inicialmente sugieren +54
-  await act(async () => {
-    getButtonByText('Continuar')!.click();
-  });
-  assert.match(
-    getPhoneTriggerText('#onboarding-owner-phone'),
-    /\+54/,
-    'Paso 2 debe iniciar sugiriendo +54 desde el complejo en Argentina'
-  );
-
-  // 3. Cambio manual del prefijo del teléfono personal a España (+34)
+  // Paso 1 — Datos personales del propietario (prefijo manual +34 España)
+  assert.ok(container.querySelector('#onboarding-owner-name'));
   await selectPhoneCountryInWrapper('#onboarding-owner-phone', 'ES');
   assert.match(getPhoneTriggerText('#onboarding-owner-phone'), /\+34/);
   await act(async () => {
@@ -324,14 +288,66 @@ test('1, 2, 3, 4 y 5. Complejo AR sugiere +54 en ambos teléfonos, cambios manua
     );
   });
 
-  // Volver al Paso 1 y cambiar manualmente el teléfono comercial a EE.UU. (+1)
   await act(async () => {
-    getButtonByText('Atrás')!.click();
+    getButtonByText('Avanzar')!.click();
   });
-  // Verificar que el teléfono comercial todavía sugería +54 antes del cambio manual
-  assert.match(getPhoneTriggerText('#onboarding-complex-phone'), /\+54/);
+  await new Promise((r) => setTimeout(r, 30));
 
-  // 2. Cambio manual del prefijo comercial a +1 (US)
+  // Helper para elegir en GeoSearchSelect (filtra usando el buscador cuando corresponde)
+  const pickGeo = async (testId: string, optionValue: string, searchQuery?: string) => {
+    const btn = container.querySelector(`[data-geo-select="${testId}"]`) as HTMLButtonElement;
+    assert.ok(btn, `Debe existir GeoSearchSelect ${testId}`);
+    await act(async () => {
+      btn.click();
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const query = searchQuery ?? (testId === 'city' ? optionValue : '');
+    if (query) {
+      const searchInput = container.querySelector(
+        `[data-geo-select-search="${testId}"]`
+      ) as HTMLInputElement | null;
+      if (searchInput) {
+        await act(async () => {
+          setNativeInputValue(searchInput, query);
+        });
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    }
+    const opt = container.querySelector(
+      `[data-geo-select-option="${optionValue}"]`
+    ) as HTMLButtonElement;
+    assert.ok(opt, `Debe existir opción ${optionValue} en ${testId}`);
+    await act(async () => {
+      opt.click();
+    });
+    await new Promise((r) => setTimeout(r, 40));
+  };
+
+  // Paso 2A — Ubicación en Argentina
+  await pickGeo('country', 'AR');
+  await pickGeo('province', 'Buenos Aires');
+  await pickGeo('city', 'La Plata');
+  await act(async () => {
+    setNativeInputValue(
+      container.querySelector('#onboarding-address') as HTMLInputElement,
+      'Calle 50 nro 420'
+    );
+  });
+
+  await act(async () => {
+    getButtonByText('Continuar')!.click();
+  });
+
+  // Paso 2B — Nombre y teléfono del complejo (sugiere +54 desde Argentina)
+  assert.match(getPhoneTriggerText('#onboarding-complex-phone'), /\+54/);
+  await act(async () => {
+    setNativeInputValue(
+      container.querySelector('#onboarding-complex-name') as HTMLInputElement,
+      'Complejo Sur AR'
+    );
+  });
+
+  // Cambio manual del prefijo comercial a +1 (US)
   await selectPhoneCountryInWrapper('#onboarding-complex-phone', 'US');
   assert.match(getPhoneTriggerText('#onboarding-complex-phone'), /\+1/);
   await act(async () => {
@@ -341,39 +357,34 @@ test('1, 2, 3, 4 y 5. Complejo AR sugiere +54 en ambos teléfonos, cambios manua
     );
   });
 
-  // 5. Cambiar el país del complejo posteriormente (Argentina -> Uruguay) NO debe sobrescribir +1 ni +34
+  // Volver a 2A, cambiar país a Uruguay y regresar a AR -> no sobrescribe +1 ni +34
+  await act(async () => {
+    (container.querySelector('[data-onboarding-action="back"]') as HTMLButtonElement)!.click();
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  await pickGeo('country', 'UY');
+  await pickGeo('country', 'AR');
+  await pickGeo('province', 'Buenos Aires');
+  await pickGeo('city', 'La Plata');
   await act(async () => {
     setNativeInputValue(
-      container.querySelector('#onboarding-country') as HTMLInputElement,
-      'Uruguay'
+      container.querySelector('#onboarding-address') as HTMLInputElement,
+      'Calle 50 nro 420'
     );
   });
+  await act(async () => {
+    getButtonByText('Continuar')!.click();
+  });
+
   assert.match(
     getPhoneTriggerText('#onboarding-complex-phone'),
     /\+1/,
     'El prefijo manual comercial (+1) no debe ser sobrescrito al cambiar país del complejo'
   );
 
-  // Volver el país a Argentina para probar exactamente el trío AR / +1 / +34 y revisar Paso 2
-  await act(async () => {
-    setNativeInputValue(
-      container.querySelector('#onboarding-country') as HTMLInputElement,
-      'Argentina'
-    );
-  });
-
-  await act(async () => {
-    getButtonByText('Continuar')!.click();
-  });
-  assert.match(
-    getPhoneTriggerText('#onboarding-owner-phone'),
-    /\+34/,
-    'El prefijo manual personal (+34) debe mantenerse intacto tras cambiar país en Paso 1'
-  );
-
   // Avanzar al Paso 3 y finalizar alta
   await act(async () => {
-    getButtonByText('Continuar')!.click();
+    getButtonByText('Avanzar')!.click();
   });
   const googleBtn = container.querySelector('[data-onboarding-submit="google"]') as HTMLButtonElement;
   assert.ok(googleBtn);
@@ -384,7 +395,7 @@ test('1, 2, 3, 4 y 5. Complejo AR sugiere +54 en ambos teléfonos, cambios manua
   assert.equal(createdRecords.length, 1);
   const { input, resultComplex, resultColab, resultMember } = createdRecords[0];
 
-  // 4. Independencia exacta de los tres datos y persistencia E.164 independiente
+  // Independencia exacta de los tres datos y persistencia E.164 independiente
   assert.equal(input.country, 'Argentina');
   assert.equal(input.countryCode, 'AR');
   assert.equal(resultComplex.country, 'Argentina');
@@ -397,10 +408,11 @@ test('1, 2, 3, 4 y 5. Complejo AR sugiere +54 en ambos teléfonos, cambios manua
   assert.equal('managerPhone' in resultComplex, false);
 });
 
-test('5b. Si uno de los dos teléfonos NO fue editado manualmente, cambiar país del complejo SÍ actualiza su sugerencia sin tocar el editado manualmente', async () => {
+test('5b. Si el teléfono comercial NO fue editado manualmente, cambiar país del complejo actualiza su sugerencia sin sobrescribir el teléfono personal del propietario', async () => {
   saveOnboardingDraft({
     version: 2,
-    step: 1,
+    step: 2,
+    complexSubStep: 'location',
     name: 'Club Híbrido',
     country: 'Argentina',
     countryCode: 'AR',
@@ -412,14 +424,14 @@ test('5b. Si uno de los dos teléfonos NO fue editado manualmente, cambiar país
     timeZone: 'America/Argentina/Buenos_Aires',
     tzAutoDetected: false,
     isManualAddressMode: true,
-    phone: '415 555 2671',
-    phoneCountryCode: 'US',
-    phoneCountryManual: true,
+    phone: '',
+    phoneCountryCode: 'AR',
+    phoneCountryManual: false,
     ownerName: 'Ana Ruiz',
     ownerEmail: 'ana@club.com',
-    ownerPhone: '',
-    ownerPhoneCountryCode: 'AR',
-    ownerPhoneCountryManual: false,
+    ownerPhone: '11 5555-6666',
+    ownerPhoneCountryCode: 'ES',
+    ownerPhoneCountryManual: true,
     pendingGoogleAuthSubmit: false,
     lastAuthError: null,
     updatedAtMs: Date.now(),
@@ -437,40 +449,65 @@ test('5b. Si uno de los dos teléfonos NO fue editado manualmente, cambiar país
       })
     );
   });
+  await new Promise((r) => setTimeout(r, 30));
 
-  // Cambiar país del complejo a Uruguay sin haber editado manualmente ownerPhone
+  // Cambiar país del complejo a Uruguay
+  const countryBtn = container.querySelector('[data-geo-select="country"]') as HTMLButtonElement;
+  await act(async () => {
+    countryBtn.click();
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const uyOpt = container.querySelector('[data-geo-select-option="UY"]') as HTMLButtonElement;
+  assert.ok(uyOpt);
+  await act(async () => {
+    uyOpt.click();
+  });
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Completar departamento/ciudad/dirección de Uruguay para pasar a 2B
+  const provBtn = container.querySelector('[data-geo-select="province"]') as HTMLButtonElement;
+  await act(async () => {
+    provBtn.click();
+  });
+  const mvdProv = container.querySelector('[data-geo-select-option="Montevideo"]') as HTMLButtonElement;
+  assert.ok(mvdProv);
+  await act(async () => {
+    mvdProv.click();
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  const cityBtn = container.querySelector('[data-geo-select="city"]') as HTMLButtonElement;
+  await act(async () => {
+    cityBtn.click();
+  });
+  const mvdCity = container.querySelector('[data-geo-select-option="Montevideo"]') as HTMLButtonElement;
+  assert.ok(mvdCity);
+  await act(async () => {
+    mvdCity.click();
+  });
   await act(async () => {
     setNativeInputValue(
-      container.querySelector('#onboarding-country') as HTMLInputElement,
-      'Uruguay'
+      container.querySelector('#onboarding-address') as HTMLInputElement,
+      'Av. Brasil 100'
     );
   });
-
-  assert.match(getPhoneTriggerText('#onboarding-complex-phone'), /\+1/, 'Comercial manual sigue en +1');
-
   await act(async () => {
     getButtonByText('Continuar')!.click();
   });
 
+  // Comercial sin elección manual sugiere +598 (Uruguay), mientras personal mantiene +34 (España)
   assert.match(
-    getPhoneTriggerText('#onboarding-owner-phone'),
+    getPhoneTriggerText('#onboarding-complex-phone'),
     /\+598/,
-    'Owner personal sin selección manual debe actualizar su sugerencia a +598 (Uruguay)'
+    'Teléfono comercial sin elección manual debe sugerir +598 (Uruguay)'
   );
   const persistedDraft = sanitizeOnboardingDraft(loadOnboardingDraft());
-  assert.equal(persistedDraft?.phoneCountryCode, 'US');
-  assert.equal(persistedDraft?.phoneCountryManual, true);
-  assert.equal(persistedDraft?.ownerPhoneCountryCode, 'UY');
-  assert.equal(persistedDraft?.ownerPhoneCountryManual, false);
+  assert.equal(persistedDraft?.phoneCountryCode, 'UY');
+  assert.equal(persistedDraft?.phoneCountryManual, false);
+  assert.equal(persistedDraft?.ownerPhoneCountryCode, 'ES');
+  assert.equal(persistedDraft?.ownerPhoneCountryManual, true);
 });
 
-test('6 & 9. Registro sin teléfono comercial omite complejos/{complexId}.phone, no usa ownerPhone como fallback y no escribe ownerPhone ni managerPhone en Staging', async () => {
-  const { store, firestore } = makeInMemoryFirestore();
-  const user = makeMockUser({
-    uid: 'uid-no-commercial-phone',
-    email: 'sin.comercial@club.com',
-  });
-
+test('6 & 9. Registro sin teléfono comercial es rechazado en Staging y Producción, y nunca cae en fallback desde ownerPhone', async () => {
   const step1Errors = validateComplexOnboardingStep1({
     name: 'Club Sin Tel Comercial',
     country: 'Argentina',
@@ -484,43 +521,58 @@ test('6 & 9. Registro sin teléfono comercial omite complejos/{complexId}.phone,
     phone: '',
     phoneCountryCode: 'AR',
   });
-  assert.deepEqual(step1Errors, {}, 'El teléfono comercial vacío NO debe bloquear el Paso 1');
+  assert.ok(step1Errors.phone, 'El teléfono comercial vacío debe bloquear la validación de cierre');
 
-  const res = await createSelfServiceComplexOnboarding(
-    user,
-    {
-      name: 'Club Sin Tel Comercial',
-      country: 'Argentina',
-      countryCode: 'AR',
-      province: 'Córdoba',
-      locality: 'Córdoba',
-      address: 'Bv. Chacabuco 500',
-      coordinates: null,
-      locationSource: 'manual',
-      timeZone: 'America/Argentina/Cordoba',
-      phone: '',
-      phoneCountryCode: 'AR',
-      ownerName: 'Lucas Díaz',
-      ownerEmail: 'sin.comercial@club.com',
-      ownerPhone: '351 600-1122',
-      ownerPhoneCountryCode: 'AR',
-    },
-    'staging',
-    'google',
-    {
-      operationId: 'op-no-commercial-1',
-      resolveServerNowMs: async () => Date.UTC(2026, 11, 17, 15, 0, 0),
-      firestore,
-    }
-  );
+  const inputSinComercial = {
+    name: 'Club Sin Tel Comercial',
+    country: 'Argentina',
+    countryCode: 'AR',
+    province: 'Córdoba',
+    locality: 'Córdoba',
+    address: 'Bv. Chacabuco 500',
+    coordinates: null,
+    locationSource: 'manual' as const,
+    timeZone: 'America/Argentina/Cordoba',
+    phone: '   ',
+    phoneCountryCode: 'AR',
+    ownerName: 'Lucas Díaz',
+    ownerEmail: 'sin.comercial@club.com',
+    ownerPhone: '351 600-1122',
+    ownerPhoneCountryCode: 'AR',
+  };
 
-  const complexDoc = store.get(`complejos/${res.complexId}`)!;
-  const colabDoc = store.get(`collaborators/${user.uid}`)!;
+  for (const env of ['staging', 'production'] as const) {
+    const { store, firestore } = makeInMemoryFirestore();
+    const user = makeMockUser({
+      uid: `uid-no-commercial-${env}`,
+      email: 'sin.comercial@club.com',
+    });
 
-  assert.equal('phone' in complexDoc, false, 'complejos/{id}.phone no debe existir ni caer en fallback desde ownerPhone');
-  assert.equal('ownerPhone' in complexDoc, false, 'Staging no debe escribir ownerPhone');
-  assert.equal('managerPhone' in complexDoc, false, 'Staging no debe escribir managerPhone');
-  assert.equal(colabDoc.phone, '+543516001122');
+    await assert.rejects(
+      () =>
+        createSelfServiceComplexOnboarding(user, inputSinComercial, env, 'google', {
+          operationId: `op-no-commercial-${env}`,
+          resolveServerNowMs: async () => Date.UTC(2026, 11, 17, 15, 0, 0),
+          firestore,
+        }),
+      /teléfono del complejo/i,
+      `Debe rechazar el registro sin teléfono comercial en ${env}`
+    );
+    assert.equal(store.size, 0, `No debe escribir documentos en Firestore en ${env}`);
+
+    const directPayload = buildSelfServiceComplexPayloads({
+      complexId: `comp-direct-${env}`,
+      user,
+      input: inputSinComercial,
+      environment: env,
+      nowMs: Date.UTC(2026, 11, 17, 15, 0, 0),
+    });
+    assert.equal(
+      'phone' in directPayload.complexPayload,
+      false,
+      `buildSelfServiceComplexPayloads no debe sustituir phone con ownerPhone en ${env}`
+    );
+  }
 });
 
 test('7. Validación de formato E.164 en ambos teléfonos (comercial inválido bloquea Paso 1, válidos normalizan independientemente)', async () => {
@@ -560,7 +612,35 @@ test('7. Validación de formato E.164 en ambos teléfonos (comercial inválido b
   assert.ok(fullInvalidBoth.phone);
   assert.ok(fullInvalidBoth.ownerPhone);
 
-  // En UI Paso 1: ingresar teléfono comercial inválido bloquea avance al Paso 2
+  // En UI Paso 2B: ingresar teléfono comercial inválido bloquea avance al Paso 3
+  saveOnboardingDraft({
+    version: 2,
+    step: 2,
+    complexSubStep: 'details',
+    name: 'Complejo Val',
+    country: 'Argentina',
+    countryCode: 'AR',
+    province: 'Buenos Aires',
+    locality: 'CABA',
+    address: 'Av. Callao 1200',
+    coordinates: null,
+    locationSource: 'manual',
+    timeZone: 'America/Argentina/Buenos_Aires',
+    tzAutoDetected: false,
+    isManualAddressMode: false,
+    phone: '',
+    phoneCountryCode: 'AR',
+    phoneCountryManual: false,
+    ownerName: 'Lucas Díaz',
+    ownerEmail: 'lucas@club.com',
+    ownerPhone: '11 5555-6666',
+    ownerPhoneCountryCode: 'AR',
+    ownerPhoneCountryManual: true,
+    pendingGoogleAuthSubmit: false,
+    lastAuthError: null,
+    updatedAtMs: Date.now(),
+  });
+
   await act(async () => {
     root!.render(
       React.createElement(OnboardingComplexView, {
@@ -575,25 +655,15 @@ test('7. Validación de formato E.164 en ambos teléfonos (comercial inválido b
   });
 
   await act(async () => {
-    setNativeInputValue(container.querySelector('#onboarding-complex-name') as HTMLInputElement, 'Complejo Val');
-    setNativeInputValue(container.querySelector('#onboarding-country') as HTMLInputElement, 'Argentina');
-    setNativeInputValue(container.querySelector('#onboarding-province') as HTMLInputElement, 'Buenos Aires');
-    setNativeInputValue(container.querySelector('#onboarding-locality') as HTMLInputElement, 'CABA');
-    setNativeInputValue(container.querySelector('#onboarding-address') as HTMLInputElement, 'Av. Callao 1200');
     setNativeInputValue(container.querySelector('#onboarding-complex-phone') as HTMLInputElement, '1234');
   });
 
-  await act(async () => {
-    getButtonByText('Continuar')!.click();
-  });
+  const advanceBtn = getButtonByText('Avanzar')!;
+  assert.equal(advanceBtn.disabled, true, 'No debe habilitar Avanzar si el teléfono comercial es inválido');
+  assert.ok(container.querySelector('#onboarding-complex-phone'));
+  assert.equal(container.querySelector('[data-onboarding-submit="google"]'), null);
 
-  assert.ok(
-    container.querySelector('#onboarding-complex-phone'),
-    'No debe avanzar al Paso 2 si el teléfono comercial es inválido'
-  );
-  assert.equal(container.querySelector('#onboarding-owner-phone'), null);
-
-  // Corregir a válido con prefijo independiente -> avanza al Paso 2
+  // Corregir a válido con prefijo independiente -> avanza al Paso 3
   await selectPhoneCountryInWrapper('#onboarding-complex-phone', 'US');
   await act(async () => {
     setNativeInputValue(
@@ -601,12 +671,13 @@ test('7. Validación de formato E.164 en ambos teléfonos (comercial inválido b
       '415 555 2671'
     );
   });
+  assert.equal(getButtonByText('Avanzar')!.disabled, false);
   await act(async () => {
-    getButtonByText('Continuar')!.click();
+    getButtonByText('Avanzar')!.click();
   });
   assert.ok(
-    container.querySelector('#onboarding-owner-phone'),
-    'Con teléfono comercial válido debe avanzar al Paso 2'
+    container.querySelector('[data-onboarding-submit="google"]'),
+    'Con teléfono comercial válido debe avanzar al Paso 3'
   );
 });
 
@@ -653,4 +724,203 @@ test('8 & 9. Compatibilidad completa con transacción atómica (complejos, membe
   assert.equal(built.collaboratorBase.activeComplexId, 'comp-ar-us-es');
   assert.equal(built.collaboratorBase.selfServiceOnboardingConsumed, true);
   assert.equal(built.collaboratorBase.selfServiceComplexId, 'comp-ar-us-es');
+});
+
+test('10. Paso 3 redirige al Paso 2B conservando datos ante teléfono comercial vacío o inválido (Google y correo/contraseña) y guarda consistente en Prod/Staging si es válido', async () => {
+  for (const scenario of [
+    { label: 'vacío', phone: '' },
+    { label: 'inválido', phone: '1234' },
+  ]) {
+    for (const submitSelector of ['[data-onboarding-submit="google"]']) {
+      let createCalls = 0;
+      let googleAuthCalls = 0;
+      saveOnboardingDraft({
+        version: 2,
+        step: 3,
+        complexSubStep: 'details',
+        name: 'Complejo Guard',
+        country: 'Argentina',
+        countryCode: 'AR',
+        province: 'Buenos Aires',
+        locality: 'La Plata',
+        address: 'Calle 50 420',
+        coordinates: null,
+        locationSource: 'manual',
+        timeZone: 'America/Argentina/Buenos_Aires',
+        tzAutoDetected: false,
+        isManualAddressMode: false,
+        phone: scenario.phone,
+        phoneCountryCode: 'US',
+        phoneCountryManual: true,
+        ownerName: 'Lucas Díaz',
+        ownerEmail: 'lucas@club.com',
+        ownerPhone: '612 34 56 78',
+        ownerPhoneCountryCode: 'ES',
+        ownerPhoneCountryManual: true,
+        pendingGoogleAuthSubmit: false,
+        lastAuthError: null,
+        updatedAtMs: Date.now(),
+      });
+
+      await act(async () => {
+        root!.render(
+          React.createElement(OnboardingComplexView, {
+            key: `${scenario.label}-${submitSelector}`,
+            user: null,
+            environment: 'production',
+            onAuthenticateWithGoogle: async () => {
+              googleAuthCalls += 1;
+              return null;
+            },
+            onLogout: async () => {},
+            onCancel: () => {},
+            onSuccess: () => {},
+            createComplexFn: async () => {
+              createCalls += 1;
+              throw new Error('No debía intentar crear el complejo');
+            },
+          })
+        );
+      });
+
+      const btn = container.querySelector(submitSelector) as HTMLButtonElement;
+      assert.ok(btn, `Debe existir botón ${submitSelector}`);
+      await act(async () => {
+        btn.click();
+      });
+
+      assert.equal(googleAuthCalls, 0, `No debe iniciar Google Auth con teléfono ${scenario.label}`);
+      assert.equal(createCalls, 0, `No debe crear complejo con teléfono ${scenario.label}`);
+      assert.ok(
+        container.querySelector('#onboarding-complex-phone'),
+        `Debe volver al Paso 2B ante teléfono comercial ${scenario.label} en ${submitSelector}`
+      );
+      assert.equal(
+        (container.querySelector('#onboarding-complex-name') as HTMLInputElement).value,
+        'Complejo Guard'
+      );
+      assert.equal(
+        (container.querySelector('#onboarding-complex-phone') as HTMLInputElement).value,
+        scenario.phone
+      );
+      const draftAfter = loadOnboardingDraft();
+      assert.equal(draftAfter?.ownerName, 'Lucas Díaz');
+      assert.equal(draftAfter?.ownerEmail, 'lucas@club.com');
+      assert.equal(draftAfter?.ownerPhoneCountryCode, 'ES');
+      assert.equal(draftAfter?.phoneCountryCode, 'US');
+    }
+
+    // También si el formulario email/password ya estaba abierto (ej. tras recarga)
+    let emailRegisterCalls = 0;
+    saveOnboardingDraft({
+      version: 2,
+      step: 3,
+      complexSubStep: 'details',
+      name: 'Complejo Guard Email',
+      country: 'Argentina',
+      countryCode: 'AR',
+      province: 'Buenos Aires',
+      locality: 'La Plata',
+      address: 'Calle 50 420',
+      coordinates: null,
+      locationSource: 'manual',
+      timeZone: 'America/Argentina/Buenos_Aires',
+      tzAutoDetected: false,
+      isManualAddressMode: false,
+      phone: scenario.phone,
+      phoneCountryCode: 'US',
+      phoneCountryManual: true,
+      ownerName: 'Lucas Díaz',
+      ownerEmail: 'lucas@club.com',
+      ownerPhone: '612 34 56 78',
+      ownerPhoneCountryCode: 'ES',
+      ownerPhoneCountryManual: true,
+      pendingGoogleAuthSubmit: false,
+      authMethod: 'email_password',
+      authSubmissionState: 'idle',
+      lastAuthError: null,
+      updatedAtMs: Date.now(),
+    });
+
+    await act(async () => {
+      root!.render(
+        React.createElement(OnboardingComplexView, {
+          key: `email-open-${scenario.label}`,
+          user: null,
+          environment: 'staging',
+          onAuthenticateWithGoogle: async () => null,
+          onLogout: async () => {},
+          onCancel: () => {},
+          onSuccess: () => {},
+          registerWithEmailFn: async () => {
+            emailRegisterCalls += 1;
+            throw new Error('No debía crear la cuenta sin teléfono comercial válido');
+          },
+        })
+      );
+    });
+
+    const pwdInputs = container.querySelectorAll('input[type="password"]');
+    assert.equal(pwdInputs.length, 2, 'Debe mostrar el formulario de registro por correo');
+    await act(async () => {
+      setNativeInputValue(pwdInputs[0] as HTMLInputElement, 'Segura1234!');
+      setNativeInputValue(pwdInputs[1] as HTMLInputElement, 'Segura1234!');
+    });
+    const form = container.querySelector('form') as HTMLFormElement;
+    await act(async () => {
+      form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    });
+    assert.equal(emailRegisterCalls, 0, `No debe crear cuenta email/password con teléfono ${scenario.label}`);
+    assert.ok(
+      container.querySelector('#onboarding-complex-phone'),
+      `Debe regresar al Paso 2B al enviar email/password con teléfono ${scenario.label}`
+    );
+    assert.equal(
+      (container.querySelector('#onboarding-complex-name') as HTMLInputElement).value,
+      'Complejo Guard Email'
+    );
+  }
+
+  // Registro válido consistente entre Staging y Producción preservando prefijo internacional e independencia
+  for (const env of ['staging', 'production'] as const) {
+    const { store, firestore } = makeInMemoryFirestore();
+    const user = makeMockUser({ uid: `uid-consistent-${env}`, email: 'owner@club.com' });
+    const res = await createSelfServiceComplexOnboarding(
+      user,
+      {
+        name: 'Complejo Válido',
+        country: 'Argentina',
+        countryCode: 'AR',
+        province: 'Córdoba',
+        locality: 'Córdoba',
+        address: 'Av. Colón 1000',
+        coordinates: null,
+        locationSource: 'manual',
+        timeZone: 'America/Argentina/Cordoba',
+        phone: '415 555 2671',
+        phoneCountryCode: 'US',
+        ownerName: 'Camila Vera',
+        ownerEmail: 'owner@club.com',
+        ownerPhone: '612 34 56 78',
+        ownerPhoneCountryCode: 'ES',
+      },
+      env,
+      'email_password',
+      {
+        operationId: `op-consistent-${env}`,
+        resolveServerNowMs: async () => Date.UTC(2026, 11, 17, 15, 0, 0),
+        firestore,
+      }
+    );
+
+    const compDoc = store.get(`complejos/${res.complexId}`)!;
+    const colabDoc = store.get(`collaborators/${user.uid}`)!;
+    assert.equal(compDoc.phone, '+14155552671', `Debe persistir E.164 comercial en ${env}`);
+    if (env === 'production') {
+      assert.equal(compDoc.ownerPhone, '+34612345678');
+    } else {
+      assert.equal('ownerPhone' in compDoc, false);
+      assert.equal(colabDoc.phone, '+34612345678');
+    }
+  }
 });

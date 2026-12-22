@@ -66,6 +66,7 @@ export interface CreateSelfServiceComplexResult {
   complexName: string;
   timeZone: string;
   trialEndsAtMs: number;
+  ownerName?: string;
   alreadyCompleted?: boolean;
 }
 
@@ -98,7 +99,7 @@ export function isValidPhoneFormat(
  * Formulario 1 — Mi complejo:
  * Nombre del complejo, País, Provincia/Estado/Departamento, Ciudad/Localidad,
  * Ubicación exacta (dirección + coordenadas/mapa opcional), zona horaria IANA validada
- * y teléfono comercial del complejo (opcional).
+ * y teléfono comercial del complejo (obligatorio).
  */
 export function resolveOnboardingComplexCountryCode(params: {
   countryCode?: string;
@@ -143,7 +144,9 @@ export function validateComplexOnboardingStep1(
     errors.timeZone = 'Seleccioná una zona horaria IANA válida.';
   }
   const commercialPhone = String(input.phone || '').trim();
-  if (commercialPhone) {
+  if (!commercialPhone) {
+    errors.phone = 'Ingresá el teléfono del complejo.';
+  } else {
     const commercialValidation = validateStructuredPhoneInput({
       rawInput: commercialPhone,
       countryCode: input.phoneCountryCode,
@@ -156,7 +159,7 @@ export function validateComplexOnboardingStep1(
     if (!commercialValidation.isValid) {
       errors.phone =
         commercialValidation.errorMessage ||
-        'Ingresá un teléfono comercial válido o dejá el campo vacío.';
+        'Ingresá un teléfono comercial válido.';
     }
   }
   return errors;
@@ -424,10 +427,8 @@ export function buildSelfServiceComplexPayloads(params: {
       })
     : null;
   const cleanCommercialPhone = explicitCommercialPhone
-    ? toE164Phone(explicitCommercialPhone, resolvedCommercialPhoneCountry) || explicitCommercialPhone
-    : environment === 'production'
-      ? cleanOwnerPhone
-      : '';
+    ? toE164Phone(explicitCommercialPhone, resolvedCommercialPhoneCountry) || ''
+    : '';
   const cleanOwnerName =
     input.ownerName.trim() || user.displayName?.trim() || cleanOwnerEmail.split('@')[0] || 'Propietario';
   const ownerNameParts = splitPersonDisplayName(cleanOwnerName);
@@ -622,6 +623,7 @@ export async function createSelfServiceComplexOnboarding(
     complexName: input.name.trim(),
     timeZone: input.timeZone,
     trialEndsAtMs: authoritativeNowMs + ONBOARDING_TRIAL_DURATION_MS,
+    ownerName: input.ownerName.trim() || undefined,
   };
 
   await fsAdapter.runTransaction(async (tx) => {
@@ -656,6 +658,7 @@ export async function createSelfServiceComplexOnboarding(
             typeof existingCompData?.trialEndsAt?.toMillis === 'function'
               ? existingCompData.trialEndsAt.toMillis()
               : authoritativeNowMs + ONBOARDING_TRIAL_DURATION_MS,
+          ownerName: input.ownerName.trim() || undefined,
           alreadyCompleted: true,
         };
         return;
@@ -730,6 +733,7 @@ export async function createSelfServiceComplexOnboarding(
       complexName: input.name.trim(),
       timeZone: built.resolvedTimeZone,
       trialEndsAtMs: built.trialWindow.trialEndsAtMs,
+      ownerName: input.ownerName.trim() || undefined,
     };
   });
 

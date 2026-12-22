@@ -52,7 +52,7 @@ export interface PhoneInputProps {
   error?: string | null;
   isHistoricalValue?: boolean;
   historicalDirty?: boolean;
-  variant?: 'onboarding' | 'invite' | 'modal';
+  variant?: 'onboarding' | 'onboardingMinimal' | 'invite' | 'modal';
   compact?: boolean;
   autoComplete?: string;
   ariaLabel?: string;
@@ -75,6 +75,14 @@ const VARIANT_CONTAINER_CLASSES: Record<
     input:
       'min-h-[48px] px-3.5 py-2.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] rounded-r-2xl',
     dropdown: 'bg-white border-gray-200 text-[#111827]',
+  },
+  onboardingMinimal: {
+    wrapper: 'rounded-[10px] border bg-[#F4F5F7]',
+    button:
+      'h-[50px] px-3 border-r-[4px] border-white text-[#545454] hover:bg-black/[0.03] rounded-l-[10px]',
+    input:
+      'h-[50px] px-3.5 py-2 text-[12px] font-normal text-[#545454] placeholder:text-[#A3A3A3] rounded-r-[10px]',
+    dropdown: 'bg-white border-gray-200 text-[#545454]',
   },
   invite: {
     wrapper: 'rounded-2xl border bg-[#F9FAFB]',
@@ -329,10 +337,14 @@ export const PhoneInput: React.FC<PhoneInputProps> = ({
 
   const variantClasses = VARIANT_CONTAINER_CLASSES[variant];
 
+  const isMinimalOnboarding = variant === 'onboardingMinimal';
+
   const borderStateClass = visibleError
     ? 'border-red-400 dark:border-red-500 ring-2 ring-red-500/15'
     : isUntouchedLegacyInvalid
     ? 'border-amber-300 dark:border-amber-600/70'
+    : isMinimalOnboarding
+    ? 'border-transparent focus-within:ring-2 focus-within:ring-[#019F3A]/20 focus-within:border-[#019F3A]'
     : validation.isValid
     ? 'border-[#129D44]/60 focus-within:ring-2 focus-within:ring-[#129D44]/25 focus-within:border-[#129D44]'
     : variant === 'modal'
@@ -348,6 +360,7 @@ export const PhoneInput: React.FC<PhoneInputProps> = ({
         className={`flex items-stretch transition-colors ${variantClasses.wrapper} ${borderStateClass} ${
           disabled ? 'opacity-65 cursor-not-allowed' : ''
         }`}
+        style={isMinimalOnboarding ? { backgroundColor: '#F4F5F7' } : undefined}
       >
         <button
           type="button"
@@ -365,15 +378,20 @@ export const PhoneInput: React.FC<PhoneInputProps> = ({
             setIsDropdownOpen((prev) => !prev);
           }}
           className={`shrink-0 flex items-center transition-colors cursor-pointer disabled:cursor-not-allowed ${variantClasses.button} ${
-            compact ? '!min-h-[34px] h-9 !px-2 gap-1 text-xs' : 'gap-1.5 text-xs sm:text-sm font-semibold'
+            compact
+              ? '!min-h-[34px] h-9 !px-2 gap-1 text-xs'
+              : isMinimalOnboarding
+              ? 'gap-1.5 text-[12px] font-normal'
+              : 'gap-1.5 text-xs sm:text-sm font-semibold'
           }`}
+          style={isMinimalOnboarding ? { borderRightColor: '#FFFFFF', color: '#545454' } : undefined}
         >
           {selectedOption ? (
             <>
               <span aria-hidden="true" className={compact ? 'text-sm leading-none' : 'text-base leading-none'}>
                 {selectedOption.flagEmoji}
               </span>
-              <span className="font-bold tracking-tight">
+              <span className={isMinimalOnboarding ? 'font-normal tracking-tight' : 'font-bold tracking-tight'}>
                 {selectedOption.dialPrefix}
               </span>
             </>
@@ -386,9 +404,9 @@ export const PhoneInput: React.FC<PhoneInputProps> = ({
             </>
           )}
           <ChevronDown
-            className={`${compact ? 'w-3 h-3' : 'w-3.5 h-3.5'} text-[#6B7280] dark:text-slate-400 transition-transform ${
-              isDropdownOpen ? 'rotate-180' : ''
-            }`}
+            className={`${compact ? 'w-3 h-3' : 'w-3.5 h-3.5'} ${
+              isMinimalOnboarding ? 'text-[#999494]' : 'text-[#6B7280] dark:text-slate-400'
+            } transition-transform ${isDropdownOpen ? 'rotate-180' : ''}`}
           />
         </button>
 
@@ -407,11 +425,12 @@ export const PhoneInput: React.FC<PhoneInputProps> = ({
             onChange={handleInputChange}
             onBlur={() => setHasBlurred(true)}
             placeholder={resolvedPlaceholder}
+            style={isMinimalOnboarding ? { color: '#545454' } : undefined}
             className={`w-full bg-transparent outline-none focus:outline-none ${variantClasses.input} ${
               compact ? '!min-h-[34px] h-9 !px-2 !py-1 !pr-7 !text-xs font-medium' : 'pr-8'
             }`}
           />
-          {validation.isValid && !visibleError && (
+          {validation.isValid && !visibleError && !isMinimalOnboarding && (
             <CheckCircle2
               className={`${compact ? 'w-3.5 h-3.5 right-2' : 'w-4 h-4 right-2.5'} text-[#129D44] dark:text-emerald-400 absolute pointer-events-none shrink-0`}
               aria-label="Teléfono válido"

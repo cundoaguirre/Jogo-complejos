@@ -123,7 +123,7 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
   );
 
   const handleReturnToEditOnboarding = async () => {
-    prepareOnboardingDraftForEdit(2);
+    prepareOnboardingDraftForEdit(1);
     await logout({ preserveOnboardingDraft: true });
     if (onReturnToOnboarding) {
       onReturnToOnboarding();

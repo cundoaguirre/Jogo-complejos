@@ -1,0 +1,296 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { WelcomeIntroSlide } from './WelcomeIntroSlide';
+import { WelcomeGiftSlide } from './WelcomeGiftSlide';
+import { OnboardingTransitionOverlay } from './OnboardingTransitionOverlay';
+
+export interface OnboardingWelcomeExperienceProps {
+  ownerName?: string | null;
+  trialEndsAtMs?: number | null;
+  timeZone?: string | null;
+  isDashboardReady?: boolean;
+  onContinue: () => void;
+  initialSlide?: 0 | 1;
+}
+
+const SLIDE_COUNT = 2;
+const SWIPE_LOCK_PX = 8;
+const SWIPE_VELOCITY_THRESHOLD = 0.35;
+const EDGE_RESISTANCE_FACTOR = 0.18;
+
+const NavigationArrowIcon: React.FC = () => (
+  <svg
+    width="34"
+    height="18"
+    viewBox="0 0 34 18"
+    fill="none"
+    xmlns="http://www.w3.org/2000/svg"
+    aria-hidden="true"
+  >
+    <path
+      d="M1 9H32M32 9L24.5 1.5M32 9L24.5 16.5"
+      stroke="#999494"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperienceProps> = ({
+  ownerName,
+  trialEndsAtMs,
+  timeZone,
+  isDashboardReady = true,
+  onContinue,
+  initialSlide = 0,
+}) => {
+  const [activeSlide, setActiveSlide] = useState<0 | 1>(initialSlide);
+  const [dragOffsetPx, setDragOffsetPx] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isTransitionActive, setIsTransitionActive] = useState(false);
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const hasContinuedRef = useRef(false);
+  const gestureRef = useRef<{
+    active: boolean;
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    lastX: number;
+    startTime: number;
+    axis: 'none' | 'x' | 'y';
+  }>({
+    active: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    startTime: 0,
+    axis: 'none',
+  });
+
+  const handleContinue = useCallback(() => {
+    if (hasContinuedRef.current) return;
+    hasContinuedRef.current = true;
+    setIsDragging(false);
+    setDragOffsetPx(0);
+    setIsTransitionActive(true);
+  }, []);
+
+  const goToSlide = useCallback(
+    (nextSlide: 0 | 1) => {
+      if (isTransitionActive) return;
+      setIsDragging(false);
+      setDragOffsetPx(0);
+      setActiveSlide(nextSlide);
+    },
+    [isTransitionActive]
+  );
+
+  const handleArrowClick = useCallback(() => {
+    if (isTransitionActive) return;
+    if (activeSlide === 0) {
+      goToSlide(1);
+    } else {
+      handleContinue();
+    }
+  }, [activeSlide, goToSlide, handleContinue, isTransitionActive]);
+
+  useEffect(() => {
+    if (isTransitionActive) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'ArrowRight') {
+        goToSlide(1);
+      } else if (event.key === 'ArrowLeft') {
+        goToSlide(0);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [goToSlide, isTransitionActive]);
+
+  const resetGesture = useCallback(() => {
+    gestureRef.current.active = false;
+    gestureRef.current.pointerId = null;
+    gestureRef.current.axis = 'none';
+    setIsDragging(false);
+    setDragOffsetPx(0);
+  }, []);
+
+  const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (isTransitionActive) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if ((event.target as HTMLElement | null)?.closest('button')) return;
+
+    gestureRef.current = {
+      active: true,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      startTime: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+      axis: 'none',
+    };
+  };
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const gesture = gestureRef.current;
+    if (!gesture.active || gesture.pointerId !== event.pointerId) return;
+
+    const dx = event.clientX - gesture.startX;
+    const dy = event.clientY - gesture.startY;
+    gesture.lastX = event.clientX;
+
+    if (gesture.axis === 'none') {
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+      if (absX < SWIPE_LOCK_PX && absY < SWIPE_LOCK_PX) return;
+      if (absY > absX * 1.15) {
+        gesture.axis = 'y';
+        return;
+      }
+      gesture.axis = 'x';
+      setIsDragging(true);
+      try {
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Algunos navegadores rechazan pointer capture si el puntero ya finalizó
+      }
+    }
+
+    if (gesture.axis !== 'x') return;
+
+    const stageWidth = stageRef.current?.clientWidth || 390;
+    const clampedDx = Math.max(-stageWidth, Math.min(stageWidth, dx));
+    const isPushingPastEdge =
+      (activeSlide === 0 && clampedDx > 0) ||
+      (activeSlide === SLIDE_COUNT - 1 && clampedDx < 0);
+
+    setDragOffsetPx(isPushingPastEdge ? clampedDx * EDGE_RESISTANCE_FACTOR : clampedDx);
+  };
+
+  const handlePointerRelease = (event: React.PointerEvent<HTMLDivElement>) => {
+    const gesture = gestureRef.current;
+    if (!gesture.active || gesture.pointerId !== event.pointerId) return;
+
+    const wasHorizontal = gesture.axis === 'x';
+    const dx = gesture.lastX - gesture.startX;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const elapsedMs = Math.max(now - gesture.startTime, 1);
+    const velocityX = dx / elapsedMs;
+
+    if (wasHorizontal) {
+      const stageWidth = stageRef.current?.clientWidth || 390;
+      const distanceThreshold = Math.min(stageWidth * 0.22, 85);
+
+      if (
+        activeSlide === 0 &&
+        (dx <= -distanceThreshold || velocityX <= -SWIPE_VELOCITY_THRESHOLD)
+      ) {
+        setActiveSlide(1);
+      } else if (
+        activeSlide === 1 &&
+        (dx >= distanceThreshold || velocityX >= SWIPE_VELOCITY_THRESHOLD)
+      ) {
+        setActiveSlide(0);
+      }
+    }
+
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // No-op seguro si el pointer capture ya fue liberado
+    }
+
+    resetGesture();
+  };
+
+  const trackTransform = `translate3d(calc(${activeSlide * -50}% + ${dragOffsetPx}px), 0, 0)`;
+
+  return (
+    <div
+      translate="no"
+      data-onboarding-welcome="true"
+      className="notranslate fixed inset-0 z-[110] w-full h-[100dvh] bg-white overflow-hidden select-none font-['Source_Sans_3',system-ui,sans-serif]"
+      style={{ backgroundColor: '#FFFFFF' }}
+    >
+      <div
+        ref={stageRef}
+        data-welcome-stage="true"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerRelease}
+        onPointerCancel={handlePointerRelease}
+        className="relative w-full max-w-[430px] mx-auto h-full bg-white overflow-hidden touch-pan-y"
+        style={{ backgroundColor: '#FFFFFF', touchAction: 'pan-y' }}
+      >
+        {/* Pista horizontal de 2 diapositivas sin transición animada de entrada */}
+        <div
+          className="flex w-[200%] h-full will-change-transform"
+          style={{
+            transform: trackTransform,
+            transition: isDragging ? 'none' : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+          }}
+        >
+          <WelcomeIntroSlide ownerName={ownerName} isActive={activeSlide === 0} />
+          <WelcomeGiftSlide
+            trialEndsAtMs={trialEndsAtMs}
+            timeZone={timeZone}
+            isActive={activeSlide === 1}
+            onContinue={handleContinue}
+          />
+        </div>
+
+        {/* Barra inferior fija: indicadores circulares centrados y flecha #999494 a la derecha */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-[calc(env(safe-area-inset-bottom)+18px)] z-20 flex items-center justify-center h-[44px]">
+          <nav
+            aria-label="Progreso de bienvenida"
+            className="pointer-events-auto flex items-center gap-[13px]"
+          >
+            {[0, 1].map((index) => {
+              const isCurrent = index === activeSlide;
+              return (
+                <button
+                  key={index}
+                  type="button"
+                  data-welcome-dot={index}
+                  aria-label={`Ir a la diapositiva ${index + 1}`}
+                  aria-current={isCurrent ? 'step' : undefined}
+                  onClick={() => goToSlide(index as 0 | 1)}
+                  className="relative flex items-center justify-center w-[9px] h-[9px] p-0 border-0 bg-transparent cursor-pointer before:content-[''] before:absolute before:-inset-[18px]"
+                >
+                  <span
+                    className="block w-[9px] h-[9px] rounded-full transition-colors duration-200"
+                    style={{ backgroundColor: isCurrent ? '#019f3a' : '#999494' }}
+                  />
+                </button>
+              );
+            })}
+          </nav>
+
+          <button
+            type="button"
+            data-welcome-action="arrow"
+            onClick={handleArrowClick}
+            aria-label={activeSlide === 0 ? 'Siguiente diapositiva' : 'Continuar a Jogo'}
+            style={{ color: '#999494' }}
+            className="pointer-events-auto absolute right-[7.5%] flex items-center justify-center min-w-[44px] min-h-[44px] p-1 rounded-full bg-transparent text-[#999494] hover:bg-black/[0.04] active:scale-95 transition-[background-color,transform] cursor-pointer"
+          >
+            <NavigationArrowIcon />
+          </button>
+        </div>
+      </div>
+
+      {/* Transición final modular: precarga el video desde el montaje y se ejecuta una sola vez */}
+      <OnboardingTransitionOverlay
+        active={isTransitionActive}
+        isDashboardReady={isDashboardReady}
+        onComplete={onContinue}
+      />
+    </div>
+  );
+};
+
+export default OnboardingWelcomeExperience;

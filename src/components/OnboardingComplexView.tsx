@@ -1,25 +1,16 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
-  ArrowRight,
-  Building2,
-  CheckCircle2,
-  Globe,
   Loader2,
-  LocateFixed,
-  Mail,
-  MapPin,
   ShieldCheck,
-  Sparkles,
-  User as UserIcon,
 } from 'lucide-react';
-import { PhoneInput } from './shared/PhoneInput';
 import {
   cleanRawPhoneInput,
   normalizePhoneCountryCode,
   resolveComplexPhoneCountryCode,
   resolveInitialPhoneCountry,
+  validateStructuredPhoneInput,
 } from '../shared/phone';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { APP_BRANDING } from '../lib/appBranding';
@@ -30,11 +21,7 @@ import {
   type GeoCoordinates,
 } from '../lib/geolocationProvider';
 import {
-  DEFAULT_MAP_CENTER,
   areValidCoordinates,
-  formatTimeZoneWithOffset,
-  getBrowserDetectedTimeZone,
-  getSelectableTimeZones,
   preloadTimezoneLookup,
   resolveTimeZoneFromCoordinates,
   type TimeZoneResolutionResult,
@@ -45,7 +32,14 @@ import {
   type ResolvedComplexLocation,
 } from '../lib/locationResolution';
 import {
-  ONBOARDING_TRIAL_DURATION_MS,
+  findGeoCountry,
+  loadGeoCountries,
+  loadGeoSubdivisions,
+  matchGeoSubdivisionKey,
+  normalizeGeoSearchText,
+  resolveDefaultTimeZoneForCountry,
+} from '../lib/geoCatalog';
+import {
   createSelfServiceComplexOnboarding,
   validateComplexOnboardingStep1,
   validateComplexOnboardingStep2,
@@ -66,36 +60,18 @@ import {
   sanitizeOnboardingDraft,
   saveOnboardingDraft,
   type OnboardingAuthSubmissionState,
+  type OnboardingComplexSubStep,
   type OnboardingWizardStep,
 } from '../lib/onboardingDraftStorage';
 import { hasAccountAssociatedComplex } from '../lib/authEntryResolution';
 import type { EnvironmentAccessStatus } from '../lib/environmentAccess';
 import type { CollaboratorProfile, ComplexLocationSource } from '../types';
-import { EmailPasswordRegisterSection } from './auth/EmailPasswordRegisterSection';
-import { EmailVerificationPendingCard } from './auth/EmailVerificationPendingCard';
-
-const OnboardingLocationMap = lazy(() => import('./OnboardingLocationMap'));
-
-const GoogleIcon: React.FC = () => (
-  <svg className="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-    <path
-      fill="#4285F4"
-      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-9.17z"
-    />
-    <path
-      fill="#34A853"
-      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.15C3.26 21.36 7.34 24 12 24z"
-    />
-    <path
-      fill="#FBBC05"
-      d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.13-1.55.38-2.27V6.58H1.25C.45 8.18 0 9.99 0 12s.45 3.82 1.25 5.42l4.03-3.15z"
-    />
-    <path
-      fill="#EA4335"
-      d="M12 4.77c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.34 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.96 6.72-4.96z"
-    />
-  </svg>
-);
+import { OnboardingHeader } from './onboarding/OnboardingHeader';
+import { OnboardingProgressBar } from './onboarding/OnboardingProgressBar';
+import { PersonalDataStep } from './onboarding/PersonalDataStep';
+import { ComplexLocationStep } from './onboarding/ComplexLocationStep';
+import { ComplexDetailsStep } from './onboarding/ComplexDetailsStep';
+import { FinalizeRegistrationStep } from './onboarding/FinalizeRegistrationStep';
 
 export interface OnboardingLocationDepsOverride {
   requestGeolocation?: (
@@ -142,11 +118,6 @@ interface OnboardingComplexViewProps {
   locationDepsOverride?: OnboardingLocationDepsOverride;
 }
 
-const STEP_META: Array<{ id: OnboardingWizardStep; label: string }> = [
-  { id: 1, label: 'Mi complejo' },
-  { id: 2, label: 'Mis datos' },
-  { id: 3, label: 'Bienvenida' },
-];
 
 export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   user,
@@ -173,8 +144,11 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   );
 
   const [step, setStep] = useState<OnboardingWizardStep>(() => initialDraft?.step || 1);
+  const [complexSubStep, setComplexSubStep] = useState<OnboardingComplexSubStep>(
+    () => initialDraft?.complexSubStep || 'location'
+  );
 
-  // Formulario 1 — Mi complejo
+  // Paso 2 — Datos del complejo (2A Ubicación, 2B Nombre y teléfono comercial)
   const [name, setName] = useState(() => initialDraft?.name || '');
   const [country, setCountry] = useState(() => initialDraft?.country || '');
   const [countryCode, setCountryCode] = useState(() => initialDraft?.countryCode || '');
@@ -191,7 +165,10 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     () => initialDraft?.isManualAddressMode || false
   );
   const [timeZone, setTimeZone] = useState<string>(
-    () => initialDraft?.timeZone || getBrowserDetectedTimeZone() || DEFAULT_COMPLEX_TIMEZONE
+    () =>
+      initialDraft?.timeZone ||
+      resolveDefaultTimeZoneForCountry(initialDraft?.countryCode) ||
+      DEFAULT_COMPLEX_TIMEZONE
   );
   const [tzAutoDetected, setTzAutoDetected] = useState(() => initialDraft?.tzAutoDetected || false);
   const [isLocating, setIsLocating] = useState(false);
@@ -203,7 +180,9 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   const [phone, setPhone] = useState(() => initialDraft?.phone || '');
   const [phoneCountryCode, setPhoneCountryCode] = useState<string>(() => {
     const fallbackTz =
-      initialDraft?.timeZone || getBrowserDetectedTimeZone() || DEFAULT_COMPLEX_TIMEZONE;
+      initialDraft?.timeZone ||
+      resolveDefaultTimeZoneForCountry(initialDraft?.countryCode) ||
+      DEFAULT_COMPLEX_TIMEZONE;
     return (
       initialDraft?.phoneCountryCode ||
       resolveInitialPhoneCountry({
@@ -227,7 +206,9 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     }
     const draftCountry = normalizePhoneCountryCode(initialDraft?.phoneCountryCode);
     const fallbackTz =
-      initialDraft?.timeZone || getBrowserDetectedTimeZone() || DEFAULT_COMPLEX_TIMEZONE;
+      initialDraft?.timeZone ||
+      resolveDefaultTimeZoneForCountry(initialDraft?.countryCode) ||
+      DEFAULT_COMPLEX_TIMEZONE;
     const draftSuggested = resolveComplexPhoneCountryCode({
       countryCode: initialDraft?.countryCode,
       country: initialDraft?.country,
@@ -236,7 +217,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     return Boolean(draftCountry && draftSuggested && draftCountry !== draftSuggested);
   });
 
-  // Formulario 2 — Mis datos (exactamente 3 campos)
+  // Paso 1 — Datos personales del propietario (exactamente 3 campos, independientes del complejo)
   const [ownerName, setOwnerName] = useState(
     () => initialDraft?.ownerName || user?.displayName?.trim() || ''
   );
@@ -246,7 +227,9 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   const [ownerPhone, setOwnerPhone] = useState(() => initialDraft?.ownerPhone || '');
   const [ownerPhoneCountryCode, setOwnerPhoneCountryCode] = useState<string>(() => {
     const fallbackTz =
-      initialDraft?.timeZone || getBrowserDetectedTimeZone() || DEFAULT_COMPLEX_TIMEZONE;
+      initialDraft?.timeZone ||
+      resolveDefaultTimeZoneForCountry(initialDraft?.countryCode) ||
+      DEFAULT_COMPLEX_TIMEZONE;
     return (
       initialDraft?.ownerPhoneCountryCode ||
       resolveInitialPhoneCountry({
@@ -270,7 +253,9 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     }
     const draftOwnerCountry = normalizePhoneCountryCode(initialDraft?.ownerPhoneCountryCode);
     const fallbackTz =
-      initialDraft?.timeZone || getBrowserDetectedTimeZone() || DEFAULT_COMPLEX_TIMEZONE;
+      initialDraft?.timeZone ||
+      resolveDefaultTimeZoneForCountry(initialDraft?.countryCode) ||
+      DEFAULT_COMPLEX_TIMEZONE;
     const draftSuggested = resolveComplexPhoneCountryCode({
       countryCode: initialDraft?.countryCode,
       country: initialDraft?.country,
@@ -289,11 +274,6 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   );
   const [selectedAuthMethod, setSelectedAuthMethod] = useState<'google' | 'email_password'>(
     () => initialDraft?.authMethod || 'google'
-  );
-  const [showEmailRegisterSection, setShowEmailRegisterSection] = useState<boolean>(
-    () =>
-      initialDraft?.authMethod === 'email_password' &&
-      resolveDraftAuthSubmissionState(initialDraft) !== 'awaiting_email_verification'
   );
   const [sessionFallbackUser, setSessionFallbackUser] = useState<FirebaseUser | null>(null);
   const [verificationEmailMeta, setVerificationEmailMeta] = useState<{
@@ -329,8 +309,9 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     [countryCode, country, timeZone]
   );
 
-  // Sincroniza la sugerencia inicial de prefijo según la ubicación del complejo
-  // únicamente cuando el usuario no haya elegido o modificado un prefijo manualmente.
+  // Sincroniza la sugerencia inicial del teléfono comercial según la ubicación del complejo
+  // únicamente cuando el usuario no haya elegido o modificado su prefijo manualmente.
+  // Nunca sobrescribe el teléfono personal del propietario (ownerPhoneCountryCode).
   useEffect(() => {
     if (!suggestedComplexCountry) return;
     if (!phoneCountryManual) {
@@ -338,12 +319,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         prev === suggestedComplexCountry ? prev : suggestedComplexCountry
       );
     }
-    if (!ownerPhoneManual) {
-      setOwnerPhoneCountryCode((prev) =>
-        prev === suggestedComplexCountry ? prev : suggestedComplexCountry
-      );
-    }
-  }, [suggestedComplexCountry, phoneCountryManual, ownerPhoneManual]);
+  }, [suggestedComplexCountry, phoneCountryManual]);
 
   // Guardar borrador continuamente para sobrevivir a recargas, redirecciones y reintentos
   useEffect(() => {
@@ -351,6 +327,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     saveOnboardingDraft({
       version: 2,
       step,
+      complexSubStep,
       name,
       country,
       countryCode,
@@ -380,6 +357,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     });
   }, [
     step,
+    complexSubStep,
     name,
     country,
     countryCode,
@@ -408,7 +386,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   ]);
 
   useEffect(() => {
-    if (step === 1) {
+    if (step === 2) {
       void preloadTimezoneLookup();
     }
   }, [step]);
@@ -424,10 +402,58 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     };
   }, []);
 
-  const selectableTimeZones = useMemo(
-    () => getSelectableTimeZones(timeZone),
-    [timeZone]
+  const isPersonalDataValid = useMemo(
+    () =>
+      Object.keys(
+        validateComplexOnboardingStep2({
+          ownerName,
+          ownerEmail,
+          ownerPhone,
+          ownerPhoneCountryCode,
+          countryCode,
+          country,
+          timeZone,
+        })
+      ).length === 0,
+    [ownerName, ownerEmail, ownerPhone, ownerPhoneCountryCode, countryCode, country, timeZone]
   );
+
+  const isComplexLocationValid = useMemo(() => {
+    const errors = validateComplexOnboardingStep1({
+      name: name || 'placeholder',
+      country,
+      countryCode,
+      province,
+      locality,
+      address,
+      timeZone,
+      coordinates,
+      locationSource,
+    });
+    return (
+      !errors.country &&
+      !errors.province &&
+      !errors.locality &&
+      !errors.address &&
+      !errors.timeZone
+    );
+  }, [name, country, countryCode, province, locality, address, timeZone, coordinates, locationSource]);
+
+  const isComplexDetailsValid = useMemo(() => {
+    const cleanName = name.trim();
+    const cleanPhone = phone.trim();
+    if (cleanName.length < 2 || !cleanPhone) return false;
+    const validation = validateStructuredPhoneInput({
+      rawInput: cleanPhone,
+      countryCode: phoneCountryCode,
+      complexContext: {
+        countryCode,
+        country,
+        timeZone,
+      },
+    });
+    return validation.isValid;
+  }, [name, phone, phoneCountryCode, countryCode, country, timeZone]);
 
   const prodAccountBlocked =
     environment === 'production' &&
@@ -480,15 +506,45 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         }
 
         if (resolved.reverseGeocodeOk) {
-          if (resolved.country) setCountry(resolved.country);
-          if (resolved.countryCode) setCountryCode(resolved.countryCode);
-          if (resolved.province) setProvince(resolved.province);
+          let nextCountry = resolved.country;
+          let nextCountryCode = resolved.countryCode;
+          let nextProvince = resolved.province;
+
+          if (resolved.country || resolved.countryCode) {
+            try {
+              const catalogCountries = await loadGeoCountries();
+              const matchedCountry = findGeoCountry(catalogCountries, {
+                countryCode: resolved.countryCode,
+                countryName: resolved.country,
+              });
+              if (matchedCountry) {
+                nextCountry = matchedCountry.nameEs;
+                nextCountryCode = matchedCountry.code;
+                if (resolved.province) {
+                  const catalogSubdivisions = await loadGeoSubdivisions(matchedCountry.code);
+                  const matchedSub = matchGeoSubdivisionKey(
+                    catalogSubdivisions,
+                    resolved.province
+                  );
+                  if (matchedSub) {
+                    nextProvince = matchedSub.label;
+                  }
+                }
+              }
+            } catch {
+              // Mantener los valores devueltos por el servicio de geocodificación inversa.
+            }
+          }
+
+          if (nextCountry) setCountry(nextCountry);
+          if (nextCountryCode) setCountryCode(nextCountryCode);
+          if (nextProvince) setProvince(nextProvince);
           if (resolved.locality) setLocality(resolved.locality);
           if (resolved.address) setAddress(resolved.address);
           setFieldErrors((prev) => ({
             ...prev,
-            country: resolved.country ? undefined : prev.country,
-            province: resolved.province ? undefined : prev.province,
+            country: nextCountry ? undefined : prev.country,
+            province: nextProvince ? undefined : prev.province,
             locality: resolved.locality ? undefined : prev.locality,
             address: resolved.address ? undefined : prev.address,
           }));
@@ -496,11 +552,11 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
             resolved.completeness === 'complete'
               ? {
                   type: 'success',
-                  text: 'Ubicación, datos geográficos y zona horaria completados. Podés ajustar el marcador o editar cualquier campo si hace falta.',
+                  text: 'Ubicación y datos geográficos completados. Podés corregir cualquier campo manualmente si hace falta.',
                 }
               : {
                   type: 'warning',
-                  text: 'Ubicación y zona horaria detectadas, pero algunos datos de dirección no vinieron completos. Revisá o completá los campos faltantes manualmente.',
+                  text: 'Ubicación detectada, pero algunos datos no vinieron completos. Completá los campos faltantes manualmente.',
                 }
           );
         } else {
@@ -508,7 +564,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
             type: 'warning',
             text:
               resolved.reverseGeocodeMessage ||
-              'No pudimos completar la dirección automáticamente, pero conservamos tus coordenadas y zona horaria. Podés completar los datos manualmente.',
+              'No pudimos completar la dirección automáticamente. Podés completar los datos manualmente.',
           });
         }
       } finally {
@@ -570,24 +626,66 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       type: 'warning',
       text:
         geo.message ||
-        'No pudimos acceder a tu ubicación. Mové el marcador en el mapa o completá los datos manualmente.',
+        'No pudimos acceder a tu ubicación. Podés completar los datos manualmente sin inconvenientes.',
     });
-    if (!areValidCoordinates(coordinates)) {
-      const tzResolver = locationDepsOverride?.resolveTimeZone || resolveTimeZoneFromCoordinates;
-      const tzRes = await tzResolver(DEFAULT_MAP_CENTER);
-      setTimeZone(tzRes.timeZone);
+  };
+
+  const handleSelectCountry = (nextCountryName: string, nextCountryCode: string) => {
+    const cleanCode = nextCountryCode.trim().toUpperCase();
+    const countryChanged =
+      cleanCode !== countryCode.trim().toUpperCase() ||
+      normalizeGeoSearchText(nextCountryName) !== normalizeGeoSearchText(country);
+
+    setCountry(nextCountryName);
+    setCountryCode(cleanCode);
+    setFieldErrors((p) => ({
+      ...p,
+      country: undefined,
+      ...(countryChanged ? { province: undefined, locality: undefined, timeZone: undefined } : {}),
+    }));
+
+    if (countryChanged) {
+      setProvince('');
+      setLocality('');
+      setCoordinates(null);
+      setLocationSource('manual');
+      setLocationFeedback(null);
+      const nextTz = resolveDefaultTimeZoneForCountry(cleanCode) || DEFAULT_COMPLEX_TIMEZONE;
+      setTimeZone(nextTz);
       setTzAutoDetected(false);
     }
   };
 
-  const handleToggleManualMode = () => {
-    setIsManualAddressMode((prev) => {
-      const next = !prev;
-      if (next && !areValidCoordinates(coordinates)) {
+  const handleSelectProvince = (nextProvinceName: string) => {
+    const provinceChanged =
+      normalizeGeoSearchText(nextProvinceName) !== normalizeGeoSearchText(province);
+
+    setProvince(nextProvinceName);
+    setFieldErrors((p) => ({
+      ...p,
+      province: undefined,
+      ...(provinceChanged ? { locality: undefined } : {}),
+    }));
+
+    if (provinceChanged) {
+      setLocality('');
+      if (areValidCoordinates(coordinates)) {
+        setCoordinates(null);
         setLocationSource('manual');
       }
-      return next;
-    });
+      setLocationFeedback(null);
+    }
+  };
+
+  const handleSelectCity = (nextCityName: string) => {
+    const cityChanged =
+      normalizeGeoSearchText(nextCityName) !== normalizeGeoSearchText(locality);
+    setLocality(nextCityName);
+    setFieldErrors((p) => ({ ...p, locality: undefined }));
+    if (cityChanged && areValidCoordinates(coordinates)) {
+      setCoordinates(null);
+      setLocationSource('manual');
+    }
   };
 
   const buildInputObject = useCallback(
@@ -627,30 +725,44 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     ]
   );
 
+  const routeToFirstInvalidStep = useCallback(
+    (s1Errors: OnboardingValidationErrors, s2Errors: OnboardingValidationErrors): boolean => {
+      if (Object.keys(s2Errors).length > 0) {
+        setFieldErrors(s2Errors);
+        setAuthSubmissionState('idle');
+        setStep(1);
+        return true;
+      }
+      if (
+        s1Errors.country ||
+        s1Errors.province ||
+        s1Errors.locality ||
+        s1Errors.address ||
+        s1Errors.timeZone
+      ) {
+        setFieldErrors(s1Errors);
+        setAuthSubmissionState('idle');
+        setStep(2);
+        setComplexSubStep('location');
+        return true;
+      }
+      if (s1Errors.name || s1Errors.phone) {
+        setFieldErrors(s1Errors);
+        setAuthSubmissionState('idle');
+        setStep(2);
+        setComplexSubStep('details');
+        return true;
+      }
+      return false;
+    },
+    []
+  );
+
   const handleNextStep = () => {
     setSubmitError(null);
     onClearAuthError?.();
+
     if (step === 1) {
-      const errors = validateComplexOnboardingStep1({
-        name,
-        country,
-        countryCode,
-        province,
-        locality,
-        address,
-        timeZone,
-        coordinates,
-        locationSource,
-        phone,
-        phoneCountryCode,
-      });
-      setFieldErrors(errors);
-      if (Object.keys(errors).length === 0) {
-        setStep(2);
-      }
-      return;
-    }
-    if (step === 2) {
       const errors = validateComplexOnboardingStep2({
         ownerName,
         ownerEmail,
@@ -662,6 +774,62 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       });
       setFieldErrors(errors);
       if (Object.keys(errors).length === 0) {
+        setStep(2);
+        setComplexSubStep('location');
+      }
+      return;
+    }
+
+    if (step === 2 && complexSubStep === 'location') {
+      const errors = validateComplexOnboardingStep1({
+        name: name || 'placeholder',
+        country,
+        countryCode,
+        province,
+        locality,
+        address,
+        timeZone,
+        coordinates,
+        locationSource,
+      });
+      const locationErrors: OnboardingValidationErrors = {
+        ...(errors.country ? { country: errors.country } : {}),
+        ...(errors.province ? { province: errors.province } : {}),
+        ...(errors.locality ? { locality: errors.locality } : {}),
+        ...(errors.address ? { address: errors.address } : {}),
+        ...(errors.timeZone ? { timeZone: errors.timeZone } : {}),
+      };
+      setFieldErrors(locationErrors);
+      if (Object.keys(locationErrors).length === 0) {
+        setComplexSubStep('details');
+      }
+      return;
+    }
+
+    if (step === 2 && complexSubStep === 'details') {
+      const nextErrors: OnboardingValidationErrors = {};
+      if (!name.trim() || name.trim().length < 2) {
+        nextErrors.name = 'Ingresá el nombre de tu complejo.';
+      }
+      if (!phone.trim()) {
+        nextErrors.phone = 'Ingresá el teléfono del complejo.';
+      } else {
+        const phoneValidation = validateStructuredPhoneInput({
+          rawInput: phone.trim(),
+          countryCode: phoneCountryCode,
+          complexContext: {
+            countryCode,
+            country,
+            timeZone,
+          },
+        });
+        if (!phoneValidation.isValid) {
+          nextErrors.phone =
+            phoneValidation.errorMessage || 'Ingresá un teléfono comercial válido.';
+        }
+      }
+      setFieldErrors(nextErrors);
+      if (Object.keys(nextErrors).length === 0) {
         setStep(3);
       }
     }
@@ -672,12 +840,21 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     setSubmitError(null);
     onClearAuthError?.();
     setFieldErrors({});
-    if (step > 1) {
-      setStep((step - 1) as OnboardingWizardStep);
-    } else {
-      clearOnboardingDraft();
-      onCancel();
+    if (step === 3) {
+      setStep(2);
+      setComplexSubStep('details');
+      return;
     }
+    if (step === 2 && complexSubStep === 'details') {
+      setComplexSubStep('location');
+      return;
+    }
+    if (step === 2 && complexSubStep === 'location') {
+      setStep(1);
+      return;
+    }
+    clearOnboardingDraft();
+    onCancel();
   };
 
   const finalizeAuthenticatedRegistration = useCallback(
@@ -698,17 +875,8 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       try {
         const input = buildInputObject();
         const s1 = validateComplexOnboardingStep1(input);
-        if (Object.keys(s1).length > 0) {
-          setFieldErrors(s1);
-          setAuthSubmissionState('idle');
-          setStep(1);
-          return;
-        }
         const s2 = validateComplexOnboardingStep2(input);
-        if (Object.keys(s2).length > 0) {
-          setFieldErrors(s2);
-          setAuthSubmissionState('idle');
-          setStep(2);
+        if (routeToFirstInvalidStep(s1, s2)) {
           return;
         }
 
@@ -724,7 +892,6 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
             effectiveMethod === 'email_password'
           ) {
             setSelectedAuthMethod('email_password');
-            setShowEmailRegisterSection(false);
             setSessionFallbackUser(authenticatedUser);
             setAuthSubmissionState('awaiting_email_verification');
             return;
@@ -825,6 +992,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       onboardingOperationId,
       onLogout,
       onSuccess,
+      routeToFirstInvalidStep,
       selectedAuthMethod,
     ]
   );
@@ -841,7 +1009,8 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
         complexId,
         complexName: complexName || name.trim() || 'Tu complejo',
         timeZone,
-        trialEndsAtMs: Date.now() + ONBOARDING_TRIAL_DURATION_MS,
+        trialEndsAtMs: 0,
+        ownerName: ownerName.trim() || undefined,
         alreadyCompleted: true,
       });
     };
@@ -878,7 +1047,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
 
     window.addEventListener('storage', handleStorageChange);
     return () => window.removeEventListener('storage', handleStorageChange);
-  }, [collaboratorData, name, onboardingOperationId, onSuccess, timeZone]);
+  }, [collaboratorData, name, onboardingOperationId, onSuccess, ownerName, timeZone]);
 
   const handleRefreshVerification = useCallback(async (): Promise<FirebaseUser | null> => {
     if (onRefreshAuthUser) {
@@ -963,19 +1132,11 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     setSubmitError(null);
     onClearAuthError?.();
     setSelectedAuthMethod('google');
-    setShowEmailRegisterSection(false);
 
     const input = buildInputObject();
     const s1 = validateComplexOnboardingStep1(input);
-    if (Object.keys(s1).length > 0) {
-      setFieldErrors(s1);
-      setStep(1);
-      return;
-    }
     const s2 = validateComplexOnboardingStep2(input);
-    if (Object.keys(s2).length > 0) {
-      setFieldErrors(s2);
-      setStep(2);
+    if (routeToFirstInvalidStep(s1, s2)) {
       return;
     }
 
@@ -1066,770 +1227,258 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
       ? 'La ventana de Google fue cerrada antes de completar el alta. Tus datos siguen guardados para reintentar.'
       : authError);
 
-  return (
-    <div className="min-h-[100dvh] w-full bg-[#F6F8F7] dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col selection:bg-[#129D44] selection:text-white">
-      {/* Cabecera */}
-      <header className="w-full max-w-2xl mx-auto px-4 sm:px-6 pt-5 pb-3 flex items-center justify-between">
-        <button
-          type="button"
-          onClick={handlePrevStep}
-          disabled={isSubmitting || hasPendingAuthSubmission}
-          className="min-h-[44px] px-3 -ml-2 inline-flex items-center gap-2 rounded-full text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
-        >
-          <ArrowLeft className="w-5 h-5" />
-          <span>{step === 1 ? 'Volver' : 'Atrás'}</span>
-        </button>
-
-        <div className="flex items-center gap-2.5">
-          <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
-            Paso {step} de 3
-          </span>
-          <div className="w-9 h-9 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white shadow-xs">
-            <img
-              src={APP_BRANDING.squareLogoSrc}
-              onError={(e) => {
-                const target = e.currentTarget;
-                const fallback = APP_BRANDING.squareLogoFallbacks[0];
-                if (fallback && !target.src.includes(fallback)) {
-                  target.src = fallback;
+  // Paso 1 — Datos personales (reemplaza por completo el antiguo onboarding)
+  if (step === 1) {
+    return (
+      <div
+        translate="no"
+        className="notranslate min-h-[100dvh] w-full bg-white overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif]"
+        style={{ backgroundColor: '#FFFFFF' }}
+      >
+        <div className="w-full max-w-[430px] mx-auto min-h-[100dvh] flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)]">
+          <OnboardingHeader
+            currentStep={1}
+            totalSteps={3}
+            onBack={handlePrevStep}
+            disabled={isSubmitting || hasPendingAuthSubmission}
+          />
+          <OnboardingProgressBar currentStep={1} totalSteps={3} />
+          <main className="flex-1 flex flex-col w-full">
+            <PersonalDataStep
+              ownerName={ownerName}
+              ownerPhone={ownerPhone}
+              ownerPhoneCountryCode={ownerPhoneCountryCode}
+              ownerEmail={ownerEmail}
+              complexContext={{
+                countryCode,
+                country,
+                timeZone,
+              }}
+              fieldErrors={fieldErrors}
+              isValid={isPersonalDataValid}
+              onChangeOwnerName={(nextValue) => {
+                setOwnerName(nextValue);
+                if (fieldErrors.ownerName) setFieldErrors((p) => ({ ...p, ownerName: undefined }));
+              }}
+              onChangeOwnerPhone={(nextValue, meta) => {
+                setOwnerPhone(nextValue);
+                const cleaned = cleanRawPhoneInput(nextValue);
+                if ((cleaned.startsWith('+') || cleaned.startsWith('00')) && meta.countryCode) {
+                  setOwnerPhoneCountryCode(meta.countryCode);
+                  setOwnerPhoneManual(true);
+                } else if (meta.countryCode && !ownerPhoneCountryCode) {
+                  setOwnerPhoneCountryCode(meta.countryCode);
+                } else if (cleaned && ownerPhoneCountryCode) {
+                  setOwnerPhoneManual(true);
+                }
+                if (fieldErrors.ownerPhone) {
+                  setFieldErrors((p) => ({ ...p, ownerPhone: undefined }));
                 }
               }}
-              alt="Jogo"
-              className="w-full h-full object-cover"
+              onChangeOwnerPhoneCountry={(nextCountryCode) => {
+                setOwnerPhoneCountryCode(nextCountryCode);
+                setOwnerPhoneManual(true);
+                if (fieldErrors.ownerPhone) {
+                  setFieldErrors((p) => ({ ...p, ownerPhone: undefined }));
+                }
+              }}
+              onChangeOwnerEmail={(nextValue) => {
+                setOwnerEmail(nextValue);
+                if (fieldErrors.ownerEmail) setFieldErrors((p) => ({ ...p, ownerEmail: undefined }));
+              }}
+              onNext={handleNextStep}
             />
-          </div>
-        </div>
-      </header>
-
-      {/* Indicador de pasos */}
-      <div className="w-full max-w-2xl mx-auto px-4 sm:px-6 pb-4">
-        <div className="grid grid-cols-3 gap-2">
-          {STEP_META.map((item) => {
-            const isCompleted = step > item.id;
-            const isCurrent = step === item.id;
-            return (
-              <div key={item.id} className="space-y-1.5">
-                <div
-                  className={`h-1.5 rounded-full transition-colors ${
-                    isCompleted || isCurrent
-                      ? 'bg-[#129D44]'
-                      : 'bg-slate-200 dark:bg-slate-800'
-                  }`}
-                />
-                <div
-                  className={`text-[11px] font-semibold truncate ${
-                    isCurrent
-                      ? 'text-[#129D44] dark:text-emerald-400'
-                      : isCompleted
-                        ? 'text-slate-700 dark:text-slate-300'
-                        : 'text-slate-400 dark:text-slate-500'
-                  }`}
-                >
-                  {item.id}. {item.label}
-                </div>
-              </div>
-            );
-          })}
+          </main>
         </div>
       </div>
+    );
+  }
 
-      {/* Contenido principal */}
-      <main className="flex-1 w-full max-w-2xl mx-auto px-4 sm:px-6 pb-10">
-        <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-lg shadow-slate-200/40 dark:shadow-black/30 p-5 sm:p-8">
-          {/* FORMULARIO 1: MI COMPLEJO */}
-          {step === 1 && (
-            <div className="space-y-5">
-              <div>
-                <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                  Datos de mi complejo
-                </h1>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  Podés compartir tu ubicación para completar el mapa y los datos geográficos automáticamente, o cargarlos manualmente.
-                </p>
-              </div>
-
-              {/* 1. Nombre del complejo */}
-              <div>
-                <label
-                  htmlFor="onboarding-complex-name"
-                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
-                >
-                  Nombre del complejo
-                </label>
-                <div className="relative">
-                  <Building2 className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    id="onboarding-complex-name"
-                    type="text"
-                    value={name}
-                    onChange={(e) => {
-                      setName(e.target.value);
-                      if (fieldErrors.name) setFieldErrors((p) => ({ ...p, name: undefined }));
-                    }}
-                    placeholder="Ej. Complejo Sur Pádel & Fútbol"
-                    className="w-full min-h-[48px] pl-10 pr-4 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#129D44]/40 focus:border-[#129D44]"
-                  />
-                </div>
-                {fieldErrors.name && (
-                  <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">
-                    {fieldErrors.name}
-                  </p>
-                )}
-              </div>
-
-              {/* Ubicación asistida por GPS + mapa interactivo */}
-              <div className="space-y-3">
-                <div className="flex flex-col sm:flex-row gap-2.5">
-                  <button
-                    type="button"
-                    onClick={handleRequestGps}
-                    disabled={isLocating}
-                    className="flex-1 min-h-[44px] px-4 rounded-2xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:hover:bg-emerald-950/80 text-[#129D44] dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800/70 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
-                  >
-                    {isLocating ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <LocateFixed className="w-4 h-4" />
-                    )}
-                    <span>{isLocating ? 'Obteniendo ubicación...' : 'Usar mi ubicación actual'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleToggleManualMode}
-                    className="min-h-[44px] px-4 rounded-2xl bg-slate-100 hover:bg-slate-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs sm:text-sm transition-colors cursor-pointer"
-                  >
-                    {isManualAddressMode ? 'Mostrar mapa interactivo' : 'Cargar sin mapa'}
-                  </button>
-                </div>
-
-                {locationFeedback && (
-                  <div
-                    className={`px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed border ${
-                      locationFeedback.type === 'success'
-                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                        : locationFeedback.type === 'warning'
-                          ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
-                          : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                    }`}
-                  >
-                    {locationFeedback.text}
-                  </div>
-                )}
-
-                {!isManualAddressMode && (
-                  <div className="space-y-2">
-                    {locationDepsOverride?.mapComponent ? (
-                      <locationDepsOverride.mapComponent
-                        coordinates={coordinates}
-                        heightClassName="h-60 sm:h-68"
-                        onChangeCoordinates={(nextCoords) => {
-                          void handleCoordinatesSelected(
-                            nextCoords,
-                            locationSource === 'gps' ? 'gps' : 'map',
-                            { immediateGeocode: false }
-                          );
-                        }}
-                      />
-                    ) : (
-                      <Suspense
-                        fallback={
-                          <div className="w-full h-60 sm:h-68 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-xs text-slate-500 gap-2">
-                            <Loader2 className="w-4 h-4 animate-spin text-[#129D44]" />
-                            <span>Cargando mapa...</span>
-                          </div>
-                        }
-                      >
-                        <OnboardingLocationMap
-                          coordinates={coordinates}
-                          heightClassName="h-60 sm:h-68"
-                          onChangeCoordinates={(nextCoords) => {
-                            void handleCoordinatesSelected(
-                              nextCoords,
-                              locationSource === 'gps' ? 'gps' : 'map',
-                              { immediateGeocode: false }
-                            );
-                          }}
-                        />
-                      </Suspense>
-                    )}
-
-                    <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 px-1">
-                      <span>
-                        {areValidCoordinates(coordinates)
-                          ? `Pin confirmado en ${coordinates.lat.toFixed(5)}, ${coordinates.lng.toFixed(5)}`
-                          : 'Tocá el mapa o mové el marcador para señalar la ubicación exacta'}
-                      </span>
-                      {isReverseGeocoding && (
-                        <span className="inline-flex items-center gap-1 text-[#129D44] font-semibold">
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                          <span>Completando datos...</span>
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* 2, 3 y 4. País, Provincia/Estado/Departamento y Ciudad/Localidad */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label
-                    htmlFor="onboarding-country"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
-                  >
-                    País
-                  </label>
-                  <input
-                    id="onboarding-country"
-                    type="text"
-                    value={country}
-                    onChange={(e) => {
-                      const nextCountry = e.target.value;
-                      setCountry(nextCountry);
-                      setCountryCode(resolveComplexPhoneCountryCode({ country: nextCountry }) || '');
-                      if (fieldErrors.country) setFieldErrors((p) => ({ ...p, country: undefined }));
-                    }}
-                    placeholder="Ej. Argentina"
-                    className="w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#129D44]/40 focus:border-[#129D44]"
-                  />
-                  {fieldErrors.country && (
-                    <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">
-                      {fieldErrors.country}
-                    </p>
-                  )}
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="onboarding-province"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
-                  >
-                    Provincia, estado o departamento
-                  </label>
-                  <input
-                    id="onboarding-province"
-                    type="text"
-                    value={province}
-                    onChange={(e) => {
-                      setProvince(e.target.value);
-                      if (fieldErrors.province) setFieldErrors((p) => ({ ...p, province: undefined }));
-                    }}
-                    placeholder="Ej. Córdoba"
-                    className="w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#129D44]/40 focus:border-[#129D44]"
-                  />
-                  {fieldErrors.province && (
-                    <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">
-                      {fieldErrors.province}
-                    </p>
-                  )}
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="onboarding-locality"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
-                  >
-                    Ciudad o localidad
-                  </label>
-                  <input
-                    id="onboarding-locality"
-                    type="text"
-                    value={locality}
-                    onChange={(e) => {
-                      setLocality(e.target.value);
-                      if (fieldErrors.locality) setFieldErrors((p) => ({ ...p, locality: undefined }));
-                    }}
-                    placeholder="Ej. Villa Carlos Paz"
-                    className="w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#129D44]/40 focus:border-[#129D44]"
-                  />
-                  {fieldErrors.locality && (
-                    <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">
-                      {fieldErrors.locality}
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              {/* 5. Ubicación exacta del complejo */}
-              <div>
-                <label
-                  htmlFor="onboarding-address"
-                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
-                >
-                  Ubicación exacta del complejo
-                </label>
-                <div className="relative">
-                  <MapPin className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    id="onboarding-address"
-                    type="text"
-                    value={address}
-                    onChange={(e) => {
-                      setAddress(e.target.value);
-                      if (fieldErrors.address) setFieldErrors((p) => ({ ...p, address: undefined }));
-                    }}
-                    placeholder="Ej. Av. Corrientes 1234"
-                    className="w-full min-h-[48px] pl-10 pr-4 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#129D44]/40 focus:border-[#129D44]"
-                  />
-                </div>
-                {fieldErrors.address && (
-                  <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">
-                    {fieldErrors.address}
-                  </p>
-                )}
-              </div>
-
-              {/* Zona horaria IANA detectada o validada */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label
-                    htmlFor="onboarding-timezone"
-                    className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5"
-                  >
-                    <Globe className="w-3.5 h-3.5 text-[#129D44]" />
-                    <span>Zona horaria del complejo (IANA)</span>
-                  </label>
-                  {tzAutoDetected && (
-                    <span className="text-[11px] font-semibold text-[#129D44] dark:text-emerald-400">
-                      Detectada por ubicación
-                    </span>
-                  )}
-                </div>
-                <select
-                  id="onboarding-timezone"
-                  value={timeZone}
-                  onChange={(e) => {
-                    setTimeZone(e.target.value);
-                    setTzAutoDetected(false);
-                    if (fieldErrors.timeZone) setFieldErrors((p) => ({ ...p, timeZone: undefined }));
-                  }}
-                  className="w-full min-h-[48px] px-3.5 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#129D44]/40 focus:border-[#129D44]"
-                >
-                  {selectableTimeZones.map((tz) => (
-                    <option key={tz.id} value={tz.id}>
-                      {tz.label} — {formatTimeZoneWithOffset(tz.id)}
-                    </option>
-                  ))}
-                </select>
-                {fieldErrors.timeZone && (
-                  <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">
-                    {fieldErrors.timeZone}
-                  </p>
-                )}
-              </div>
-
-              {/* Teléfono comercial del complejo (opcional) */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label
-                    htmlFor="onboarding-complex-phone"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300"
-                  >
-                    Teléfono del complejo
-                  </label>
-                  <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
-                    Opcional
-                  </span>
-                </div>
-                <PhoneInput
-                  id="onboarding-complex-phone"
-                  name="complexPhone"
-                  variant="onboarding"
-                  value={phone}
-                  countryCode={phoneCountryCode || null}
-                  complexContext={{
-                    countryCode,
-                    country,
-                    timeZone,
-                  }}
-                  onChange={(nextValue, meta) => {
-                    setPhone(nextValue);
-                    const cleaned = cleanRawPhoneInput(nextValue);
-                    if ((cleaned.startsWith('+') || cleaned.startsWith('00')) && meta.countryCode) {
-                      setPhoneCountryCode(meta.countryCode);
-                      setPhoneCountryManual(true);
-                    } else if (meta.countryCode && !phoneCountryCode) {
-                      setPhoneCountryCode(meta.countryCode);
-                    }
-                    if (fieldErrors.phone) {
-                      setFieldErrors((p) => ({ ...p, phone: undefined }));
-                    }
-                  }}
-                  onCountryChange={(nextCountryCode) => {
-                    setPhoneCountryCode(nextCountryCode);
+  // Paso 2 — Datos del complejo (2A Ubicación, 2B Nombre y teléfono comercial)
+  if (step === 2) {
+    return (
+      <div
+        translate="no"
+        className="notranslate min-h-[100dvh] w-full bg-white overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif]"
+        style={{ backgroundColor: '#FFFFFF' }}
+      >
+        <div className="w-full max-w-[430px] mx-auto min-h-[100dvh] flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)]">
+          <OnboardingHeader
+            currentStep={2}
+            totalSteps={3}
+            onBack={handlePrevStep}
+            disabled={isSubmitting || hasPendingAuthSubmission}
+          />
+          <OnboardingProgressBar currentStep={2} totalSteps={3} />
+          <main className="flex-1 flex flex-col w-full">
+            {complexSubStep === 'location' ? (
+              <ComplexLocationStep
+                country={country}
+                countryCode={countryCode}
+                province={province}
+                locality={locality}
+                address={address}
+                fieldErrors={fieldErrors}
+                isLocating={isLocating}
+                isReverseGeocoding={isReverseGeocoding}
+                locationFeedback={locationFeedback}
+                isValid={isComplexLocationValid}
+                onRequestGeolocation={() => void handleRequestGps()}
+                onSelectCountry={handleSelectCountry}
+                onSelectProvince={handleSelectProvince}
+                onSelectCity={handleSelectCity}
+                onChangeAddress={(nextAddress) => {
+                  setAddress(nextAddress);
+                  if (fieldErrors.address) setFieldErrors((p) => ({ ...p, address: undefined }));
+                }}
+                onContinue={handleNextStep}
+              />
+            ) : (
+              <ComplexDetailsStep
+                name={name}
+                phone={phone}
+                phoneCountryCode={phoneCountryCode}
+                complexContext={{
+                  countryCode,
+                  country,
+                  timeZone,
+                }}
+                fieldErrors={fieldErrors}
+                isValid={isComplexDetailsValid}
+                onChangeName={(nextName) => {
+                  setName(nextName);
+                  if (fieldErrors.name) setFieldErrors((p) => ({ ...p, name: undefined }));
+                }}
+                onChangePhone={(nextValue, meta) => {
+                  setPhone(nextValue);
+                  const cleaned = cleanRawPhoneInput(nextValue);
+                  if ((cleaned.startsWith('+') || cleaned.startsWith('00')) && meta.countryCode) {
+                    setPhoneCountryCode(meta.countryCode);
                     setPhoneCountryManual(true);
-                    if (fieldErrors.phone) {
-                      setFieldErrors((p) => ({ ...p, phone: undefined }));
-                    }
-                  }}
-                  error={fieldErrors.phone || null}
-                />
-                <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
-                  Número comercial de atención del complejo. Si todavía no tenés uno, podés dejarlo vacío.
-                </p>
-              </div>
-
-              <div className="pt-2">
-                <button
-                  type="button"
-                  onClick={handleNextStep}
-                  className="w-full min-h-[48px] px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md shadow-[#129D44]/20 transition-all cursor-pointer active:scale-[0.99]"
-                >
-                  <span>Continuar</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* FORMULARIO 2: MIS DATOS (Exactamente 3 campos) */}
-          {step === 2 && (
-            <div className="space-y-5">
-              <div>
-                <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                  Mis datos
-                </h1>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  Completá tus datos personales para vincular tu cuenta como propietario.
-                </p>
-              </div>
-
-              <div className="space-y-4">
-                {/* 1. Nombre y apellido (un único campo) */}
-                <div>
-                  <label
-                    htmlFor="onboarding-owner-name"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
-                  >
-                    Nombre y apellido
-                  </label>
-                  <div className="relative">
-                    <UserIcon className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      id="onboarding-owner-name"
-                      type="text"
-                      value={ownerName}
-                      onChange={(e) => {
-                        setOwnerName(e.target.value);
-                        if (fieldErrors.ownerName) setFieldErrors((p) => ({ ...p, ownerName: undefined }));
-                      }}
-                      placeholder="Nombre y apellido"
-                      className="w-full min-h-[48px] pl-10 pr-4 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#129D44]/40 focus:border-[#129D44]"
-                    />
-                  </div>
-                  {fieldErrors.ownerName && (
-                    <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">
-                      {fieldErrors.ownerName}
-                    </p>
-                  )}
-                </div>
-
-                {/* 2. Correo electrónico (un único campo) */}
-                <div>
-                  <label
-                    htmlFor="onboarding-owner-email"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
-                  >
-                    Correo electrónico
-                  </label>
-                  <div className="relative">
-                    <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      id="onboarding-owner-email"
-                      type="email"
-                      inputMode="email"
-                      value={ownerEmail}
-                      onChange={(e) => {
-                        setOwnerEmail(e.target.value);
-                        if (fieldErrors.ownerEmail) setFieldErrors((p) => ({ ...p, ownerEmail: undefined }));
-                      }}
-                      placeholder="tu@correo.com"
-                      className="w-full min-h-[48px] pl-10 pr-4 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#129D44]/40 focus:border-[#129D44]"
-                    />
-                  </div>
-                  <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
-                    Usá el mismo correo con el que vas a confirmar el alta (Google o correo y contraseña).
-                  </p>
-                  {fieldErrors.ownerEmail && (
-                    <p className="text-xs text-red-600 dark:text-red-400 mt-1 font-medium">
-                      {fieldErrors.ownerEmail}
-                    </p>
-                  )}
-                </div>
-
-                {/* 3. Número de teléfono (un único campo internacional estructurado) */}
-                <div>
-                  <label
-                    htmlFor="onboarding-owner-phone"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
-                  >
-                    Número de teléfono
-                  </label>
-                  <PhoneInput
-                    id="onboarding-owner-phone"
-                    variant="onboarding"
-                    value={ownerPhone}
-                    countryCode={ownerPhoneCountryCode || null}
-                    complexContext={{
-                      countryCode,
-                      country,
-                      timeZone,
-                    }}
-                    onChange={(nextValue, meta) => {
-                      setOwnerPhone(nextValue);
-                      const cleaned = cleanRawPhoneInput(nextValue);
-                      if ((cleaned.startsWith('+') || cleaned.startsWith('00')) && meta.countryCode) {
-                        setOwnerPhoneCountryCode(meta.countryCode);
-                        setOwnerPhoneManual(true);
-                      } else if (meta.countryCode && !ownerPhoneCountryCode) {
-                        setOwnerPhoneCountryCode(meta.countryCode);
-                      }
-                      if (fieldErrors.ownerPhone) {
-                        setFieldErrors((p) => ({ ...p, ownerPhone: undefined }));
-                      }
-                    }}
-                    onCountryChange={(nextCountryCode) => {
-                      setOwnerPhoneCountryCode(nextCountryCode);
-                      setOwnerPhoneManual(true);
-                      if (fieldErrors.ownerPhone) {
-                        setFieldErrors((p) => ({ ...p, ownerPhone: undefined }));
-                      }
-                    }}
-                    error={fieldErrors.ownerPhone || null}
-                  />
-                </div>
-              </div>
-
-              <div className="pt-2 flex gap-3">
-                <button
-                  type="button"
-                  onClick={handlePrevStep}
-                  className="min-h-[48px] px-5 rounded-full bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-sm transition-colors cursor-pointer"
-                >
-                  Atrás
-                </button>
-                <button
-                  type="button"
-                  onClick={handleNextStep}
-                  className="flex-1 min-h-[48px] px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md shadow-[#129D44]/20 transition-all cursor-pointer active:scale-[0.99]"
-                >
-                  <span>Continuar</span>
-                  <ArrowRight className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* PANTALLA 3: BIENVENIDA (Previa a Google Authentication) */}
-          {step === 3 && (
-            <div className="space-y-5 text-center">
-              <div className="mx-auto w-16 h-16 rounded-2xl overflow-hidden shadow-md shadow-[#129D44]/20 border border-slate-100 dark:border-slate-800 bg-white">
-                <img
-                  src={APP_BRANDING.squareLogoSrc}
-                  onError={(e) => {
-                    const target = e.currentTarget;
-                    const fallback = APP_BRANDING.squareLogoFallbacks[0];
-                    if (fallback && !target.src.includes(fallback)) {
-                      target.src = fallback;
-                    }
-                  }}
-                  alt="Jogo"
-                  className="w-full h-full object-cover"
-                />
-              </div>
-
-              <div className="space-y-2">
-                <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#129D44] dark:text-emerald-400">
-                  <Sparkles className="w-4 h-4" />
-                  <span>¡Tu complejo ya es parte de Jogo!</span>
-                </div>
-
-                <h1 className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white tracking-tight">
-                  ¡Bienvenido!
-                </h1>
-
-                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-md mx-auto">
-                  Acabás de dar un paso importante hacia una gestión más organizada y profesional para{' '}
-                  <span className="font-bold text-slate-900 dark:text-white">
-                    {name.trim() || 'tu complejo'}
-                  </span>.
-                </p>
-              </div>
-
-              <div className="bg-slate-50 dark:bg-slate-800/60 rounded-2xl p-4 sm:p-5 text-left space-y-2.5 border border-slate-200/70 dark:border-slate-700/70 text-xs sm:text-sm text-slate-700 dark:text-slate-200">
-                <div className="flex items-center gap-2.5">
-                  <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
-                  <span>Organizar reservas y canchas desde un único calendario</span>
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
-                  <span>Gestionar finanzas, caja y ventas en tiempo real</span>
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
-                  <span>Administrar clientes y equipo de trabajo</span>
-                </div>
-                <div className="flex items-center gap-2.5">
-                  <CheckCircle2 className="w-4 h-4 text-[#129D44] shrink-0" />
-                  <span>Seguir la actividad del complejo en cada jornada</span>
-                </div>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200/80 dark:border-emerald-800 text-left">
-                <div className="font-bold text-sm text-[#129D44] dark:text-emerald-300">
-                  Siete días gratuitos incluidos
-                </div>
-                <p className="text-xs text-emerald-950/80 dark:text-emerald-100/80 mt-0.5 leading-relaxed">
-                  Tu período de prueba gratuita de 7 días comenzará recién cuando completes tu alta verificando tu cuenta ({ownerEmail.trim()}).
-                </p>
-              </div>
-
-              {displayedWelcomeError && (
-                <div
-                  role="alert"
-                  className="p-3.5 rounded-2xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-300 font-medium text-left space-y-2"
-                >
-                  <div className="flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
-                    <span>{displayedWelcomeError}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSubmitError(null);
-                      onClearAuthError?.();
-                      setStep(2);
-                    }}
-                    className="text-xs font-bold text-red-700 dark:text-red-300 underline cursor-pointer"
-                  >
-                    Editar mis datos
-                  </button>
-                </div>
-              )}
-
-              {effectiveUser && effectiveUser.emailVerified !== true ? (
-                <EmailVerificationPendingCard
-                  email={effectiveUser.email || ownerEmail}
-                  initialEmailSent={verificationEmailMeta.sent}
-                  initialVerificationError={verificationEmailMeta.error}
-                  context="onboarding"
-                  isStaging={environment === 'staging'}
-                  onCheckVerification={handleRefreshVerification}
-                  onVerified={(verifiedUser) => {
-                    setSessionFallbackUser(verifiedUser);
-                    setSelectedAuthMethod('email_password');
-                    setAuthSubmissionState('ready_to_finalize');
-                    void finalizeAuthenticatedRegistration(verifiedUser, 'email_password');
-                  }}
-                  onSecondaryAction={async () => {
-                    inFlightEmailAuthRef.current = false;
-                    setSessionFallbackUser(null);
-                    setAuthSubmissionState('idle');
-                    setShowEmailRegisterSection(true);
-                    await onLogout({ preserveOnboardingDraft: true });
-                  }}
-                />
-              ) : showEmailRegisterSection ? (
-                <EmailPasswordRegisterSection
-                  declaredEmail={ownerEmail}
-                  ownerName={ownerName}
-                  disabled={isSubmitting}
-                  registerFn={registerWithEmailFn}
-                  onEditOwnerData={() => {
-                    inFlightEmailAuthRef.current = false;
-                    setAuthSubmissionState('idle');
-                    setSubmitError(null);
-                    setStep(2);
-                  }}
-                  onBeforeCreateAccount={() => {
-                    inFlightEmailAuthRef.current = true;
-                    setSubmitError(null);
-                    onClearAuthError?.();
-                    setSelectedAuthMethod('email_password');
-                    setAuthSubmissionState('email_register_in_flight');
-                  }}
-                  onAuthRequestError={() => {
-                    inFlightEmailAuthRef.current = false;
-                    setAuthSubmissionState('idle');
-                  }}
-                  onRegisteredPendingVerification={({
-                    user: registeredUser,
-                    verificationEmailSent,
-                    verificationError,
-                  }) => {
-                    inFlightEmailAuthRef.current = false;
-                    setVerificationEmailMeta({
-                      sent: verificationEmailSent,
-                      error: verificationError || null,
-                    });
-                    setSessionFallbackUser(registeredUser);
-                    setShowEmailRegisterSection(false);
-                    setAuthSubmissionState('awaiting_email_verification');
-                  }}
-                  onSignedInExistingUser={(signedUser) => {
-                    inFlightEmailAuthRef.current = false;
-                    setSessionFallbackUser(signedUser);
-                    setShowEmailRegisterSection(false);
-                    if (signedUser.emailVerified !== true) {
-                      setAuthSubmissionState('awaiting_email_verification');
-                    } else {
-                      setAuthSubmissionState('ready_to_finalize');
-                      void finalizeAuthenticatedRegistration(signedUser, 'email_password');
-                    }
-                  }}
-                  onCancelSection={() => {
-                    inFlightEmailAuthRef.current = false;
-                    setSelectedAuthMethod('google');
-                    setShowEmailRegisterSection(false);
-                    setAuthSubmissionState('idle');
-                  }}
-                />
-              ) : (
-                <div className="pt-1 space-y-2.5">
-                  <button
-                    type="button"
-                    data-onboarding-submit="google"
-                    disabled={isSubmitting || hasPendingAuthSubmission}
-                    onClick={() => void handleContinueWithGoogleClick()}
-                    className="w-full min-h-[52px] px-6 rounded-full bg-[#129D44] hover:bg-[#0f853a] text-white font-bold text-sm sm:text-base flex items-center justify-center gap-3 shadow-lg shadow-[#129D44]/25 transition-all cursor-pointer active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed"
-                  >
-                    {isSubmitting || hasPendingAuthSubmission ? (
-                      <>
-                        <Loader2 className="w-5 h-5 animate-spin shrink-0" />
-                        <span>Verificando cuenta y creando complejo...</span>
-                      </>
-                    ) : (
-                      <>
-                        <span className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0 shadow-xs">
-                          <GoogleIcon />
-                        </span>
-                        <span>Continuar con Google</span>
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    data-onboarding-submit="email-password-open"
-                    disabled={isSubmitting || hasPendingAuthSubmission}
-                    onClick={() => {
-                      setSubmitError(null);
-                      onClearAuthError?.();
-                      setSelectedAuthMethod('email_password');
-                      setShowEmailRegisterSection(true);
-                    }}
-                    className="w-full min-h-[48px] px-6 rounded-full bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-semibold text-sm border border-slate-200 dark:border-slate-700 flex items-center justify-center gap-2.5 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-                  >
-                    <Mail className="w-4 h-4 text-slate-500 dark:text-slate-300 shrink-0" />
-                    <span>Continuar con correo y contraseña</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
+                  } else if (meta.countryCode && !phoneCountryCode) {
+                    setPhoneCountryCode(meta.countryCode);
+                  }
+                  if (fieldErrors.phone) {
+                    setFieldErrors((p) => ({ ...p, phone: undefined }));
+                  }
+                }}
+                onChangePhoneCountry={(nextCountryCode) => {
+                  setPhoneCountryCode(nextCountryCode);
+                  setPhoneCountryManual(true);
+                  if (fieldErrors.phone) {
+                    setFieldErrors((p) => ({ ...p, phone: undefined }));
+                  }
+                }}
+                onNext={handleNextStep}
+              />
+            )}
+          </main>
         </div>
-      </main>
+      </div>
+    );
+  }
+
+  // Paso 3 — Finalizar registro (reutiliza íntegramente el flujo Auth/Google/Email existente)
+  return (
+    <div
+      translate="no"
+      className="notranslate min-h-[100dvh] w-full bg-white text-slate-900 overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif] selection:bg-[#019F3A] selection:text-white"
+      style={{ backgroundColor: '#FFFFFF' }}
+    >
+      <div className="w-full max-w-[430px] mx-auto min-h-[100dvh] flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)]">
+        <OnboardingHeader
+          currentStep={3}
+          totalSteps={3}
+          onBack={handlePrevStep}
+          disabled={isSubmitting || hasPendingAuthSubmission}
+        />
+        <OnboardingProgressBar currentStep={3} totalSteps={3} />
+
+        <main className="flex-1 flex flex-col w-full pb-2">
+          <FinalizeRegistrationStep
+            complexName={name}
+            declaredEmail={ownerEmail}
+            ownerName={ownerName}
+            environment={environment}
+            displayedError={displayedWelcomeError}
+            isSubmitting={isSubmitting}
+            hasPendingAuthSubmission={hasPendingAuthSubmission}
+            pendingVerificationUser={
+              effectiveUser && effectiveUser.emailVerified !== true ? effectiveUser : null
+            }
+            verificationEmailMeta={verificationEmailMeta}
+            registerWithEmailFn={registerWithEmailFn}
+            onEditOwnerData={() => {
+              inFlightEmailAuthRef.current = false;
+              setAuthSubmissionState('idle');
+              setSubmitError(null);
+              onClearAuthError?.();
+              setStep(1);
+            }}
+            onBeforeCreateAccount={() => {
+              const input = buildInputObject();
+              const s1 = validateComplexOnboardingStep1(input);
+              const s2 = validateComplexOnboardingStep2(input);
+              if (routeToFirstInvalidStep(s1, s2)) {
+                inFlightEmailAuthRef.current = false;
+                return false;
+              }
+              inFlightEmailAuthRef.current = true;
+              setSubmitError(null);
+              onClearAuthError?.();
+              setSelectedAuthMethod('email_password');
+              setAuthSubmissionState('email_register_in_flight');
+              return true;
+            }}
+            onAuthRequestError={() => {
+              inFlightEmailAuthRef.current = false;
+              setAuthSubmissionState('idle');
+            }}
+            onRegisteredPendingVerification={({
+              user: registeredUser,
+              verificationEmailSent,
+              verificationError,
+            }) => {
+              inFlightEmailAuthRef.current = false;
+              setVerificationEmailMeta({
+                sent: verificationEmailSent,
+                error: verificationError || null,
+              });
+              setSessionFallbackUser(registeredUser);
+              setAuthSubmissionState('awaiting_email_verification');
+            }}
+            onSignedInExistingUser={(signedUser) => {
+              inFlightEmailAuthRef.current = false;
+              setSessionFallbackUser(signedUser);
+              if (signedUser.emailVerified !== true) {
+                setAuthSubmissionState('awaiting_email_verification');
+              } else {
+                setAuthSubmissionState('ready_to_finalize');
+                void finalizeAuthenticatedRegistration(signedUser, 'email_password');
+              }
+            }}
+            onCancelEmailSection={() => {
+              inFlightEmailAuthRef.current = false;
+              setSelectedAuthMethod('google');
+              setAuthSubmissionState('idle');
+            }}
+            onContinueWithGoogle={() => void handleContinueWithGoogleClick()}
+            onCheckVerification={handleRefreshVerification}
+            onVerifiedUser={(verifiedUser) => {
+              setSessionFallbackUser(verifiedUser);
+              setSelectedAuthMethod('email_password');
+              setAuthSubmissionState('ready_to_finalize');
+              void finalizeAuthenticatedRegistration(verifiedUser, 'email_password');
+            }}
+            onLogoutPendingVerification={async () => {
+              inFlightEmailAuthRef.current = false;
+              setSessionFallbackUser(null);
+              setAuthSubmissionState('idle');
+              await onLogout({ preserveOnboardingDraft: true });
+            }}
+          />
+        </main>
+      </div>
     </div>
   );
 };

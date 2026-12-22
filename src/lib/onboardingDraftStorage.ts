@@ -2,6 +2,8 @@ import type { ComplexCoordinates, ComplexLocationSource } from '../types';
 
 export type OnboardingWizardStep = 1 | 2 | 3;
 
+export type OnboardingComplexSubStep = 'location' | 'details';
+
 export type OnboardingAuthSubmissionState =
   | 'idle'
   | 'google_in_flight'
@@ -13,6 +15,7 @@ export type OnboardingAuthSubmissionState =
 export interface OnboardingDraftState {
   version: 2;
   step: OnboardingWizardStep;
+  complexSubStep?: OnboardingComplexSubStep;
   name: string;
   country: string;
   countryCode: string;
@@ -122,6 +125,9 @@ export function sanitizeOnboardingDraft(
   const step: OnboardingWizardStep =
     rawStep === 1 || rawStep === 2 || rawStep === 3 ? rawStep : 1;
 
+  const complexSubStep: OnboardingComplexSubStep =
+    candidate.complexSubStep === 'details' ? 'details' : 'location';
+
   const rawCoords = candidate.coordinates;
   const coordinates =
     rawCoords &&
@@ -170,6 +176,7 @@ export function sanitizeOnboardingDraft(
   return {
     version: 2,
     step,
+    complexSubStep,
     name: typeof candidate.name === 'string' ? candidate.name : '',
     country: typeof candidate.country === 'string' ? candidate.country : '',
     countryCode: typeof candidate.countryCode === 'string' ? candidate.countryCode : '',
@@ -286,7 +293,7 @@ export function clearPendingOnboardingAuthFlags(
 }
 
 export function prepareOnboardingDraftForEdit(
-  targetStep: OnboardingWizardStep = 2,
+  targetStep: OnboardingWizardStep = 1,
   storages: StorageLike[] = getDefaultStorages(),
   nowMs: number = Date.now()
 ): OnboardingDraftState | null {

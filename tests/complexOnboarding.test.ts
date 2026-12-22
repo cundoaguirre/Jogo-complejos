@@ -42,16 +42,20 @@ test('1. Validación por pasos (Mi complejo y Mis datos) rechaza campos inválid
   assert.ok(s1Err.locality);
   assert.ok(s1Err.address);
   assert.ok(s1Err.timeZone);
+  assert.ok(s1Err.phone);
 
   const s1Ok = validateComplexOnboardingStep1({
     name: 'Complejo Norte',
     country: 'Argentina',
+    countryCode: 'AR',
     province: 'Buenos Aires',
     locality: 'Ciudad Autónoma de Buenos Aires',
     address: 'Av. Libertador 4200',
     timeZone: 'America/Argentina/Buenos_Aires',
     coordinates: { lat: -34.564, lng: -58.435 },
     locationSource: 'gps',
+    phone: '11 5555-0101',
+    phoneCountryCode: 'AR',
   });
   assert.deepEqual(s1Ok, {});
 
@@ -81,6 +85,8 @@ test('1. Validación por pasos (Mi complejo y Mis datos) rechaza campos inválid
     coordinates: { lat: -34.564, lng: -58.435 },
     locationSource: 'gps',
     timeZone: 'America/Argentina/Buenos_Aires',
+    phone: '11 5555-0101',
+    phoneCountryCode: 'AR',
     ownerName: 'Facundo Aguirre',
     ownerEmail: 'facundo@gmail.com',
     ownerPhone: '+54 9 351 600-1122',

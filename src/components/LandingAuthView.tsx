@@ -1,13 +1,9 @@
 import React, { useState } from 'react';
-import {
-  AlertCircle,
-  Loader2,
-  Mail,
-} from 'lucide-react';
+import { AlertCircle, ArrowLeft, Loader2 } from 'lucide-react';
 import { useFirebase } from './FirebaseContext';
-import { APP_BRANDING } from '../lib/appBranding';
 import { EmailPasswordLoginForm } from './auth/EmailPasswordLoginForm';
 import { PasswordResetForm } from './auth/PasswordResetForm';
+import { IntroPresentationView } from './auth/IntroPresentationView';
 
 interface LandingAuthViewProps {
   onStartRegister?: () => void;
@@ -22,8 +18,11 @@ interface LandingAuthViewProps {
 
 export type LandingEntryMode = 'options' | 'email_login' | 'password_reset';
 
+const JOGO_LOGO_GREEN_SRC = '/assets/aistudio/Photoroom-20260208_161338_e1bc74ca.png';
+const JOGO_LOGO_GREEN_FALLBACK_SRC = '/Logo-jogo-blanco.jpg';
+
 const GoogleIcon: React.FC = () => (
-  <svg className="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+  <svg className="w-[20px] h-[20px] shrink-0" viewBox="0 0 24 24" aria-hidden="true">
     <path
       fill="#4285F4"
       d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-9.17z"
@@ -55,6 +54,31 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [entryMode, setEntryMode] = useState<LandingEntryMode>(initialEntryMode);
   const [recoveryEmail, setRecoveryEmail] = useState(initialEmail);
+  const [showPresentation, setShowPresentation] = useState(initialEntryMode === 'options');
+  const [introSlide, setIntroSlide] = useState<0 | 1>(0);
+
+  const handleStartFromPresentation = (currentSlide: 0 | 1) => {
+    setIntroSlide(currentSlide);
+    setEntryMode('options');
+    setShowPresentation(false);
+  };
+
+  const handleBackToPresentation = () => {
+    if (isLoggingIn) return;
+    clearAuthError();
+    setEntryMode('options');
+    setShowPresentation(true);
+  };
+
+  if (showPresentation && entryMode === 'options' && !authError) {
+    return (
+      <IntroPresentationView
+        initialSlide={introSlide}
+        onSlideChange={setIntroSlide}
+        onStart={handleStartFromPresentation}
+      />
+    );
+  }
 
   const handleRegister = () => {
     if (isLoggingIn) return;
@@ -79,176 +103,156 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
   };
 
   return (
-    <div translate="no" className="notranslate relative w-full min-h-[100dvh] overflow-hidden select-none">
-      {/* CAPA 0: Fondo fotográfico de la cancha al 100% de alto y ancho (z-0) */}
-      <img
-        src="/assets/invite-turf-bg.jpg"
-        alt="Cancha de fútbol"
-        className="absolute inset-0 w-full h-full object-cover object-center opacity-100 pointer-events-none z-0"
-        onError={(e) => {
-          const target = e.currentTarget;
-          if (!target.src.includes('0be87cd4.jpg')) {
-            target.src = '/assets/aistudio/9b17478566e4541d0358a0917f54a00e_0be87cd4.jpg';
-          }
-        }}
-      />
+    <div
+      translate="no"
+      className="notranslate relative w-full min-h-[100dvh] bg-white overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif]"
+      style={{ backgroundColor: '#FFFFFF' }}
+    >
+      <div className="relative w-full max-w-[430px] mx-auto min-h-[100dvh] flex flex-col px-[9.2%] pt-[calc(env(safe-area-inset-top)+12px)] pb-[calc(env(safe-area-inset-bottom)+28px)] sm:justify-center sm:py-10">
+        {/* Flecha de retroceso minimalista en esquina superior izquierda */}
+        <button
+          type="button"
+          data-entry-action="back-to-intro"
+          aria-label="Volver a la presentación"
+          disabled={isLoggingIn}
+          onClick={handleBackToPresentation}
+          className="absolute top-[calc(env(safe-area-inset-top)+12px)] left-[12px] z-20 w-11 h-11 flex items-center justify-center rounded-full bg-transparent text-[#999494] hover:bg-black/[0.04] active:scale-95 transition-[background-color,transform] cursor-pointer disabled:opacity-50"
+          style={{ color: '#999494' }}
+        >
+          <ArrowLeft className="w-[22px] h-[22px]" strokeWidth={1.75} />
+        </button>
 
-      {/* CAPA 1: Superposición verde #019F3A al 86% de fuerza (14% transparencia) (z-10) */}
-      <div
-        className="absolute inset-0 w-full h-full pointer-events-none z-10"
-        style={{ backgroundColor: 'rgba(1, 159, 58, 0.86)' }}
-      />
-
-      {/* CAPA 2: Contenido interactivo (z-20) */}
-      <div className="relative z-20 min-h-[100dvh] w-full flex flex-col justify-between sm:justify-center sm:py-8 overflow-x-hidden">
-        {/* Zona superior/media: Logo dependiente del entorno */}
-        <div className="flex-1 sm:flex-none flex flex-col justify-center items-center px-6 py-6 sm:pb-8 sm:pt-0">
-          {APP_BRANDING.loginLogoHasWhiteCard ? (
-            <div className="bg-white rounded-[28px] p-5 sm:p-6 shadow-xl flex items-center justify-center border border-white/80">
-              <img
-                src={APP_BRANDING.loginLogoSrc}
-                onError={(e) => {
-                  const target = e.currentTarget;
-                  const fallback = APP_BRANDING.loginLogoFallbacks[0];
-                  if (fallback && !target.src.includes(fallback)) {
-                    target.src = fallback;
-                  }
-                }}
-                alt="Jogo"
-                className="w-[156px] sm:w-[180px] h-auto object-contain select-none pointer-events-none"
-              />
-            </div>
-          ) : (
-            <img
-              src={APP_BRANDING.loginLogoSrc}
-              onError={(e) => {
-                const target = e.currentTarget;
-                if (!target.src.includes('jogo-logo-white.png')) {
-                  target.src = '/assets/jogo-logo-white.png';
-                } else if (!target.src.includes('logo-white.png')) {
-                  target.src = '/logo-white.png';
-                }
-              }}
-              alt={APP_BRANDING.appName}
-              className="w-[210px] sm:w-[236px] h-auto object-contain select-none pointer-events-none drop-shadow-md"
-            />
-          )}
+        {/* Logo oficial de Jogo en verde #019F3A */}
+        <div className="mt-[clamp(38px,7.5dvh,58px)] sm:mt-0 flex justify-center">
+          <img
+            src={JOGO_LOGO_GREEN_SRC}
+            onError={(e) => {
+              const target = e.currentTarget;
+              if (!target.src.includes('Logo-jogo-blanco.jpg')) {
+                target.src = JOGO_LOGO_GREEN_FALLBACK_SRC;
+              }
+            }}
+            alt="Jogo"
+            draggable={false}
+            className="w-[104px] sm:w-[108px] h-auto object-contain select-none pointer-events-none"
+          />
         </div>
 
-        {/* Tarjeta Inferior Blanca con opciones de registro y login */}
-        <div
-          className="rounded-t-[32px] sm:rounded-[30px] !bg-[#FFFFFF] w-full pt-7 pb-9 sm:p-8 px-7 max-w-[440px] mx-auto relative z-20 shadow-2xl shadow-black/15"
-          style={{ backgroundColor: '#FFFFFF' }}
-        >
-          {authError && (
-            <div
-              role="alert"
-              className="mb-4 w-full p-3 bg-red-50 border border-red-200 rounded-2xl text-red-700 text-xs flex items-center justify-between gap-2 text-left"
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <AlertCircle size={15} className="shrink-0 text-red-500" />
-                <span className="flex-1 font-medium leading-snug">
-                  {authError === 'popup-closed'
-                    ? 'La ventana de Google fue cerrada antes de completar el ingreso.'
-                    : authError}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={clearAuthError}
-                className="text-[11px] font-semibold text-red-600 hover:text-red-800 underline cursor-pointer shrink-0 ml-1"
-              >
-                Cerrar
-              </button>
-            </div>
-          )}
+        {entryMode === 'password_reset' ? (
+          <div className="mt-[clamp(30px,5.5dvh,44px)] w-full">
+            <PasswordResetForm
+              initialEmail={recoveryEmail}
+              onBackToLogin={(typedEmail) => {
+                setRecoveryEmail(typedEmail);
+                setEntryMode('options');
+              }}
+            />
+          </div>
+        ) : (
+          <>
+            {/* Encabezado */}
+            <header className="mt-[clamp(36px,7dvh,56px)] text-center">
+              <h1 className="m-0 text-[20px] font-bold leading-[1.25] text-[#535353]">
+                Qué bueno que estés por acá!
+              </h1>
+              <p className="mt-[4px] mb-0 text-[12px] font-normal leading-[1.35] text-[#535353]">
+                Ingresa a tu cuenta o crea una nueva para comenzar.
+              </p>
+            </header>
 
-          {entryMode === 'options' && (
-            <div className="flex flex-col gap-3 w-full">
-              {/* Primer botón: Registrarme (abre el primer formulario sin iniciar Auth) */}
+            {/* Error global de autenticación (p. ej., Google) */}
+            {authError && (
+              <div
+                role="alert"
+                className="mt-5 w-full p-3 bg-red-50 border border-red-200 rounded-[8px] text-red-700 text-[12px] flex items-center justify-between gap-2 text-left"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertCircle size={15} className="shrink-0 text-red-500" />
+                  <span className="flex-1 font-medium leading-snug">
+                    {authError === 'popup-closed'
+                      ? 'La ventana de Google fue cerrada antes de completar el ingreso.'
+                      : authError}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={clearAuthError}
+                  className="text-[11px] font-semibold text-red-600 hover:text-red-800 underline cursor-pointer shrink-0 ml-1"
+                >
+                  Cerrar
+                </button>
+              </div>
+            )}
+
+            {/* Formulario de correo y contraseña + botón Continuar */}
+            <div className="mt-[clamp(28px,5.8dvh,44px)] w-full">
+              <EmailPasswordLoginForm
+                variant="loginScreen"
+                initialEmail={recoveryEmail}
+                onClearGlobalError={clearAuthError}
+                onBack={handleBackToPresentation}
+                onForgotPassword={(typedEmail) => {
+                  setRecoveryEmail(typedEmail);
+                  setEntryMode('password_reset');
+                }}
+                onSuccess={() => {
+                  onBeforeEmailLogin?.();
+                }}
+              />
+            </div>
+
+            {/* Separador horizontal con "o" */}
+            <div
+              className="my-[clamp(18px,3dvh,22px)] flex items-center w-full"
+              aria-hidden="true"
+            >
+              <span className="flex-1 h-[1.5px] bg-[#999494]" />
+              <span className="px-4 text-[14px] font-normal leading-none text-[#999494]">o</span>
+              <span className="flex-1 h-[1.5px] bg-[#999494]" />
+            </div>
+
+            {/* Botón Google: exactamente mismo ancho, alto y radio que Continuar */}
+            <button
+              type="button"
+              data-entry-action="login"
+              disabled={isLoggingIn}
+              onClick={() => void handleLoginWithGoogle()}
+              style={{ backgroundColor: '#FFFFFF' }}
+              className="w-full h-[clamp(48px,7dvh,54px)] rounded-[7px] bg-white border border-[#C8C8C8] hover:bg-[#F8F9FA] active:scale-[0.99] px-4 flex items-center justify-center gap-3 transition-[background-color,transform] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              {isLoggingIn ? (
+                <>
+                  <Loader2 size={18} className="animate-spin text-[#535353] shrink-0" />
+                  <span className="text-[15px] font-normal text-[#535353] whitespace-nowrap">
+                    Iniciando sesión...
+                  </span>
+                </>
+              ) : (
+                <>
+                  <GoogleIcon />
+                  <span className="text-[15px] text-[#111111] whitespace-nowrap">
+                    <span className="font-normal">Inicia sesión con </span>
+                    <span className="font-bold">Google</span>
+                  </span>
+                </>
+              )}
+            </button>
+
+            {/* Enlace inferior de registro */}
+            <div className="mt-[clamp(26px,5dvh,36px)] flex justify-center">
               <button
                 type="button"
                 data-entry-action="register"
                 disabled={isLoggingIn}
                 onClick={handleRegister}
-                className="rounded-full w-full min-h-[50px] sm:min-h-[52px] px-5 bg-[#129D44] hover:bg-[#0F8639] active:scale-[0.99] text-white flex items-center justify-center shadow-md shadow-[#129D44]/25 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                className="text-[12px] font-normal text-[#019F3A] underline underline-offset-2 hover:text-[#018A33] py-2 px-4 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                style={{ color: '#019F3A' }}
               >
-                <span className="text-[15px] sm:text-[15.5px] font-bold whitespace-nowrap">
-                  Registrarme
-                </span>
-              </button>
-
-              {/* Segundo botón: Iniciar sesión con Google */}
-              <button
-                type="button"
-                data-entry-action="login"
-                disabled={isLoggingIn}
-                onClick={() => void handleLoginWithGoogle()}
-                style={{ backgroundColor: '#FFFFFF' }}
-                className="rounded-full w-full min-h-[50px] sm:min-h-[52px] px-5 !bg-[#FFFFFF] border border-[#D5DAE2] hover:bg-[#F8FAFC] active:scale-[0.99] flex items-center justify-center gap-2.5 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-              >
-                {isLoggingIn ? (
-                  <>
-                    <Loader2 size={18} className="animate-spin text-gray-500 shrink-0" />
-                    <span className="text-[15px] sm:text-[15.5px] font-semibold text-gray-700 whitespace-nowrap">
-                      Iniciando sesión...
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <GoogleIcon />
-                    <span className="text-[15px] sm:text-[15.5px] font-semibold !text-[#1A1A1A] whitespace-nowrap">
-                      Iniciar sesión con Google
-                    </span>
-                  </>
-                )}
-              </button>
-
-              {/* Tercer botón: Iniciar sesión con correo y contraseña */}
-              <button
-                type="button"
-                data-entry-action="email-login"
-                disabled={isLoggingIn}
-                onClick={() => {
-                  clearAuthError();
-                  setEntryMode('email_login');
-                }}
-                style={{ backgroundColor: '#FFFFFF' }}
-                className="rounded-full w-full min-h-[48px] sm:min-h-[50px] px-5 !bg-[#FFFFFF] border border-[#E5E7EB] hover:bg-[#F8FAFC] active:scale-[0.99] flex items-center justify-center gap-2.5 transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-              >
-                <Mail size={17} className="text-[#4B5563] shrink-0" />
-                <span className="text-[14.5px] sm:text-[15px] font-semibold !text-[#1A1A1A] whitespace-nowrap">
-                  Iniciar sesión con correo y contraseña
-                </span>
+                Soy nuevo
               </button>
             </div>
-          )}
-
-          {entryMode === 'email_login' && (
-            <EmailPasswordLoginForm
-              initialEmail={recoveryEmail}
-              onClearGlobalError={clearAuthError}
-              onBack={() => setEntryMode('options')}
-              onForgotPassword={(typedEmail) => {
-                setRecoveryEmail(typedEmail);
-                setEntryMode('password_reset');
-              }}
-              onSuccess={() => {
-                onBeforeEmailLogin?.();
-              }}
-            />
-          )}
-
-          {entryMode === 'password_reset' && (
-            <PasswordResetForm
-              initialEmail={recoveryEmail}
-              onBackToLogin={(typedEmail) => {
-                setRecoveryEmail(typedEmail);
-                setEntryMode('email_login');
-              }}
-            />
-          )}
-        </div>
+          </>
+        )}
       </div>
     </div>
   );

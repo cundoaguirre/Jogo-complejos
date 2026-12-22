@@ -21,6 +21,7 @@ import { EmailVerificationActionView } from './components/auth/EmailVerification
 import { AccessDeniedView } from './components/AccessDeniedView';
 import { InviteView } from './components/InviteView';
 import { WelcomeCelebrationModal } from './components/WelcomeCelebrationModal';
+import { OnboardingWelcomeExperience } from './components/onboarding/OnboardingWelcomeExperience';
 import { BillingNoticeModal } from './components/BillingNoticeModal';
 import { PayBalanceModal } from './components/PayBalanceModal';
 import { MembersModal } from './components/MembersModal';
@@ -62,7 +63,7 @@ import {
 import { useCrmBookings, useUserDetailBookings, useUserDetailFinance } from './modules/crm';
 import { useCohortDirectory } from './modules/analytics';
 import { computeRetentionCohortsFromDirectory } from './lib/analyticsCohortQueries';
-import { createSaasInvitation } from './lib/invitations';
+import { createSaasInvitation, parseTrialExpiration } from './lib/invitations';
 import { calculateUserLifecycleMetrics, formatDDMMYY, parseYMD, differenceInCalendarDays, isBookingPlayed, type UserLifecycleMetrics } from './lib/userMetrics';
 import { buildCrmActivityIndex, normalizePhoneNumber, isGenericPlaceholderName, findMatchingLocalUser, isUserHiddenForComplex } from './lib/crmActivityIndex';
 import { sanitizeComplexDocForRole } from './lib/complexPrivacy';
@@ -4532,6 +4533,13 @@ export default function App() {
     mode?: 'invite' | 'onboarding';
     trialDays?: number;
   } | null>(null);
+  const [onboardingWelcome, setOnboardingWelcome] = useState<{
+    complexId: string;
+    complexName: string;
+    ownerName: string;
+    timeZone: string;
+    trialEndsAtMs: number;
+  } | null>(null);
 
   // Unified navigation controller ensuring exact sync and widget reset
   const handleNavigate = useCallback((tabId: NavTabId | string) => {
@@ -5069,6 +5077,7 @@ export default function App() {
   }, [selectedMatch, activeComplexId, activeComplex]);
 
   const [subcollectionObligations, setSubcollectionObligations] = useState<any[]>([]);
+  const [courtsLoadedForComplexId, setCourtsLoadedForComplexId] = useState<string | null>(null);
 
   const isEnvironmentAuthorized = !APP_BRANDING.isStaging || environmentAccessStatus === 'authorized';
 
@@ -5076,12 +5085,14 @@ export default function App() {
   useEffect(() => {
     if (!activeComplexId || !user || !isEnvironmentAuthorized) {
       setCourts([]);
+      setCourtsLoadedForComplexId(null);
       setSubcollectionObligations([]);
       return;
     }
 
     const unsubCourts = subscribeToCourts(activeComplexId, (firestoreCourts) => {
       setCourts(firestoreCourts);
+      setCourtsLoadedForComplexId(activeComplexId);
     });
 
     // En Staging (Jogo Test) no existen bloqueos ni obligaciones comerciales del ERP
@@ -5121,6 +5132,7 @@ export default function App() {
     setIsStagingTestersOpen(false);
     setForegroundNotification(null);
     setWelcomeCelebration(null);
+    setOnboardingWelcome(null);
     setActivationSuccessBanner(null);
     setAuthEntryIntent(null);
     setShowReportsModal(false);
@@ -5716,6 +5728,49 @@ export default function App() {
     );
   }
 
+  // 2A-bis. Experiencia de bienvenida y regalo posterior al alta autónoma exitosa
+  // Se renderiza directamente (sin animación de entrada ni pantallas intermedias) antes del panel principal.
+  if (user && onboardingWelcome) {
+    const matchedActiveComplex =
+      activeComplex?.id === onboardingWelcome.complexId ? activeComplex : null;
+    const authoritativeTrialEndsAtMs =
+      (matchedActiveComplex
+        ? parseTrialExpiration(
+            matchedActiveComplex.trialEndsAt || (matchedActiveComplex as any).trialEndDate
+          )
+        : null) ??
+      (onboardingWelcome.trialEndsAtMs > 0 ? onboardingWelcome.trialEndsAtMs : null);
+    const resolvedOwnerName =
+      onboardingWelcome.ownerName ||
+      collaboratorData?.name ||
+      user.displayName ||
+      user.email?.split('@')[0] ||
+      '';
+    const resolvedTimeZone = matchedActiveComplex?.timeZone || onboardingWelcome.timeZone;
+
+    const isDashboardReady = Boolean(
+      !loading &&
+      hasAccess &&
+      activeComplexId === onboardingWelcome.complexId &&
+      activeComplex?.id === onboardingWelcome.complexId &&
+      courtsLoadedForComplexId === onboardingWelcome.complexId
+    );
+
+    return (
+      <OnboardingWelcomeExperience
+        ownerName={resolvedOwnerName}
+        trialEndsAtMs={authoritativeTrialEndsAtMs}
+        timeZone={resolvedTimeZone}
+        isDashboardReady={isDashboardReady}
+        onContinue={() => {
+          setOnboardingWelcome(null);
+          navigateToHome();
+          setActiveTab('schedule');
+        }}
+      />
+    );
+  }
+
   // 2A. Flujo de alta autónoma (Mi complejo -> Mis datos -> Bienvenida -> Continuar con Google)
   if (postAuthEntryDestination === 'onboarding') {
     return (
@@ -5750,15 +5805,21 @@ export default function App() {
             } catch {}
             clearOnboardingDraft();
             setAuthEntryIntent(null);
-            await reloadCollaboratorData(result.complexId);
-            navigateToHome();
             setActiveTab('schedule');
-            setWelcomeCelebration({
-              userName: user?.displayName || user?.email?.split('@')[0] || 'Propietario',
+            setOnboardingWelcome({
+              complexId: result.complexId,
               complexName: result.complexName || 'tu complejo',
-              mode: 'onboarding',
-              trialDays: 7,
+              ownerName:
+                result.ownerName ||
+                collaboratorData?.name ||
+                user?.displayName ||
+                user?.email?.split('@')[0] ||
+                '',
+              timeZone: result.timeZone || '',
+              trialEndsAtMs: result.trialEndsAtMs,
             });
+            navigateToHome();
+            void reloadCollaboratorData(result.complexId);
           }}
         />
       </Suspense>

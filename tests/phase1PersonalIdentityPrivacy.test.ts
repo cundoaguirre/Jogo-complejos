@@ -550,6 +550,8 @@ test('8 & 9. Token de invitación de miembros y onboarding self-service Staging 
       coordinates: null,
       locationSource: 'manual',
       timeZone: 'America/Montevideo',
+      phone: '2900 1122',
+      phoneCountryCode: 'UY',
       ownerName: 'Diego Pérez',
       ownerEmail: 'ss@club.uy',
       ownerPhone: '099 555 666',

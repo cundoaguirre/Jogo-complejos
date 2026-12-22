@@ -1,0 +1,264 @@
+import React, { useState } from 'react';
+import { AlertCircle, ArrowLeft, Loader2 } from 'lucide-react';
+import type { User as FirebaseUser } from 'firebase/auth';
+import type { EmailRegisterOutcome } from '../../lib/authService';
+import { EmailPasswordRegisterSection } from '../auth/EmailPasswordRegisterSection';
+import { EmailVerificationPendingCard } from '../auth/EmailVerificationPendingCard';
+
+const GoogleIcon: React.FC = () => (
+  <svg className="w-[19px] h-[19px] shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+    <path
+      fill="#4285F4"
+      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-9.17z"
+    />
+    <path
+      fill="#34A853"
+      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.15C3.26 21.36 7.34 24 12 24z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.13-1.55.38-2.27V6.58H1.25C.45 8.18 0 9.99 0 12s.45 3.82 1.25 5.42l4.03-3.15z"
+    />
+    <path
+      fill="#EA4335"
+      d="M12 4.77c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.34 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.96 6.72-4.96z"
+    />
+  </svg>
+);
+
+interface FinalizeRegistrationStepProps {
+  complexName: string;
+  declaredEmail: string;
+  ownerName: string;
+  environment: 'staging' | 'production';
+  displayedError: string | null;
+  isSubmitting: boolean;
+  hasPendingAuthSubmission: boolean;
+  pendingVerificationUser: FirebaseUser | null;
+  verificationEmailMeta: {
+    sent: boolean;
+    error: string | null;
+  };
+  registerWithEmailFn?: (params: {
+    email: string;
+    password: string;
+    confirmPassword: string;
+    expectedEmail?: string;
+    displayName?: string;
+  }) => Promise<EmailRegisterOutcome>;
+  onEditOwnerData: () => void;
+  onBeforeCreateAccount: () => boolean | void;
+  onAuthRequestError: () => void;
+  onRegisteredPendingVerification: (params: {
+    user: FirebaseUser;
+    verificationEmailSent: boolean;
+    verificationError?: string | null;
+  }) => void;
+  onSignedInExistingUser: (user: FirebaseUser) => void;
+  onCancelEmailSection: () => void;
+  onContinueWithGoogle: () => void;
+  onCheckVerification: () => Promise<FirebaseUser | null>;
+  onVerifiedUser: (user: FirebaseUser) => void;
+  onLogoutPendingVerification: () => Promise<void>;
+}
+
+export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> = ({
+  complexName,
+  declaredEmail,
+  ownerName,
+  environment,
+  displayedError,
+  isSubmitting,
+  hasPendingAuthSubmission,
+  pendingVerificationUser,
+  verificationEmailMeta,
+  registerWithEmailFn,
+  onEditOwnerData,
+  onBeforeCreateAccount,
+  onAuthRequestError,
+  onRegisteredPendingVerification,
+  onSignedInExistingUser,
+  onCancelEmailSection,
+  onContinueWithGoogle,
+  onCheckVerification,
+  onVerifiedUser,
+  onLogoutPendingVerification,
+}) => {
+  const [authSubMode, setAuthSubMode] = useState<'register' | 'existing_login' | 'forgot_password'>('register');
+  const [legalModal, setLegalModal] = useState<'terms' | 'privacy' | null>(null);
+
+  const isGoogleDisabled = isSubmitting || hasPendingAuthSubmission;
+  const displayComplexName = complexName.trim() || 'tu complejo';
+
+  return (
+    <div className="flex-1 flex flex-col w-full font-['Source_Sans_3',system-ui,sans-serif]">
+      {/* Encabezado del paso */}
+      <div className="mt-[clamp(22px,4dvh,32px)] text-left">
+        <h1
+          className="m-0 text-[20px] font-bold leading-[1.25] text-[#545454]"
+          style={{ color: '#545454' }}
+        >
+          ¡Un último paso{' '}
+          <br />
+          y un nuevo comienzo!
+        </h1>
+        <p
+          className="mt-[4px] mb-0 text-[12px] font-normal leading-[1.35] text-[#999494]"
+          style={{ color: '#999494' }}
+        >
+          Nos alegra ser parte de lo que viene 🥹
+        </p>
+      </div>
+
+      {/* Errores generales conservando datos ingresados */}
+      {displayedError && (
+        <div
+          role="alert"
+          className="mt-4 p-3 rounded-[10px] bg-red-50 border border-red-200 text-[12px] text-red-700 font-medium text-left space-y-1.5"
+        >
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+            <span>{displayedError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onEditOwnerData}
+            className="text-[12px] font-bold text-red-700 underline cursor-pointer"
+          >
+            Editar mis datos
+          </button>
+        </div>
+      )}
+
+      {/* Contenido principal: verificación pendiente o formulario directo + Google */}
+      <div className="mt-[clamp(24px,4.5dvh,38px)] flex-1 flex flex-col">
+        {pendingVerificationUser ? (
+          <EmailVerificationPendingCard
+            email={pendingVerificationUser.email || declaredEmail}
+            initialEmailSent={verificationEmailMeta.sent}
+            initialVerificationError={verificationEmailMeta.error}
+            context="onboarding"
+            isStaging={environment === 'staging'}
+            onCheckVerification={onCheckVerification}
+            onVerified={onVerifiedUser}
+            onSecondaryAction={onLogoutPendingVerification}
+          />
+        ) : (
+          <>
+            <EmailPasswordRegisterSection
+              variant="onboardingStep3"
+              declaredEmail={declaredEmail}
+              ownerName={ownerName}
+              disabled={isGoogleDisabled}
+              registerFn={registerWithEmailFn}
+              onSubModeChange={setAuthSubMode}
+              onEditOwnerData={onEditOwnerData}
+              onBeforeCreateAccount={onBeforeCreateAccount}
+              onAuthRequestError={onAuthRequestError}
+              onRegisteredPendingVerification={onRegisteredPendingVerification}
+              onSignedInExistingUser={onSignedInExistingUser}
+              onCancelSection={onCancelEmailSection}
+            />
+
+            {authSubMode === 'register' && (
+              <>
+                {/* Separador horizontal con «o» centrada */}
+                <div className="my-[clamp(16px,2.8dvh,22px)] flex items-center w-full">
+                  <span className="flex-1 h-[1.5px] bg-[#999494]" />
+                  <span className="px-4 text-[14px] font-normal leading-none text-[#999494]">o</span>
+                  <span className="flex-1 h-[1.5px] bg-[#999494]" />
+                </div>
+
+                {/* Botón de ancho completo para Google sin exigir campos de contraseña */}
+                <button
+                  type="button"
+                  data-onboarding-submit="google"
+                  disabled={isGoogleDisabled}
+                  onClick={onContinueWithGoogle}
+                  style={{ backgroundColor: '#FFFFFF' }}
+                  className="w-full h-[clamp(48px,7dvh,54px)] rounded-[7px] bg-white border border-[#C8C8C8] hover:bg-[#F8F9FA] active:scale-[0.99] px-4 flex items-center justify-center gap-3 transition-[background-color,transform] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {isGoogleDisabled ? (
+                    <>
+                      <Loader2 className="w-[18px] h-[18px] animate-spin text-[#545454] shrink-0" />
+                      <span className="text-[15px] font-normal text-[#545454] whitespace-nowrap">
+                        Verificando cuenta...
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <GoogleIcon />
+                      <span className="text-[15px] text-[#111111] whitespace-nowrap">
+                        <span className="font-normal">Continuar con </span>
+                        <span className="font-bold">Google</span>
+                      </span>
+                    </>
+                  )}
+                </button>
+              </>
+            )}
+
+            {/* Pie legal discreto reutilizando el mecanismo existente en InviteView */}
+            <div className="mt-auto pt-6 pb-2 text-center text-[10px] leading-[1.4] text-[#A0A0A0]">
+              <p className="m-0">
+                <span>Al continuar, tu cuenta quedará vinculada con </span>
+                <span className="font-bold text-[#888888]">{displayComplexName}</span>
+                <span> y aceptás nuestros</span>
+                <br />
+                <button
+                  type="button"
+                  data-onboarding-legal="terms"
+                  onClick={() => setLegalModal('terms')}
+                  className="font-bold italic text-[#249F87] cursor-pointer bg-transparent border-0 p-0 inline hover:underline"
+                >
+                  Términos y Condiciones
+                </button>{' '}
+                y{' '}
+                <button
+                  type="button"
+                  data-onboarding-legal="privacy"
+                  onClick={() => setLegalModal('privacy')}
+                  className="font-bold italic text-[#249F87] cursor-pointer bg-transparent border-0 p-0 inline hover:underline"
+                >
+                  Políticas de Privacidad
+                </button>
+              </p>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Modal legal existente reutilizado (sin URLs ni documentos inventados) */}
+      {legalModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={legalModal === 'terms' ? 'Términos y Condiciones' : 'Políticas de Privacidad'}
+          className="fixed inset-0 z-50 bg-white flex flex-col p-6 overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif]"
+          style={{ backgroundColor: '#FFFFFF' }}
+        >
+          <button
+            type="button"
+            onClick={() => setLegalModal(null)}
+            className="absolute top-[22px] left-[20px] text-[#545454] p-1 cursor-pointer hover:opacity-75 transition-opacity"
+            aria-label="Volver"
+          >
+            <ArrowLeft size={24} strokeWidth={2.2} />
+          </button>
+          <div className="pt-16 max-w-lg mx-auto w-full text-left">
+            <h2 className="text-[20px] font-bold text-[#545454] mb-4">
+              {legalModal === 'terms' ? 'Términos y Condiciones' : 'Políticas de Privacidad'}
+            </h2>
+            <div className="text-[13px] text-[#6B7280] leading-relaxed space-y-3">
+              <p>
+                {legalModal === 'terms'
+                  ? 'La aplicación se está actualizando constantemente...'
+                  : 'Seguimos trabajando, la aplicación se está actualizando constantemente...'}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

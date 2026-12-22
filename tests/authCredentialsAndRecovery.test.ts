@@ -504,7 +504,7 @@ test('8. Contratos modulares de UI y protección de InviteView contra doble cons
   );
   assert.equal(landingSrc.includes('EmailPasswordLoginForm'), true);
   assert.equal(landingSrc.includes('PasswordResetForm'), true);
-  assert.equal(landingSrc.includes('Iniciar sesión con correo y contraseña'), true);
+  assert.equal(landingSrc.includes('variant="loginScreen"'), true);
 });
 
 test('9. ActionCodeSettings en requestPasswordReset y fallback seguro ante continueUrl no autorizado', async () => {
