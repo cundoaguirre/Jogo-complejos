@@ -77,6 +77,8 @@ interface FirebaseContextType {
   collaboratorData: CollaboratorProfile | null;
   billingConfig: BillingConfig;
   authError: string | null;
+  authErrorCode: string | null;
+  lastGoogleSignInIsNewUser: boolean | null;
   activeRole: ComplexUserRole | null;
   isOwner: boolean;
   isManager: boolean;
@@ -105,6 +107,8 @@ const FirebaseContext = createContext<FirebaseContextType>({
   collaboratorData: null,
   billingConfig: DEFAULT_BILLING_CONFIG,
   authError: null,
+  authErrorCode: null,
+  lastGoogleSignInIsNewUser: null,
   activeRole: null,
   isOwner: false,
   isManager: false,
@@ -253,6 +257,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const liveMemberMapRef = useRef<Record<string, { exists: boolean; role: ComplexUserRole | null }>>({});
   const [billingConfig, setBillingConfig] = useState<BillingConfig>(DEFAULT_BILLING_CONFIG);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authErrorCode, setAuthErrorCode] = useState<string | null>(null);
+  const [lastGoogleSignInIsNewUser, setLastGoogleSignInIsNewUser] = useState<boolean | null>(null);
   const [authRefreshVersion, setAuthRefreshVersion] = useState(0);
   const [activeRole, setActiveRole] = useState<ComplexUserRole | null>(null);
   const expirationTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -291,6 +297,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const clearAuthError = useCallback(() => {
     setAuthError(null);
+    setAuthErrorCode(null);
   }, []);
 
   // Subscribe in real-time to ERP billing config (settings/billing_config) only when authorized
@@ -329,10 +336,15 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     void consumeGoogleRedirectResult().then((outcome) => {
       if (cancelled) return;
       if (outcome.status === 'signed_in') {
+        setLastGoogleSignInIsNewUser(
+          typeof outcome.isNewUser === 'boolean' ? outcome.isNewUser : null
+        );
         setUser(outcome.user);
         setAuthError(null);
+        setAuthErrorCode(null);
       } else if (outcome.status === 'error') {
         setAuthError(outcome.error.message);
+        setAuthErrorCode(outcome.error.code || null);
         setLoading(false);
       }
     });
@@ -1067,8 +1079,13 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     try {
       setLoading(true);
       setAuthError(null);
+      setAuthErrorCode(null);
+      setLastGoogleSignInIsNewUser(null);
       const outcome = await signInWithGoogleWithFallback(source);
       if (outcome.status === 'signed_in') {
+        setLastGoogleSignInIsNewUser(
+          typeof outcome.isNewUser === 'boolean' ? outcome.isNewUser : null
+        );
         setUser(outcome.user);
         return outcome.user;
       }
@@ -1076,6 +1093,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return null;
       }
       setAuthError(outcome.error.message);
+      setAuthErrorCode(outcome.error.code || null);
       setLoading(false);
       return null;
     } catch (error: any) {
@@ -1084,6 +1102,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         origin: typeof window !== 'undefined' ? window.location.origin : null,
       });
       setAuthError('No pudimos completar el inicio de sesión con Google. Intentá nuevamente.');
+      setAuthErrorCode(typeof error?.code === 'string' ? error.code : null);
       setLoading(false);
       return null;
     }
@@ -1140,6 +1159,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setActiveRole(null);
       setBillingConfig(DEFAULT_BILLING_CONFIG);
       setAuthError(null);
+      setAuthErrorCode(null);
+      setLastGoogleSignInIsNewUser(null);
       await signOutCurrentUser();
     } catch (error) {
       console.error('[Auth] Error signing out:', error);
@@ -1253,6 +1274,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         collaboratorData,
         billingConfig,
         authError,
+        authErrorCode,
+        lastGoogleSignInIsNewUser,
         activeRole,
         isOwner,
         isManager,

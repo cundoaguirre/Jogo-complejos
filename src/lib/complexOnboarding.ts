@@ -669,10 +669,24 @@ export async function createSelfServiceComplexOnboarding(
       );
     }
 
+    const hasNonSandboxComplex =
+      (Array.isArray(existingColab?.complexIds) &&
+        existingColab.complexIds.some(
+          (id) => typeof id === 'string' && id.trim().length > 0 && !id.startsWith('staging-sandbox-')
+        )) ||
+      (Array.isArray(existingColab?.memberships) &&
+        existingColab.memberships.some(
+          (m) =>
+            typeof m?.complexId === 'string' &&
+            m.complexId.trim().length > 0 &&
+            !m.complexId.startsWith('staging-sandbox-')
+        ));
+
     if (
-      environment === 'production' &&
-      ((Array.isArray(existingColab?.complexIds) && existingColab.complexIds.length > 0) ||
-        (Array.isArray(existingColab?.memberships) && existingColab.memberships.length > 0))
+      (environment === 'production' &&
+        ((Array.isArray(existingColab?.complexIds) && existingColab.complexIds.length > 0) ||
+          (Array.isArray(existingColab?.memberships) && existingColab.memberships.length > 0))) ||
+      (environment === 'staging' && hasNonSandboxComplex)
     ) {
       throw new Error(
         'Esta cuenta ya tiene un complejo asociado o realizó el alta autónoma. Si necesitás sumar otra sede, contactanos por WhatsApp o correo.'

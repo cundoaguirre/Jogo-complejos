@@ -62,6 +62,23 @@ test('2. Textos exactos, saltos de línea, estilos y botón Iniciar de ambas dia
   assert.equal(src.includes('px-[9.5%]'), true);
   assert.equal(src.includes('px-[6.5%]'), true);
 
+  // Ambas diapositivas aplican px-[9.5%] en el contenedor interno y NO sobre <section>
+  const sectionTags = src.match(/<section[\s\S]*?>/g) || [];
+  assert.equal(sectionTags.length, 2, 'Deben existir exactamente 2 diapositivas <section>');
+  for (const tag of sectionTags) {
+    assert.equal(
+      tag.includes('px-[9.5%]'),
+      false,
+      'No aplicar px-[9.5%] directamente sobre <section> (se resolvería contra el 200% de la pista)'
+    );
+  }
+  const innerContainerMatches = src.match(/<div className="px-\[9\.5%\]">/g) || [];
+  assert.equal(
+    innerContainerMatches.length,
+    3,
+    'Título de diap. 1, título de diap. 2 y subtítulo de diap. 2 deben compartir div.px-[9.5%]'
+  );
+
   // Tres espacios verticales iguales garantizados mediante gap uniforme hasta el borde superior de los puntos
   assert.equal(src.includes("gap: 'clamp(26px, 4.4dvh, 38px)'"), true);
   assert.equal(src.includes('pb-[calc(env(safe-area-inset-bottom)+18px+9px)]'), true);

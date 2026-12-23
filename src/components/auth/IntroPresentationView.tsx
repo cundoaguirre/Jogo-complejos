@@ -253,21 +253,24 @@ export const IntroPresentationView: React.FC<IntroPresentationViewProps> = ({
             transition: isDragging ? 'none' : 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1)',
           }}
         >
-          {/* Diapositiva 1 */}
+          {/* Diapositiva 1: contenedor interno de texto idéntico al de la diapositiva 2
+              para que px-[9.5%] se calcule respecto del ancho de la diapositiva (100%) y no de la pista (200%) */}
           <section
             aria-label="Presentación 1 de 2"
             aria-hidden={activeSlide !== 0}
-            className="w-1/2 shrink-0 h-full flex flex-col justify-end px-[9.5%] pb-[calc(env(safe-area-inset-bottom)+clamp(132px,22.5dvh,190px))]"
+            className="w-1/2 shrink-0 h-full flex flex-col justify-end pb-[calc(env(safe-area-inset-bottom)+clamp(132px,22.5dvh,190px))]"
           >
-            <h1 className="m-0 font-bold text-white text-left leading-[1.15] tracking-[-0.015em] text-[clamp(22px,6.3vw,27px)]">
-              Manejá tu
-              <br />
-              complejo deportivo
-              <br />
-              desde cualquier parte
-              <br />
-              con tu teléfono
-            </h1>
+            <div className="px-[9.5%]">
+              <h1 className="m-0 font-bold text-white text-left leading-[1.15] tracking-[-0.015em] text-[clamp(22px,6.3vw,27px)]">
+                Manejá tu
+                <br />
+                complejo deportivo
+                <br />
+                desde cualquier parte
+                <br />
+                con tu teléfono
+              </h1>
+            </div>
           </section>
 
           {/* Diapositiva 2: 3 espacios verticales exactamente iguales borde a borde */}

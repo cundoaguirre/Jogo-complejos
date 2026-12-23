@@ -21,6 +21,8 @@ interface EmailPasswordRegisterSectionProps {
   onEditOwnerData: () => void;
   onBeforeCreateAccount: () => boolean | void;
   onAuthRequestError?: (message?: string | null) => void;
+  onExistingEmailDetected?: (email: string) => void;
+  onGoToLogin?: (email: string) => void;
   onRegisteredPendingVerification: (params: {
     user: FirebaseUser;
     verificationEmailSent: boolean;
@@ -48,6 +50,8 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
   onEditOwnerData,
   onBeforeCreateAccount,
   onAuthRequestError,
+  onExistingEmailDetected,
+  onGoToLogin,
   onRegisteredPendingVerification,
   onSignedInExistingUser,
   onCancelSection,
@@ -113,10 +117,15 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
       });
 
       if (outcome.status === 'error') {
-        setSubmitError(outcome.error.message);
         if (outcome.error.code === 'auth/email-already-in-use') {
+          if (isOnboardingStep3 && onExistingEmailDetected) {
+            onAuthRequestError?.(null);
+            onExistingEmailDetected(normalizeAuthEmail(email));
+            return;
+          }
           setOfferExistingLogin(true);
         }
+        setSubmitError(outcome.error.message);
         onAuthRequestError?.(outcome.error.message);
         return;
       }
@@ -193,16 +202,34 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
               <span>{submitError}</span>
             </div>
             {offerExistingLogin && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSubmitError(null);
-                  setSubMode('existing_login');
-                }}
-                className="text-[12px] font-bold text-[#019F3A] underline cursor-pointer"
-              >
-                Ingresar con mi contraseña existente
-              </button>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubmitError(null);
+                    setOfferExistingLogin(false);
+                    if (onGoToLogin) {
+                      onGoToLogin(normalizeAuthEmail(email));
+                    } else {
+                      setSubMode('existing_login');
+                    }
+                  }}
+                  className="text-[12px] font-bold text-[#019F3A] underline cursor-pointer"
+                >
+                  Iniciar sesión
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubmitError(null);
+                    setOfferExistingLogin(false);
+                    onEditOwnerData();
+                  }}
+                  className="text-[12px] font-bold text-[#545454] underline cursor-pointer"
+                >
+                  Usar otro correo electrónico
+                </button>
+              </div>
             )}
           </div>
         )}
@@ -380,7 +407,11 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
             disabled={isSubmitting || disabled}
             onClick={() => {
               setSubmitError(null);
-              setSubMode('existing_login');
+              if (onGoToLogin) {
+                onGoToLogin(normalizeAuthEmail(email));
+              } else {
+                setSubMode('existing_login');
+              }
             }}
             className="text-[11px] font-normal text-[#999494] hover:text-[#019F3A] underline underline-offset-2 cursor-pointer disabled:opacity-60"
           >

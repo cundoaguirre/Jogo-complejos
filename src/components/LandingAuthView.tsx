@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { AlertCircle, ArrowLeft, Loader2 } from 'lucide-react';
+import { AlertCircle, ChevronLeft, Loader2 } from 'lucide-react';
 import { useFirebase } from './FirebaseContext';
 import { EmailPasswordLoginForm } from './auth/EmailPasswordLoginForm';
 import { PasswordResetForm } from './auth/PasswordResetForm';
@@ -119,7 +119,7 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
           className="absolute top-[calc(env(safe-area-inset-top)+12px)] left-[12px] z-20 w-11 h-11 flex items-center justify-center rounded-full bg-transparent text-[#999494] hover:bg-black/[0.04] active:scale-95 transition-[background-color,transform] cursor-pointer disabled:opacity-50"
           style={{ color: '#999494' }}
         >
-          <ArrowLeft className="w-[22px] h-[22px]" strokeWidth={1.75} />
+          <ChevronLeft className="w-[22px] h-[22px]" strokeWidth={1.6} />
         </button>
 
         {/* Logo oficial de Jogo en verde #019F3A */}

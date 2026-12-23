@@ -143,6 +143,15 @@ test('2. Diapositiva 1 y 2: imágenes exactas, textos exactos, primer nombre, fe
     assert.equal(slide0.querySelector('[data-welcome-image="gift"]'), null);
     assert.equal(slide1.querySelector('[data-welcome-image="intro"]'), null);
 
+    // Logo verde oficial estático fuera de la pista deslizable (ninguna diapositiva duplica el logo)
+    const staticLogo = container.querySelector('[data-welcome-logo="static"]');
+    const track = container.querySelector('.will-change-transform');
+    assert.ok(staticLogo, 'Debe existir el logo estático de Jogo');
+    assert.ok(track, 'Debe existir la pista deslizable');
+    assert.equal(track.contains(staticLogo), false, 'El logo debe estar fuera de la pista deslizable');
+    assert.equal(slide0.querySelector('img[alt="Jogo"]'), null, 'Diapositiva 1 no debe duplicar el logo');
+    assert.equal(slide1.querySelector('img[alt="Jogo"]'), null, 'Diapositiva 2 no debe duplicar el logo');
+
     // Textos diapositiva 1: solo primer nombre
     assert.match(slide0.textContent || '', /REGISTRO COMPLETADO/);
     assert.equal(slide0.querySelector('[data-welcome-title="intro"]')?.textContent, 'Ya sos parte de Jogo, Juan!');
@@ -169,8 +178,14 @@ test('2. Diapositiva 1 y 2: imágenes exactas, textos exactos, primer nombre, fe
 
     assert.equal(slide0.getAttribute('aria-hidden'), 'true');
     assert.equal(slide1.getAttribute('aria-hidden'), 'false');
-    assert.equal(dot0Span.style.backgroundColor, 'rgb(153, 148, 148)');
+    // Indicadores diapositiva 2: ambos puntos verdes #019f3a y sin flecha inferior derecha
+    assert.equal(dot0Span.style.backgroundColor, 'rgb(1, 159, 58)');
     assert.equal(dot1Span.style.backgroundColor, 'rgb(1, 159, 58)');
+    assert.equal(
+      container.querySelector('[data-welcome-action="arrow"]'),
+      null,
+      'La flecha no debe renderizarse en la diapositiva 2'
+    );
 
     // Textos diapositiva 2 y fecha real del período de prueba
     assert.equal(slide1.querySelector('[data-welcome-title="gift"]')?.textContent, 'Un regalito para comenzar');
@@ -188,6 +203,12 @@ test('2. Diapositiva 1 y 2: imágenes exactas, textos exactos, primer nombre, fe
       dispatchPointer(dom, stage, 'pointerup', 240, 305);
     });
     assert.equal(slide0.getAttribute('aria-hidden'), 'false');
+    assert.equal(dot0Span.style.backgroundColor, 'rgb(1, 159, 58)');
+    assert.equal(dot1Span.style.backgroundColor, 'rgb(153, 148, 148)');
+    assert.ok(
+      container.querySelector('[data-welcome-action="arrow"]'),
+      'La flecha debe reaparecer al volver a la diapositiva 1'
+    );
 
     // Gestos horizontales: swipe izquierda avanza a diapositiva 2
     await act(async () => {
@@ -196,6 +217,9 @@ test('2. Diapositiva 1 y 2: imágenes exactas, textos exactos, primer nombre, fe
       dispatchPointer(dom, stage, 'pointerup', 110, 304);
     });
     assert.equal(slide1.getAttribute('aria-hidden'), 'false');
+    assert.equal(dot0Span.style.backgroundColor, 'rgb(1, 159, 58)');
+    assert.equal(dot1Span.style.backgroundColor, 'rgb(1, 159, 58)');
+    assert.equal(container.querySelector('[data-welcome-action="arrow"]'), null);
 
     // Acción principal Recibir regalo inicia la transición final una sola vez (no salta directo al dashboard)
     const continueBtn = container.querySelector('[data-welcome-action="continue"]') as HTMLButtonElement;

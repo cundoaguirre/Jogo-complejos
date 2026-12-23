@@ -46,9 +46,13 @@ interface FinalizeRegistrationStepProps {
     expectedEmail?: string;
     displayName?: string;
   }) => Promise<EmailRegisterOutcome>;
+  existingAccountEmail?: string | null;
   onEditOwnerData: () => void;
   onBeforeCreateAccount: () => boolean | void;
-  onAuthRequestError: () => void;
+  onAuthRequestError?: (message?: string | null) => void;
+  onExistingEmailDetected?: (email: string) => void;
+  onGoToLogin?: (email?: string) => void;
+  onUseAnotherEmail?: () => void;
   onRegisteredPendingVerification: (params: {
     user: FirebaseUser;
     verificationEmailSent: boolean;
@@ -73,9 +77,13 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
   pendingVerificationUser,
   verificationEmailMeta,
   registerWithEmailFn,
+  existingAccountEmail = null,
   onEditOwnerData,
   onBeforeCreateAccount,
   onAuthRequestError,
+  onExistingEmailDetected,
+  onGoToLogin,
+  onUseAnotherEmail,
   onRegisteredPendingVerification,
   onSignedInExistingUser,
   onCancelEmailSection,
@@ -130,9 +138,63 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
         </div>
       )}
 
-      {/* Contenido principal: verificación pendiente o formulario directo + Google */}
+      {/* Contenido principal: correo existente, verificación pendiente o formulario directo + Google */}
       <div className="mt-[clamp(24px,4.5dvh,38px)] flex-1 flex flex-col">
-        {pendingVerificationUser ? (
+        {existingAccountEmail ? (
+          <div
+            role="alert"
+            data-onboarding-state="existing-email"
+            className="w-full rounded-[12px] border border-[#E5E7EB] bg-[#F4F5F7] p-5 text-left space-y-4"
+            style={{ backgroundColor: '#F4F5F7' }}
+          >
+            <div className="space-y-2">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-5 h-5 text-[#019F3A] shrink-0 mt-0.5" aria-hidden="true" />
+                <h2
+                  className="m-0 text-[16px] font-bold leading-[1.3] text-[#545454]"
+                  style={{ color: '#545454' }}
+                >
+                  Este correo ya está registrado.
+                </h2>
+              </div>
+              <p
+                className="m-0 text-[13px] font-normal leading-[1.45] text-[#545454]"
+                style={{ color: '#545454' }}
+              >
+                Ya existe una cuenta asociada a este correo electrónico. Iniciá sesión para continuar.
+              </p>
+              {existingAccountEmail.trim() && (
+                <p
+                  className="m-0 text-[12px] font-bold text-[#999494] break-all"
+                  style={{ color: '#999494' }}
+                >
+                  {existingAccountEmail}
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-2.5 pt-1">
+              <button
+                type="button"
+                data-onboarding-action="go-to-login"
+                onClick={() => onGoToLogin?.(existingAccountEmail)}
+                style={{ backgroundColor: '#019F3A' }}
+                className="w-full h-[clamp(48px,7dvh,54px)] rounded-[7px] bg-[#019F3A] hover:bg-[#018A33] active:scale-[0.99] text-white font-normal text-[clamp(16px,4.5vw,18px)] leading-none flex items-center justify-center transition-[background-color,transform] cursor-pointer"
+              >
+                Iniciar sesión
+              </button>
+              <button
+                type="button"
+                data-onboarding-action="use-another-email"
+                onClick={() => (onUseAnotherEmail ? onUseAnotherEmail() : onEditOwnerData())}
+                style={{ backgroundColor: '#FFFFFF', color: '#545454' }}
+                className="w-full h-[clamp(46px,6.5dvh,50px)] rounded-[7px] bg-white border border-[#C8C8C8] hover:bg-[#F8F9FA] active:scale-[0.99] text-[#545454] font-bold text-[14px] leading-none flex items-center justify-center transition-[background-color,transform] cursor-pointer"
+              >
+                Usar otro correo electrónico
+              </button>
+            </div>
+          </div>
+        ) : pendingVerificationUser ? (
           <EmailVerificationPendingCard
             email={pendingVerificationUser.email || declaredEmail}
             initialEmailSent={verificationEmailMeta.sent}
@@ -155,6 +217,8 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
               onEditOwnerData={onEditOwnerData}
               onBeforeCreateAccount={onBeforeCreateAccount}
               onAuthRequestError={onAuthRequestError}
+              onExistingEmailDetected={onExistingEmailDetected}
+              onGoToLogin={onGoToLogin}
               onRegisteredPendingVerification={onRegisteredPendingVerification}
               onSignedInExistingUser={onSignedInExistingUser}
               onCancelSection={onCancelEmailSection}

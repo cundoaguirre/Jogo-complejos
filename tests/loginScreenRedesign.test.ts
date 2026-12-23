@@ -76,6 +76,12 @@ test('3. Flecha de retroceso minimalista y preservación de la diapositiva de pr
   assert.equal(landingSrc.includes('data-entry-action="back-to-intro"'), true);
   assert.equal(landingSrc.includes("color: '#999494'"), true);
   assert.equal(landingSrc.includes('aria-label="Volver a la presentación"'), true);
+  assert.equal(landingSrc.includes('ArrowLeft'), false);
+  assert.equal(landingSrc.includes('ChevronLeft'), true);
+  assert.equal(
+    landingSrc.includes('<ChevronLeft className="w-[22px] h-[22px]" strokeWidth={1.6} />'),
+    true
+  );
   assert.equal(landingSrc.includes('const [introSlide, setIntroSlide] = useState<0 | 1>(0);'), true);
   assert.equal(landingSrc.includes('setIntroSlide(currentSlide);'), true);
   assert.equal(landingSrc.includes('initialSlide={introSlide}'), true);

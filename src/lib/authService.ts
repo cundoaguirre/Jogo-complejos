@@ -2,6 +2,7 @@ import {
   applyActionCode,
   confirmPasswordReset,
   createUserWithEmailAndPassword,
+  getAdditionalUserInfo,
   getRedirectResult,
   reload,
   sendEmailVerification,
@@ -72,13 +73,13 @@ export interface AuthServiceDependencies {
 }
 
 export type GoogleSignInOutcome =
-  | { status: 'signed_in'; user: FirebaseUser }
+  | { status: 'signed_in'; user: FirebaseUser; isNewUser?: boolean }
   | { status: 'redirecting'; source: GoogleAuthEntrySource }
   | { status: 'error'; error: MappedAuthError };
 
 export type GoogleRedirectConsumptionOutcome =
   | { status: 'none' }
-  | { status: 'signed_in'; user: FirebaseUser; source: GoogleAuthEntrySource | null }
+  | { status: 'signed_in'; user: FirebaseUser; source: GoogleAuthEntrySource | null; isNewUser?: boolean }
   | { status: 'error'; error: MappedAuthError; source: GoogleAuthEntrySource | null };
 
 export type EmailRegisterOutcome =
@@ -280,6 +281,16 @@ function clearRedirectState(storage: StorageLike | null | undefined): void {
   } catch {}
 }
 
+function extractIsNewUser(credential: UserCredential | null | undefined): boolean | undefined {
+  if (!credential) return undefined;
+  try {
+    const info = getAdditionalUserInfo(credential);
+    return typeof info?.isNewUser === 'boolean' ? info.isNewUser : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function signInWithGoogleWithFallback(
   source: GoogleAuthEntrySource = 'landing',
   overrides?: Partial<AuthServiceDependencies>
@@ -291,7 +302,12 @@ export async function signInWithGoogleWithFallback(
     deps.googleProvider.setCustomParameters({ prompt: 'select_account' });
     const credential = await deps.signInWithPopupFn(deps.auth, deps.googleProvider);
     clearRedirectState(deps.storage);
-    return { status: 'signed_in', user: credential.user };
+    const isNewUser = extractIsNewUser(credential);
+    return {
+      status: 'signed_in',
+      user: credential.user,
+      ...(typeof isNewUser === 'boolean' ? { isNewUser } : {}),
+    };
   } catch (err: unknown) {
     const mapped = mapFirebaseAuthError(err);
     const shouldTryRedirect =
@@ -373,10 +389,12 @@ export async function consumeGoogleRedirectResult(
       if (!result?.user) {
         return { status: 'none' };
       }
+      const isNewUser = extractIsNewUser(result);
       return {
         status: 'signed_in',
         user: result.user,
         source: pendingState?.source || null,
+        ...(typeof isNewUser === 'boolean' ? { isNewUser } : {}),
       };
     } catch (err: unknown) {
       clearRedirectState(deps.storage);

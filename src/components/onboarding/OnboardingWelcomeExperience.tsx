@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { WelcomeIntroSlide } from './WelcomeIntroSlide';
 import { WelcomeGiftSlide } from './WelcomeGiftSlide';
 import { OnboardingTransitionOverlay } from './OnboardingTransitionOverlay';
+import { ONBOARDING_WELCOME_ASSETS } from '../../lib/onboardingWelcome';
 
 export interface OnboardingWelcomeExperienceProps {
   ownerName?: string | null;
@@ -48,6 +49,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
   const [dragOffsetPx, setDragOffsetPx] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [isTransitionActive, setIsTransitionActive] = useState(false);
+  const [logoFailed, setLogoFailed] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const hasContinuedRef = useRef(false);
@@ -226,6 +228,37 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
         className="relative w-full max-w-[430px] mx-auto h-full bg-white overflow-hidden touch-pan-y"
         style={{ backgroundColor: '#FFFFFF', touchAction: 'pan-y' }}
       >
+        {/* Logo verde oficial de Jogo estático durante todo el desplazamiento */}
+        <div
+          data-welcome-logo="static"
+          className="pointer-events-none select-none absolute inset-x-0 top-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] z-20 flex justify-center"
+        >
+          {logoFailed ? (
+            <span
+              className="text-[28px] font-bold tracking-tight leading-none select-none"
+              style={{ color: '#019f3a' }}
+            >
+              Jogo
+            </span>
+          ) : (
+            <img
+              src={ONBOARDING_WELCOME_ASSETS.jogoLogoGreenSrc}
+              onError={(e) => {
+                const target = e.currentTarget;
+                if (!target.src.includes('Logo-jogo-blanco.jpg')) {
+                  target.src = ONBOARDING_WELCOME_ASSETS.jogoLogoGreenFallbackSrc;
+                } else {
+                  setLogoFailed(true);
+                }
+              }}
+              alt="Jogo"
+              draggable={false}
+              referrerPolicy="no-referrer"
+              className="w-[100px] sm:w-[106px] h-auto object-contain select-none pointer-events-none"
+            />
+          )}
+        </div>
+
         {/* Pista horizontal de 2 diapositivas sin transición animada de entrada */}
         <div
           className="flex w-[200%] h-full will-change-transform"
@@ -243,7 +276,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
           />
         </div>
 
-        {/* Barra inferior fija: indicadores circulares centrados y flecha #999494 a la derecha */}
+        {/* Barra inferior fija: indicadores circulares centrados y flecha #999494 solo en diapositiva 1 */}
         <div className="pointer-events-none absolute inset-x-0 bottom-[calc(env(safe-area-inset-bottom)+18px)] z-20 flex items-center justify-center h-[44px]">
           <nav
             aria-label="Progreso de bienvenida"
@@ -251,6 +284,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
           >
             {[0, 1].map((index) => {
               const isCurrent = index === activeSlide;
+              const isFilled = index <= activeSlide;
               return (
                 <button
                   key={index}
@@ -263,23 +297,25 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
                 >
                   <span
                     className="block w-[9px] h-[9px] rounded-full transition-colors duration-200"
-                    style={{ backgroundColor: isCurrent ? '#019f3a' : '#999494' }}
+                    style={{ backgroundColor: isFilled ? '#019f3a' : '#999494' }}
                   />
                 </button>
               );
             })}
           </nav>
 
-          <button
-            type="button"
-            data-welcome-action="arrow"
-            onClick={handleArrowClick}
-            aria-label={activeSlide === 0 ? 'Siguiente diapositiva' : 'Continuar a Jogo'}
-            style={{ color: '#999494' }}
-            className="pointer-events-auto absolute right-[7.5%] flex items-center justify-center min-w-[44px] min-h-[44px] p-1 rounded-full bg-transparent text-[#999494] hover:bg-black/[0.04] active:scale-95 transition-[background-color,transform] cursor-pointer"
-          >
-            <NavigationArrowIcon />
-          </button>
+          {activeSlide === 0 && (
+            <button
+              type="button"
+              data-welcome-action="arrow"
+              onClick={handleArrowClick}
+              aria-label="Siguiente diapositiva"
+              style={{ color: '#999494' }}
+              className="pointer-events-auto absolute right-[7.5%] flex items-center justify-center min-w-[44px] min-h-[44px] p-1 rounded-full bg-transparent text-[#999494] hover:bg-black/[0.04] active:scale-95 transition-[background-color,transform] cursor-pointer"
+            >
+              <NavigationArrowIcon />
+            </button>
+          )}
         </div>
       </div>
 

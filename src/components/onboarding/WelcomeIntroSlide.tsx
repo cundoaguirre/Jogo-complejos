@@ -13,7 +13,6 @@ export const WelcomeIntroSlide: React.FC<WelcomeIntroSlideProps> = ({
   ownerName,
   isActive,
 }) => {
-  const [logoFailed, setLogoFailed] = useState(false);
   const [illustrationFailed, setIllustrationFailed] = useState(false);
   const firstName = extractWelcomeFirstName(ownerName);
   const headingText = firstName
@@ -28,33 +27,8 @@ export const WelcomeIntroSlide: React.FC<WelcomeIntroSlideProps> = ({
       className="w-1/2 shrink-0 h-full flex flex-col justify-between bg-white px-[9.2%] pt-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] pb-[calc(env(safe-area-inset-bottom)+74px)]"
       style={{ backgroundColor: '#FFFFFF' }}
     >
-      {/* Logo verde oficial de Jogo centrado (levemente más abajo que en la referencia) */}
-      <div className="flex justify-center shrink-0">
-        {logoFailed ? (
-          <span
-            className="text-[28px] font-bold tracking-tight leading-none select-none"
-            style={{ color: '#019f3a' }}
-          >
-            Jogo
-          </span>
-        ) : (
-          <img
-            src={ONBOARDING_WELCOME_ASSETS.jogoLogoGreenSrc}
-            onError={(e) => {
-              const target = e.currentTarget;
-              if (!target.src.includes('Logo-jogo-blanco.jpg')) {
-                target.src = ONBOARDING_WELCOME_ASSETS.jogoLogoGreenFallbackSrc;
-              } else {
-                setLogoFailed(true);
-              }
-            }}
-            alt="Jogo"
-            draggable={false}
-            referrerPolicy="no-referrer"
-            className="w-[100px] sm:w-[106px] h-auto object-contain select-none pointer-events-none"
-          />
-        )}
-      </div>
+      {/* Espacio reservado para el logo verde estático ubicado fuera de la pista deslizable */}
+      <div className="shrink-0 h-[45px] sm:h-[48px]" aria-hidden="true" />
 
       {/* Ilustración exclusiva de la primera diapositiva (1797811938293.png) */}
       <div className="flex-1 min-h-0 flex items-center justify-center my-[clamp(14px,2.5dvh,24px)]">

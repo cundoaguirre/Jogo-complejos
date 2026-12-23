@@ -4656,6 +4656,8 @@ export default function App() {
     expiredTrialComplex,
     authorizedComplexes,
     authError,
+    authErrorCode,
+    lastGoogleSignInIsNewUser,
     clearAuthError,
     signInWithGoogle, 
     refreshCurrentUser,
@@ -5787,6 +5789,8 @@ export default function App() {
           environmentAccessStatus={environmentAccessStatus}
           authLoading={loading}
           authError={authError}
+          authErrorCode={authErrorCode}
+          lastGoogleSignInIsNewUser={lastGoogleSignInIsNewUser}
           collaboratorData={collaboratorData}
           expiredTrialComplex={expiredTrialComplex ? { id: expiredTrialComplex.complexId } : null}
           hasExistingAccess={Boolean(hasAccess && activeComplexId)}
@@ -5794,9 +5798,25 @@ export default function App() {
           onRefreshAuthUser={refreshCurrentUser}
           onLogout={logout}
           onClearAuthError={clearAuthError}
+          onGoToLogin={async (email) => {
+            clearOnboardingDraft();
+            clearAuthError();
+            setAuthEntryIntent(null);
+            setLandingReturnState({
+              mode: 'email_login',
+              email: String(email || '').trim(),
+            });
+            if (user) {
+              try {
+                await logout({ preserveOnboardingDraft: false });
+              } catch {}
+            }
+            navigateToHome();
+          }}
           onCancel={() => {
             clearOnboardingDraft();
             setAuthEntryIntent(null);
+            setLandingReturnState({ mode: 'email_login', email: '' });
             navigateToHome();
           }}
           onSuccess={async (result) => {

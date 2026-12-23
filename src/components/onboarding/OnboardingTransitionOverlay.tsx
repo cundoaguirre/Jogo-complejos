@@ -4,10 +4,10 @@ import {
   ONBOARDING_LOGO_GREEN_SRC,
   shouldFinishTransition,
   TRANSITION_TIMINGS_MS,
+  type TransitionImageStatus,
   type TransitionPhase,
 } from '../../lib/onboardingTransition';
-import { useOnboardingTransitionVideo } from './useOnboardingTransitionVideo';
-import { TransitionVideoOverlay } from './TransitionVideoOverlay';
+import { TransitionLoadingImageOverlay } from './TransitionLoadingImageOverlay';
 import { LoadingEllipsisText } from './LoadingEllipsisText';
 
 export interface OnboardingTransitionOverlayProps {
@@ -25,14 +25,15 @@ export interface OnboardingTransitionOverlayProps {
  * Orquesta la transición final del onboarding en el orden exacto:
  * 1. Pantalla del regalo -> blanco (0,3 s fade)
  * 2. Pantalla blanca pura (0,2 s)
- * 3. Blanco -> logo grande de Jogo (0,3 s fade)
+ * 3. Blanco -> logo verde de Jogo (0,3 s fade)
  * 4. Logo visible sobre blanco (0,6 s)
  * 5. Logo -> blanco (0,3 s fade)
- * 6. Segunda pantalla blanca pura (0,2 s, o hasta que el video esté listo en t = 0,8 s)
- * 7. Blanco -> video silencioso en loop + degradados + logo blanco + «Cargando...» (0,3 s fade)
- * 8. Presentación mínima de ~6 s sincronizada con la preparación real del dashboard.
+ * 6. Segunda pantalla blanca pura (0,2 s, o hasta que la imagen esté precargada)
+ * 7. Blanco -> imagen estática + degradados + logo blanco + «Cargando...» (0,3 s fade)
+ * 8. Presentación mínima de 6 s sincronizada con la preparación real del dashboard;
+ *    al cumplirse ambas condiciones, cierra mediante una disolución suave (0,3 s).
  *
- * Precarga el video desde el montaje (mientras el usuario lee las diapositivas de bienvenida).
+ * Precarga la imagen desde el montaje (mientras el usuario lee las diapositivas de bienvenida).
  */
 export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayProps> = ({
   active,
@@ -40,43 +41,8 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
   onComplete,
   onPhaseChange,
 }) => {
-  const shouldFinishAtBoundaryRef = useRef(false);
-  const completedCyclesRef = useRef(0);
-  const isDashboardReadyRef = useRef(isDashboardReady);
-  const minVideoElapsedRef = useRef(false);
-  const finishOnceRef = useRef<() => void>(() => {});
-
-  const handleCycleComplete = useCallback((nextCycles: number) => {
-    completedCyclesRef.current = nextCycles;
-    if (
-      shouldFinishTransition({
-        isDashboardReady: isDashboardReadyRef.current,
-        minVideoElapsed: minVideoElapsedRef.current,
-        videoFailed: false,
-        hasLeftWhiteBeforeVideo: true,
-        completedCycles: nextCycles,
-        isAtCycleBoundary: true,
-      })
-    ) {
-      finishOnceRef.current();
-    }
-  }, []);
-
-  const {
-    videoRef,
-    canvasRef,
-    status: videoStatus,
-    direction,
-    showReverseCanvas,
-    completedCycles,
-    startPlayback,
-    markFailed,
-  } = useOnboardingTransitionVideo({
-    shouldFinishAtBoundaryRef,
-    onCycleComplete: handleCycleComplete,
-  });
-
   const [phase, setPhase] = useState<TransitionPhase>('idle');
+  const [imageStatus, setImageStatus] = useState<TransitionImageStatus>('loading');
   const [curtainOpaque, setCurtainOpaque] = useState(false);
   const [curtainDurationMs, setCurtainDurationMs] = useState<number>(
     TRANSITION_TIMINGS_MS.giftToWhite
@@ -86,27 +52,26 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     TRANSITION_TIMINGS_MS.whiteToLogo
   );
   const [logoFailed, setLogoFailed] = useState(false);
-  const [minVideoElapsed, setMinVideoElapsed] = useState(false);
-  const [whiteBeforeVideoElapsed, setWhiteBeforeVideoElapsed] = useState(false);
-  const [hasLeftWhiteBeforeVideo, setHasLeftWhiteBeforeVideo] = useState(false);
-  const [videoFailed, setVideoFailed] = useState(false);
+  const [minLoadingElapsed, setMinLoadingElapsed] = useState(false);
+  const [whiteBeforeImageElapsed, setWhiteBeforeImageElapsed] = useState(false);
+  const [hasLeftWhiteBeforeImage, setHasLeftWhiteBeforeImage] = useState(false);
+  const [overlayExiting, setOverlayExiting] = useState(false);
 
+  const imageRef = useRef<HTMLImageElement | null>(null);
   const mountedRef = useRef(true);
   const startedRef = useRef(false);
+  const exitingRef = useRef(false);
   const completedRef = useRef(false);
-  const videoRevealStartedRef = useRef(false);
+  const imageRevealStartedRef = useRef(false);
   const timersRef = useRef<number[]>([]);
   const rafsRef = useRef<number[]>([]);
-  const videoStatusRef = useRef(videoStatus);
+  const imageStatusRef = useRef<TransitionImageStatus>('loading');
   const onCompleteRef = useRef(onComplete);
   const onPhaseChangeRef = useRef(onPhaseChange);
 
-  videoStatusRef.current = videoStatus;
+  imageStatusRef.current = imageStatus;
   onCompleteRef.current = onComplete;
   onPhaseChangeRef.current = onPhaseChange;
-  isDashboardReadyRef.current = isDashboardReady;
-  minVideoElapsedRef.current = minVideoElapsed;
-  shouldFinishAtBoundaryRef.current = Boolean(isDashboardReady && minVideoElapsed);
 
   const setPhaseSafe = useCallback((next: TransitionPhase) => {
     if (!mountedRef.current) return;
@@ -136,66 +101,88 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     return id;
   }, []);
 
-  const scheduleFrame = useCallback((fn: () => void) => {
-    if (typeof window.requestAnimationFrame === 'function') {
-      const id = window.requestAnimationFrame(() => {
-        if (!mountedRef.current) return;
-        fn();
-      });
-      rafsRef.current.push(id);
+  const scheduleFrame = useCallback(
+    (fn: () => void) => {
+      if (typeof window.requestAnimationFrame === 'function') {
+        const id = window.requestAnimationFrame(() => {
+          if (!mountedRef.current) return;
+          fn();
+        });
+        rafsRef.current.push(id);
+        return;
+      }
+      scheduleTimeout(fn, 0);
+    },
+    [scheduleTimeout]
+  );
+
+  const handleImageLoad = useCallback(() => {
+    if (!mountedRef.current) return;
+    imageStatusRef.current = 'ready';
+    setImageStatus('ready');
+  }, []);
+
+  const handleImageError = useCallback(() => {
+    if (!mountedRef.current) return;
+    imageStatusRef.current = 'failed';
+    setImageStatus('failed');
+    setHasLeftWhiteBeforeImage(true);
+  }, []);
+
+  // Detectar imágenes ya cacheadas al montar
+  useEffect(() => {
+    const img = imageRef.current;
+    if (img && img.complete) {
+      if (img.naturalWidth > 0) {
+        handleImageLoad();
+      } else {
+        handleImageError();
+      }
+    }
+  }, [handleImageError, handleImageLoad]);
+
+  const finishWithFade = useCallback(() => {
+    if (!mountedRef.current || exitingRef.current || completedRef.current) return;
+    exitingRef.current = true;
+    setPhaseSafe('exiting');
+    setOverlayExiting(true);
+
+    scheduleTimeout(() => {
+      if (!mountedRef.current || completedRef.current) return;
+      completedRef.current = true;
+      clearScheduled();
+      setPhaseSafe('done');
+      onCompleteRef.current();
+    }, TRANSITION_TIMINGS_MS.exitFade);
+  }, [clearScheduled, scheduleTimeout, setPhaseSafe]);
+
+  const revealImageOrFallback = useCallback(() => {
+    if (!mountedRef.current || imageRevealStartedRef.current) return;
+    imageRevealStartedRef.current = true;
+
+    if (imageStatusRef.current === 'failed') {
+      setHasLeftWhiteBeforeImage(true);
       return;
     }
-    scheduleTimeout(fn, 0);
-  }, [scheduleTimeout]);
 
-  const finishOnce = useCallback(() => {
-    if (!mountedRef.current || completedRef.current) return;
-    completedRef.current = true;
-    clearScheduled();
-    setPhaseSafe('done');
-    onCompleteRef.current();
-  }, [clearScheduled, setPhaseSafe]);
-
-  finishOnceRef.current = finishOnce;
-
-  const handleMediaError = useCallback(() => {
-    markFailed();
-    if (!mountedRef.current) return;
-    setVideoFailed(true);
-    setHasLeftWhiteBeforeVideo(true);
-  }, [markFailed]);
-
-  const revealVideoOrFallback = useCallback(async () => {
-    if (!mountedRef.current || videoRevealStartedRef.current) return;
-    videoRevealStartedRef.current = true;
-
-    const ok = await startPlayback();
-    if (!mountedRef.current) return;
-
-    if (!ok) {
-      setVideoFailed(true);
-      setHasLeftWhiteBeforeVideo(true);
-      return;
-    }
-
-    // Etapa 7: Blanco -> video (0,3 s fade) + inicio del conteo mínimo de ~6 s
-    setHasLeftWhiteBeforeVideo(true);
-    setPhaseSafe('white_to_video');
-    setCurtainDurationMs(TRANSITION_TIMINGS_MS.whiteToVideo);
+    // Etapa 7: Blanco -> imagen estática (0,3 s fade) + inicio del conteo mínimo de 6 s
+    setHasLeftWhiteBeforeImage(true);
+    setPhaseSafe('white_to_image');
+    setCurtainDurationMs(TRANSITION_TIMINGS_MS.whiteToImage);
     scheduleFrame(() => {
       setCurtainOpaque(false);
     });
 
-    // Cumplimiento de los ~6 s de presentación inicial del video
     scheduleTimeout(() => {
-      setMinVideoElapsed(true);
-    }, TRANSITION_TIMINGS_MS.minVideoPresentation);
+      setMinLoadingElapsed(true);
+    }, TRANSITION_TIMINGS_MS.minLoadingPresentation);
 
-    // Etapa 8: video en loop hasta que minVideoElapsed y isDashboardReady sean verdaderos
     scheduleTimeout(() => {
-      setPhaseSafe('video_playing');
-    }, TRANSITION_TIMINGS_MS.whiteToVideo);
-  }, [scheduleFrame, scheduleTimeout, setPhaseSafe, startPlayback]);
+      if (!exitingRef.current && !completedRef.current) {
+        setPhaseSafe('loading_visible');
+      }
+    }, TRANSITION_TIMINGS_MS.whiteToImage);
+  }, [scheduleFrame, scheduleTimeout, setPhaseSafe]);
 
   // Limpieza total al desmontarse
   useEffect(() => {
@@ -249,109 +236,120 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     }, elapsed);
     elapsed += TRANSITION_TIMINGS_MS.logoToWhite;
 
-    // Etapa 6: Segunda pantalla blanca pura (0,2 s mínimo antes del video)
+    // Etapa 6: Segunda pantalla blanca pura (0,2 s mínimo antes de la imagen)
     scheduleTimeout(() => {
-      setPhaseSafe('white_before_video');
+      setPhaseSafe('white_before_image');
 
-      // Sub-temporizador para completar los 0,2 s mínimos de pantalla blanca antes de pasar al video
       scheduleTimeout(() => {
-        setWhiteBeforeVideoElapsed(true);
-        if (videoStatusRef.current === 'ready') {
-          void revealVideoOrFallback();
-        } else if (videoStatusRef.current === 'failed') {
-          setVideoFailed(true);
-          setHasLeftWhiteBeforeVideo(true);
+        setWhiteBeforeImageElapsed(true);
+        if (imageStatusRef.current === 'ready') {
+          revealImageOrFallback();
+        } else if (imageStatusRef.current === 'failed') {
+          setHasLeftWhiteBeforeImage(true);
         } else {
-          // Resguardo para evitar quedar bloqueados indefinidamente si el video nunca termina de cargar
+          // Resguardo para evitar bloquear indefinidamente si la imagen demora demasiado
           scheduleTimeout(() => {
-            if (videoRevealStartedRef.current) return;
-            if (videoStatusRef.current === 'ready') {
-              void revealVideoOrFallback();
+            if (imageRevealStartedRef.current) return;
+            if (imageStatusRef.current === 'ready') {
+              revealImageOrFallback();
             } else {
-              setVideoFailed(true);
-              setHasLeftWhiteBeforeVideo(true);
+              imageStatusRef.current = 'failed';
+              setImageStatus('failed');
+              setHasLeftWhiteBeforeImage(true);
             }
-          }, TRANSITION_TIMINGS_MS.videoPrepTimeout);
+          }, TRANSITION_TIMINGS_MS.imagePrepTimeout);
         }
-      }, TRANSITION_TIMINGS_MS.whiteBeforeVideo);
+      }, TRANSITION_TIMINGS_MS.whiteBeforeImage);
     }, elapsed);
-  }, [active, revealVideoOrFallback, scheduleFrame, scheduleTimeout, setPhaseSafe]);
+  }, [active, revealImageOrFallback, scheduleFrame, scheduleTimeout, setPhaseSafe]);
 
-  // Si ya cumplimos los 0,2 s mínimos de la etapa 6 y el video termina de prepararse en t = 0,8 s, revelar enseguida
+  // Si ya se cumplieron los 0,2 s de la etapa 6 y la imagen termina de precargar, revelar enseguida
   useEffect(() => {
     if (
       !active ||
-      !whiteBeforeVideoElapsed ||
-      phase !== 'white_before_video' ||
-      videoRevealStartedRef.current
+      !whiteBeforeImageElapsed ||
+      phase !== 'white_before_image' ||
+      imageRevealStartedRef.current
     ) {
       return;
     }
-    if (videoStatus === 'ready') {
-      void revealVideoOrFallback();
-    } else if (videoStatus === 'failed') {
-      setVideoFailed(true);
-      setHasLeftWhiteBeforeVideo(true);
+    if (imageStatus === 'ready') {
+      revealImageOrFallback();
+    } else if (imageStatus === 'failed') {
+      setHasLeftWhiteBeforeImage(true);
     }
-  }, [active, phase, revealVideoOrFallback, videoStatus, whiteBeforeVideoElapsed]);
+  }, [active, imageStatus, phase, revealImageOrFallback, whiteBeforeImageElapsed]);
 
-  // Finalización sincronizada:
-  // - En reproducción normal, el cierre ocurre estrictamente en handleCycleComplete (límite 0,8 s tras ciclo completo).
-  // - Ante fallo de video, permite salir apenas el dashboard esté listo para no bloquear al usuario.
+  // Finalización sincronizada: al cumplir 6 s y estar listo el dashboard (sin esperar ciclos de video),
+  // o inmediatamente si la imagen falló y el dashboard ya está listo.
   useEffect(() => {
-    if (!active || completedRef.current) return;
+    if (!active || exitingRef.current || completedRef.current) return;
     if (
-      videoFailed &&
       shouldFinishTransition({
         isDashboardReady,
-        minVideoElapsed,
-        videoFailed,
-        hasLeftWhiteBeforeVideo,
+        minLoadingElapsed,
+        imageFailed: imageStatus === 'failed',
+        hasLeftWhiteBeforeImage,
       })
     ) {
-      finishOnce();
+      finishWithFade();
     }
   }, [
     active,
-    finishOnce,
-    hasLeftWhiteBeforeVideo,
+    finishWithFade,
+    hasLeftWhiteBeforeImage,
+    imageStatus,
     isDashboardReady,
-    minVideoElapsed,
-    videoFailed,
+    minLoadingElapsed,
   ]);
 
-  const showVideoLayer =
+  const imageFailed = imageStatus === 'failed';
+
+  const showImageLayer =
     active &&
-    (phase === 'white_to_video' || phase === 'video_playing') &&
-    !videoFailed;
+    (phase === 'white_to_image' || phase === 'loading_visible' || phase === 'exiting') &&
+    !imageFailed;
 
   const showFallbackLoadingOnWhite =
     active &&
-    videoFailed &&
-    hasLeftWhiteBeforeVideo &&
+    imageFailed &&
+    hasLeftWhiteBeforeImage &&
     !isDashboardReady;
 
   return (
-    <>
-      {/* Precarga temprana del video desde el montaje de la pantalla de bienvenida */}
-      <TransitionVideoOverlay
-        videoRef={videoRef}
-        canvasRef={canvasRef}
-        showReverseCanvas={showReverseCanvas}
-        isVisible={showVideoLayer}
-        showChrome={showVideoLayer}
-        onMediaError={handleMediaError}
+    <div
+      className={
+        active && phase !== 'idle'
+          ? 'fixed inset-0 z-[125] will-change-[opacity]'
+          : undefined
+      }
+      style={
+        active && phase !== 'idle'
+          ? {
+              opacity: overlayExiting ? 0 : 1,
+              transition: overlayExiting
+                ? `opacity ${TRANSITION_TIMINGS_MS.exitFade}ms ease-in-out`
+                : undefined,
+            }
+          : undefined
+      }
+    >
+      {/* Precarga temprana de la imagen desde el montaje de la pantalla de bienvenida */}
+      <TransitionLoadingImageOverlay
+        imageRef={imageRef}
+        isVisible={showImageLayer}
+        showChrome={showImageLayer}
+        onImageLoad={handleImageLoad}
+        onImageError={handleImageError}
       />
 
       {active && phase !== 'idle' && (
         <div
           data-onboarding-transition="true"
           data-transition-phase={phase}
-          data-transition-direction={direction}
-          data-transition-cycles={completedCycles}
           className="fixed inset-0 z-[130] pointer-events-auto select-none font-['Source_Sans_3',system-ui,sans-serif]"
         >
-          {/* Cortina blanca pura que controla las disoluciones regalo->blanco y blanco->video */}
+          {/* Cortina blanca pura que controla las disoluciones regalo->blanco y blanco->imagen */}
           <div
             data-transition-curtain="white"
             className="absolute inset-0 bg-white will-change-[opacity]"
@@ -401,14 +399,14 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
             )}
           </div>
 
-          {/* Si el video falla y el dashboard aún no terminó de cargar, mantener pantalla blanca limpia con Cargando... */}
+          {/* Si la imagen falla y el dashboard aún no terminó de cargar, mantener pantalla blanca limpia con Cargando... */}
           {showFallbackLoadingOnWhite && (
             <div className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-center pb-[calc(env(safe-area-inset-bottom)+clamp(22px,3.8dvh,34px))]">
-              <LoadingEllipsisText />
+              <LoadingEllipsisText tone="dark" />
             </div>
           )}
         </div>
       )}
-    </>
+    </div>
   );
 };
