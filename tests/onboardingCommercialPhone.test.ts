@@ -916,11 +916,15 @@ test('10. Paso 3 redirige al Paso 2B conservando datos ante teléfono comercial 
     const compDoc = store.get(`complejos/${res.complexId}`)!;
     const colabDoc = store.get(`collaborators/${user.uid}`)!;
     assert.equal(compDoc.phone, '+14155552671', `Debe persistir E.164 comercial en ${env}`);
+    assert.equal('email' in compDoc, false, `No debe asumir email comercial en ${env}`);
+    assert.equal('ownerName' in compDoc, false, `No debe duplicar ownerName en complejos/{id} (${env})`);
+    assert.equal(colabDoc.phone, '+34612345678', `Debe persistir teléfono personal en collaborators/{uid} (${env})`);
+    assert.equal(colabDoc.firstName, 'Camila', `Debe persistir firstName en collaborators/{uid} (${env})`);
+    assert.equal(colabDoc.lastName, 'Vera', `Debe persistir lastName en collaborators/{uid} (${env})`);
     if (env === 'production') {
       assert.equal(compDoc.ownerPhone, '+34612345678');
     } else {
       assert.equal('ownerPhone' in compDoc, false);
-      assert.equal(colabDoc.phone, '+34612345678');
     }
   }
 });

@@ -247,10 +247,18 @@ export async function ensureStagingSandboxComplex(
         updatedAt: fsAdapter.serverTimestamp(),
       });
     } else if (!hasComplexInIds || !hasMembership || !prevColab.activeComplexId) {
+      const existingName = typeof prevColab.name === 'string' ? prevColab.name.trim() : '';
+      const existingEmail = typeof prevColab.email === 'string' ? prevColab.email.trim() : '';
+      const existingFirstName = typeof prevColab.firstName === 'string' ? prevColab.firstName.trim() : '';
+      const existingLastName = typeof prevColab.lastName === 'string' ? prevColab.lastName.trim() : '';
+      const resolvedName = existingName || labelBase;
+      const resolvedNameParts = splitPersonDisplayName(resolvedName);
       tx.update(colabRef, {
-        uid: user.uid,
-        email: user.email || prevColab.email || '',
-        name: labelBase,
+        uid: prevColab.uid || user.uid,
+        email: existingEmail || user.email || '',
+        name: resolvedName,
+        ...(!existingFirstName && resolvedNameParts.firstName ? { firstName: resolvedNameParts.firstName } : {}),
+        ...(!existingLastName && resolvedNameParts.lastName ? { lastName: resolvedNameParts.lastName } : {}),
         activeComplexId: prevColab.activeComplexId || complexId,
         complexIds: nextIds,
         memberships: nextMemberships,

@@ -484,16 +484,14 @@ export async function saveVenueProfileWithAdapter(
     }
   }
 
-  // Owner identity display fields (ownerName / ownerEmail only; NEVER writes ownerPhone back; in Staging isolated to private/owner)
-  if (scope === 'owner_identity' || ((!scope || scope === 'full') && (hasOwn('ownerName') || hasOwn('ownerEmail')))) {
-    const ownerTarget = isStagingEnv ? privateOwnerPayload : payload;
+  // Owner identity display fields (isolated to private/owner in Staging; never written onto shared complejos/{id} in either env,
+  // and NEVER writes ownerPhone back). Canonical personal data lives in collaborators/{uid}.
+  if (isStagingEnv && (scope === 'owner_identity' || ((!scope || scope === 'full') && (hasOwn('ownerName') || hasOwn('ownerEmail'))))) {
     if (hasOwn('ownerName')) {
-      ownerTarget.ownerName = profile.ownerName || '';
-      if (!isStagingEnv) cachePatch.ownerName = ownerTarget.ownerName;
+      privateOwnerPayload.ownerName = profile.ownerName || '';
     }
     if (hasOwn('ownerEmail')) {
-      ownerTarget.ownerEmail = profile.ownerEmail || '';
-      if (!isStagingEnv) cachePatch.ownerEmail = ownerTarget.ownerEmail;
+      privateOwnerPayload.ownerEmail = profile.ownerEmail || '';
     }
   }
 
@@ -526,7 +524,7 @@ export async function saveVenueProfileWithAdapter(
   }
 
   bumpCatalogsCacheEpoch(targetId, ['complejos']);
-  if (Object.keys(payload).length > 1 || Object.keys(privateOwnerPayload).length === 0) {
+  if (Object.keys(payload).length > 1 || (scope !== 'owner_identity' && Object.keys(privateOwnerPayload).length === 0)) {
     await adapter.setComplejoMerge(targetId, payload);
   }
   if (isStagingEnv && Object.keys(privateOwnerPayload).length > 0 && adapter.setComplexPrivateOwnerMerge) {

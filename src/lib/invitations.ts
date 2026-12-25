@@ -1054,9 +1054,7 @@ export async function claimSaasInvitation(
       }
       if (!cData.ownerUid && isOwnerInvitation) {
         complexUpdates.ownerUid = user.uid;
-        if (effectiveEnv === 'production') {
-          complexUpdates.ownerEmail = user.email || '';
-        } else {
+        if (effectiveEnv !== 'production') {
           const privateOwnerRef = doc(
             db,
             'complejos',

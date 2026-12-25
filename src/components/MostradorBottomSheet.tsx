@@ -81,13 +81,15 @@ interface MostradorBottomSheetProps {
   onClose: () => void;
   complexId: string;
   mode?: 'mostrador' | 'gastos';
+  initialExpenseSubTab?: 'rubros_conceptos' | 'entidades';
 }
 
 export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
   isOpen,
   onClose,
   complexId,
-  mode = 'mostrador'
+  mode = 'mostrador',
+  initialExpenseSubTab = 'rubros_conceptos'
 }) => {
   const { isStaff } = useFirebase();
   const targetId = complexId || '';
@@ -115,13 +117,13 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
     if (isOpen) {
       if (mode === 'gastos') {
         setActiveTab('expenses');
-        setExpenseSubTab('rubros_conceptos');
+        setExpenseSubTab(initialExpenseSubTab || 'rubros_conceptos');
       } else {
         setActiveTab('categories');
       }
       setSelectedCategory(null);
     }
-  }, [isOpen, mode]);
+  }, [isOpen, mode, initialExpenseSubTab]);
   // Selected category context when navigating into a specific category
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
 

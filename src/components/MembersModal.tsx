@@ -496,7 +496,7 @@ export const MembersModal: React.FC<MembersModalProps> = ({
           </button>
           <div>
             <h1 className="text-base sm:text-lg font-bold text-gray-900 dark:text-white leading-tight">
-              Miembros
+              Equipo
             </h1>
             <p className="text-[11px] sm:text-xs text-gray-400 dark:text-slate-400">
               Gestioná los roles y accesos de tu complejo

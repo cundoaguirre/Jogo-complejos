@@ -412,8 +412,7 @@ export function buildSelfServiceComplexPayloads(params: {
     });
   const cleanOwnerPhone =
     toE164Phone(cleanOwnerPhoneRaw, resolvedOwnerPhoneCountry) || cleanOwnerPhoneRaw;
-  const cleanCommercialEmail =
-    String(input.email || '').trim().toLowerCase() || cleanOwnerEmail;
+  const cleanCommercialEmail = String(input.email || '').trim().toLowerCase();
   const explicitCommercialPhone = String(input.phone || '').trim();
   const resolvedCommercialPhoneCountry = explicitCommercialPhone
     ? normalizePhoneCountryCode(input.phoneCountryCode) ??
@@ -453,7 +452,7 @@ export function buildSelfServiceComplexPayloads(params: {
     id: complexId,
     name: cleanName,
     company: cleanName,
-    email: cleanCommercialEmail,
+    ...(cleanCommercialEmail ? { email: cleanCommercialEmail } : {}),
     ...(cleanCommercialPhone ? { phone: cleanCommercialPhone } : {}),
     address: cleanAddress,
     ...(cityFallback ? { city: cityFallback } : {}),
@@ -475,8 +474,10 @@ export function buildSelfServiceComplexPayloads(params: {
     ownerUid: user.uid,
     ...(environment === 'production'
       ? {
+          // Transitional compatibility: deployed firestore.rules (isValidSelfServiceComplexCreate)
+          // still requires ownerEmail and ownerPhone on complejos/{complexId}.
+          // ownerName is NOT required by Production rules and lives canonically in collaborators/{uid}.
           ownerEmail: cleanOwnerEmail,
-          ownerName: cleanOwnerName,
           ownerPhone: cleanOwnerPhone,
         }
       : {}),
@@ -527,13 +528,9 @@ export function buildSelfServiceComplexPayloads(params: {
     uid: existingCollaborator?.uid || user.uid,
     email: normalizedColabEmail || cleanOwnerEmail || null,
     name: cleanOwnerName || existingCollaborator?.name || '',
-    ...(environment === 'staging' && ownerNameParts.firstName
-      ? { firstName: ownerNameParts.firstName }
-      : {}),
-    ...(environment === 'staging' && ownerNameParts.lastName
-      ? { lastName: ownerNameParts.lastName }
-      : {}),
-    ...(environment === 'staging' ? { phone: cleanOwnerPhone } : {}),
+    ...(ownerNameParts.firstName ? { firstName: ownerNameParts.firstName } : {}),
+    ...(ownerNameParts.lastName ? { lastName: ownerNameParts.lastName } : {}),
+    ...(cleanOwnerPhone ? { phone: cleanOwnerPhone } : {}),
     activeComplexId: complexId,
     complexIds: nextIds,
     memberships: nextMemberships,
@@ -736,8 +733,18 @@ export async function createSelfServiceComplexOnboarding(
         updatedAt: fsAdapter.serverTimestamp(),
       });
     } else {
+      // Transitional compatibility: deployed Production firestore.rules
+      // (isLegitimateSelfServiceOnboardingCollaboratorUpdateData) does not yet allow
+      // firstName/lastName/phone inside affectedKeys() on collaborator UPDATE.
+      // New collaborator CREATE above always persists all personal fields in both environments.
+      const colabUpdatePayload: Record<string, any> = { ...built.collaboratorBase };
+      if (environment === 'production') {
+        delete colabUpdatePayload.firstName;
+        delete colabUpdatePayload.lastName;
+        delete colabUpdatePayload.phone;
+      }
       tx.update(colabRef, {
-        ...built.collaboratorBase,
+        ...colabUpdatePayload,
         updatedAt: fsAdapter.serverTimestamp(),
       });
     }

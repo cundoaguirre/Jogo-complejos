@@ -15,8 +15,10 @@ import {
 import {
   collection,
   doc,
+  documentId,
   getDoc,
   getDocs,
+  query,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -24,6 +26,7 @@ import {
   serverTimestamp,
   Timestamp,
   setLogLevel,
+  where,
 } from 'firebase/firestore';
 import {
   createSelfServiceComplexOnboarding,
@@ -1434,8 +1437,10 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
       /ya tiene un complejo asociado/i
     );
 
-    const complexesAfter = await getDocs(collection(isolatedUserDb, 'complejos'));
-    assert.equal(complexesAfter.docs.length, 1);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const complexesAfter = await getDocs(collection(ctx.firestore(), 'complejos'));
+      assert.equal(complexesAfter.docs.length, 1);
+    });
 
     // D. Manipulación directa de los tres campos protegidos en collaborators/{uid}
     await assertFails(
@@ -2115,6 +2120,441 @@ test('FIRESTORE EMULATOR REAL — VALIDACIÓN DE REGLAS DE SEGURIDAD JOGO', asyn
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     }));
+  });
+
+  await t.test('23. Modelo reorganizado en Producción: self-service sin ownerEmail/ownerPhone en complejos, perfil completo en collaborators (create y update) y seguridad', async () => {
+    const validEnd = Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const ownerDb = testEnv
+      .authenticatedContext('uid_reorg_new', {
+        email: 'nuevo.modelo@complejo.com',
+        email_verified: true,
+      })
+      .firestore();
+    const otherDb = testEnv
+      .authenticatedContext('uid_reorg_other', {
+        email: 'otro@complejo.com',
+        email_verified: true,
+      })
+      .firestore();
+
+    // 1. Alta self-service SIN ownerEmail ni ownerPhone en complejos/{id}, con phone comercial y perfil completo en collaborators/{uid}
+    await assertSucceeds(
+      runTransaction(ownerDb, async (tx) => {
+        tx.set(doc(ownerDb, 'complejos/comp_reorg_rules_1'), {
+          id: 'comp_reorg_rules_1',
+          name: 'Complejo Nuevo Modelo',
+          address: 'Av. Libertad 500',
+          timeZone: 'America/Argentina/Cordoba',
+          phone: '+543514445566',
+          ownerUid: 'uid_reorg_new',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(ownerDb, 'complejos/comp_reorg_rules_1/members/uid_reorg_new'), {
+          uid: 'uid_reorg_new',
+          email: 'nuevo.modelo@complejo.com',
+          displayName: 'Juan Pérez',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+        tx.set(doc(ownerDb, 'collaborators/uid_reorg_new'), {
+          uid: 'uid_reorg_new',
+          email: 'nuevo.modelo@complejo.com',
+          name: 'Juan Pérez',
+          firstName: 'Juan',
+          lastName: 'Pérez',
+          phone: '+543516009988',
+          activeComplexId: 'comp_reorg_rules_1',
+          complexIds: ['comp_reorg_rules_1'],
+          memberships: [{ complexId: 'comp_reorg_rules_1', complexName: 'Complejo Nuevo Modelo', role: 'owner' }],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_reorg_rules_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // 2. Si ownerEmail se envía opcionalmente pero no coincide con el token, debe rechazarse
+    const spoofDb = testEnv
+      .authenticatedContext('uid_reorg_spoof', {
+        email: 'real@complejo.com',
+        email_verified: true,
+      })
+      .firestore();
+    await assertFails(
+      runTransaction(spoofDb, async (tx) => {
+        tx.set(doc(spoofDb, 'complejos/comp_reorg_spoof'), {
+          id: 'comp_reorg_spoof',
+          name: 'Complejo Spoof',
+          address: 'Calle 123',
+          timeZone: 'America/Argentina/Cordoba',
+          ownerUid: 'uid_reorg_spoof',
+          ownerEmail: 'otro@complejo.com',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(spoofDb, 'complejos/comp_reorg_spoof/members/uid_reorg_spoof'), {
+          uid: 'uid_reorg_spoof',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+        tx.set(doc(spoofDb, 'collaborators/uid_reorg_spoof'), {
+          uid: 'uid_reorg_spoof',
+          email: 'real@complejo.com',
+          name: 'Spoof',
+          activeComplexId: 'comp_reorg_spoof',
+          complexIds: ['comp_reorg_spoof'],
+          memberships: [{ complexId: 'comp_reorg_spoof', complexName: 'Complejo Spoof', role: 'owner' }],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_reorg_spoof',
+        });
+      })
+    );
+
+    // 3. Collaborator existente puede actualizar firstName, lastName y phone en onboarding self-service
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'collaborators/uid_reorg_existing'), {
+        uid: 'uid_reorg_existing',
+        email: 'existing@complejo.com',
+        name: 'Ana',
+        activeComplexId: '',
+        complexIds: [],
+        memberships: [],
+      });
+    });
+    const existingDb = testEnv
+      .authenticatedContext('uid_reorg_existing', {
+        email: 'existing@complejo.com',
+        email_verified: true,
+      })
+      .firestore();
+
+    // Rechaza teléfono personal inválido (<7 chars)
+    await assertFails(
+      runTransaction(existingDb, async (tx) => {
+        tx.set(doc(existingDb, 'complejos/comp_reorg_bad_phone'), {
+          id: 'comp_reorg_bad_phone',
+          name: 'Complejo Mal Tel',
+          address: 'Av. Colón 200',
+          timeZone: 'America/Argentina/Cordoba',
+          ownerUid: 'uid_reorg_existing',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(existingDb, 'complejos/comp_reorg_bad_phone/members/uid_reorg_existing'), {
+          uid: 'uid_reorg_existing',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+        tx.update(doc(existingDb, 'collaborators/uid_reorg_existing'), {
+          uid: 'uid_reorg_existing',
+          firstName: 'Ana',
+          lastName: 'Ruiz',
+          phone: '123',
+          activeComplexId: 'comp_reorg_bad_phone',
+          complexIds: ['comp_reorg_bad_phone'],
+          memberships: [{ complexId: 'comp_reorg_bad_phone', complexName: 'Complejo Mal Tel', role: 'owner' }],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_reorg_bad_phone',
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // Permite update con firstName, lastName y phone válidos
+    await assertSucceeds(
+      runTransaction(existingDb, async (tx) => {
+        tx.set(doc(existingDb, 'complejos/comp_reorg_existing_ok'), {
+          id: 'comp_reorg_existing_ok',
+          name: 'Complejo Existing OK',
+          address: 'Av. Colón 200',
+          timeZone: 'America/Argentina/Cordoba',
+          phone: '+543514001122',
+          ownerUid: 'uid_reorg_existing',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(existingDb, 'complejos/comp_reorg_existing_ok/members/uid_reorg_existing'), {
+          uid: 'uid_reorg_existing',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+        tx.update(doc(existingDb, 'collaborators/uid_reorg_existing'), {
+          uid: 'uid_reorg_existing',
+          name: 'Ana Ruiz',
+          firstName: 'Ana',
+          lastName: 'Ruiz',
+          phone: '+543516667788',
+          activeComplexId: 'comp_reorg_existing_ok',
+          complexIds: ['comp_reorg_existing_ok'],
+          memberships: [{ complexId: 'comp_reorg_existing_ok', complexName: 'Complejo Existing OK', role: 'owner' }],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_reorg_existing_ok',
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
+
+    // 4. Propio usuario puede editar su perfil personal; tercero NO puede leer ni editarlo
+    await assertSucceeds(
+      updateDoc(doc(ownerDb, 'collaborators/uid_reorg_new'), {
+        firstName: 'Juan Carlos',
+        lastName: 'Pérez',
+        name: 'Juan Carlos Pérez',
+        phone: '+543516001234',
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(getDoc(doc(otherDb, 'collaborators/uid_reorg_new')));
+    await assertFails(
+      updateDoc(doc(otherDb, 'collaborators/uid_reorg_new'), {
+        firstName: 'Intruso',
+        phone: '+543510000000',
+      })
+    );
+  });
+
+  await t.test('24. Etapa 1 endurecimiento: allow list de complejos, isCollaboratorSelfUpdate y email en onboarding', async () => {
+    const validEnd = Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adminDb = ctx.firestore();
+      await setDoc(doc(adminDb, 'complejos/comp_stage1_a'), {
+        id: 'comp_stage1_a',
+        name: 'Complejo A',
+        address: 'Calle A 123',
+        timeZone: 'America/Argentina/Cordoba',
+        ownerUid: 'uid_stage1_member',
+        isActivated: true,
+        clientStatus: 'active',
+      });
+      await setDoc(doc(adminDb, 'complejos/comp_stage1_a/members/uid_stage1_member'), {
+        uid: 'uid_stage1_member',
+        role: 'owner',
+      });
+      await setDoc(doc(adminDb, 'complejos/comp_stage1_b'), {
+        id: 'comp_stage1_b',
+        name: 'Complejo B',
+        address: 'Calle B 456',
+        timeZone: 'America/Argentina/Cordoba',
+        ownerUid: 'uid_stage1_other',
+        isActivated: true,
+        clientStatus: 'active',
+      });
+      await setDoc(doc(adminDb, 'collaborators/uid_stage1_member'), {
+        uid: 'uid_stage1_member',
+        email: 'member.stage1@complejo.com',
+        name: 'Lucía Gómez',
+        firstName: 'Lucía',
+        lastName: 'Gómez',
+        phone: '+543514001122',
+        activeComplexId: 'comp_stage1_a',
+        complexIds: ['comp_stage1_a', 'comp_stage1_revoked'],
+        memberships: [
+          { complexId: 'comp_stage1_a', complexName: 'Complejo A', role: 'owner' },
+          { complexId: 'comp_stage1_revoked', complexName: 'Complejo Revocado', role: 'staff' },
+        ],
+      });
+    });
+
+    const unauthDb = testEnv.unauthenticatedContext().firestore();
+    const outsiderDb = testEnv
+      .authenticatedContext('uid_stage1_outsider', {
+        email: 'outsider@complejo.com',
+        email_verified: true,
+      })
+      .firestore();
+    const memberDb = testEnv
+      .authenticatedContext('uid_stage1_member', {
+        email: 'member.stage1@complejo.com',
+        email_verified: true,
+      })
+      .firestore();
+
+    // 1. Usuario no autenticado no puede listar complejos
+    await assertFails(getDocs(collection(unauthDb, 'complejos')));
+
+    // 2. Usuario autenticado ajeno no puede listar complejos ni el complejo de otro
+    await assertFails(getDocs(collection(outsiderDb, 'complejos')));
+    await assertFails(
+      getDocs(query(collection(outsiderDb, 'complejos'), where(documentId(), '==', 'comp_stage1_a')))
+    );
+
+    // 3. Miembro activo puede ejecutar el listado permitido sobre su complejo
+    await assertSucceeds(
+      getDocs(query(collection(memberDb, 'complejos'), where(documentId(), '==', 'comp_stage1_a')))
+    );
+
+    // 4. Usuario puede actualizar su propio perfil personal
+    await assertSucceeds(
+      updateDoc(doc(memberDb, 'collaborators/uid_stage1_member'), {
+        firstName: 'Lucía María',
+        lastName: 'Gómez',
+        name: 'Lucía María Gómez',
+        phone: '+543516009988',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 5. Usuario no puede modificar su email existente
+    await assertFails(
+      updateDoc(doc(memberDb, 'collaborators/uid_stage1_member'), {
+        email: 'otro.correo@complejo.com',
+      })
+    );
+
+    // 6. Usuario no puede modificar campos fuera de la lista autorizada ni cambiar uid ya establecido
+    await assertFails(
+      updateDoc(doc(memberDb, 'collaborators/uid_stage1_member'), {
+        role: 'superadmin',
+      })
+    );
+    await assertFails(
+      updateDoc(doc(memberDb, 'collaborators/uid_stage1_member'), {
+        uid: 'uid_stage1_outsider',
+      })
+    );
+
+    // 7. Usuario no puede agregarse membresías a sí mismo
+    await assertFails(
+      updateDoc(doc(memberDb, 'collaborators/uid_stage1_member'), {
+        complexIds: ['comp_stage1_a', 'comp_stage1_revoked', 'comp_stage1_b'],
+        memberships: [
+          { complexId: 'comp_stage1_a', complexName: 'Complejo A', role: 'owner' },
+          { complexId: 'comp_stage1_revoked', complexName: 'Complejo Revocado', role: 'staff' },
+          { complexId: 'comp_stage1_b', complexName: 'Complejo B', role: 'owner' },
+        ],
+      })
+    );
+
+    // 8. Limpieza de membresías revocadas sigue funcionando (reducción permitida)
+    await assertSucceeds(
+      updateDoc(doc(memberDb, 'collaborators/uid_stage1_member'), {
+        complexIds: ['comp_stage1_a'],
+        memberships: [{ complexId: 'comp_stage1_a', complexName: 'Complejo A', role: 'owner' }],
+        activeComplexId: 'comp_stage1_a',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 9. Cambio de activeComplexId a un complejo perteneciente sigue funcionando
+    await assertSucceeds(
+      updateDoc(doc(memberDb, 'collaborators/uid_stage1_member'), {
+        activeComplexId: 'comp_stage1_a',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // 10 y 11. Onboarding rechaza email incoherente en create/update inicial y permite alta sin ownerEmail/ownerPhone
+    const badEmailDb = testEnv
+      .authenticatedContext('uid_stage1_bademail', {
+        email: 'real.s1@complejo.com',
+        email_verified: true,
+      })
+      .firestore();
+    await assertFails(
+      runTransaction(badEmailDb, async (tx) => {
+        tx.set(doc(badEmailDb, 'complejos/comp_stage1_bademail'), {
+          id: 'comp_stage1_bademail',
+          name: 'Complejo Email Malo',
+          address: 'Calle 1',
+          timeZone: 'America/Argentina/Cordoba',
+          ownerUid: 'uid_stage1_bademail',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(badEmailDb, 'complejos/comp_stage1_bademail/members/uid_stage1_bademail'), {
+          uid: 'uid_stage1_bademail',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+        tx.set(doc(badEmailDb, 'collaborators/uid_stage1_bademail'), {
+          uid: 'uid_stage1_bademail',
+          email: 'suplantado@complejo.com',
+          name: 'Spoof',
+          activeComplexId: 'comp_stage1_bademail',
+          complexIds: ['comp_stage1_bademail'],
+          memberships: [{ complexId: 'comp_stage1_bademail', complexName: 'Complejo Email Malo', role: 'owner' }],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_stage1_bademail',
+        });
+      })
+    );
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'collaborators/uid_stage1_existing'), {
+        uid: 'uid_stage1_existing',
+        email: 'existente.s1@complejo.com',
+        name: 'Mario',
+        activeComplexId: '',
+        complexIds: [],
+        memberships: [],
+      });
+    });
+    const existingDb = testEnv
+      .authenticatedContext('uid_stage1_existing', {
+        email: 'existente.s1@complejo.com',
+        email_verified: true,
+      })
+      .firestore();
+
+    // Rechaza intentar cambiar email existente en onboarding self-service
+    await assertFails(
+      runTransaction(existingDb, async (tx) => {
+        tx.set(doc(existingDb, 'complejos/comp_stage1_exist_spoof'), {
+          id: 'comp_stage1_exist_spoof',
+          name: 'Complejo Exist Spoof',
+          address: 'Calle 2',
+          timeZone: 'America/Argentina/Cordoba',
+          ownerUid: 'uid_stage1_existing',
+          isActivated: true,
+          activatedAt: null,
+          clientStatus: 'trial',
+          onboardingSource: 'self_service',
+          trialStartedAt: serverTimestamp(),
+          trialEndsAt: validEnd,
+        });
+        tx.set(doc(existingDb, 'complejos/comp_stage1_exist_spoof/members/uid_stage1_existing'), {
+          uid: 'uid_stage1_existing',
+          role: 'owner',
+          joinedAt: serverTimestamp(),
+        });
+        tx.update(doc(existingDb, 'collaborators/uid_stage1_existing'), {
+          uid: 'uid_stage1_existing',
+          email: 'cambiado@complejo.com',
+          firstName: 'Mario',
+          lastName: 'Díaz',
+          phone: '+543517778899',
+          activeComplexId: 'comp_stage1_exist_spoof',
+          complexIds: ['comp_stage1_exist_spoof'],
+          memberships: [{ complexId: 'comp_stage1_exist_spoof', complexName: 'Complejo Exist Spoof', role: 'owner' }],
+          selfServiceOnboardingConsumed: true,
+          selfServiceComplexId: 'comp_stage1_exist_spoof',
+          updatedAt: serverTimestamp(),
+        });
+      })
+    );
   });
 });
 

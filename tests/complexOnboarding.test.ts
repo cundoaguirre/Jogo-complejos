@@ -231,7 +231,7 @@ test('4. buildSelfServiceComplexPayloads genera prueba exacta de 7 días, respet
   assert.equal(built.complexPayload.province, 'Córdoba');
   assert.equal(built.complexPayload.locality, 'Córdoba');
   assert.equal(built.complexPayload.address, 'Bv. San Juan 500');
-  assert.equal(built.complexPayload.email, 'google-owner@gmail.com');
+  assert.equal('email' in built.complexPayload, false, 'No debe asumir el email personal como email comercial del complejo');
   assert.equal('phone' in built.complexPayload, false);
   assert.equal(built.complexPayload.ownerUid, 'uid-tester-1');
   assert.equal('ownerEmail' in built.complexPayload, false, 'En Staging no debe exponer ownerEmail en complejos/{cid}');
@@ -434,7 +434,7 @@ test('8. Normalización consistente de ownerEmail (minúsculas/trim) en identida
 
   assert.equal('ownerEmail' in built.complexPayload, false);
   assert.equal(built.privateOwnerPayload?.ownerEmail, 'owner.case@gmail.com');
-  assert.equal(built.complexPayload.email, 'owner.case@gmail.com');
+  assert.equal('email' in built.complexPayload, false);
   assert.equal(built.memberPayload.email, 'owner.case@gmail.com');
   assert.equal(built.collaboratorBase.email, 'owner.case@gmail.com');
 
@@ -462,6 +462,12 @@ test('8. Normalización consistente de ownerEmail (minúsculas/trim) en identida
     nowMs: Date.UTC(2026, 7, 10, 12, 0, 0),
   });
   assert.equal(builtProd.complexPayload.ownerEmail, 'owner.case@gmail.com');
+  assert.equal('ownerName' in builtProd.complexPayload, false);
+  assert.equal('email' in builtProd.complexPayload, false);
+  assert.equal(builtProd.collaboratorBase.email, 'owner.case@gmail.com');
+  assert.equal(builtProd.collaboratorBase.firstName, 'Owner');
+  assert.equal(builtProd.collaboratorBase.lastName, 'Case');
+  assert.equal(builtProd.collaboratorBase.phone, '+5493515557777');
 
   const prodRules = fs.readFileSync(path.join(ROOT_DIR, 'firestore.rules'), 'utf8');
   assert.equal(

@@ -123,6 +123,8 @@ import { POSView } from './components/POSView';
 import { CatalogInventorySection } from './components/CatalogInventorySection';
 import { CuentasCorrientesSection } from './components/CuentasCorrientesSection';
 import { MostradorBottomSheet } from './components/MostradorBottomSheet';
+import { Sidebar } from './components/sidebar/Sidebar';
+import type { SidebarActionId } from './components/sidebar/SidebarConfig';
 import { POSCartProvider } from './components/POSCartContext';
 import { TicketModal } from './components/TicketModal';
 import { PendingSettleModal } from './components/PendingSettleModal';
@@ -234,341 +236,6 @@ export const MAIN_NAV_ITEMS: NavItemDef[] = [
   { id: 'users', label: 'Usuarios', icon: Users },
   { id: 'profile', label: 'Perfil', icon: Store },
 ];
-
-const Sidebar = ({ 
-  active, 
-  onNavigate, 
-  onAction, 
-  isOpen, 
-  onClose, 
-  isDarkMode, 
-  onToggleDarkMode,
-  activeComplex,
-  onOpenActivation,
-  user,
-  collaboratorData,
-  onLogout,
-  isOwner,
-  onOpenMembers,
-  isStagingAdmin,
-  onOpenStagingTesters,
-  authorizedComplexes,
-  activeComplexId,
-  onSelectComplex,
-  onStartOnboarding
-}: { 
-  active: NavTabId | string, 
-  onNavigate: (tab: NavTabId) => void, 
-  onAction: (action: string) => void, 
-  isOpen: boolean, 
-  onClose: () => void, 
-  isDarkMode?: boolean, 
-  onToggleDarkMode?: () => void,
-  activeComplex?: any | null,
-  onOpenActivation?: () => void,
-  user?: any,
-  collaboratorData?: any,
-  onLogout?: () => void,
-  isOwner?: boolean,
-  onOpenMembers?: () => void,
-  isStagingAdmin?: boolean,
-  onOpenStagingTesters?: () => void,
-  authorizedComplexes?: Array<{ complexId: string; complexName: string; role: string }>,
-  activeComplexId?: string | null,
-  onSelectComplex?: (complexId: string) => void,
-  onStartOnboarding?: () => void
-}) => {
-  // Context-sensitive menu items
-  const getMenuItems = () => {
-    switch (active) {
-      case 'schedule':
-        return [
-          { id: 'demand', label: 'Análisis de Demanda', icon: Clock, action: 'demand' }
-        ];
-      case 'users':
-        return [
-          { id: 'retention', label: 'Cohortes de Retención', icon: Users, action: 'retention' }
-        ];
-      case 'finance':
-        return [
-          { id: 'chart', label: 'Gráfico Financiero', icon: BarChart2, action: 'chart' },
-          { id: 'reports', label: 'Descargar Resúmenes', icon: FileText, action: 'reports' }
-        ];
-      case 'profile':
-        return [
-          { id: 'personal_info', label: 'Información personal', icon: UserIcon, action: 'personal_info' },
-          { id: 'support', label: 'Mesa de Ayuda / Soporte', icon: MessageSquare, action: 'support' }
-        ];
-      default:
-        return [];
-    }
-  };
-
-  const menuItems = getMenuItems();
-
-  return (
-    <>
-      {/* Overlay */}
-      {isOpen && (
-        <div 
-          className="fixed inset-0 bg-black/50 z-40 lg:hidden" 
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onClose();
-          }} 
-        />
-      )}
-      
-      {/* Sidebar Container */}
-      <div 
-        onClick={(e) => e.stopPropagation()}
-        className={cn(
-        "fixed lg:static inset-y-0 left-0 w-64 bg-slate-900 text-white z-50 transition-transform duration-300 transform flex flex-col shadow-2xl lg:shadow-none",
-        isOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
-      )}>
-        <div className="p-6 border-b border-slate-800 flex justify-between items-center">
-          {APP_BRANDING.isStaging ? (
-            <div className="bg-white rounded-xl px-2.5 py-1.5 flex items-center justify-center shadow-xs">
-              <img
-                src={APP_BRANDING.sidebarLogoSrc}
-                onError={(e) => {
-                  const target = e.currentTarget;
-                  const fallback = APP_BRANDING.sidebarLogoFallbacks[0];
-                  if (fallback && !target.src.includes(fallback)) {
-                    target.src = fallback;
-                  }
-                }}
-                alt="Jogo"
-                className="h-7 w-auto object-contain select-none pointer-events-none"
-              />
-            </div>
-          ) : (
-            <img
-              src={APP_BRANDING.sidebarLogoSrc}
-              onError={(e) => {
-                const target = e.currentTarget;
-                if (!target.src.includes('logo-white.png')) {
-                  target.src = '/logo-white.png';
-                }
-              }}
-              alt={APP_BRANDING.appName}
-              className="h-7 w-auto object-contain select-none pointer-events-none"
-            />
-          )}
-          <button 
-            type="button" 
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onClose();
-            }} 
-            className="lg:hidden text-slate-400 hover:text-white cursor-pointer p-1 rounded-lg hover:bg-slate-800 transition-colors"
-            aria-label="Cerrar menú"
-          >
-            <X size={20} />
-          </button>
-        </div>
-        
-        <div className="p-4 flex-1 overflow-y-auto space-y-6">
-          {menuItems.length > 0 && (
-            <div>
-              <div className="text-xs font-bold text-slate-500 tracking-wider mb-3 px-2">
-                {active === 'schedule' ? 'OPCIONES DE AGENDA' : 
-                 active === 'users' ? 'OPCIONES DE USUARIOS' : 
-                 active === 'finance' ? 'OPCIONES FINANCIERAS' : 'OPCIONES'}
-              </div>
-              
-              <nav className="space-y-2">
-                {menuItems.map((item, mIdx) => (
-                  <button
-                    type="button"
-                    key={`sidebar-tool-${item.id}-${mIdx}`}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onAction(item.action); 
-                      onClose(); 
-                    }}
-                    className="w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all bg-slate-800 hover:bg-emerald-600/20 text-emerald-400 border border-slate-700/50 hover:border-emerald-500/40 text-sm font-medium cursor-pointer active:scale-[0.98]"
-                  >
-                    <item.icon size={20} />
-                    <span>{item.label}</span>
-                  </button>
-                ))}
-              </nav>
-            </div>
-          )}
-        </div>
-
-        <div className="mt-auto p-4 border-t border-slate-800 space-y-3">
-          {/* Dark Mode Switch */}
-          <div className="bg-slate-800/80 rounded-xl p-3 flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className={cn(
-                "w-8 h-8 rounded-lg flex items-center justify-center transition-colors",
-                isDarkMode ? "bg-emerald-500/20 text-emerald-400" : "bg-slate-700 text-slate-300"
-              )}>
-                {isDarkMode ? <Moon size={16} /> : <Sun size={16} />}
-              </div>
-              <div>
-                <div className="text-xs font-bold text-white">Modo Nocturno</div>
-                <div className="text-[10px] text-slate-400">
-                  {isDarkMode ? 'Prendido' : 'Apagado'}
-                </div>
-              </div>
-            </div>
-            
-            <button
-              type="button"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (onToggleDarkMode) onToggleDarkMode();
-              }}
-              className={cn(
-                "relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none",
-                isDarkMode ? "bg-emerald-600" : "bg-slate-700"
-              )}
-              role="switch"
-              aria-checked={isDarkMode}
-              title={isDarkMode ? "Modo nocturno prendido (clic para apagar)" : "Modo nocturno apagado (clic para prender)"}
-            >
-              <span
-                className={cn(
-                  "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out flex items-center justify-center text-[10px]",
-                  isDarkMode ? "translate-x-5 text-emerald-600" : "translate-x-0 text-slate-600"
-                )}
-              >
-                {isDarkMode ? <Moon size={10} strokeWidth={3} /> : <Sun size={10} strokeWidth={3} />}
-              </span>
-            </button>
-          </div>
-
-          {/* Opción de Miembros para el Propietario */}
-          {isOwner && onOpenMembers && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onOpenMembers();
-                onClose();
-              }}
-              className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl transition-all bg-slate-800/90 hover:bg-slate-700/80 text-white border border-slate-700/60 text-xs font-semibold cursor-pointer active:scale-[0.98]"
-            >
-              <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
-                  <Users size={16} />
-                </div>
-                <span>Miembros</span>
-              </div>
-              <ChevronRight size={16} className="text-slate-400" />
-            </button>
-          )}
-
-          {/* Selector de complejo en menú lateral cuando el usuario tiene múltiples complejos */}
-          {authorizedComplexes && authorizedComplexes.length > 1 && onSelectComplex && (
-            <div className="bg-slate-800/90 border border-slate-700/60 rounded-xl p-2.5 space-y-1.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                Complejo activo
-              </div>
-              <select
-                value={activeComplexId || ''}
-                onChange={(e) => {
-                  onSelectComplex(e.target.value);
-                  onClose();
-                }}
-                className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-xs font-semibold text-white outline-none focus:border-emerald-500 cursor-pointer"
-                aria-label="Cambiar complejo activo"
-              >
-                {authorizedComplexes.map((c, idx) => (
-                  <option key={`${c.complexId}-${idx}`} value={c.complexId} className="bg-slate-900 text-white">
-                    {c.complexName}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {/* Acceso directo a alta autónoma en Staging para pruebas de punta a punta */}
-          {APP_BRANDING.isStaging && onStartOnboarding && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onStartOnboarding();
-                onClose();
-              }}
-              className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl transition-all bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 text-xs font-semibold cursor-pointer active:scale-[0.98]"
-            >
-              <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
-                  <Building2 size={16} />
-                </div>
-                <span>Crear complejo (Onboarding)</span>
-              </div>
-              <ChevronRight size={16} className="text-emerald-400" />
-            </button>
-          )}
-
-          {/* Gestión de Testers exclusivos de Staging (solo Admins de Jogo Test) */}
-          {APP_BRANDING.isStaging && isStagingAdmin && onOpenStagingTesters && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onOpenStagingTesters();
-                onClose();
-              }}
-              className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl transition-all bg-slate-800/90 hover:bg-slate-700/80 text-white border border-slate-700/60 text-xs font-semibold cursor-pointer active:scale-[0.98]"
-            >
-              <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
-                  <ShieldCheck size={16} />
-                </div>
-                <span>Testers Staging</span>
-              </div>
-              <ChevronRight size={16} className="text-slate-400" />
-            </button>
-          )}
-
-          <div className="flex items-center justify-between px-1">
-            <div className="flex items-center gap-2.5 min-w-0">
-              {user?.photoURL ? (
-                <img src={user.photoURL} alt={user.displayName || 'Operador'} className="w-9 h-9 rounded-full object-cover border border-slate-700 flex-shrink-0" />
-              ) : (
-                <div className="w-9 h-9 rounded-full bg-emerald-900/80 flex items-center justify-center text-emerald-400 font-bold text-xs flex-shrink-0 border border-emerald-700/50">
-                  {user?.displayName?.[0] || user?.email?.[0] || 'O'}
-                </div>
-              )}
-              <div className="min-w-0">
-                <div className="font-bold text-xs text-white truncate max-w-[120px]">
-                  {activeComplex?.name || collaboratorData?.memberships?.[0]?.complexName || 'Mi Sede'}
-                </div>
-                <div className="text-[10px] text-slate-400 truncate max-w-[120px]">
-                  {user?.email || 'Operador'}
-                </div>
-              </div>
-            </div>
-            {onLogout && (
-              <button
-                type="button"
-                onClick={onLogout}
-                title="Cerrar Sesión"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-red-400 hover:bg-slate-800 transition-colors cursor-pointer"
-              >
-                <LogOut size={16} />
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    </>
-  );
-};
 
 const StatCard = ({ title, value, trend, icon: Icon, color }: any) => (
   <div className="bg-white p-6 rounded-2xl border border-gray-100 shadow-sm">
@@ -3536,8 +3203,16 @@ const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; com
   );
 };
 
-const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '', onOpenPersonalInfo }: { isDarkMode?: boolean, onToggleDarkMode?: () => void, complexId?: string, onOpenPersonalInfo?: () => void }) => {
-  const { user, activeComplex, collaboratorData, logout, isStaff, isOwner } = useFirebase();
+const ProfileView = ({
+  complexId = '',
+  onOpenMostradorSheet,
+}: {
+  isDarkMode?: boolean;
+  onToggleDarkMode?: () => void;
+  complexId?: string;
+  onOpenMostradorSheet?: (mode: 'mostrador' | 'gastos', initialExpenseSubTab?: 'rubros_conceptos' | 'entidades') => void;
+}) => {
+  const { user, activeComplex, logout, isStaff, isOwner } = useFirebase();
   const targetId = String(complexId || '').trim();
   const [isLoading, setIsLoading] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -3724,7 +3399,6 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '', onOpenPerso
   }, [complexId]);
 
   const [isSaving, setIsSaving] = useState(false);
-  const [mostradorSheetMode, setMostradorSheetMode] = useState<'mostrador' | 'gastos' | null>(null);
   const [courtMenuOpen, setCourtMenuOpen] = useState(false);
 
   // Formato del badge de deporte para las píldoras de canchas
@@ -4079,7 +3753,7 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '', onOpenPerso
       <div className={cn("grid gap-3 sm:gap-4 mt-4", isStaff ? "grid-cols-1" : "grid-cols-2")}>
         <button
           type="button"
-          onClick={() => setMostradorSheetMode('mostrador')}
+          onClick={() => onOpenMostradorSheet?.('mostrador')}
           className="rounded-2xl border border-gray-200/90 dark:border-slate-700/80 bg-white dark:bg-slate-800 py-3.5 px-4 text-center font-bold text-sm text-slate-700 dark:text-slate-200 hover:bg-gray-50 dark:hover:bg-slate-750 transition-all shadow-2xs cursor-pointer flex items-center justify-center gap-2"
         >
           Editar mostrador
@@ -4088,41 +3762,13 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '', onOpenPerso
         {!isStaff && (
           <button
             type="button"
-            onClick={() => setMostradorSheetMode('gastos')}
+            onClick={() => onOpenMostradorSheet?.('gastos', 'rubros_conceptos')}
             className="rounded-2xl border border-gray-200/90 dark:border-slate-700/80 bg-white dark:bg-slate-800 py-3.5 px-4 text-center font-bold text-sm text-slate-700 dark:text-slate-200 hover:bg-gray-50 dark:hover:bg-slate-750 transition-all shadow-2xs cursor-pointer flex items-center justify-center gap-2"
           >
             Editar gastos
           </button>
         )}
       </div>
-
-      {/* Tarjeta de Información Personal: accesible para Owner, Manager y Staff (0 lecturas extra) */}
-      {user && onOpenPersonalInfo && (
-        <div className="bg-white dark:bg-slate-800 rounded-[28px] border border-gray-200/90 dark:border-slate-700/80 p-5 shadow-2xs flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h4 className="text-sm font-bold text-slate-700 dark:text-slate-100">
-                Mi información personal
-              </h4>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300">
-                {isOwner ? 'Propietario' : isStaff ? 'Staff' : 'Encargado'}
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-              {collaboratorData?.name || user.displayName || user.email || 'Mi cuenta'}
-              {collaboratorData?.phone ? ` · ${collaboratorData.phone}` : ''}
-            </p>
-          </div>
-          <button
-            type="button"
-            data-open-personal-info="true"
-            onClick={onOpenPersonalInfo}
-            className="shrink-0 px-3.5 py-2 rounded-xl border border-gray-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 hover:border-[#129D44]/50 text-xs font-bold text-[#129D44] transition-colors cursor-pointer"
-          >
-            Ver o editar
-          </button>
-        </div>
-      )}
 
       <button
         type="button"
@@ -4132,14 +3778,6 @@ const ProfileView = ({ isDarkMode, onToggleDarkMode, complexId = '', onOpenPerso
         <LogOut size={16} />
         <span>Cerrar sesión</span>
       </button>
-
-      {/* Mostrador & Gastos Bottom Sheet */}
-      <MostradorBottomSheet
-        isOpen={mostradorSheetMode !== null}
-        mode={mostradorSheetMode || 'mostrador'}
-        onClose={() => setMostradorSheetMode(null)}
-        complexId={targetId}
-      />
 
       {/* Edit Info Modal */}
       {editSection === 'info' && !isStaff && (
@@ -4526,6 +4164,10 @@ export default function App() {
   const activeNoticeKeyRef = useRef<string | null>(null);
   const [isPayModalOpen, setIsPayModalOpen] = useState(false);
   const [isMembersModalOpen, setIsMembersModalOpen] = useState(false);
+  const [mostradorSheetState, setMostradorSheetState] = useState<{
+    mode: 'mostrador' | 'gastos';
+    initialExpenseSubTab?: 'rubros_conceptos' | 'entidades';
+  } | null>(null);
   const [isStagingTestersOpen, setIsStagingTestersOpen] = useState(false);
   const [welcomeCelebration, setWelcomeCelebration] = useState<{
     userName: string;
@@ -4574,6 +4216,7 @@ export default function App() {
   const closeTopmostLayer = useCallback(() => {
     // Nivel 3: Modales secundarios (capa superior)
     if (isStagingTestersOpen) { setIsStagingTestersOpen(false); return true; }
+    if (mostradorSheetState) { setMostradorSheetState(null); return true; }
     if (isMembersModalOpen) { setIsMembersModalOpen(false); return true; }
     if (deleteModalBooking) { setDeleteModalBooking(null); return true; }
     if (cancelModalBooking) { setCancelModalBooking(null); return true; }
@@ -4608,7 +4251,7 @@ export default function App() {
     // Nivel 0: Todo cerrado y en Finanzas => Permite salir normalmente de la app
     return false;
   }, [
-    isStagingTestersOpen, isMembersModalOpen, deleteModalBooking, cancelModalBooking, selectedUser, selectedMatch,
+    isStagingTestersOpen, mostradorSheetState, isMembersModalOpen, deleteModalBooking, cancelModalBooking, selectedUser, selectedMatch,
     agendaTicketModalOp, agendaSettleModalTarget, isCreateMatchOpen,
     isCreateUserOpen, isNotificationsOpen, isSidebarOpen, showReportsModal, showDemandStats,
     showGlobalSupportModal, showPersonalInfoModal, isNoticeModalOpen,
@@ -4616,7 +4259,7 @@ export default function App() {
   ]);
 
   const hasOpenLayer = Boolean(
-    isStagingTestersOpen || isMembersModalOpen || deleteModalBooking || cancelModalBooking || selectedUser || selectedMatch ||
+    isStagingTestersOpen || mostradorSheetState || isMembersModalOpen || deleteModalBooking || cancelModalBooking || selectedUser || selectedMatch ||
     agendaTicketModalOp || agendaSettleModalTarget || isCreateMatchOpen ||
     isCreateUserOpen || isNotificationsOpen || isSidebarOpen || showReportsModal || showDemandStats ||
     showGlobalSupportModal || showPersonalInfoModal || isNoticeModalOpen ||
@@ -4955,6 +4598,15 @@ export default function App() {
   const [showRetentionStats, setShowRetentionStats] = useState(false);
   const [showFinanceChart, setShowFinanceChart] = useState(false);
 
+  const hasBlockingLayerForSidebar = Boolean(
+    isStagingTestersOpen || mostradorSheetState || isMembersModalOpen || deleteModalBooking || cancelModalBooking || selectedUser || selectedMatch ||
+    agendaTicketModalOp || agendaSettleModalTarget || isCreateMatchOpen ||
+    isCreateUserOpen || isNotificationsOpen || showReportsModal || showDemandStats ||
+    showRetentionStats || showFinanceChart ||
+    showGlobalSupportModal || showPersonalInfoModal || isNoticeModalOpen ||
+    isPayModalOpen
+  );
+
   const [isDarkMode, setIsDarkMode] = useState(() => {
     if (typeof window !== 'undefined') {
       try {
@@ -5286,11 +4938,18 @@ export default function App() {
     }
   }, [activeNoticeKey, dismissedNoticeKey]);
 
-  const handleSidebarAction = (action: string) => {
+  const handleSidebarAction = (action: SidebarActionId | string) => {
     if (action === 'demand') setShowDemandStats(true);
     if (action === 'retention') setShowRetentionStats(true);
     if (action === 'chart') setShowFinanceChart(true);
     if (action === 'reports') setShowReportsModal(true);
+    if (action === 'team') setIsMembersModalOpen(true);
+    if (action === 'entities') {
+      setMostradorSheetState({
+        mode: 'gastos',
+        initialExpenseSubTab: 'entidades',
+      });
+    }
     if (action === 'support') setShowGlobalSupportModal(true);
     if (action === 'personal_info') setShowPersonalInfoModal(true);
   };
@@ -5944,30 +5603,28 @@ export default function App() {
           : "bg-white dark:bg-slate-950"
       )}>
       {(isOwner || (APP_BRANDING.isStaging && isEnvironmentAdmin)) && (
-        <Sidebar 
-          active={activeTab} 
-          onNavigate={handleNavigate}
-          onAction={handleSidebarAction} 
+        <Sidebar
           isOpen={isSidebarOpen}
+          onOpen={() => setSidebarOpen(true)}
           onClose={() => setSidebarOpen(false)}
+          onAction={handleSidebarAction}
+          hasBlockingLayer={hasBlockingLayerForSidebar}
           isDarkMode={isDarkMode}
           onToggleDarkMode={toggleDarkMode}
-          activeComplex={activeComplex}
           user={user}
           collaboratorData={collaboratorData}
-          onLogout={logout}
+          activeRole={activeRole}
           isOwner={isOwner}
-          onOpenMembers={() => setIsMembersModalOpen(true)}
+          isManager={isManager}
+          isStaff={isStaff}
+          onOpenPersonalInfo={() => setShowPersonalInfoModal(true)}
+          onLogout={logout}
           isStagingAdmin={isEnvironmentAdmin}
           onOpenStagingTesters={() => setIsStagingTestersOpen(true)}
           authorizedComplexes={authorizedComplexes}
           activeComplexId={activeComplexId}
           onSelectComplex={setActiveComplexId}
           onStartOnboarding={navigateToOnboarding}
-          onOpenActivation={() => {
-            window.history.pushState({}, '', '/activar');
-            setCurrentPath('/activar');
-          }}
         />
       )}
 
@@ -6239,12 +5896,14 @@ export default function App() {
                 />
               )}
               {activeTab === 'profile' && (
-                <ProfileView 
+                <ProfileView
                   key="view-profile"
                   complexId={activeComplexId}
                   isDarkMode={isDarkMode}
                   onToggleDarkMode={toggleDarkMode}
-                  onOpenPersonalInfo={() => setShowPersonalInfoModal(true)}
+                  onOpenMostradorSheet={(mode, initialExpenseSubTab) =>
+                    setMostradorSheetState({ mode, initialExpenseSubTab })
+                  }
                 />
               )}
             </div>
@@ -6465,6 +6124,15 @@ export default function App() {
           />
         )}
       </AnimatePresence>
+
+      {/* Instancia única global de Mostrador / Gastos / Entidades */}
+      <MostradorBottomSheet
+        isOpen={mostradorSheetState !== null}
+        mode={mostradorSheetState?.mode || 'mostrador'}
+        initialExpenseSubTab={mostradorSheetState?.initialExpenseSubTab}
+        onClose={() => setMostradorSheetState(null)}
+        complexId={activeComplexId || ''}
+      />
 
       {/* Modal de Aviso (Plan Jogo / Turnos de Jogo / Fin de Prueba Gratuita — deshabilitado en Staging) */}
       {!APP_BRANDING.isStaging && (

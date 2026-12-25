@@ -4,17 +4,19 @@ import {
   query, 
   where, 
   doc, 
+  getDoc,
   writeBatch, 
   serverTimestamp 
 } from 'firebase/firestore';
 import { signInWithPopup } from 'firebase/auth';
 import { db, auth, googleProvider, FIREBASE_ENVIRONMENT } from '../lib/firebase';
+import { splitPersonDisplayName } from '../lib/authValidation';
 import {
   COMPLEX_PRIVATE_OWNER_DOC_ID,
   COMPLEX_PRIVATE_SUBCOLLECTION,
   buildPrivateOwnerDocPayload,
 } from '../lib/complexPrivateData';
-import { instrumentedGetDocs } from '../shared/data';
+import { instrumentedGetDoc, instrumentedGetDocs } from '../shared/data';
 import { useFirebase } from './FirebaseContext';
 import { 
   ShieldCheck, 
@@ -204,27 +206,66 @@ export const ActivationView: React.FC<ActivationViewProps> = ({
         batch.update(docRefComplejo, {
           isActivated: true,
           ownerUid: currentUser.uid,
-          ownerEmail: currentUser.email || '',
           activatedAt: serverTimestamp()
         });
       }
 
       // 2. docRefColaborador = doc(db, 'collaborators', currentUser.uid)
       const docRefColaborador = doc(db, 'collaborators', currentUser.uid);
+      let existingColab: Record<string, any> | null = null;
+      try {
+        const colabSnap = await instrumentedGetDoc(docRefColaborador, {
+          screen: 'activation',
+          module: 'activation',
+          operation: 'read_collaborator_before_activate',
+          collection: 'collaborators',
+          complexId: complexData.id,
+          getDocImpl: getDoc,
+        });
+        if (colabSnap.exists()) {
+          existingColab = colabSnap.data() || null;
+        }
+      } catch {
+        // Treat as new or unreadable collaborator without blocking activation
+      }
+
+      const existingIds: string[] = Array.isArray(existingColab?.complexIds)
+        ? existingColab.complexIds.filter((id: any) => typeof id === 'string' && id.trim().length > 0)
+        : [];
+      const existingMemberships: Array<Record<string, any>> = Array.isArray(existingColab?.memberships)
+        ? existingColab.memberships
+        : [];
+      const nextComplexIds = Array.from(new Set([...existingIds, complexData.id]));
+      const nextMemberships = existingMemberships.some((m) => m?.complexId === complexData.id)
+        ? existingMemberships
+        : [
+            ...existingMemberships,
+            {
+              complexId: complexData.id,
+              complexName: complexData.name || 'Mi Complejo',
+              role: 'owner'
+            }
+          ];
+      const existingEmail = typeof existingColab?.email === 'string' ? existingColab.email.trim() : '';
+      const existingName = typeof existingColab?.name === 'string' ? existingColab.name.trim() : '';
+      const existingFirstName = typeof existingColab?.firstName === 'string' ? existingColab.firstName.trim() : '';
+      const existingLastName = typeof existingColab?.lastName === 'string' ? existingColab.lastName.trim() : '';
+      const existingPhoto = typeof existingColab?.photoURL === 'string' ? existingColab.photoURL.trim() : '';
+      const displayNameClean = (currentUser.displayName || '').trim();
+      const nameParts = splitPersonDisplayName(existingName || displayNameClean);
+
       batch.set(docRefColaborador, {
-        uid: currentUser.uid,
-        email: currentUser.email || '',
-        name: currentUser.displayName || '',
-        photoURL: currentUser.photoURL || '',
+        uid: existingColab?.uid || currentUser.uid,
+        email: existingEmail || currentUser.email || '',
+        name: existingName || displayNameClean,
+        ...(!existingFirstName && nameParts.firstName ? { firstName: nameParts.firstName } : {}),
+        ...(!existingLastName && nameParts.lastName ? { lastName: nameParts.lastName } : {}),
+        ...(!existingPhoto && currentUser.photoURL ? { photoURL: currentUser.photoURL } : {}),
         activeComplexId: complexData.id,
-        memberships: [
-          {
-            complexId: complexData.id,
-            complexName: complexData.name || 'Mi Complejo',
-            role: 'owner'
-          }
-        ],
-        createdAt: serverTimestamp()
+        complexIds: nextComplexIds,
+        memberships: nextMemberships,
+        ...(!existingColab ? { createdAt: serverTimestamp() } : {}),
+        updatedAt: serverTimestamp()
       }, { merge: true });
 
       // 3. await batch.commit()
