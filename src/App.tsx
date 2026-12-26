@@ -3213,7 +3213,7 @@ const ProfileView = ({
   complexId?: string;
   onOpenMostradorSheet?: (mode: 'mostrador' | 'gastos') => void;
 }) => {
-  const { user, activeComplex, logout, isStaff, isOwner } = useFirebase();
+  const { user, activeComplex, isStaff, isOwner } = useFirebase();
   const targetId = String(complexId || '').trim();
   const [isLoading, setIsLoading] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -3770,15 +3770,6 @@ const ProfileView = ({
           </button>
         )}
       </div>
-
-      <button
-        type="button"
-        onClick={logout}
-        className="w-full mt-3 rounded-2xl border border-red-200/80 dark:border-red-900/50 bg-white dark:bg-slate-800 py-3.5 px-4 text-center font-bold text-sm text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-all shadow-2xs cursor-pointer flex items-center justify-center gap-2"
-      >
-        <LogOut size={16} />
-        <span>Cerrar sesión</span>
-      </button>
 
       {/* Edit Info Modal */}
       {editSection === 'info' && !isStaff && (

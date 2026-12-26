@@ -121,7 +121,7 @@ export const FinanceSummaryCard: React.FC<FinanceSummaryCardProps> = ({
                   {card.badge && (
                     <span
                       className={cn(
-                        'inline-flex items-center px-1.5 py-[2px] rounded-full text-[8px] md:text-[9px] font-normal leading-none tabular-nums shadow-none',
+                        'inline-flex items-center justify-center shrink-0 whitespace-nowrap w-fit px-1.5 py-[2px] rounded-full text-[8px] md:text-[9px] font-bold leading-none tabular-nums shadow-none',
                         card.badge.isFavorable
                           ? 'bg-[#062EFC]/20 text-[#062EFC] dark:bg-[#062EFC]/25 dark:text-[#6680FF]'
                           : 'bg-red-600 text-white'
@@ -170,8 +170,10 @@ export const FinanceSummaryCard: React.FC<FinanceSummaryCardProps> = ({
                   {cashBadge && (
                     <span
                       className={cn(
-                        'inline-flex items-center px-1.5 py-[2px] rounded-full text-white text-[8px] md:text-[9.5px] font-normal leading-none tabular-nums shadow-none',
-                        cashBadge.isFavorable ? 'bg-[#062EFC]' : 'bg-red-600'
+                        'inline-flex items-center justify-center shrink-0 whitespace-nowrap w-fit px-1.5 py-[2px] rounded-full text-[8px] md:text-[9.5px] font-bold leading-none tabular-nums shadow-none',
+                        cashBadge.isFavorable
+                          ? 'bg-[#062EFC]/20 text-[#062EFC] dark:bg-[#062EFC]/25 dark:text-[#6680FF]'
+                          : 'bg-red-600 text-white'
                       )}
                     >
                       {cashBadge.text}
