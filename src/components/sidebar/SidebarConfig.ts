@@ -17,6 +17,7 @@ export interface SidebarNavOptionDef {
   icon: LucideIcon;
   filledIcon?: boolean;
   ownerOnly?: boolean;
+  ownerOrStagingAdminOnly?: boolean;
   hiddenForStaff?: boolean;
 }
 
@@ -43,12 +44,14 @@ export const SIDEBAR_NAV_SECTIONS: SidebarNavSectionDef[] = [
         label: 'Gráfico Financiero',
         icon: BarChart3,
         filledIcon: false,
+        ownerOrStagingAdminOnly: true,
       },
       {
         id: 'reports',
         label: 'Descargar Resúmenes',
         icon: FileText,
         filledIcon: true,
+        ownerOrStagingAdminOnly: true,
       },
     ],
   },
@@ -61,6 +64,7 @@ export const SIDEBAR_NAV_SECTIONS: SidebarNavSectionDef[] = [
         label: 'Análisis de demanda',
         icon: BarChart3,
         filledIcon: false,
+        ownerOrStagingAdminOnly: true,
       },
     ],
   },
@@ -73,6 +77,7 @@ export const SIDEBAR_NAV_SECTIONS: SidebarNavSectionDef[] = [
         label: 'Retención',
         icon: RefreshCw,
         filledIcon: false,
+        ownerOrStagingAdminOnly: true,
       },
     ],
   },

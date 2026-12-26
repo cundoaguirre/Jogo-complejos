@@ -32,13 +32,6 @@ export interface SidebarUserFooterProps {
   isOwner?: boolean;
   isManager?: boolean;
   isStaff?: boolean;
-  authorizedComplexes?: Array<{
-    complexId: string;
-    complexName: string;
-    role: string;
-  }>;
-  activeComplexId?: string | null;
-  onSelectComplex?: (complexId: string) => void;
   isStagingAdmin?: boolean;
   onOpenStagingTesters?: () => void;
   onStartOnboarding?: () => void;
@@ -93,9 +86,6 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
   isOwner,
   isManager,
   isStaff,
-  authorizedComplexes,
-  activeComplexId,
-  onSelectComplex,
   isStagingAdmin,
   onOpenStagingTesters,
   onStartOnboarding,
@@ -154,30 +144,6 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
 
   return (
     <div ref={footerRef} className="mt-auto shrink-0 select-none">
-      {/* Selector de complejo (solo si el usuario tiene múltiples sedes) */}
-      {authorizedComplexes && authorizedComplexes.length > 1 && onSelectComplex && (
-        <div className="px-4 pb-3 space-y-1">
-          <div className="text-[10px] font-bold uppercase tracking-wider text-[#999494] dark:text-slate-400">
-            Complejo activo
-          </div>
-          <select
-            value={activeComplexId || ''}
-            onChange={(event) => {
-              onSelectComplex(event.target.value);
-              onCloseSidebar();
-            }}
-            className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md px-2.5 py-1.5 text-[11px] font-semibold text-[#535353] dark:text-slate-100 outline-none focus:border-[#129D44] cursor-pointer"
-            aria-label="Cambiar complejo activo"
-          >
-            {authorizedComplexes.map((complex, idx) => (
-              <option key={`${complex.complexId}-${idx}`} value={complex.complexId}>
-                {complex.complexName}
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
-
       {/* Utilidades exclusivas de Staging */}
       {APP_BRANDING.isStaging && (onStartOnboarding || (isStagingAdmin && onOpenStagingTesters)) && (
         <div className="px-3 pb-2.5 space-y-1">

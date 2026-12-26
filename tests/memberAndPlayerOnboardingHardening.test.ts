@@ -301,12 +301,16 @@ test('3. PersonalInfoModal permite a Staff y Manager ver y editar solo sus datos
 
 test('4. Auditoría estructural: ProfileView accesible para todo rol, PhoneInput integrado, MembersModal acotado y Producción intacta', () => {
   const appSource = fs.readFileSync(path.join(ROOT_DIR, 'src', 'App.tsx'), 'utf8');
+  const sidebarUserFooterSource = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'components', 'sidebar', 'SidebarUserFooter.tsx'),
+    'utf8'
+  );
   const membersSource = fs.readFileSync(path.join(ROOT_DIR, 'src', 'components', 'MembersModal.tsx'), 'utf8');
   const invitationsSource = fs.readFileSync(path.join(ROOT_DIR, 'src', 'lib', 'invitations.ts'), 'utf8');
   const stagingRules = fs.readFileSync(path.join(ROOT_DIR, 'firestore.staging.rules'), 'utf8');
 
-  // ProfileView tiene acceso directo a Mi información personal para Owner, Manager y Staff
-  assert.match(appSource, /data-open-personal-info="true"/);
+  // SidebarUserFooter tiene acceso directo a Mi información personal para Owner, Manager y Staff
+  assert.match(sidebarUserFooterSource, /data-open-personal-info="true"/);
   assert.match(appSource, /onOpenPersonalInfo=\{\(\) => setShowPersonalInfoModal\(true\)\}/);
   // ProfileView integra PhoneInput en edición del complejo y sanitiza suscripción por rol
   assert.match(appSource, /id="venue-info-phone"/);

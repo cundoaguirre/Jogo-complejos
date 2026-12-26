@@ -101,17 +101,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
     onClose,
   });
 
+  const canViewOwnerAnalytics = Boolean(
+    isOwner || (APP_BRANDING.isStaging && isStagingAdmin)
+  );
+
   const visibleSections = useMemo(
     () =>
       SIDEBAR_NAV_SECTIONS.map((section) => ({
         section,
         items: section.items.filter((item) => {
           if (item.ownerOnly && !isOwner) return false;
+          if (item.ownerOrStagingAdminOnly && !canViewOwnerAnalytics) return false;
           if (item.hiddenForStaff && isStaff) return false;
           return true;
         }),
       })).filter((entry) => entry.items.length > 0),
-    [isOwner, isStaff]
+    [isOwner, isStaff, canViewOwnerAnalytics]
   );
 
   const handleToggleSection = (sectionId: SidebarSectionId) => {
@@ -231,9 +236,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
           isOwner={isOwner}
           isManager={isManager}
           isStaff={isStaff}
-          authorizedComplexes={authorizedComplexes}
-          activeComplexId={activeComplexId}
-          onSelectComplex={onSelectComplex}
           isStagingAdmin={isStagingAdmin}
           onOpenStagingTesters={onOpenStagingTesters}
           onStartOnboarding={onStartOnboarding}

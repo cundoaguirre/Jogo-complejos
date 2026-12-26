@@ -4939,12 +4939,15 @@ export default function App() {
   }, [activeNoticeKey, dismissedNoticeKey]);
 
   const handleSidebarAction = (action: SidebarActionId | string) => {
-    if (action === 'demand') setShowDemandStats(true);
-    if (action === 'retention') setShowRetentionStats(true);
-    if (action === 'chart') setShowFinanceChart(true);
-    if (action === 'reports') setShowReportsModal(true);
-    if (action === 'team') setIsMembersModalOpen(true);
-    if (action === 'entities') {
+    const canViewOwnerAnalytics = Boolean(
+      isOwner || (APP_BRANDING.isStaging && isEnvironmentAdmin)
+    );
+    if (action === 'demand' && canViewOwnerAnalytics) setShowDemandStats(true);
+    if (action === 'retention' && canViewOwnerAnalytics) setShowRetentionStats(true);
+    if (action === 'chart' && canViewOwnerAnalytics) setShowFinanceChart(true);
+    if (action === 'reports' && canViewOwnerAnalytics) setShowReportsModal(true);
+    if (action === 'team' && isOwner) setIsMembersModalOpen(true);
+    if (action === 'entities' && !isStaff) {
       setMostradorSheetState({
         mode: 'gastos',
         initialExpenseSubTab: 'entidades',
@@ -5602,31 +5605,29 @@ export default function App() {
           ? "bg-[#F4F5F7] dark:bg-slate-950"
           : "bg-white dark:bg-slate-950"
       )}>
-      {(isOwner || (APP_BRANDING.isStaging && isEnvironmentAdmin)) && (
-        <Sidebar
-          isOpen={isSidebarOpen}
-          onOpen={() => setSidebarOpen(true)}
-          onClose={() => setSidebarOpen(false)}
-          onAction={handleSidebarAction}
-          hasBlockingLayer={hasBlockingLayerForSidebar}
-          isDarkMode={isDarkMode}
-          onToggleDarkMode={toggleDarkMode}
-          user={user}
-          collaboratorData={collaboratorData}
-          activeRole={activeRole}
-          isOwner={isOwner}
-          isManager={isManager}
-          isStaff={isStaff}
-          onOpenPersonalInfo={() => setShowPersonalInfoModal(true)}
-          onLogout={logout}
-          isStagingAdmin={isEnvironmentAdmin}
-          onOpenStagingTesters={() => setIsStagingTestersOpen(true)}
-          authorizedComplexes={authorizedComplexes}
-          activeComplexId={activeComplexId}
-          onSelectComplex={setActiveComplexId}
-          onStartOnboarding={navigateToOnboarding}
-        />
-      )}
+      <Sidebar
+        isOpen={isSidebarOpen}
+        onOpen={() => setSidebarOpen(true)}
+        onClose={() => setSidebarOpen(false)}
+        onAction={handleSidebarAction}
+        hasBlockingLayer={hasBlockingLayerForSidebar}
+        isDarkMode={isDarkMode}
+        onToggleDarkMode={toggleDarkMode}
+        user={user}
+        collaboratorData={collaboratorData}
+        activeRole={activeRole}
+        isOwner={isOwner}
+        isManager={isManager}
+        isStaff={isStaff}
+        onOpenPersonalInfo={() => setShowPersonalInfoModal(true)}
+        onLogout={logout}
+        isStagingAdmin={isEnvironmentAdmin}
+        onOpenStagingTesters={() => setIsStagingTestersOpen(true)}
+        authorizedComplexes={authorizedComplexes}
+        activeComplexId={activeComplexId}
+        onSelectComplex={setActiveComplexId}
+        onStartOnboarding={navigateToOnboarding}
+      />
 
       <div className="flex-1 flex flex-col overflow-hidden relative">
         {/* Header */}
@@ -5648,23 +5649,21 @@ export default function App() {
             />
           )}
           <div className={cn("flex items-center gap-3 sm:gap-3.5 min-w-0", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') && "pointer-events-auto")}>
-            {(isOwner || (APP_BRANDING.isStaging && isEnvironmentAdmin)) && (
-              <button 
-                type="button" 
-                onClick={() => setSidebarOpen(true)} 
-                className={cn(
-                  "lg:hidden p-1 -ml-1 cursor-pointer transition-colors shrink-0",
-                  (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users')
-                    ? "text-[#111827] dark:text-slate-100 hover:text-black"
-                    : activeTab === 'profile'
-                      ? "text-slate-600 dark:text-slate-100 hover:text-slate-800"
-                      : "text-white hover:text-white/80"
-                )} 
-                aria-label="Abrir menú lateral"
-              >
-                <Menu size={(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') ? 24 : activeTab === 'profile' ? 30 : 32} strokeWidth={2.5} />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              className={cn(
+                "lg:hidden p-1 -ml-1 cursor-pointer transition-colors shrink-0",
+                (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users')
+                  ? "text-[#111827] dark:text-slate-100 hover:text-black"
+                  : activeTab === 'profile'
+                    ? "text-slate-600 dark:text-slate-100 hover:text-slate-800"
+                    : "text-white hover:text-white/80"
+              )}
+              aria-label="Abrir menú lateral"
+            >
+              <Menu size={(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') ? 24 : activeTab === 'profile' ? 30 : 32} strokeWidth={2.5} />
+            </button>
             {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || APP_BRANDING.isStaging) && (
               APP_BRANDING.isStaging ? (
                 <div className="w-8 h-8 md:w-9 md:h-9 rounded-[6px] bg-white border border-slate-200 dark:border-slate-700 flex items-center justify-center p-0.5 shrink-0 select-none shadow-xs">
