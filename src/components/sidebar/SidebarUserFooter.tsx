@@ -162,11 +162,11 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             >
               <span className="flex items-center gap-2 min-w-0">
                 <span className="w-4 h-4 flex items-center justify-center shrink-0">
-                  <Building2 size={13} />
+                  <Building2 size={12} strokeWidth={2.5} fill="none" />
                 </span>
                 <span className="truncate">Crear complejo (Onboarding)</span>
               </span>
-              <ChevronRight size={14} className="shrink-0" />
+              <ChevronRight size={12} strokeWidth={2.5} fill="none" className="shrink-0" />
             </button>
           )}
 
@@ -183,11 +183,11 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             >
               <span className="flex items-center gap-2 min-w-0">
                 <span className="w-4 h-4 flex items-center justify-center shrink-0">
-                  <ShieldCheck size={13} />
+                  <ShieldCheck size={12} strokeWidth={2.5} fill="none" />
                 </span>
                 <span className="truncate">Testers Staging</span>
               </span>
-              <ChevronRight size={14} className="shrink-0 text-[#999494]" />
+              <ChevronRight size={12} strokeWidth={2.5} fill="none" className="shrink-0 text-[#999494]" />
             </button>
           )}
         </div>
@@ -211,8 +211,9 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
           </span>
           <span className="w-5 h-5 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200">
             <ChevronRight
-              size={15}
-              strokeWidth={2.4}
+              size={13}
+              strokeWidth={2.5}
+              fill="none"
               className={cn(
                 'transition-transform duration-200 ease-out',
                 openPopover === 'appearance' ? 'rotate-180' : 'rotate-0'
@@ -251,7 +252,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
                       : 'text-[#999494] dark:text-slate-400'
                   )}
                 >
-                  <Sun size={14} strokeWidth={1.85} fill="none" />
+                  <Sun size={13} strokeWidth={2.5} fill="none" />
                 </span>
                 <span
                   className={cn(
@@ -266,8 +267,9 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
               </span>
               {!isDarkMode && (
                 <Check
-                  size={13}
-                  strokeWidth={2.4}
+                  size={12}
+                  strokeWidth={2.5}
+                  fill="none"
                   className="text-[#535353] dark:text-slate-100 shrink-0"
                 />
               )}
@@ -289,7 +291,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
                       : 'text-[#999494] dark:text-slate-400'
                   )}
                 >
-                  <Moon size={14} strokeWidth={1.85} fill="none" />
+                  <Moon size={13} strokeWidth={2.5} fill="none" />
                 </span>
                 <span
                   className={cn(
@@ -304,8 +306,9 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
               </span>
               {isDarkMode && (
                 <Check
-                  size={13}
-                  strokeWidth={2.4}
+                  size={12}
+                  strokeWidth={2.5}
+                  fill="none"
                   className="text-[#535353] dark:text-slate-100 shrink-0"
                 />
               )}
@@ -361,7 +364,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             aria-haspopup="menu"
             className="w-7 h-7 flex items-center justify-center shrink-0 rounded-md text-[#535353] dark:text-slate-300 active:bg-slate-100 dark:active:bg-slate-800 transition-colors cursor-pointer"
           >
-            <MoreVertical size={16} strokeWidth={2.2} />
+            <MoreVertical size={14} strokeWidth={2.1} fill="none" />
           </button>
         )}
 
@@ -396,7 +399,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
                   : 'text-[#535353] dark:text-slate-100 hover:bg-red-50 hover:text-red-600 active:bg-red-50 active:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400 dark:active:bg-red-950/40 dark:active:text-red-400'
               )}
             >
-              <LogOut size={14} strokeWidth={1.85} className="shrink-0" />
+              <LogOut size={13} strokeWidth={2.5} fill="none" className="shrink-0" />
               <span className="truncate">Cerrar sesión</span>
             </button>
           </div>
@@ -427,7 +430,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             className="w-5 h-5 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200"
             aria-hidden="true"
           >
-            <Settings size={15} strokeWidth={1.85} fill="none" />
+            <Settings size={14} strokeWidth={2.35} fill="none" />
           </span>
           <span className="text-[13px] font-bold text-[#535353] dark:text-slate-200 leading-none truncate">
             Configuración
@@ -445,7 +448,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
           aria-label="Ocultar menú"
           className="lg:hidden w-8 h-8 flex items-center justify-center shrink-0 rounded-md text-[#535353] dark:text-slate-200 active:bg-slate-100 dark:active:bg-slate-800 transition-colors cursor-pointer"
         >
-          <ChevronLeft size={18} strokeWidth={2.3} />
+          <ChevronLeft size={16} strokeWidth={2.2} fill="none" />
         </button>
       </div>
     </div>

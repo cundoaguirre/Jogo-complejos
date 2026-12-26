@@ -1,4 +1,5 @@
 import React from 'react';
+import { ArrowLeftRight, CircleDollarSign } from 'lucide-react';
 
 interface IconProps {
   className?: string;
@@ -153,49 +154,29 @@ export const FinancePurchaseSolidIcon: React.FC<IconProps> = ({ className = '', 
 );
 
 /**
- * Icono sólido circular $ para Por cobrar.
+ * Icono Bold Outline circular $ para Por cobrar (alineado a la familia visual del Sidebar).
  */
-export const FinanceCoinCircleIcon: React.FC<IconProps> = ({ className = '', size = 14 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 20 20"
+export const FinanceCoinCircleIcon: React.FC<IconProps> = ({ className = '', size = 13 }) => (
+  <CircleDollarSign
+    size={size}
+    strokeWidth={2.5}
     fill="none"
-    xmlns="http://www.w3.org/2000/svg"
     className={className}
     aria-hidden="true"
-  >
-    <path
-      fillRule="evenodd"
-      clipRule="evenodd"
-      d="M10 18C14.4183 18 18 14.4183 18 10C18 5.58172 14.4183 2 10 2C5.58172 2 2 5.58172 2 10C2 14.4183 5.58172 18 10 18ZM10.75 5.75C10.75 5.33579 10.4142 5 10 5C9.58579 5 9.25 5.33579 9.25 5.75V6.15836C8.11805 6.37464 7.25 7.25122 7.25 8.375C7.25 9.65401 8.32924 10.5174 9.76672 10.7685L10.312 10.8638C11.119 11.0048 11.5 11.3757 11.5 11.875C11.5 12.4267 10.9039 12.875 10 12.875C9.3279 12.875 8.83842 12.5961 8.63457 12.2758C8.41214 11.9263 7.94827 11.8232 7.59876 12.0456C7.24925 12.268 7.14615 12.7319 7.36858 13.0814C7.75231 13.6844 8.44267 14.1292 9.25 14.2895V14.75C9.25 15.1642 9.58579 15.5 10 15.5C10.4142 15.5 10.75 15.1642 10.75 14.75V14.2869C11.9693 14.0757 13 13.1539 13 11.875C13 10.453 11.8421 9.61029 10.5701 9.38807L10.0248 9.2928C9.0928 9.12998 8.75 8.77177 8.75 8.375C8.75 7.9182 9.21023 7.5 10 7.5C10.5471 7.5 10.9426 7.72146 11.153 7.97182C11.4193 8.28879 11.8923 8.32976 12.2093 8.06338C12.5263 7.797 12.5673 7.32404 12.3009 7.00707C11.9234 6.55794 11.3849 6.26365 10.75 6.13561V5.75Z"
-      fill="currentColor"
-    />
-  </svg>
+  />
 );
 
 /**
- * Icono sólido de intercambio bidireccional para Por pagar.
+ * Icono Bold Outline de intercambio bidireccional para Por pagar (alineado a la familia visual del Sidebar).
  */
-export const FinanceSwapArrowsIcon: React.FC<IconProps> = ({ className = '', size = 14 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 20 20"
+export const FinanceSwapArrowsIcon: React.FC<IconProps> = ({ className = '', size = 13 }) => (
+  <ArrowLeftRight
+    size={size}
+    strokeWidth={2.5}
     fill="none"
-    xmlns="http://www.w3.org/2000/svg"
     className={className}
     aria-hidden="true"
-  >
-    <path
-      d="M12.2 3.2C12.55 2.85 13.12 2.85 13.47 3.2L16.7 6.43C17.05 6.78 17.05 7.35 16.7 7.7L13.47 10.93C13.12 11.28 12.55 11.28 12.2 10.93C11.85 10.58 11.85 10.01 12.2 9.66L13.86 8H4.5C3.95 8 3.5 7.55 3.5 7C3.5 6.45 3.95 6 4.5 6H13.86L12.2 4.34C11.85 3.99 11.85 3.55 12.2 3.2Z"
-      fill="currentColor"
-    />
-    <path
-      d="M7.8 9.07C7.45 8.72 6.88 8.72 6.53 9.07L3.3 12.3C2.95 12.65 2.95 13.22 3.3 13.57L6.53 16.8C6.88 17.15 7.45 17.15 7.8 16.8C8.15 16.45 8.15 15.88 7.8 15.53L6.14 13.87H15.5C16.05 13.87 16.5 13.42 16.5 12.87C16.5 12.32 16.05 11.87 15.5 11.87H6.14L7.8 10.21C8.15 9.86 8.15 9.42 7.8 9.07Z"
-      fill="currentColor"
-    />
-  </svg>
+  />
 );
 
 /**

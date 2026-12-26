@@ -43,9 +43,9 @@ export const SidebarNavSection: React.FC<SidebarNavSectionProps> = ({
         </span>
         <span className="w-5 h-5 flex items-center justify-center shrink-0 text-[#999494] dark:text-slate-400">
           {isExpanded ? (
-            <ChevronDown size={15} strokeWidth={2.4} />
+            <ChevronDown size={13} strokeWidth={2.5} fill="none" />
           ) : (
-            <ChevronRight size={15} strokeWidth={2.4} />
+            <ChevronRight size={13} strokeWidth={2.5} fill="none" />
           )}
         </span>
       </button>
@@ -88,8 +88,8 @@ export const SidebarNavSection: React.FC<SidebarNavSectionProps> = ({
                     aria-hidden="true"
                   >
                     <Icon
-                      size={14}
-                      strokeWidth={1.85}
+                      size={13}
+                      strokeWidth={2.5}
                       fill="none"
                     />
                   </span>

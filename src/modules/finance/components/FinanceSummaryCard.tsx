@@ -1,7 +1,6 @@
 import React from 'react';
 import { KpiBreakdownTrigger } from '../../../components/finance/KpiBreakdownBadge';
 import { cn } from '../../../lib/utils';
-import { computeTrend } from '../domain/period';
 import {
   resolveTrendBadgeState,
   type FinanceTrendIndicator
@@ -45,24 +44,19 @@ export const FinanceSummaryCard: React.FC<FinanceSummaryCardProps> = ({
   const hasPreviousPeriod = Boolean(range?.previous && previousSummary);
   const compareLabel = range?.compareLabel ?? '';
 
-  const expenseTrend = hasPreviousPeriod
-    ? computeTrend(financialSummary.economicExpense, previousSummary.economicExpense)
-    : null;
-  const netTrend = hasPreviousPeriod
-    ? computeTrend(financialSummary.netResult, previousSummary.netResult)
-    : null;
-
   const topKpiCards: Array<{
     key: Extract<FinanceTrendIndicator, 'income' | 'expense' | 'net'>;
     label: string;
     value: number;
-    previousValue: number;
-    badge: ReturnType<typeof resolveTrendBadgeState>;
+    showComparison: boolean;
+    previousValue?: number;
+    badge?: ReturnType<typeof resolveTrendBadgeState>;
   }> = [
     {
       key: 'income',
       label: 'Ingresos',
       value: financialSummary.economicIncome,
+      showComparison: true,
       previousValue: previousSummary?.economicIncome ?? 0,
       badge: resolveTrendBadgeState({
         indicator: 'income',
@@ -77,29 +71,13 @@ export const FinanceSummaryCard: React.FC<FinanceSummaryCardProps> = ({
       key: 'expense',
       label: 'Egresos',
       value: financialSummary.economicExpense,
-      previousValue: previousSummary?.economicExpense ?? 0,
-      badge: resolveTrendBadgeState({
-        indicator: 'expense',
-        currentValue: financialSummary.economicExpense,
-        previousValue: previousSummary?.economicExpense,
-        trend: expenseTrend,
-        hasPreviousPeriod,
-        isAmountsHidden
-      })
+      showComparison: false
     },
     {
       key: 'net',
       label: 'Neto',
       value: financialSummary.netResult,
-      previousValue: previousSummary?.netResult ?? 0,
-      badge: resolveTrendBadgeState({
-        indicator: 'net',
-        currentValue: financialSummary.netResult,
-        previousValue: previousSummary?.netResult,
-        trend: netTrend,
-        hasPreviousPeriod,
-        isAmountsHidden
-      })
+      showComparison: false
     }
   ];
 
@@ -132,19 +110,21 @@ export const FinanceSummaryCard: React.FC<FinanceSummaryCardProps> = ({
                 {formatMoneyDisplay(card.value, isAmountsHidden)}
               </div>
 
-              {hasPreviousPeriod && (
+              {card.showComparison && hasPreviousPeriod && (
                 <div className="mt-1.5 flex items-center gap-1 flex-wrap leading-tight">
                   <span className="text-[8px] md:text-[9px] font-normal text-[#999494] dark:text-slate-400">
                     {compareLabel}
                   </span>
                   <span className="text-[8px] md:text-[9px] font-bold text-[#999494] dark:text-slate-300 tabular-nums">
-                    {formatMoneyDisplay(card.previousValue, isAmountsHidden)}
+                    {formatMoneyDisplay(card.previousValue ?? 0, isAmountsHidden)}
                   </span>
                   {card.badge && (
                     <span
                       className={cn(
-                        'inline-flex items-center px-1.5 py-[2px] rounded-full text-white text-[8px] md:text-[9px] font-normal leading-none tabular-nums shadow-none',
-                        card.badge.isFavorable ? 'bg-[#062EFC]' : 'bg-red-600'
+                        'inline-flex items-center px-1.5 py-[2px] rounded-full text-[8px] md:text-[9px] font-normal leading-none tabular-nums shadow-none',
+                        card.badge.isFavorable
+                          ? 'bg-[#062EFC]/20 text-[#062EFC] dark:bg-[#062EFC]/25 dark:text-[#6680FF]'
+                          : 'bg-red-600 text-white'
                       )}
                     >
                       {card.badge.text}
@@ -206,10 +186,12 @@ export const FinanceSummaryCard: React.FC<FinanceSummaryCardProps> = ({
           <div className="space-y-2.5 shrink-0">
             <div>
               <div className="flex items-center gap-1.5">
-                <FinanceCoinCircleIcon
-                  size={14}
-                  className="text-[#999494] dark:text-slate-400 shrink-0"
-                />
+                <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
+                  <FinanceCoinCircleIcon
+                    size={13}
+                    className="text-[#999494] dark:text-slate-400"
+                  />
+                </span>
                 <span className="text-[9.5px] md:text-xs font-bold text-[#999494] dark:text-slate-400 leading-tight whitespace-nowrap">
                   Por cobrar ({porCobrarPct}%)
                 </span>
@@ -221,10 +203,12 @@ export const FinanceSummaryCard: React.FC<FinanceSummaryCardProps> = ({
 
             <div>
               <div className="flex items-center gap-1.5">
-                <FinanceSwapArrowsIcon
-                  size={14}
-                  className="text-[#999494] dark:text-slate-400 shrink-0"
-                />
+                <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
+                  <FinanceSwapArrowsIcon
+                    size={13}
+                    className="text-[#999494] dark:text-slate-400"
+                  />
+                </span>
                 <span className="text-[9.5px] md:text-xs font-bold text-[#999494] dark:text-slate-400 leading-tight whitespace-nowrap">
                   Por pagar ({porPagarPct}%)
                 </span>
