@@ -45,6 +45,7 @@ export interface EmailPasswordRegisterInput {
   password: string;
   confirmPassword: string;
   expectedEmail?: string;
+  expectedEmailLabel?: string;
 }
 
 export interface PasswordResetConfirmInput {
@@ -216,7 +217,8 @@ export function validateEmailPasswordRegistration(
     input.expectedEmail &&
     normalizeAuthEmail(input.email) !== normalizeAuthEmail(input.expectedEmail)
   ) {
-    errors.email = `El correo debe coincidir con ${String(input.expectedEmail).trim()} (o editalo en "Mis datos").`;
+    const label = input.expectedEmailLabel || 'Mis datos';
+    errors.email = `El correo debe coincidir con ${String(input.expectedEmail).trim()} (o editalo en "${label}").`;
   }
 
   const passwordErr = validateNewPassword(input.password);

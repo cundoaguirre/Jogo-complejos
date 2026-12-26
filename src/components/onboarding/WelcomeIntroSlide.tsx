@@ -7,11 +7,23 @@ import {
 interface WelcomeIntroSlideProps {
   ownerName?: string | null;
   isActive: boolean;
+  ariaLabel?: string;
+  singleSlide?: boolean;
+  bodyLines?: string[];
 }
+
+const DEFAULT_WELCOME_BODY_LINES = [
+  'Explorá Jogo, conocé sus',
+  'herramientas y descubrí una nueva',
+  'forma de gestionar tu complejo.',
+];
 
 export const WelcomeIntroSlide: React.FC<WelcomeIntroSlideProps> = ({
   ownerName,
   isActive,
+  ariaLabel = 'Bienvenida 1 de 2',
+  singleSlide = false,
+  bodyLines = DEFAULT_WELCOME_BODY_LINES,
 }) => {
   const [illustrationFailed, setIllustrationFailed] = useState(false);
   const firstName = extractWelcomeFirstName(ownerName);
@@ -21,10 +33,12 @@ export const WelcomeIntroSlide: React.FC<WelcomeIntroSlideProps> = ({
 
   return (
     <section
-      aria-label="Bienvenida 1 de 2"
+      aria-label={ariaLabel}
       aria-hidden={!isActive}
       data-welcome-slide="0"
-      className="w-1/2 shrink-0 h-full flex flex-col justify-between bg-white px-[9.2%] pt-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] pb-[calc(env(safe-area-inset-bottom)+74px)]"
+      className={`${
+        singleSlide ? 'w-full' : 'w-1/2'
+      } shrink-0 h-full flex flex-col justify-between bg-white px-[9.2%] pt-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] pb-[calc(env(safe-area-inset-bottom)+74px)]`}
       style={{ backgroundColor: '#FFFFFF' }}
     >
       {/* Espacio reservado para el logo verde estático ubicado fuera de la pista deslizable */}
@@ -70,11 +84,12 @@ export const WelcomeIntroSlide: React.FC<WelcomeIntroSlideProps> = ({
           className="mt-[clamp(8px,1.4dvh,12px)] mb-0 text-[12px] font-normal leading-[1.4]"
           style={{ color: '#999494' }}
         >
-          Explorá Jogo, conocé sus
-          <br />
-          herramientas y descubrí una nueva
-          <br />
-          forma de gestionar tu complejo.
+          {bodyLines.map((line, index) => (
+            <React.Fragment key={index}>
+              {line}
+              {index < bodyLines.length - 1 && <br />}
+            </React.Fragment>
+          ))}
         </p>
       </div>
     </section>

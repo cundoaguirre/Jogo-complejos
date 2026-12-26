@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { AlertCircle, ArrowLeft, Eye, EyeOff, Loader2, Lock, Mail } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
-import { registerWithEmailAndPassword, type EmailRegisterOutcome } from '../../lib/authService';
+import {
+  registerWithEmailAndPassword,
+  type AuthServiceDependencies,
+  type EmailRegisterOutcome,
+} from '../../lib/authService';
 import {
   AUTH_PASSWORD_MIN_LENGTH,
   normalizeAuthEmail,
@@ -16,6 +20,8 @@ interface EmailPasswordRegisterSectionProps {
   ownerName: string;
   disabled?: boolean;
   variant?: 'default' | 'onboardingStep3';
+  copyContext?: 'onboarding' | 'invite';
+  inlineExistingLoginOnGoToLogin?: boolean;
   onSubModeChange?: (subMode: 'register' | 'existing_login' | 'forgot_password') => void;
   onSyncDeclaredEmail?: (email: string) => void;
   onEditOwnerData: () => void;
@@ -37,6 +43,7 @@ interface EmailPasswordRegisterSectionProps {
     expectedEmail?: string;
     displayName?: string;
   }) => Promise<EmailRegisterOutcome>;
+  authDepsOverride?: Partial<AuthServiceDependencies>;
 }
 
 type SectionSubMode = 'register' | 'existing_login' | 'forgot_password';
@@ -46,6 +53,8 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
   ownerName,
   disabled = false,
   variant = 'default',
+  copyContext = 'onboarding',
+  inlineExistingLoginOnGoToLogin = false,
   onSubModeChange,
   onEditOwnerData,
   onBeforeCreateAccount,
@@ -56,6 +65,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
   onSignedInExistingUser,
   onCancelSection,
   registerFn = registerWithEmailAndPassword,
+  authDepsOverride,
 }) => {
   const [subMode, setSubMode] = useState<SectionSubMode>('register');
   const [email, setEmail] = useState(declaredEmail);
@@ -69,6 +79,8 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const isOnboardingStep3 = variant === 'onboardingStep3';
+  const isInviteContext = copyContext === 'invite';
+  const expectedEmailLabel = isInviteContext ? 'Datos personales' : 'Mis datos';
 
   useEffect(() => {
     setEmail(declaredEmail);
@@ -96,6 +108,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
       password,
       confirmPassword,
       expectedEmail: declaredEmail,
+      expectedEmailLabel,
     });
     setFieldErrors(validation);
     if (validation.email || validation.password || validation.confirmPassword) {
@@ -163,12 +176,14 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
     return (
       <div className="w-full rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 sm:p-5 text-left space-y-3">
         <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-          Ingresá con tu contraseña existente para continuar con el alta de tu complejo sin perder los datos cargados.
+          {isInviteContext
+            ? 'Ingresá con tu contraseña existente para unirte al equipo sin perder los datos cargados.'
+            : 'Ingresá con tu contraseña existente para continuar con el alta de tu complejo sin perder los datos cargados.'}
         </p>
         <EmailPasswordLoginForm
           initialEmail={declaredEmail || email}
           backLabel="Volver al registro"
-          submitLabel="Ingresar y continuar alta"
+          submitLabel={isInviteContext ? 'Ingresar y unirme al equipo' : 'Ingresar y continuar alta'}
           onBack={() => setSubMode('register')}
           onForgotPassword={(currentEmail) => {
             setEmail(currentEmail);
@@ -180,6 +195,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
             }
             onSignedInExistingUser(signedInUser);
           }}
+          authDepsOverride={authDepsOverride}
         />
       </div>
     );
@@ -208,7 +224,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
                   onClick={() => {
                     setSubmitError(null);
                     setOfferExistingLogin(false);
-                    if (onGoToLogin) {
+                    if (!inlineExistingLoginOnGoToLogin && onGoToLogin) {
                       onGoToLogin(normalizeAuthEmail(email));
                     } else {
                       setSubMode('existing_login');
@@ -265,13 +281,13 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
           {fieldErrors.email && (
             <div className="mt-1 space-y-1">
               <p className="text-[12px] text-red-600 font-medium">{fieldErrors.email}</p>
-              {(hasDeclaredEmailMismatch || fieldErrors.email.includes('Mis datos')) && (
+              {(hasDeclaredEmailMismatch || fieldErrors.email.includes(expectedEmailLabel)) && (
                 <button
                   type="button"
                   onClick={onEditOwnerData}
                   className="text-[12px] font-bold text-[#019F3A] underline cursor-pointer"
                 >
-                  Editar correo en Mis datos
+                  {isInviteContext ? 'Editar correo' : 'Editar correo en Mis datos'}
                 </button>
               )}
             </div>
@@ -407,7 +423,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
             disabled={isSubmitting || disabled}
             onClick={() => {
               setSubmitError(null);
-              if (onGoToLogin) {
+              if (!inlineExistingLoginOnGoToLogin && onGoToLogin) {
                 onGoToLogin(normalizeAuthEmail(email));
               } else {
                 setSubMode('existing_login');
@@ -453,7 +469,9 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
           Crear cuenta con correo y contraseña
         </h3>
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          Te enviaremos un enlace de verificación antes de activar tu prueba gratuita.
+          {isInviteContext
+            ? 'Te enviaremos un enlace de verificación antes de confirmar tu ingreso al equipo.'
+            : 'Te enviaremos un enlace de verificación antes de activar tu prueba gratuita.'}
         </p>
       </div>
 

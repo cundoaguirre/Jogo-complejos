@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { AlertCircle, ArrowLeft, Loader2 } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
-import type { EmailRegisterOutcome } from '../../lib/authService';
+import type { AuthServiceDependencies, EmailRegisterOutcome } from '../../lib/authService';
 import { EmailPasswordRegisterSection } from '../auth/EmailPasswordRegisterSection';
 import { EmailVerificationPendingCard } from '../auth/EmailVerificationPendingCard';
 
@@ -46,7 +46,13 @@ interface FinalizeRegistrationStepProps {
     expectedEmail?: string;
     displayName?: string;
   }) => Promise<EmailRegisterOutcome>;
+  authDepsOverride?: Partial<AuthServiceDependencies>;
   existingAccountEmail?: string | null;
+  title?: React.ReactNode;
+  subtitle?: React.ReactNode;
+  copyContext?: 'onboarding' | 'invite';
+  inlineExistingLoginOnGoToLogin?: boolean;
+  onClearExistingAccountEmail?: () => void;
   onEditOwnerData: () => void;
   onBeforeCreateAccount: () => boolean | void;
   onAuthRequestError?: (message?: string | null) => void;
@@ -77,7 +83,13 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
   pendingVerificationUser,
   verificationEmailMeta,
   registerWithEmailFn,
+  authDepsOverride,
   existingAccountEmail = null,
+  title,
+  subtitle,
+  copyContext = 'onboarding',
+  inlineExistingLoginOnGoToLogin = false,
+  onClearExistingAccountEmail,
   onEditOwnerData,
   onBeforeCreateAccount,
   onAuthRequestError,
@@ -97,6 +109,14 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
 
   const isGoogleDisabled = isSubmitting || hasPendingAuthSubmission;
   const displayComplexName = complexName.trim() || 'tu complejo';
+  const resolvedTitle = title ?? (
+    <>
+      ¡Un último paso{' '}
+      <br />
+      y un nuevo comienzo!
+    </>
+  );
+  const resolvedSubtitle = subtitle ?? 'Nos alegra ser parte de lo que viene 🥹';
 
   return (
     <div className="flex-1 flex flex-col w-full font-['Source_Sans_3',system-ui,sans-serif]">
@@ -106,15 +126,13 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
           className="m-0 text-[20px] font-bold leading-[1.25] text-[#545454]"
           style={{ color: '#545454' }}
         >
-          ¡Un último paso{' '}
-          <br />
-          y un nuevo comienzo!
+          {resolvedTitle}
         </h1>
         <p
           className="mt-[4px] mb-0 text-[12px] font-normal leading-[1.35] text-[#999494]"
           style={{ color: '#999494' }}
         >
-          Nos alegra ser parte de lo que viene 🥹
+          {resolvedSubtitle}
         </p>
       </div>
 
@@ -177,7 +195,14 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
               <button
                 type="button"
                 data-onboarding-action="go-to-login"
-                onClick={() => onGoToLogin?.(existingAccountEmail)}
+                onClick={() => {
+                  if (inlineExistingLoginOnGoToLogin) {
+                    onClearExistingAccountEmail?.();
+                    setAuthSubMode('existing_login');
+                    return;
+                  }
+                  onGoToLogin?.(existingAccountEmail);
+                }}
                 style={{ backgroundColor: '#019F3A' }}
                 className="w-full h-[clamp(48px,7dvh,54px)] rounded-[7px] bg-[#019F3A] hover:bg-[#018A33] active:scale-[0.99] text-white font-normal text-[clamp(16px,4.5vw,18px)] leading-none flex items-center justify-center transition-[background-color,transform] cursor-pointer"
               >
@@ -199,7 +224,7 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
             email={pendingVerificationUser.email || declaredEmail}
             initialEmailSent={verificationEmailMeta.sent}
             initialVerificationError={verificationEmailMeta.error}
-            context="onboarding"
+            context={copyContext}
             isStaging={environment === 'staging'}
             onCheckVerification={onCheckVerification}
             onVerified={onVerifiedUser}
@@ -209,10 +234,13 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
           <>
             <EmailPasswordRegisterSection
               variant="onboardingStep3"
+              copyContext={copyContext}
+              inlineExistingLoginOnGoToLogin={inlineExistingLoginOnGoToLogin}
               declaredEmail={declaredEmail}
               ownerName={ownerName}
               disabled={isGoogleDisabled}
               registerFn={registerWithEmailFn}
+              authDepsOverride={authDepsOverride}
               onSubModeChange={setAuthSubMode}
               onEditOwnerData={onEditOwnerData}
               onBeforeCreateAccount={onBeforeCreateAccount}

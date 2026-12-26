@@ -22,6 +22,7 @@ import { AccessDeniedView } from './components/AccessDeniedView';
 import { InviteView } from './components/InviteView';
 import { WelcomeCelebrationModal } from './components/WelcomeCelebrationModal';
 import { OnboardingWelcomeExperience } from './components/onboarding/OnboardingWelcomeExperience';
+import { isOnboardingDashboardReady } from './lib/memberInviteIdentity';
 import { BillingNoticeModal } from './components/BillingNoticeModal';
 import { PayBalanceModal } from './components/PayBalanceModal';
 import { MembersModal } from './components/MembersModal';
@@ -4180,7 +4181,8 @@ export default function App() {
     complexName: string;
     ownerName: string;
     timeZone: string;
-    trialEndsAtMs: number;
+    trialEndsAtMs: number | null;
+    variant?: 'owner' | 'member';
   } | null>(null);
 
   // Unified navigation controller ensuring exact sync and widget reset
@@ -5379,7 +5381,19 @@ export default function App() {
           setSearchParams(new URLSearchParams());
           setActiveTab('schedule');
           if (meta?.isMemberInvite || (meta?.role && meta.role !== 'owner')) {
-            setActivationSuccessBanner(`¡Te sumaste al equipo de "${complexName}"!`);
+            setOnboardingWelcome({
+              complexId: newComplexId,
+              complexName: complexName || 'tu complejo',
+              ownerName:
+                meta?.memberDisplayName ||
+                collaboratorData?.name ||
+                user?.displayName ||
+                user?.email?.split('@')[0] ||
+                '',
+              timeZone: activeComplex?.id === newComplexId ? activeComplex?.timeZone || '' : '',
+              trialEndsAtMs: null,
+              variant: 'member',
+            });
           } else {
             setActivationSuccessBanner(`¡Bienvenido! Has tomado el control del complejo "${complexName}".`);
             setWelcomeCelebration({
@@ -5395,15 +5409,19 @@ export default function App() {
   // 2A-bis. Experiencia de bienvenida y regalo posterior al alta autónoma exitosa
   // Se renderiza directamente (sin animación de entrada ni pantallas intermedias) antes del panel principal.
   if (user && onboardingWelcome) {
+    const isMemberWelcome = onboardingWelcome.variant === 'member';
     const matchedActiveComplex =
       activeComplex?.id === onboardingWelcome.complexId ? activeComplex : null;
-    const authoritativeTrialEndsAtMs =
-      (matchedActiveComplex
-        ? parseTrialExpiration(
-            matchedActiveComplex.trialEndsAt || (matchedActiveComplex as any).trialEndDate
-          )
-        : null) ??
-      (onboardingWelcome.trialEndsAtMs > 0 ? onboardingWelcome.trialEndsAtMs : null);
+    const authoritativeTrialEndsAtMs = isMemberWelcome
+      ? null
+      : (matchedActiveComplex
+          ? parseTrialExpiration(
+              matchedActiveComplex.trialEndsAt || (matchedActiveComplex as any).trialEndDate
+            )
+          : null) ??
+        (onboardingWelcome.trialEndsAtMs && onboardingWelcome.trialEndsAtMs > 0
+          ? onboardingWelcome.trialEndsAtMs
+          : null);
     const resolvedOwnerName =
       onboardingWelcome.ownerName ||
       collaboratorData?.name ||
@@ -5412,13 +5430,15 @@ export default function App() {
       '';
     const resolvedTimeZone = matchedActiveComplex?.timeZone || onboardingWelcome.timeZone;
 
-    const isDashboardReady = Boolean(
-      !loading &&
-      hasAccess &&
-      activeComplexId === onboardingWelcome.complexId &&
-      activeComplex?.id === onboardingWelcome.complexId &&
-      courtsLoadedForComplexId === onboardingWelcome.complexId
-    );
+    const isDashboardReady = isOnboardingDashboardReady({
+      variant: isMemberWelcome ? 'member' : 'owner',
+      loading,
+      hasAccess,
+      activeComplexId,
+      activeComplexDocId: activeComplex?.id,
+      courtsLoadedForComplexId,
+      targetComplexId: onboardingWelcome.complexId,
+    });
 
     return (
       <OnboardingWelcomeExperience
@@ -5426,6 +5446,16 @@ export default function App() {
         trialEndsAtMs={authoritativeTrialEndsAtMs}
         timeZone={resolvedTimeZone}
         isDashboardReady={isDashboardReady}
+        showGiftSlide={!isMemberWelcome}
+        welcomeBodyLines={
+          isMemberWelcome
+            ? [
+                'Explorá Jogo, conocé tus',
+                'herramientas y comenzá a trabajar',
+                'junto al equipo del complejo.',
+              ]
+            : undefined
+        }
         onContinue={() => {
           setOnboardingWelcome(null);
           navigateToHome();

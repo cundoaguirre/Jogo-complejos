@@ -293,10 +293,13 @@ test('7. Identidad visual y aislamiento respecto a Producción permanecen intact
   assert.equal(accessHeaderMatch[0].includes('Jogo Test'), false);
 
   const inviteSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'components', 'InviteView.tsx'), 'utf8');
-  const inviteWhiteCardMatch = inviteSrc.match(/loginLogoHasWhiteCard\s*\?\s*\(([\s\S]*?)\)\s*:\s*\(/);
-  assert.ok(inviteWhiteCardMatch, 'Debe existir el bloque condicional de logo en InviteView');
-  assert.equal(inviteWhiteCardMatch[1].includes('APP_BRANDING.appName'), false);
-  assert.equal(inviteWhiteCardMatch[1].includes('Jogo Test'), false);
+  const onboardingHeaderSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'components', 'onboarding', 'OnboardingHeader.tsx'),
+    'utf8'
+  );
+  assert.equal(inviteSrc.includes('<OnboardingHeader'), true, 'InviteView debe reutilizar OnboardingHeader');
+  assert.equal(onboardingHeaderSrc.includes('APP_BRANDING.appName'), false);
+  assert.equal(onboardingHeaderSrc.includes('Jogo Test'), false);
 
   const sandboxSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'lib', 'stagingSandbox.ts'), 'utf8');
   assert.equal(sandboxSrc.includes('staging-sandbox-'), true);

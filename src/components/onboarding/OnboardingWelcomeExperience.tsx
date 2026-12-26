@@ -11,9 +11,12 @@ export interface OnboardingWelcomeExperienceProps {
   isDashboardReady?: boolean;
   onContinue: () => void;
   initialSlide?: 0 | 1;
+  /** Cuando es false (miembros invitados), muestra solo la bienvenida con 1 indicador y dispara la transición desde la flecha. */
+  showGiftSlide?: boolean;
+  welcomeAriaLabel?: string;
+  welcomeBodyLines?: string[];
 }
 
-const SLIDE_COUNT = 2;
 const SWIPE_LOCK_PX = 8;
 const SWIPE_VELOCITY_THRESHOLD = 0.35;
 const EDGE_RESISTANCE_FACTOR = 0.18;
@@ -44,8 +47,13 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
   isDashboardReady = true,
   onContinue,
   initialSlide = 0,
+  showGiftSlide = true,
+  welcomeAriaLabel,
+  welcomeBodyLines,
 }) => {
-  const [activeSlide, setActiveSlide] = useState<0 | 1>(initialSlide);
+  const slideCount = showGiftSlide ? 2 : 1;
+  const resolvedInitialSlide: 0 | 1 = showGiftSlide ? initialSlide : 0;
+  const [activeSlide, setActiveSlide] = useState<0 | 1>(resolvedInitialSlide);
   const [dragOffsetPx, setDragOffsetPx] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [isTransitionActive, setIsTransitionActive] = useState(false);
@@ -81,25 +89,29 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
 
   const goToSlide = useCallback(
     (nextSlide: 0 | 1) => {
-      if (isTransitionActive) return;
+      if (isTransitionActive || !showGiftSlide) return;
       setIsDragging(false);
       setDragOffsetPx(0);
       setActiveSlide(nextSlide);
     },
-    [isTransitionActive]
+    [isTransitionActive, showGiftSlide]
   );
 
   const handleArrowClick = useCallback(() => {
     if (isTransitionActive) return;
+    if (!showGiftSlide) {
+      handleContinue();
+      return;
+    }
     if (activeSlide === 0) {
       goToSlide(1);
     } else {
       handleContinue();
     }
-  }, [activeSlide, goToSlide, handleContinue, isTransitionActive]);
+  }, [activeSlide, goToSlide, handleContinue, isTransitionActive, showGiftSlide]);
 
   useEffect(() => {
-    if (isTransitionActive) return;
+    if (isTransitionActive || !showGiftSlide) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'ArrowRight') {
         goToSlide(1);
@@ -109,7 +121,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [goToSlide, isTransitionActive]);
+  }, [goToSlide, isTransitionActive, showGiftSlide]);
 
   const resetGesture = useCallback(() => {
     gestureRef.current.active = false;
@@ -120,7 +132,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
   }, []);
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (isTransitionActive) return;
+    if (isTransitionActive || !showGiftSlide) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     if ((event.target as HTMLElement | null)?.closest('button')) return;
 
@@ -166,7 +178,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
     const clampedDx = Math.max(-stageWidth, Math.min(stageWidth, dx));
     const isPushingPastEdge =
       (activeSlide === 0 && clampedDx > 0) ||
-      (activeSlide === SLIDE_COUNT - 1 && clampedDx < 0);
+      (activeSlide === slideCount - 1 && clampedDx < 0);
 
     setDragOffsetPx(isPushingPastEdge ? clampedDx * EDGE_RESISTANCE_FACTOR : clampedDx);
   };
@@ -181,7 +193,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
     const elapsedMs = Math.max(now - gesture.startTime, 1);
     const velocityX = dx / elapsedMs;
 
-    if (wasHorizontal) {
+    if (wasHorizontal && showGiftSlide) {
       const stageWidth = stageRef.current?.clientWidth || 390;
       const distanceThreshold = Math.min(stageWidth * 0.22, 85);
 
@@ -209,7 +221,9 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
     resetGesture();
   };
 
-  const trackTransform = `translate3d(calc(${activeSlide * -50}% + ${dragOffsetPx}px), 0, 0)`;
+  const trackTransform = showGiftSlide
+    ? `translate3d(calc(${activeSlide * -50}% + ${dragOffsetPx}px), 0, 0)`
+    : 'translate3d(0, 0, 0)';
 
   return (
     <div
@@ -259,30 +273,38 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
           )}
         </div>
 
-        {/* Pista horizontal de 2 diapositivas sin transición animada de entrada */}
+        {/* Pista horizontal: 2 diapositivas (propietario) o 1 diapositiva (miembro invitado) */}
         <div
-          className="flex w-[200%] h-full will-change-transform"
+          className={`flex ${showGiftSlide ? 'w-[200%]' : 'w-full'} h-full will-change-transform`}
           style={{
             transform: trackTransform,
             transition: isDragging ? 'none' : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
           }}
         >
-          <WelcomeIntroSlide ownerName={ownerName} isActive={activeSlide === 0} />
-          <WelcomeGiftSlide
-            trialEndsAtMs={trialEndsAtMs}
-            timeZone={timeZone}
-            isActive={activeSlide === 1}
-            onContinue={handleContinue}
+          <WelcomeIntroSlide
+            ownerName={ownerName}
+            isActive={activeSlide === 0}
+            singleSlide={!showGiftSlide}
+            ariaLabel={welcomeAriaLabel ?? (showGiftSlide ? 'Bienvenida 1 de 2' : 'Bienvenida 1 de 1')}
+            bodyLines={welcomeBodyLines}
           />
+          {showGiftSlide && (
+            <WelcomeGiftSlide
+              trialEndsAtMs={trialEndsAtMs}
+              timeZone={timeZone}
+              isActive={activeSlide === 1}
+              onContinue={handleContinue}
+            />
+          )}
         </div>
 
-        {/* Barra inferior fija: indicadores circulares centrados y flecha #999494 solo en diapositiva 1 */}
+        {/* Barra inferior fija: indicadores circulares centrados y flecha #999494 */}
         <div className="pointer-events-none absolute inset-x-0 bottom-[calc(env(safe-area-inset-bottom)+18px)] z-20 flex items-center justify-center h-[44px]">
           <nav
             aria-label="Progreso de bienvenida"
             className="pointer-events-auto flex items-center gap-[13px]"
           >
-            {[0, 1].map((index) => {
+            {Array.from({ length: slideCount }, (_, index) => {
               const isCurrent = index === activeSlide;
               const isFilled = index <= activeSlide;
               return (
@@ -309,7 +331,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
               type="button"
               data-welcome-action="arrow"
               onClick={handleArrowClick}
-              aria-label="Siguiente diapositiva"
+              aria-label={showGiftSlide ? 'Siguiente diapositiva' : 'Ingresar a la aplicación'}
               style={{ color: '#999494' }}
               className="pointer-events-auto absolute right-[7.5%] flex items-center justify-center min-w-[44px] min-h-[44px] p-1 rounded-full bg-transparent text-[#999494] hover:bg-black/[0.04] active:scale-95 transition-[background-color,transform] cursor-pointer"
             >

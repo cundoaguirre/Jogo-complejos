@@ -484,21 +484,18 @@ test('4. InviteView: login correo/contraseña ya verificado dispara reclamo inme
   };
 
   await act(async () => {
-    setInput('#invite-profile-firstname', 'Sofía');
-    setInput('#invite-profile-lastname', 'Ruiz');
-    setInput('#invite-profile-phone', '+5493514445566');
-    setInput('#invite-profile-email', 'rapido@equipo.com');
+    setInput('#onboarding-owner-name', 'Sofía Ruiz');
+    setInput('#onboarding-owner-phone', '+5493514445566');
+    setInput('#onboarding-owner-email', 'rapido@equipo.com');
   });
 
   await act(async () => {
-    (container.querySelector('#invite-profile-firstname')?.closest('form') as HTMLFormElement)?.dispatchEvent(
-      new dom.window.Event('submit', { bubbles: true, cancelable: true })
-    );
+    (container.querySelector('[data-onboarding-action="advance-personal-data"]') as HTMLButtonElement)?.click();
   });
 
   // Paso 2: abrir formulario de inicio de sesión existente
   const openLoginBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-    /ya tengo cuenta|iniciar sesión/i.test(b.textContent || '')
+    /ya tenés cuenta|ya tengo cuenta|iniciar sesión/i.test(b.textContent || '')
   );
   assert.ok(openLoginBtn, 'Debe existir botón para iniciar sesión con cuenta existente');
   await act(async () => {

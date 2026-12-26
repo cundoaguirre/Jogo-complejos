@@ -14,6 +14,11 @@ interface PersonalDataStepProps {
   };
   fieldErrors: OnboardingValidationErrors;
   isValid: boolean;
+  title?: string;
+  subtitle?: React.ReactNode;
+  submitLabel?: string;
+  namePlaceholder?: string;
+  emailPlaceholder?: string;
   onChangeOwnerName: (value: string) => void;
   onChangeOwnerPhone: (value: string, meta: PhoneInputChangeMeta) => void;
   onChangeOwnerPhoneCountry: (countryCode: string) => void;
@@ -29,6 +34,11 @@ export const PersonalDataStep: React.FC<PersonalDataStepProps> = ({
   complexContext,
   fieldErrors,
   isValid,
+  title = 'Datos personales',
+  subtitle = 'Creemos tu cuenta en un instante',
+  submitLabel = 'Avanzar',
+  namePlaceholder = 'Juancito Perez',
+  emailPlaceholder = 'Jogocomplejos@gmail.com',
   onChangeOwnerName,
   onChangeOwnerPhone,
   onChangeOwnerPhoneCountry,
@@ -43,13 +53,13 @@ export const PersonalDataStep: React.FC<PersonalDataStepProps> = ({
           className="m-0 text-[20px] font-bold leading-[1.25] text-[#545454]"
           style={{ color: '#545454' }}
         >
-          Datos personales
+          {title}
         </h1>
         <p
           className="mt-[4px] mb-0 text-[12px] font-normal leading-[1.35] text-[#999494]"
           style={{ color: '#999494' }}
         >
-          Creemos tu cuenta en un instante
+          {subtitle}
         </p>
       </div>
 
@@ -70,7 +80,7 @@ export const PersonalDataStep: React.FC<PersonalDataStepProps> = ({
             autoComplete="name"
             value={ownerName}
             onChange={(e) => onChangeOwnerName(e.target.value)}
-            placeholder="Juancito Perez"
+            placeholder={namePlaceholder}
             style={{ backgroundColor: '#F4F5F7', color: '#545454' }}
             className="w-full h-[50px] px-4 rounded-[10px] border border-transparent bg-[#F4F5F7] text-[12px] font-normal text-[#545454] placeholder:text-[#A3A3A3] focus:outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20 transition-[border-color,box-shadow]"
           />
@@ -118,7 +128,7 @@ export const PersonalDataStep: React.FC<PersonalDataStepProps> = ({
             autoComplete="email"
             value={ownerEmail}
             onChange={(e) => onChangeOwnerEmail(e.target.value)}
-            placeholder="Jogocomplejos@gmail.com"
+            placeholder={emailPlaceholder}
             style={{ backgroundColor: '#F4F5F7', color: '#545454' }}
             className="w-full h-[50px] px-4 rounded-[10px] border border-transparent bg-[#F4F5F7] text-[12px] font-normal text-[#545454] placeholder:text-[#A3A3A3] focus:outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20 transition-[border-color,box-shadow]"
           />
@@ -144,7 +154,7 @@ export const PersonalDataStep: React.FC<PersonalDataStepProps> = ({
               : 'cursor-not-allowed'
           }`}
         >
-          Avanzar
+          {submitLabel}
         </button>
       </div>
     </div>

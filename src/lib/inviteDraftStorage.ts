@@ -12,6 +12,7 @@ export interface InviteDraftState {
   version: 1;
   token: string;
   step?: InviteDraftStep;
+  fullName?: string;
   firstName: string;
   lastName: string;
   email: string;
@@ -74,11 +75,19 @@ export function resolveInviteDraftStep(
   if (candidate.step === 'profile' || candidate.step === 'auth') {
     return candidate.step;
   }
+  const combinedLegacyName = [
+    typeof candidate.firstName === 'string' ? candidate.firstName.trim() : '',
+    typeof candidate.lastName === 'string' ? candidate.lastName.trim() : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const hasFullName =
+    (typeof candidate.fullName === 'string' && candidate.fullName.trim().length > 0) ||
+    combinedLegacyName.length > 0;
   const hasProfileFields =
-    typeof candidate.firstName === 'string' &&
-    candidate.firstName.trim().length > 0 &&
-    typeof candidate.lastName === 'string' &&
-    candidate.lastName.trim().length > 0 &&
+    hasFullName &&
     typeof candidate.email === 'string' &&
     candidate.email.trim().length > 0 &&
     typeof candidate.phone === 'string' &&
@@ -125,12 +134,25 @@ export function sanitizeInviteDraft(
       ? candidate.completedComplexName.trim()
       : null;
 
+  const rawFirstName = typeof candidate.firstName === 'string' ? candidate.firstName : '';
+  const rawLastName = typeof candidate.lastName === 'string' ? candidate.lastName : '';
+  const legacyCombined = [rawFirstName.trim(), rawLastName.trim()]
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const fullName =
+    typeof candidate.fullName === 'string' && candidate.fullName.trim().length > 0
+      ? candidate.fullName.trim().replace(/\s+/g, ' ')
+      : legacyCombined;
+
   return {
     version: 1,
     token: cleanToken,
     step,
-    firstName: typeof candidate.firstName === 'string' ? candidate.firstName : '',
-    lastName: typeof candidate.lastName === 'string' ? candidate.lastName : '',
+    ...(fullName ? { fullName } : {}),
+    firstName: rawFirstName,
+    lastName: rawLastName,
     email: typeof candidate.email === 'string' ? candidate.email : '',
     phone: typeof candidate.phone === 'string' ? candidate.phone : '',
     ...(typeof candidate.phoneCountryCode === 'string' &&
@@ -162,6 +184,7 @@ export function saveInviteDraft(
       version: 1,
       token: cleanToken,
       step: draft.step,
+      fullName: draft.fullName,
       firstName: draft.firstName,
       lastName: draft.lastName,
       email: draft.email,
