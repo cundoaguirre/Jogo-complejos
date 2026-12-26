@@ -4095,12 +4095,17 @@ const ProfileView = ({
   );
 };
 
-const BottomNav = ({ active, onNavigate }: { active: NavTabId | string, onNavigate: (id: NavTabId) => void }) => {
+const BottomNav = ({ active, onNavigate, isBlocked = false }: { active: NavTabId | string, onNavigate: (id: NavTabId) => void, isBlocked?: boolean }) => {
   return (
     <nav 
       role="navigation" 
       aria-label="Navegación principal inferior"
-      className="fixed bottom-0 left-0 right-0 bg-white dark:bg-slate-900 border-t border-gray-200 dark:border-slate-800 px-3 py-1.5 flex justify-around items-center z-40 pb-safe shadow-[0_-4px_12px_rgba(0,0,0,0.03)] lg:hidden"
+      aria-hidden={isBlocked || undefined}
+      inert={isBlocked || undefined}
+      className={cn(
+        "fixed bottom-0 left-0 right-0 bg-white dark:bg-slate-900 border-t border-gray-200 dark:border-slate-800 px-3 py-1.5 flex justify-around items-center z-40 pb-safe shadow-[0_-4px_12px_rgba(0,0,0,0.03)] lg:hidden",
+        isBlocked && "pointer-events-none"
+      )}
     >
       {MAIN_NAV_ITEMS.map(item => {
         const isCurrent = active === item.id;
@@ -4111,10 +4116,13 @@ const BottomNav = ({ active, onNavigate }: { active: NavTabId | string, onNaviga
             role="tab"
             aria-selected={isCurrent}
             aria-label={displayLabel}
+            disabled={isBlocked}
+            tabIndex={isBlocked ? -1 : undefined}
             key={`bottom-nav-${item.id}`}
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
+              if (isBlocked) return;
               onNavigate(item.id);
             }}
             className={cn(
@@ -6237,7 +6245,7 @@ export default function App() {
       )}
 
       {/* Mobile Bottom Navigation */}
-      <BottomNav active={activeTab} onNavigate={handleNavigate} />
+      <BottomNav active={activeTab} onNavigate={handleNavigate} isBlocked={isSidebarOpen} />
     </div>
   </POSCartProvider>
   );

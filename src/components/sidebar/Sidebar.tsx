@@ -156,7 +156,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           onClose();
         }}
         className={cn(
-          'fixed inset-0 z-40 bg-black lg:hidden',
+          'fixed inset-0 z-[45] bg-black lg:hidden',
           showOverlay ? 'pointer-events-auto' : 'pointer-events-none',
           !isDragging && 'transition-opacity duration-250 ease-out'
         )}

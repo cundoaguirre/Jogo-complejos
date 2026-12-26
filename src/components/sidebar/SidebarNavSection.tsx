@@ -88,7 +88,7 @@ export const SidebarNavSection: React.FC<SidebarNavSectionProps> = ({
                     aria-hidden="true"
                   >
                     <Icon
-                      size={18}
+                      size={14}
                       strokeWidth={1.85}
                       fill="none"
                     />

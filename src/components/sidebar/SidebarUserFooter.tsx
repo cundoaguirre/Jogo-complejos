@@ -162,7 +162,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             >
               <span className="flex items-center gap-2 min-w-0">
                 <span className="w-4 h-4 flex items-center justify-center shrink-0">
-                  <Building2 size={14} />
+                  <Building2 size={13} />
                 </span>
                 <span className="truncate">Crear complejo (Onboarding)</span>
               </span>
@@ -183,7 +183,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             >
               <span className="flex items-center gap-2 min-w-0">
                 <span className="w-4 h-4 flex items-center justify-center shrink-0">
-                  <ShieldCheck size={14} />
+                  <ShieldCheck size={13} />
                 </span>
                 <span className="truncate">Testers Staging</span>
               </span>
@@ -215,7 +215,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
               strokeWidth={2.4}
               className={cn(
                 'transition-transform duration-200 ease-out',
-                openPopover === 'appearance' ? 'rotate-90' : 'rotate-0'
+                openPopover === 'appearance' ? 'rotate-180' : 'rotate-0'
               )}
             />
           </span>
@@ -243,15 +243,22 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
               className="relative w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left active:bg-slate-100 dark:active:bg-slate-700/70 transition-colors cursor-pointer"
             >
               <span className="flex items-center gap-2.5">
-                <span className="w-5 h-5 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200">
-                  <Sun size={18} strokeWidth={1.85} fill="none" />
+                <span
+                  className={cn(
+                    'w-5 h-5 flex items-center justify-center shrink-0',
+                    !isDarkMode
+                      ? 'text-[#535353] dark:text-slate-100'
+                      : 'text-[#999494] dark:text-slate-400'
+                  )}
+                >
+                  <Sun size={14} strokeWidth={1.85} fill="none" />
                 </span>
                 <span
                   className={cn(
                     'text-[12px] leading-none',
                     !isDarkMode
                       ? 'font-bold text-[#535353] dark:text-slate-100'
-                      : 'font-medium text-[#999494] dark:text-slate-400'
+                      : 'font-normal text-[#999494] dark:text-slate-400'
                   )}
                 >
                   Claro
@@ -259,7 +266,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
               </span>
               {!isDarkMode && (
                 <Check
-                  size={15}
+                  size={13}
                   strokeWidth={2.4}
                   className="text-[#535353] dark:text-slate-100 shrink-0"
                 />
@@ -274,15 +281,22 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
               className="relative w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left active:bg-slate-100 dark:active:bg-slate-700/70 transition-colors cursor-pointer"
             >
               <span className="flex items-center gap-2.5">
-                <span className="w-5 h-5 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200">
-                  <Moon size={18} strokeWidth={1.85} fill="none" />
+                <span
+                  className={cn(
+                    'w-5 h-5 flex items-center justify-center shrink-0',
+                    isDarkMode
+                      ? 'text-[#535353] dark:text-slate-100'
+                      : 'text-[#999494] dark:text-slate-400'
+                  )}
+                >
+                  <Moon size={14} strokeWidth={1.85} fill="none" />
                 </span>
                 <span
                   className={cn(
                     'text-[12px] leading-none',
                     isDarkMode
                       ? 'font-bold text-[#535353] dark:text-slate-100'
-                      : 'font-medium text-[#999494] dark:text-slate-400'
+                      : 'font-normal text-[#999494] dark:text-slate-400'
                   )}
                 >
                   Oscuro
@@ -290,7 +304,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
               </span>
               {isDarkMode && (
                 <Check
-                  size={15}
+                  size={13}
                   strokeWidth={2.4}
                   className="text-[#535353] dark:text-slate-100 shrink-0"
                 />
@@ -382,7 +396,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
                   : 'text-[#535353] dark:text-slate-100 hover:bg-red-50 hover:text-red-600 active:bg-red-50 active:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400 dark:active:bg-red-950/40 dark:active:text-red-400'
               )}
             >
-              <LogOut size={16} strokeWidth={1.85} className="shrink-0" />
+              <LogOut size={14} strokeWidth={1.85} className="shrink-0" />
               <span className="truncate">Cerrar sesión</span>
             </button>
           </div>
@@ -413,7 +427,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             className="w-5 h-5 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200"
             aria-hidden="true"
           >
-            <Settings size={18} strokeWidth={1.85} fill="none" />
+            <Settings size={15} strokeWidth={1.85} fill="none" />
           </span>
           <span className="text-[13px] font-bold text-[#535353] dark:text-slate-200 leading-none truncate">
             Configuración

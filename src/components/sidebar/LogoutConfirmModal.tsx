@@ -62,19 +62,6 @@ export const LogoutConfirmModal: React.FC<LogoutConfirmModalProps> = ({
           <button
             type="button"
             disabled={isLoggingOut}
-            onClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              if (!isLoggingOut) onCancel();
-            }}
-            className="px-3.5 py-2 rounded-[2px] border-0 outline-none text-[12px] font-semibold text-[#999494] dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 active:bg-slate-200/70 dark:active:bg-slate-700/70 transition-colors cursor-pointer disabled:opacity-50"
-          >
-            Cancelar
-          </button>
-
-          <button
-            type="button"
-            disabled={isLoggingOut}
             onPointerDown={() => setConfirmActive(true)}
             onPointerUp={() => setConfirmActive(false)}
             onPointerLeave={() => setConfirmActive(false)}
@@ -84,7 +71,7 @@ export const LogoutConfirmModal: React.FC<LogoutConfirmModalProps> = ({
               event.stopPropagation();
               onConfirm();
             }}
-            className={`px-3.5 py-2 rounded-[2px] border-0 outline-none text-[12px] font-bold text-[#535353] dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5 ${
+            className={`px-3.5 py-2 rounded-[2px] border-0 outline-none text-[12px] font-semibold text-[#999494] dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5 ${
               confirmActive ? 'bg-slate-200/70 dark:bg-slate-700/70' : 'bg-transparent'
             }`}
           >
@@ -96,6 +83,19 @@ export const LogoutConfirmModal: React.FC<LogoutConfirmModalProps> = ({
             ) : (
               'Cerrar sesión'
             )}
+          </button>
+
+          <button
+            type="button"
+            disabled={isLoggingOut}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (!isLoggingOut) onCancel();
+            }}
+            className="px-3.5 py-2 rounded-[2px] border-0 outline-none text-[12px] font-bold text-[#535353] dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 active:bg-slate-200/70 dark:active:bg-slate-700/70 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            Cancelar
           </button>
         </div>
       </div>
