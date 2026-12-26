@@ -95,12 +95,14 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
 }) => {
   const [openPopover, setOpenPopover] = useState<'appearance' | 'user' | null>(null);
   const [isConfigPressed, setIsConfigPressed] = useState(false);
+  const [isLogoutPressed, setIsLogoutPressed] = useState(false);
   const footerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!isOpen) {
       setOpenPopover(null);
       setIsConfigPressed(false);
+      setIsLogoutPressed(false);
     }
   }, [isOpen]);
 
@@ -208,7 +210,14 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             Apariencia
           </span>
           <span className="w-5 h-5 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200">
-            <ChevronRight size={15} strokeWidth={2.4} />
+            <ChevronRight
+              size={15}
+              strokeWidth={2.4}
+              className={cn(
+                'transition-transform duration-200 ease-out',
+                openPopover === 'appearance' ? 'rotate-90' : 'rotate-0'
+              )}
+            />
           </span>
         </button>
 
@@ -234,8 +243,8 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
               className="relative w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left active:bg-slate-100 dark:active:bg-slate-700/70 transition-colors cursor-pointer"
             >
               <span className="flex items-center gap-2.5">
-                <span className="w-4 h-4 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200">
-                  <Sun size={15} fill="currentColor" strokeWidth={1.8} />
+                <span className="w-5 h-5 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200">
+                  <Sun size={18} strokeWidth={1.85} fill="none" />
                 </span>
                 <span
                   className={cn(
@@ -265,8 +274,8 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
               className="relative w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left active:bg-slate-100 dark:active:bg-slate-700/70 transition-colors cursor-pointer"
             >
               <span className="flex items-center gap-2.5">
-                <span className="w-4 h-4 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200">
-                  <Moon size={15} fill="currentColor" strokeWidth={1.8} />
+                <span className="w-5 h-5 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200">
+                  <Moon size={18} strokeWidth={1.85} fill="none" />
                 </span>
                 <span
                   className={cn(
@@ -301,7 +310,6 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             event.stopPropagation();
             setOpenPopover(null);
             if (onOpenPersonalInfo) onOpenPersonalInfo();
-            onCloseSidebar();
           }}
           className="flex items-center gap-2.5 min-w-0 flex-1 text-left px-1 py-1 rounded-md bg-transparent active:bg-slate-100 dark:active:bg-slate-800 transition-colors cursor-pointer"
         >
@@ -349,7 +357,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             aria-label="Opciones de usuario"
             data-no-drawer-swipe="true"
             onClick={(event) => event.stopPropagation()}
-            className="absolute left-[calc(100%+8px)] bottom-2 z-[70] w-[138px] sm:w-[152px] bg-white dark:bg-slate-800 rounded-xl shadow-[0_8px_28px_rgba(0,0,0,0.14)] border border-slate-100 dark:border-slate-700 py-1"
+            className="absolute left-[calc(100%+8px)] bottom-2 z-[70] w-[144px] sm:w-[158px] bg-white dark:bg-slate-800 rounded-xl shadow-[0_8px_28px_rgba(0,0,0,0.14)] border border-slate-100 dark:border-slate-700 p-1"
           >
             <span
               aria-hidden="true"
@@ -358,13 +366,23 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             <button
               type="button"
               role="menuitem"
+              onPointerDown={() => setIsLogoutPressed(true)}
+              onPointerUp={() => setIsLogoutPressed(false)}
+              onPointerLeave={() => setIsLogoutPressed(false)}
+              onPointerCancel={() => setIsLogoutPressed(false)}
               onClick={() => {
+                setIsLogoutPressed(false);
                 setOpenPopover(null);
                 onRequestLogout();
               }}
-              className="relative w-full flex items-center gap-2.5 px-3.5 py-2.5 text-left text-[12px] font-bold text-[#535353] dark:text-slate-100 active:bg-slate-100 dark:active:bg-slate-700/70 transition-colors cursor-pointer"
+              className={cn(
+                'relative z-10 w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-[12px] font-bold transition-colors cursor-pointer',
+                isLogoutPressed
+                  ? 'bg-red-50 text-red-600 dark:bg-red-950/40 dark:text-red-400'
+                  : 'text-[#535353] dark:text-slate-100 hover:bg-red-50 hover:text-red-600 active:bg-red-50 active:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400 dark:active:bg-red-950/40 dark:active:text-red-400'
+              )}
             >
-              <LogOut size={14} strokeWidth={2.2} className="shrink-0" />
+              <LogOut size={16} strokeWidth={1.85} className="shrink-0" />
               <span className="truncate">Cerrar sesión</span>
             </button>
           </div>
@@ -395,7 +413,7 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             className="w-5 h-5 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200"
             aria-hidden="true"
           >
-            <Settings size={17} strokeWidth={1.8} fill="currentColor" />
+            <Settings size={18} strokeWidth={1.85} fill="none" />
           </span>
           <span className="text-[13px] font-bold text-[#535353] dark:text-slate-200 leading-none truncate">
             Configuración

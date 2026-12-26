@@ -123,6 +123,7 @@ import { POSView } from './components/POSView';
 import { CatalogInventorySection } from './components/CatalogInventorySection';
 import { CuentasCorrientesSection } from './components/CuentasCorrientesSection';
 import { MostradorBottomSheet } from './components/MostradorBottomSheet';
+import { EntitiesView } from './components/entities/EntitiesView';
 import { Sidebar } from './components/sidebar/Sidebar';
 import type { SidebarActionId } from './components/sidebar/SidebarConfig';
 import { POSCartProvider } from './components/POSCartContext';
@@ -3210,7 +3211,7 @@ const ProfileView = ({
   isDarkMode?: boolean;
   onToggleDarkMode?: () => void;
   complexId?: string;
-  onOpenMostradorSheet?: (mode: 'mostrador' | 'gastos', initialExpenseSubTab?: 'rubros_conceptos' | 'entidades') => void;
+  onOpenMostradorSheet?: (mode: 'mostrador' | 'gastos') => void;
 }) => {
   const { user, activeComplex, logout, isStaff, isOwner } = useFirebase();
   const targetId = String(complexId || '').trim();
@@ -3762,7 +3763,7 @@ const ProfileView = ({
         {!isStaff && (
           <button
             type="button"
-            onClick={() => onOpenMostradorSheet?.('gastos', 'rubros_conceptos')}
+            onClick={() => onOpenMostradorSheet?.('gastos')}
             className="rounded-2xl border border-gray-200/90 dark:border-slate-700/80 bg-white dark:bg-slate-800 py-3.5 px-4 text-center font-bold text-sm text-slate-700 dark:text-slate-200 hover:bg-gray-50 dark:hover:bg-slate-750 transition-all shadow-2xs cursor-pointer flex items-center justify-center gap-2"
           >
             Editar gastos
@@ -4166,8 +4167,8 @@ export default function App() {
   const [isMembersModalOpen, setIsMembersModalOpen] = useState(false);
   const [mostradorSheetState, setMostradorSheetState] = useState<{
     mode: 'mostrador' | 'gastos';
-    initialExpenseSubTab?: 'rubros_conceptos' | 'entidades';
   } | null>(null);
+  const [isEntitiesViewOpen, setIsEntitiesViewOpen] = useState(false);
   const [isStagingTestersOpen, setIsStagingTestersOpen] = useState(false);
   const [welcomeCelebration, setWelcomeCelebration] = useState<{
     userName: string;
@@ -4217,6 +4218,7 @@ export default function App() {
     // Nivel 3: Modales secundarios (capa superior)
     if (isStagingTestersOpen) { setIsStagingTestersOpen(false); return true; }
     if (mostradorSheetState) { setMostradorSheetState(null); return true; }
+    if (isEntitiesViewOpen) { setIsEntitiesViewOpen(false); return true; }
     if (isMembersModalOpen) { setIsMembersModalOpen(false); return true; }
     if (deleteModalBooking) { setDeleteModalBooking(null); return true; }
     if (cancelModalBooking) { setCancelModalBooking(null); return true; }
@@ -4251,7 +4253,7 @@ export default function App() {
     // Nivel 0: Todo cerrado y en Finanzas => Permite salir normalmente de la app
     return false;
   }, [
-    isStagingTestersOpen, mostradorSheetState, isMembersModalOpen, deleteModalBooking, cancelModalBooking, selectedUser, selectedMatch,
+    isStagingTestersOpen, mostradorSheetState, isEntitiesViewOpen, isMembersModalOpen, deleteModalBooking, cancelModalBooking, selectedUser, selectedMatch,
     agendaTicketModalOp, agendaSettleModalTarget, isCreateMatchOpen,
     isCreateUserOpen, isNotificationsOpen, isSidebarOpen, showReportsModal, showDemandStats,
     showGlobalSupportModal, showPersonalInfoModal, isNoticeModalOpen,
@@ -4259,7 +4261,7 @@ export default function App() {
   ]);
 
   const hasOpenLayer = Boolean(
-    isStagingTestersOpen || mostradorSheetState || isMembersModalOpen || deleteModalBooking || cancelModalBooking || selectedUser || selectedMatch ||
+    isStagingTestersOpen || mostradorSheetState || isEntitiesViewOpen || isMembersModalOpen || deleteModalBooking || cancelModalBooking || selectedUser || selectedMatch ||
     agendaTicketModalOp || agendaSettleModalTarget || isCreateMatchOpen ||
     isCreateUserOpen || isNotificationsOpen || isSidebarOpen || showReportsModal || showDemandStats ||
     showGlobalSupportModal || showPersonalInfoModal || isNoticeModalOpen ||
@@ -4599,7 +4601,7 @@ export default function App() {
   const [showFinanceChart, setShowFinanceChart] = useState(false);
 
   const hasBlockingLayerForSidebar = Boolean(
-    isStagingTestersOpen || mostradorSheetState || isMembersModalOpen || deleteModalBooking || cancelModalBooking || selectedUser || selectedMatch ||
+    isStagingTestersOpen || mostradorSheetState || isEntitiesViewOpen || isMembersModalOpen || deleteModalBooking || cancelModalBooking || selectedUser || selectedMatch ||
     agendaTicketModalOp || agendaSettleModalTarget || isCreateMatchOpen ||
     isCreateUserOpen || isNotificationsOpen || showReportsModal || showDemandStats ||
     showRetentionStats || showFinanceChart ||
@@ -4783,6 +4785,8 @@ export default function App() {
     setIsNoticeModalOpen(false);
     setIsPayModalOpen(false);
     setIsMembersModalOpen(false);
+    setMostradorSheetState(null);
+    setIsEntitiesViewOpen(false);
     setIsStagingTestersOpen(false);
     setForegroundNotification(null);
     setWelcomeCelebration(null);
@@ -4948,10 +4952,7 @@ export default function App() {
     if (action === 'reports' && canViewOwnerAnalytics) setShowReportsModal(true);
     if (action === 'team' && isOwner) setIsMembersModalOpen(true);
     if (action === 'entities' && !isStaff) {
-      setMostradorSheetState({
-        mode: 'gastos',
-        initialExpenseSubTab: 'entidades',
-      });
+      setIsEntitiesViewOpen(true);
     }
     if (action === 'support') setShowGlobalSupportModal(true);
     if (action === 'personal_info') setShowPersonalInfoModal(true);
@@ -5900,8 +5901,8 @@ export default function App() {
                   complexId={activeComplexId}
                   isDarkMode={isDarkMode}
                   onToggleDarkMode={toggleDarkMode}
-                  onOpenMostradorSheet={(mode, initialExpenseSubTab) =>
-                    setMostradorSheetState({ mode, initialExpenseSubTab })
+                  onOpenMostradorSheet={(mode) =>
+                    setMostradorSheetState({ mode })
                   }
                 />
               )}
@@ -6124,13 +6125,20 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Instancia única global de Mostrador / Gastos / Entidades */}
+      {/* Instancia única global de Mostrador / Gastos */}
       <MostradorBottomSheet
         isOpen={mostradorSheetState !== null}
         mode={mostradorSheetState?.mode || 'mostrador'}
-        initialExpenseSubTab={mostradorSheetState?.initialExpenseSubTab}
         onClose={() => setMostradorSheetState(null)}
         complexId={activeComplexId || ''}
+      />
+
+      {/* Vista independiente de pantalla completa de Entidades */}
+      <EntitiesView
+        isOpen={isEntitiesViewOpen}
+        complexId={activeComplexId || ''}
+        isStaff={isStaff}
+        onClose={() => setIsEntitiesViewOpen(false)}
       />
 
       {/* Modal de Aviso (Plan Jogo / Turnos de Jogo / Fin de Prueba Gratuita — deshabilitado en Staging) */}

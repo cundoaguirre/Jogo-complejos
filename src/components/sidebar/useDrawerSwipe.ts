@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 
-const EDGE_START_PX = 28;
+const MAX_OPEN_START_RATIO = 0.85;
 const SWIPE_LOCK_PX = 8;
 const VERTICAL_BIAS_RATIO = 1.15;
 const OPEN_CLOSE_RATIO = 0.28;
@@ -38,13 +38,32 @@ interface GestureState {
 const isDesktopViewport = () =>
   typeof window !== 'undefined' && window.innerWidth >= DESKTOP_BREAKPOINT_PX;
 
+const isInsideHorizontalScroller = (target: HTMLElement): boolean => {
+  let node: HTMLElement | null = target;
+  while (node && node !== document.body && node !== document.documentElement) {
+    const style = window.getComputedStyle(node);
+    const overflowX = style.overflowX;
+    if (
+      (overflowX === 'auto' || overflowX === 'scroll') &&
+      node.scrollWidth > node.clientWidth + 2
+    ) {
+      return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+};
+
 const isExcludedTarget = (target: EventTarget | null) => {
   if (!(target instanceof HTMLElement)) return false;
-  return Boolean(
+  if (
     target.closest(
-      'input, textarea, select, [contenteditable="true"], [data-no-drawer-swipe="true"]'
+      'input, textarea, select, [role="slider"], [contenteditable="true"], [data-no-drawer-swipe="true"]'
     )
-  );
+  ) {
+    return true;
+  }
+  return isInsideHorizontalScroller(target);
 };
 
 export function useDrawerSwipe({
@@ -121,7 +140,7 @@ export function useDrawerSwipe({
       const touch = event.touches[0];
       let mode: GestureMode = null;
 
-      if (!open && touch.clientX <= EDGE_START_PX) {
+      if (!open && touch.clientX >= 0 && touch.clientX <= window.innerWidth * MAX_OPEN_START_RATIO) {
         mode = 'open';
       } else if (open) {
         mode = 'close';

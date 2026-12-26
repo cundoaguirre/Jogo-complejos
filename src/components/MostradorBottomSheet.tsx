@@ -38,8 +38,7 @@ import {
   User as UserIcon,
   FileText
 } from 'lucide-react';
-import { buildWhatsappUrl, resolveComplexPhoneCountryCode } from '../shared/phone';
-import type { Product, ProductCategory, InventoryMovement, ProductBatch, FinancialPaymentMethod, ExpenseEntity, ExpenseEntityType } from '../types';
+import type { Product, ProductCategory, InventoryMovement, ProductBatch, FinancialPaymentMethod, ExpenseEntity } from '../types';
 import { 
   subscribeToInventoryCategories, 
   saveInventoryCategories, 
@@ -59,12 +58,10 @@ import {
   saveSupplierConceptInFirestore,
   registerMerchandisePurchaseInFirestore,
   subscribeToExpenseEntities,
-  saveExpenseEntityInFirestore,
-  toggleExpenseEntityStatus,
-  deleteExpenseEntityInFirestore,
   subscribeToVenueProfile,
   getCachedVenueProfile
 } from '../lib/firestoreSync';
+import { EntityFormModal } from './entities/EntityFormModal';
 import { playPurchaseSound } from '../lib/posAudio';
 import { cn } from '../lib/utils';
 import {
@@ -81,7 +78,6 @@ interface MostradorBottomSheetProps {
   onClose: () => void;
   complexId: string;
   mode?: 'mostrador' | 'gastos';
-  initialExpenseSubTab?: 'rubros_conceptos' | 'entidades';
 }
 
 export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
@@ -89,7 +85,6 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
   onClose,
   complexId,
   mode = 'mostrador',
-  initialExpenseSubTab = 'rubros_conceptos'
 }) => {
   const { isStaff } = useFirebase();
   const targetId = complexId || '';
@@ -117,13 +112,12 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
     if (isOpen) {
       if (mode === 'gastos') {
         setActiveTab('expenses');
-        setExpenseSubTab(initialExpenseSubTab || 'rubros_conceptos');
       } else {
         setActiveTab('categories');
       }
       setSelectedCategory(null);
     }
-  }, [isOpen, mode, initialExpenseSubTab]);
+  }, [isOpen, mode]);
   // Selected category context when navigating into a specific category
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
 
@@ -157,38 +151,13 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
   const [editingExpenseItem, setEditingExpenseItem] = useState<{ id?: string; name: string; categoryId: string; price: number | ''; status?: 'activo' | 'inactivo' } | null>(null);
   const [expenseCatFilter, setExpenseCatFilter] = useState<'all' | 'active'>('active');
 
-  // Rediseño Gastos: 3 Dimensiones (Rubros y conceptos | Entidad)
-  const [expenseSubTab, setExpenseSubTab] = useState<'rubros_conceptos' | 'entidades'>('rubros_conceptos');
+  // Gastos: Rubros y conceptos (Entidades se gestiona en EntitiesView; aquí solo se lee para compras de mercadería)
   const [expenseEntities, setExpenseEntities] = useState<ExpenseEntity[]>([]);
   const [selectedRubroPill, setSelectedRubroPill] = useState<string>('total');
   const [expenseSearchQuery, setExpenseSearchQuery] = useState('');
-  const [entitySearchQuery, setEntitySearchQuery] = useState('');
 
-  // Entity Modal state
+  // Quick-create entity modal state (reutilizado en Compras de mercadería)
   const [isEntityModalOpen, setIsEntityModalOpen] = useState(false);
-  const [entityModalMode, setEntityModalMode] = useState<'create' | 'edit'>('create');
-  const [entityForm, setEntityForm] = useState<{
-    id?: string;
-    name: string;
-    type: ExpenseEntityType;
-    location: string;
-    cuit: string;
-    phone: string;
-    email: string;
-    notes: string;
-    status: 'activo' | 'inactivo';
-  }>({
-    name: '',
-    type: 'Empresa',
-    location: '',
-    cuit: '',
-    phone: '',
-    email: '',
-    notes: '',
-    status: 'activo'
-  });
-  const [entityFormError, setEntityFormError] = useState<string | null>(null);
-  const [isSavingEntity, setIsSavingEntity] = useState(false);
 
   // Concept Modal state
   const [isConceptModalOpen, setIsConceptModalOpen] = useState(false);
@@ -604,19 +573,6 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
   };
 
   const handleOpenAddEntityFromPurchase = () => {
-    setEntityForm({
-      id: undefined,
-      name: purchaseEntitySearch.trim(),
-      type: 'Empresa',
-      location: '',
-      cuit: '',
-      phone: '',
-      email: '',
-      notes: '',
-      status: 'activo'
-    });
-    setEntityFormError(null);
-    setEntityModalMode('create');
     setIsEntityModalOpen(true);
   };
 
@@ -1356,31 +1312,6 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
     }
   };
 
-  // Helper for WhatsApp links
-  const getWhatsAppUrl = (phone?: string) => {
-    const complexCountryCode = resolveComplexPhoneCountryCode(
-      venueProfile || (targetId ? getCachedVenueProfile(targetId) : null)
-    );
-    return buildWhatsappUrl(phone, { countryCode: complexCountryCode }) ?? '#';
-  };
-
-  // Helper for Entity Type badge classes
-  const getEntityTypeBadgeClass = (type?: ExpenseEntityType | string) => {
-    switch (type) {
-      case 'Empresa':
-        return 'bg-[#062EFC] text-white';
-      case 'Sector Público':
-        return 'bg-[#eab308] text-slate-900';
-      case 'Persona':
-        return 'bg-[#e2e8f0] text-slate-700 dark:bg-slate-700 dark:text-slate-200';
-      case 'ONG':
-        return 'bg-[#9333ea] text-white';
-      case 'Otro':
-      default:
-        return 'bg-[#ef4444] text-white';
-    }
-  };
-
   // Concept Handlers
   const handleOpenCreateConcept = () => {
     const firstCat = expenseCategories.find(c => c.status !== 'inactivo')?.name || expenseCategories[0]?.name || 'Servicios';
@@ -1435,83 +1366,6 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
       setConceptFormError(err.message || 'Error al guardar concepto');
     } finally {
       setIsSavingConcept(false);
-    }
-  };
-
-  // Entity Handlers
-  const handleOpenCreateEntity = () => {
-    setEntityForm({
-      name: '',
-      type: 'Empresa',
-      location: '',
-      cuit: '',
-      phone: '',
-      email: '',
-      notes: '',
-      status: 'activo'
-    });
-    setEntityModalMode('create');
-    setEntityFormError(null);
-    setIsEntityModalOpen(true);
-  };
-
-  const handleOpenEditEntity = (entity: ExpenseEntity) => {
-    setEntityForm({
-      id: entity.id,
-      name: entity.name,
-      type: entity.type,
-      location: entity.location || '',
-      cuit: entity.cuit || '',
-      phone: entity.phone || '',
-      email: entity.email || '',
-      notes: entity.notes || '',
-      status: entity.status || 'activo'
-    });
-    setEntityModalMode('edit');
-    setEntityFormError(null);
-    setIsEntityModalOpen(true);
-  };
-
-  const handleSaveEntityForm = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!entityForm.name.trim()) {
-      setEntityFormError('El nombre de la entidad es obligatorio.');
-      return;
-    }
-    setIsSavingEntity(true);
-    setEntityFormError(null);
-    try {
-      const savedEntity = await saveExpenseEntityInFirestore(targetId, {
-        id: entityForm.id,
-        name: entityForm.name.trim(),
-        type: entityForm.type,
-        location: entityForm.location.trim() || undefined,
-        cuit: entityForm.cuit.trim() || undefined,
-        phone: entityForm.phone.trim() || undefined,
-        email: entityForm.email.trim() || undefined,
-        notes: entityForm.notes.trim() || undefined,
-        status: entityForm.status
-      });
-      setIsEntityModalOpen(false);
-      showToast(entityForm.id ? 'Entidad actualizada' : 'Entidad creada exitosamente');
-      if (isProductModalOpen && editProductSubTab === 'compras') {
-        setSelectedPurchaseEntity(savedEntity);
-        setPurchaseEntitySearch(savedEntity.name);
-      }
-    } catch (err: any) {
-      setEntityFormError(err.message || 'Error al guardar la entidad');
-    } finally {
-      setIsSavingEntity(false);
-    }
-  };
-
-  const handleDeleteEntity = async (entityId: string) => {
-    try {
-      await deleteExpenseEntityInFirestore(entityId);
-      setIsEntityModalOpen(false);
-      showToast('Entidad eliminada');
-    } catch (err: any) {
-      setEntityFormError(err.message || 'Error al eliminar entidad');
     }
   };
 
@@ -1589,21 +1443,6 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
     return list;
   }, [catalogExpenseConcepts, selectedRubroPill, expenseSearchQuery]);
 
-  const filteredEntities = useMemo(() => {
-    let list = expenseEntities;
-    if (entitySearchQuery.trim()) {
-      const q = entitySearchQuery.toLowerCase().trim();
-      list = list.filter(e =>
-        e.name.toLowerCase().includes(q) ||
-        (e.phone || '').toLowerCase().includes(q) ||
-        (e.email || '').toLowerCase().includes(q) ||
-        (e.cuit || '').toLowerCase().includes(q) ||
-        (e.type || '').toLowerCase().includes(q)
-      );
-    }
-    return list;
-  }, [expenseEntities, entitySearchQuery]);
-
   if (!isOpen) return null;
 
   return (
@@ -1649,33 +1488,10 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 
           {/* Top Bar: Navigation & Title */}
           {mode === 'gastos' ? (
-            <div className="px-5 pt-1 pb-3 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setExpenseSubTab('rubros_conceptos')}
-                  className={cn(
-                    "text-sm font-bold transition-all cursor-pointer rounded-2xl",
-                    expenseSubTab === 'rubros_conceptos'
-                      ? "bg-[#e2e8f0] dark:bg-slate-700 text-slate-800 dark:text-white px-4 py-2"
-                      : "text-slate-400 hover:text-slate-600 dark:text-slate-400 px-3 py-2"
-                  )}
-                >
-                  Rubros y conceptos
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setExpenseSubTab('entidades')}
-                  className={cn(
-                    "text-sm font-bold transition-all cursor-pointer rounded-2xl",
-                    expenseSubTab === 'entidades'
-                      ? "bg-[#e2e8f0] dark:bg-slate-700 text-slate-800 dark:text-white px-4 py-2"
-                      : "text-slate-400 hover:text-slate-600 dark:text-slate-400 px-3 py-2"
-                  )}
-                >
-                  Entidad
-                </button>
-              </div>
+            <div className="px-5 pt-1 pb-3 flex items-center justify-between border-b border-slate-100 dark:border-slate-800">
+              <h2 className="text-base font-bold text-slate-800 dark:text-white tracking-tight">
+                Rubros y conceptos
+              </h2>
 
               <button
                 type="button"
@@ -1964,12 +1780,11 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
               </>
             )}
 
-            {/* 3. Vista "Gastos" (Configurar Rubros y Conceptos de Gastos / Entidades) */}
+            {/* 3. Vista "Gastos" (Configurar Rubros y Conceptos de Gastos) */}
             {(mode === 'gastos' || activeTab === 'expenses') && (
               <div className="pb-20 select-none">
-                {expenseSubTab === 'rubros_conceptos' ? (
-                  /* VISTA 1: RUBROS Y CONCEPTOS */
-                  <div>
+                {/* RUBROS Y CONCEPTOS */}
+                <div>
                     {/* Search bar */}
                     <div className="relative mb-5">
                       <Search size={18} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
@@ -2091,115 +1906,6 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                       )}
                     </div>
                   </div>
-                ) : (
-                  /* VISTA 2: ENTIDAD (TABLA) */
-                  <div>
-                    {/* Search bar */}
-                    <div className="relative mb-5">
-                      <Search size={18} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
-                      <input
-                        type="text"
-                        value={entitySearchQuery}
-                        onChange={(e) => setEntitySearchQuery(e.target.value)}
-                        placeholder="Buscar entidad, teléfono o correo"
-                        className="w-full pl-11 pr-4 py-3 rounded-full border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 shadow-xs"
-                      />
-                      {entitySearchQuery && (
-                        <button
-                          type="button"
-                          onClick={() => setEntitySearchQuery('')}
-                          className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                        >
-                          <X size={16} />
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Table Container Card */}
-                    <div className="bg-white dark:bg-slate-800 rounded-3xl border border-slate-200/90 dark:border-slate-700/80 overflow-hidden shadow-xs">
-                      {/* Table Header */}
-                      <div className="flex items-center px-4 py-2.5 border-b border-slate-100 dark:border-slate-700/60 text-xs text-slate-500 dark:text-slate-400 font-medium">
-                        <div className="w-[32%] shrink-0 pr-1">Nombre / Contacto</div>
-                        <div className="w-[28%] shrink-0 pr-1">Correo</div>
-                        <div className="w-[20%] shrink-0 text-center">Tipo</div>
-                        <div className="w-[20%] shrink-0 text-right">CUIT</div>
-                      </div>
-
-                      {/* Table Rows */}
-                      {filteredEntities.length === 0 ? (
-                        <div className="py-12 text-center text-slate-400 text-xs">
-                          No hay entidades registradas. Creá una tocando el botón inferior.
-                        </div>
-                      ) : (
-                        <div className="divide-y divide-slate-100 dark:divide-slate-700/50">
-                          {filteredEntities.map((entity, eIdx) => {
-                            const phoneClean = (entity.phone || '').trim();
-                            const waUrl = getWhatsAppUrl(phoneClean);
-
-                            return (
-                              <div
-                                key={`entity-row-${entity.id || eIdx}-${eIdx}`}
-                                onClick={() => handleOpenEditEntity(entity)}
-                                className="flex items-center px-4 py-3 hover:bg-slate-50/80 dark:hover:bg-slate-750 transition cursor-pointer text-xs"
-                              >
-                                {/* Nombre / Contacto (32%) */}
-                                <div className="w-[32%] shrink-0 pr-1 min-w-0">
-                                  <h5 className="font-bold text-slate-900 dark:text-white truncate">
-                                    {entity.name}
-                                  </h5>
-                                  {phoneClean ? (
-                                    waUrl !== '#' ? (
-                                      <a
-                                        href={waUrl}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        onClick={(e) => e.stopPropagation()}
-                                        className="text-[#129D44] font-semibold hover:underline truncate block"
-                                        title="Abrir WhatsApp"
-                                      >
-                                        {phoneClean}
-                                      </a>
-                                    ) : (
-                                      <span className="text-slate-600 dark:text-slate-300 font-semibold truncate block">
-                                        {phoneClean}
-                                      </span>
-                                    )
-                                  ) : (
-                                    <span className="text-slate-400">—</span>
-                                  )}
-                                </div>
-
-                                {/* Correo (28%) */}
-                                <div className="w-[28%] shrink-0 pr-1 text-slate-600 dark:text-slate-300 truncate">
-                                  {entity.email ? (
-                                    <span title={entity.email} className="truncate block">{entity.email}</span>
-                                  ) : (
-                                    <span className="text-slate-400">—</span>
-                                  )}
-                                </div>
-
-                                {/* Tipo Badge (20%) */}
-                                <div className="w-[20%] shrink-0 flex justify-center">
-                                  <span className={cn(
-                                    "px-2.5 py-0.5 rounded-full text-[11px] font-bold truncate max-w-[100px] text-center",
-                                    getEntityTypeBadgeClass(entity.type)
-                                  )}>
-                                    {entity.type}
-                                  </span>
-                                </div>
-
-                                {/* CUIT (20%) */}
-                                <div className="w-[20%] shrink-0 text-right font-mono text-slate-600 dark:text-slate-400 truncate">
-                                  {entity.cuit ? entity.cuit : <span className="text-slate-400">—</span>}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
               </div>
             )}
           </div>
@@ -2207,33 +1913,19 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
           {/* Floating Action Button (FAB): Bottom Right Corner */}
           {mode === 'gastos' || activeTab === 'expenses' ? (
             <div className="absolute right-5 bottom-5 z-20">
-              {expenseSubTab === 'rubros_conceptos' ? (
-                <button
-                  type="button"
-                  onClick={handleOpenCreateConcept}
-                  className="w-14 h-14 rounded-2xl bg-[#129D44] hover:bg-[#099609] active:scale-95 text-white shadow-xl shadow-green-950/20 flex items-center justify-center cursor-pointer transition-transform"
-                  title="Nuevo concepto de gasto"
-                >
-                  <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                    <rect x="3" y="3" width="7" height="7" rx="1.5" fill="currentColor" stroke="none" />
-                    <rect x="14" y="3" width="7" height="7" rx="1.5" fill="currentColor" stroke="none" />
-                    <rect x="3" y="14" width="7" height="7" rx="1.5" fill="currentColor" stroke="none" />
-                    <path d="M14 17.5h7M17.5 14v7" stroke="currentColor" strokeWidth="2.5" />
-                  </svg>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleOpenCreateEntity}
-                  className="w-14 h-14 rounded-2xl bg-[#129D44] hover:bg-[#099609] active:scale-95 text-white shadow-xl shadow-green-950/20 flex items-center justify-center cursor-pointer transition-transform"
-                  title="Nueva entidad"
-                >
-                  <div className="relative flex items-center justify-center">
-                    <Building2 size={24} className="text-white" strokeWidth={2.3} />
-                    <span className="absolute -bottom-1 -right-1 text-white font-black text-xs leading-none">+</span>
-                  </div>
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleOpenCreateConcept}
+                className="w-14 h-14 rounded-2xl bg-[#129D44] hover:bg-[#099609] active:scale-95 text-white shadow-xl shadow-green-950/20 flex items-center justify-center cursor-pointer transition-transform"
+                title="Nuevo concepto de gasto"
+              >
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="3" width="7" height="7" rx="1.5" fill="currentColor" stroke="none" />
+                  <rect x="14" y="3" width="7" height="7" rx="1.5" fill="currentColor" stroke="none" />
+                  <rect x="3" y="14" width="7" height="7" rx="1.5" fill="currentColor" stroke="none" />
+                  <path d="M14 17.5h7M17.5 14v7" stroke="currentColor" strokeWidth="2.5" />
+                </svg>
+              </button>
             </div>
           ) : !(mode === 'mostrador' && isStaff) ? (
             <div className="absolute right-5 bottom-5 z-20">
@@ -3848,228 +3540,21 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
             </div>
           )}
         </AnimatePresence>
-        {/* ========================================================= */}
-        {/* MODAL 1: NUEVA / EDITAR ENTIDAD                           */}
-        {/* ========================================================= */}
-        <AnimatePresence>
-          {isEntityModalOpen && (
-            <div className="fixed inset-0 z-[80] flex items-center justify-center p-3 sm:p-4">
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                onClick={() => setIsEntityModalOpen(false)}
-                className="fixed inset-0 bg-black/60 backdrop-blur-xs"
-              />
-              <motion.div
-                initial={{ opacity: 0, scale: 0.95 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.95 }}
-                onClick={(e) => e.stopPropagation()}
-                className="relative max-w-md w-full p-4 rounded-3xl space-y-2.5 bg-white dark:bg-slate-900 shadow-2xl border border-slate-200 dark:border-slate-800 z-10"
-              >
-                {/* 1. Cabecera compacta */}
-                <div className="flex items-center justify-between pb-1.5 border-b border-slate-100 dark:border-slate-800">
-                  <h3 className="text-sm font-bold text-slate-800 dark:text-white">
-                    {entityModalMode === 'create' ? 'Nueva entidad' : 'Editar entidad'}
-                  </h3>
-                  <div className="flex items-center gap-1.5">
-                    {entityModalMode === 'edit' && entityForm.id && (
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteEntity(entityForm.id!)}
-                        className="p-1.5 text-slate-400 hover:text-red-500 dark:hover:text-red-400 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer transition-colors"
-                        title="Eliminar entidad"
-                      >
-                        <Trash2 size={15} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setIsEntityModalOpen(false)}
-                      className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-white rounded-full cursor-pointer"
-                    >
-                      <X size={17} />
-                    </button>
-                  </div>
-                </div>
-
-                {entityFormError && (
-                  <div className="py-1 px-2.5 bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 rounded-xl text-[11px] font-bold flex items-center gap-1.5">
-                    <AlertCircle size={14} className="shrink-0" />
-                    <span className="truncate">{entityFormError}</span>
-                  </div>
-                )}
-
-                <form onSubmit={handleSaveEntityForm} className="space-y-2.5">
-                  {/* Fila 1 — Nombre * (izquierda) y CUIT / CUIL (derecha) */}
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-0.5 block">
-                        Nombre *
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        placeholder="Ej. EDENOR"
-                        value={entityForm.name}
-                        onChange={(e) => setEntityForm({ ...entityForm, name: e.target.value })}
-                        className="w-full h-8.5 px-2.5 py-1 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-0.5 block">
-                        CUIT / CUIL
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="30-00000000-0"
-                        value={entityForm.cuit}
-                        onChange={(e) => setEntityForm({ ...entityForm, cuit: e.target.value })}
-                        className="w-full h-8.5 px-2.5 py-1 text-xs font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Fila 2 — Dirección ocupando todo el ancho */}
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-0.5 block">
-                      Dirección / Ubicación
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="Calle, número, localidad..."
-                      value={entityForm.location}
-                      onChange={(e) => setEntityForm({ ...entityForm, location: e.target.value })}
-                      className="w-full h-8.5 px-2.5 py-1 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white outline-none focus:border-emerald-500"
-                    />
-                  </div>
-
-                  {/* Fila 3 — Teléfono (izquierda) y Correo (derecha) */}
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-0.5 block">
-                        Teléfono
-                      </label>
-                      <input
-                        type="tel"
-                        placeholder="11 2345-6789"
-                        value={entityForm.phone}
-                        onChange={(e) => setEntityForm({ ...entityForm, phone: e.target.value })}
-                        className="w-full h-8.5 px-2.5 py-1 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-0.5 block">
-                        Correo
-                      </label>
-                      <input
-                        type="email"
-                        placeholder="correo@entidad.com"
-                        value={entityForm.email}
-                        onChange={(e) => setEntityForm({ ...entityForm, email: e.target.value })}
-                        className="w-full h-8.5 px-2.5 py-1 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Fila 4 — Tipo * con los 5 tipos en UNA SOLA LÍNEA horizontal */}
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-0.5 block">
-                      Tipo de entidad *
-                    </label>
-                    <div className="grid grid-cols-5 gap-1">
-                      {([
-                        { type: 'Empresa', label: 'Empresa', activeClass: 'bg-[#062EFC] text-white shadow-2xs' },
-                        { type: 'Sector Público', label: 'S. Público', activeClass: 'bg-[#eab308] text-slate-900 shadow-2xs' },
-                        { type: 'Persona', label: 'Persona', activeClass: 'bg-[#cbd5e1] text-slate-800 shadow-2xs' },
-                        { type: 'ONG', label: 'ONG', activeClass: 'bg-[#9333ea] text-white shadow-2xs' },
-                        { type: 'Otro', label: 'Otro', activeClass: 'bg-[#ef4444] text-white shadow-2xs' }
-                      ] as { type: ExpenseEntityType; label: string; activeClass: string }[]).map((t) => {
-                        const isSelected = entityForm.type === t.type;
-                        return (
-                          <button
-                            key={`compact-entity-type-${t.type}`}
-                            type="button"
-                            onClick={() => setEntityForm({ ...entityForm, type: t.type })}
-                            className={cn(
-                              "py-1.5 px-1 rounded-lg text-[10px] sm:text-[11px] font-bold text-center truncate whitespace-nowrap transition-all cursor-pointer",
-                              isSelected
-                                ? t.activeClass
-                                : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
-                            )}
-                          >
-                            {t.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Fila 5 — Observaciones (compacto en 1 línea) */}
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-0.5 block">
-                      Observaciones
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="Notas u observaciones opcionales..."
-                      value={entityForm.notes}
-                      onChange={(e) => setEntityForm({ ...entityForm, notes: e.target.value })}
-                      className="w-full h-8.5 px-2.5 py-1 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white outline-none focus:border-emerald-500"
-                    />
-                  </div>
-
-                  {/* Fila 6 — Botón Activo / Inactivo */}
-                  <div className="grid grid-cols-2 gap-1.5 p-0.5 bg-slate-100 dark:bg-slate-800 rounded-xl h-8 items-center">
-                    <button
-                      type="button"
-                      onClick={() => setEntityForm({ ...entityForm, status: 'activo' })}
-                      className={cn(
-                        "h-7 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center justify-center",
-                        entityForm.status === 'activo'
-                          ? "bg-white dark:bg-slate-900 text-[#129D44] shadow-2xs"
-                          : "text-slate-500 hover:text-slate-800 dark:text-slate-400"
-                      )}
-                    >
-                      Activo
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEntityForm({ ...entityForm, status: 'inactivo' })}
-                      className={cn(
-                        "h-7 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center justify-center",
-                        entityForm.status === 'inactivo'
-                          ? "bg-white dark:bg-slate-900 text-red-500 shadow-2xs"
-                          : "text-slate-500 hover:text-slate-800 dark:text-slate-400"
-                      )}
-                    >
-                      Inactivo
-                    </button>
-                  </div>
-
-                  {/* Fila 7 — Botones Cancelar y Guardar */}
-                  <div className="flex items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => setIsEntityModalOpen(false)}
-                      className="h-9 flex-1 rounded-xl text-xs font-bold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={isSavingEntity}
-                      className="h-9 flex-1 rounded-xl text-xs font-bold bg-[#129D44] hover:bg-[#099609] active:scale-95 text-white shadow-xs transition-all cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
-                    >
-                      {isSavingEntity ? 'Guardando...' : (entityModalMode === 'create' ? 'Crear Entidad' : 'Guardar Cambios')}
-                    </button>
-                  </div>
-                </form>
-              </motion.div>
-            </div>
-          )}
-        </AnimatePresence>
+        {/* Modal compartido de alta rápida de entidad para Compras de mercadería */}
+        <EntityFormModal
+          isOpen={isEntityModalOpen}
+          complexId={targetId}
+          mode="create"
+          initialName={purchaseEntitySearch.trim()}
+          onClose={() => setIsEntityModalOpen(false)}
+          onSaved={(savedEntity) => {
+            showToast('Entidad creada exitosamente');
+            if (isProductModalOpen && editProductSubTab === 'compras') {
+              setSelectedPurchaseEntity(savedEntity);
+              setPurchaseEntitySearch(savedEntity.name);
+            }
+          }}
+        />
 
         {/* ========================================================= */}
         {/* MODAL 2: NUEVO / EDITAR CONCEPTO DE GASTO                  */}

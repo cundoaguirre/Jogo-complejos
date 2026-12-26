@@ -88,9 +88,9 @@ export const SidebarNavSection: React.FC<SidebarNavSectionProps> = ({
                     aria-hidden="true"
                   >
                     <Icon
-                      size={17}
-                      strokeWidth={item.filledIcon ? 1.8 : 2.6}
-                      fill={item.filledIcon ? 'currentColor' : 'none'}
+                      size={18}
+                      strokeWidth={1.85}
+                      fill="none"
                     />
                   </span>
                   <span className="text-[12px] font-bold text-[#535353] dark:text-slate-200 leading-tight truncate">

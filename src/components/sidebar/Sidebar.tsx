@@ -128,7 +128,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const handleSelectAction = (actionId: SidebarActionId) => {
     onAction(actionId);
-    onClose();
   };
 
   const handleConfirmLogout = async () => {

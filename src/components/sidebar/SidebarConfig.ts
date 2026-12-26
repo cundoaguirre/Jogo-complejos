@@ -1,5 +1,5 @@
 import type { LucideIcon } from 'lucide-react';
-import { BarChart3, Briefcase, FileText, RefreshCw, Users } from 'lucide-react';
+import { BarChart3, Briefcase, FileDown, RefreshCw, Users } from 'lucide-react';
 
 export type SidebarSectionId = 'finance' | 'agenda' | 'users' | 'organization';
 
@@ -15,7 +15,6 @@ export interface SidebarNavOptionDef {
   id: SidebarActionId;
   label: string;
   icon: LucideIcon;
-  filledIcon?: boolean;
   ownerOnly?: boolean;
   ownerOrStagingAdminOnly?: boolean;
   hiddenForStaff?: boolean;
@@ -43,14 +42,12 @@ export const SIDEBAR_NAV_SECTIONS: SidebarNavSectionDef[] = [
         id: 'chart',
         label: 'Gráfico Financiero',
         icon: BarChart3,
-        filledIcon: false,
         ownerOrStagingAdminOnly: true,
       },
       {
         id: 'reports',
         label: 'Descargar Resúmenes',
-        icon: FileText,
-        filledIcon: true,
+        icon: FileDown,
         ownerOrStagingAdminOnly: true,
       },
     ],
@@ -63,7 +60,6 @@ export const SIDEBAR_NAV_SECTIONS: SidebarNavSectionDef[] = [
         id: 'demand',
         label: 'Análisis de demanda',
         icon: BarChart3,
-        filledIcon: false,
         ownerOrStagingAdminOnly: true,
       },
     ],
@@ -76,7 +72,6 @@ export const SIDEBAR_NAV_SECTIONS: SidebarNavSectionDef[] = [
         id: 'retention',
         label: 'Retención',
         icon: RefreshCw,
-        filledIcon: false,
         ownerOrStagingAdminOnly: true,
       },
     ],
@@ -89,14 +84,12 @@ export const SIDEBAR_NAV_SECTIONS: SidebarNavSectionDef[] = [
         id: 'team',
         label: 'Equipo',
         icon: Users,
-        filledIcon: true,
         ownerOnly: true,
       },
       {
         id: 'entities',
         label: 'Entidades',
         icon: Briefcase,
-        filledIcon: true,
         hiddenForStaff: true,
       },
     ],
