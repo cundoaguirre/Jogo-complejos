@@ -24,7 +24,7 @@ export const AgendaViewSelector: React.FC<AgendaViewSelectorProps> = ({
           className={cn(
             'transition-colors cursor-pointer pb-1.5 border-b-[2.5px] whitespace-nowrap text-[14px] md:text-base leading-snug',
             viewMode === 'calendar'
-              ? 'font-bold text-black dark:text-white border-black dark:border-white'
+              ? 'font-bold text-[#535353] dark:text-white border-[#535353] dark:border-white'
               : 'font-normal text-[#999494] hover:text-[#535353] dark:text-slate-400 border-transparent'
           )}
         >
@@ -36,7 +36,7 @@ export const AgendaViewSelector: React.FC<AgendaViewSelectorProps> = ({
           className={cn(
             'transition-colors cursor-pointer pb-1.5 border-b-[2.5px] whitespace-nowrap text-[14px] md:text-base leading-snug',
             viewMode === 'list'
-              ? 'font-bold text-black dark:text-white border-black dark:border-white'
+              ? 'font-bold text-[#535353] dark:text-white border-[#535353] dark:border-white'
               : 'font-normal text-[#999494] hover:text-[#535353] dark:text-slate-400 border-transparent'
           )}
         >

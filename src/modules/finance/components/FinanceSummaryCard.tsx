@@ -155,7 +155,7 @@ export const FinanceSummaryCard: React.FC<FinanceSummaryCardProps> = ({
                 Caja
               </div>
 
-              <div className="mt-2 text-[17px] sm:text-xl md:text-2xl font-bold text-black dark:text-white leading-none tabular-nums tracking-[-0.02em] truncate">
+              <div className="mt-2 text-[17px] sm:text-xl md:text-2xl font-bold text-[#535353] dark:text-white leading-none tabular-nums tracking-[-0.02em] truncate">
                 {formatMoneyDisplay(financialSummary.cashAvailable, isAmountsHidden)}
               </div>
 
