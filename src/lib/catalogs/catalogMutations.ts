@@ -192,7 +192,7 @@ export async function saveCourtWithAdapter(
     id: courtId,
     name: (court.name || 'Cancha').trim(),
     sport: court.sport || court.type || 'fútbol 5',
-    type: court.sport || court.type || 'fútbol 5',
+    type: court.type || court.sport || 'fútbol 5',
     surface: court.surface || 'sintético',
     price: Number(resolvedHourPrice || 0),
     price_per_hour: Number(resolvedHourPrice || 0),

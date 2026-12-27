@@ -161,7 +161,8 @@ import {
   validateComplexSchedule,
   type TemporalContext,
 } from './shared/temporal';
-import { CourtEditModal } from './components/CourtEditModal';
+import { CourtEditModal } from './components/courts/CourtEditModal';
+import { formatCourtSportBadge, getSportColor } from './lib/courts/sportsConfig';
 
 // --- Components ---
 
@@ -3403,24 +3404,6 @@ const ProfileView = ({
   const [isSaving, setIsSaving] = useState(false);
   const [courtMenuOpen, setCourtMenuOpen] = useState(false);
 
-  // Formato del badge de deporte para las píldoras de canchas
-  const formatCourtSportBadge = (court: Court) => {
-    const typeStr = (court.type || (court as any).sport || 'Fútbol 5').toLowerCase();
-    if (typeStr.includes('fútbol') || typeStr.includes('futbol')) {
-      const numMatch = typeStr.match(/\d+/);
-      return numMatch ? `Fut ${numMatch[0]}` : 'Fut 5';
-    }
-    if (typeStr.includes('pádel') || typeStr.includes('padel')) return 'Pádel';
-    if (typeStr.includes('tenis')) return 'Tenis';
-    if (typeStr.includes('vóley') || typeStr.includes('voley')) return 'Vóley';
-    if (typeStr.includes('básquet') || typeStr.includes('basquet')) return 'Básquet';
-    if (typeStr.includes('squash')) return 'Squash';
-    if (typeStr.includes('pickleball')) return 'Pickleball';
-    if (typeStr.includes('hockey')) return 'Hockey';
-    if (typeStr.includes('handball')) return 'Handball';
-    return court.type || 'Fut 5';
-  };
-
   const handleSaveProfile = async () => {
     if (editSection === 'hours') {
       const validation = validateComplexSchedule({
@@ -3501,54 +3484,29 @@ const ProfileView = ({
     setEditSection(null);
   };
 
-  const handleSaveCourt = async (court: any) => {
+  const handleSaveCourt = async (courtPayload: Partial<Court>) => {
     setIsSaving(true);
     try {
-      const cleanedPricesByDuration = sanitizePricesByDuration(court.pricesByDuration);
-      const parsedPrice = cleanedPricesByDuration
-        ? cleanedPricesByDuration[60] ??
-          getCourtPriceForDuration(
-            {
-              defaultDurationMinutes: Number(court.defaultDurationMinutes) || 60,
-              pricesByDuration: cleanedPricesByDuration,
-            },
-            60
-          )
-        : getCourtPriceForDuration(court, 60);
-
-      const courtPayload = {
-        ...court,
-        id: court.id ? String(court.id) : `c_${Date.now()}`,
-        name: (court.name || 'Cancha').trim(),
-        sport: court.sport || court.type || 'Fútbol',
-        type: court.sport === 'Fútbol' ? (court.type || 'fútbol 5') : (court.sport || court.type || 'fútbol 5'),
-        surface: court.surface || 'sintético',
-        price: parsedPrice,
-        price_per_hour: parsedPrice,
-        status: court.status === 'inactiva' ? 'inactiva' : 'activa',
-        is_roofed: Boolean(court.is_roofed),
-        blockedCourts: court.blockedCourts || [],
-        defaultDurationMinutes: Number(court.defaultDurationMinutes) || 60,
-        ...(cleanedPricesByDuration ? { pricesByDuration: cleanedPricesByDuration } : { pricesByDuration: undefined }),
-      };
       await saveCourtInFirestore(complexId, courtPayload);
+      setEditingCourt(null);
+      setEditSection(null);
     } catch (e) {
       console.warn('Error saving court to Firestore:', e);
+      throw e;
+    } finally {
+      setIsSaving(false);
     }
-    
-    setIsSaving(false);
-    setEditingCourt(null);
-    setEditSection(null);
   };
 
   const handleDeleteCourt = async (id: number | string) => {
     try {
       await deleteCourtInFirestore(id, complexId);
+      setEditingCourt(null);
+      setEditSection(null);
     } catch (e) {
       console.warn('Error deleting court in Firestore:', e);
+      throw e;
     }
-    setEditingCourt(null);
-    setEditSection(null);
   };
 
   return (
@@ -3659,18 +3617,7 @@ const ProfileView = ({
               <button
                 type="button"
                 onClick={() => {
-                  setEditingCourt({
-                    name: '',
-                    type: 'fútbol 5',
-                    sport: 'Fútbol',
-                    surface: 'sintético',
-                    price: '',
-                    price_per_hour: '',
-                    is_roofed: false,
-                    status: 'activa',
-                    blockedCourts: [],
-                    pricesByDuration: {},
-                  } as any);
+                  setEditingCourt(null);
                   setEditSection('court');
                 }}
                 className="text-xs sm:text-sm font-bold text-[#129D44] hover:text-emerald-700 transition-colors cursor-pointer mt-0.5"
@@ -3692,15 +3639,7 @@ const ProfileView = ({
               <div
                 key={`profile-court-pill-${court.id || cIdx}-${cIdx}`}
                 onClick={!isStaff ? () => {
-                  setEditingCourt({
-                    ...court,
-                    sport: (court as any).sport || (court.type?.toLowerCase().includes('fútbol') ? 'Fútbol' : court.type) || 'Fútbol',
-                    type: court.type || 'fútbol 5',
-                    price: (court as any).price !== undefined && (court as any).price !== null ? (court as any).price : (court.price_per_hour ?? ''),
-                    price_per_hour: court.price_per_hour !== undefined && court.price_per_hour !== null ? court.price_per_hour : ((court as any).price ?? ''),
-                    blockedCourts: (court as any).blockedCourts || [],
-                    pricesByDuration: (court as any).pricesByDuration,
-                  });
+                  setEditingCourt(court);
                   setEditSection('court');
                 } : undefined}
                 className={cn(
@@ -3735,7 +3674,10 @@ const ProfileView = ({
                   <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
                     ${priceNum.toLocaleString('es-AR')}<span className="font-normal text-slate-700 dark:text-slate-300">h</span>
                   </span>
-                  <span className="px-2.5 py-0.5 rounded-full bg-[#129D44] text-white text-[10px] font-bold text-center mt-0.5">
+                  <span
+                    style={{ backgroundColor: getSportColor(court.sport || court.type) }}
+                    className="px-2.5 py-0.5 rounded-full text-white text-[10px] font-bold text-center mt-0.5"
+                  >
                     {sportBadgeText}
                   </span>
                 </div>
@@ -4072,15 +4014,17 @@ const ProfileView = ({
       )}
 
       {/* Edit Court Modal */}
-      {editSection === 'court' && editingCourt && !isStaff && (
+      {editSection === 'court' && !isStaff && (
         <CourtEditModal
           editingCourt={editingCourt}
           courts={courts}
           isSaving={isSaving}
-          onChange={setEditingCourt}
           onSave={handleSaveCourt}
           onDelete={handleDeleteCourt}
-          onClose={() => setEditSection(null)}
+          onClose={() => {
+            setEditingCourt(null);
+            setEditSection(null);
+          }}
         />
       )}
     </div>
