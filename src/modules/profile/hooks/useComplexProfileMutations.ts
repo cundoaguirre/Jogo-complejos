@@ -69,6 +69,13 @@ export function useComplexProfileMutations({
 
   const saveInfo = useCallback(
     async (draft: ComplexInfoDraft, meta: SaveInfoMeta): Promise<SaveProfileResult> => {
+      const cleanName = String(draft.name || '').trim();
+      if (!cleanName) {
+        const message = 'Ingresá el nombre del complejo.';
+        setInfoSaveError(message);
+        return { ok: false, error: message };
+      }
+
       const cleanPhone = String(draft.phone || '').trim();
       const phoneEdited = cleanPhone !== meta.initialPhone;
 

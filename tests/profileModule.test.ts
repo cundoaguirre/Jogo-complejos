@@ -22,13 +22,17 @@ import { ProfileInfoEditModal } from '../src/modules/profile/components/ProfileI
 import { ProfileHoursEditModal } from '../src/modules/profile/components/ProfileHoursEditModal';
 import {
   PROFILE_DESCRIPTION_MAX_LENGTH,
+  areProfileInfoDraftsEqual,
   deriveIsScheduleOpenNow,
   extractUniqueComplexSports,
   formatComplexLocationLine,
   formatCourtDurationLabel,
   getCourtDefaultPriceDisplay,
+  normalizeProfileInfoForCompare,
   resolveCourtSport,
 } from '../src/modules/profile/utils/profileDerivations';
+import { useSheetDragDismiss } from '../src/components/courts/useSheetDragDismiss';
+import { saveVenueProfileWithAdapter, type CatalogMutationAdapter } from '../src/lib/catalogs';
 import { DEFAULT_WEEKLY_HOURS, type DayScheduleSaaS } from '../src/shared/temporal';
 import type { ComplexProfileState } from '../src/modules/profile/types/profile.types';
 import type { Court } from '../src/types';
@@ -321,9 +325,10 @@ test('3. Restricciones por rol, ubicación real, deporte explícito (no Fut 5), 
   }
 });
 
-test('4. ProfileInfoEditModal: bottom sheet estilo canchas, texto definitivo de foto, ubicación onboarding, sin email/instagram y contador 250', async () => {
+test('4. ProfileInfoEditModal: orden exacto de campos, foto simple, indicador FileText, etiquetas #999494, dirty state real y validación obligatoria de nombre', async () => {
   const { dom, container, root, cleanup } = await setupDom();
   let closeCount = 0;
+  let saveCalls = 0;
   let capturedDraftName = '';
   let capturedCountry = '';
   let capturedProvince = '';
@@ -331,7 +336,9 @@ test('4. ProfileInfoEditModal: bottom sheet estilo canchas, texto definitivo de 
   let capturedAddress = '';
   let capturedInitialDesc = '';
 
-  try {
+  const renderModal = async (
+    overrides: Partial<React.ComponentProps<typeof ProfileInfoEditModal>> = {}
+  ) => {
     await act(async () => {
       root.render(
         React.createElement(ProfileInfoEditModal, {
@@ -343,6 +350,7 @@ test('4. ProfileInfoEditModal: bottom sheet estilo canchas, texto definitivo de 
           onClearPhoneError: () => {},
           onClearErrors: () => {},
           onSave: async (draft, meta) => {
+            saveCalls += 1;
             capturedDraftName = draft.name;
             capturedCountry = draft.country;
             capturedProvince = draft.province;
@@ -354,15 +362,27 @@ test('4. ProfileInfoEditModal: bottom sheet estilo canchas, texto definitivo de 
           onClose: () => {
             closeCount += 1;
           },
+          ...overrides,
         })
       );
     });
+  };
+
+  try {
+    await renderModal();
 
     assert.notEqual(container.querySelector('[data-profile-sheet="true"]'), null);
     assert.equal(
       container.textContent?.includes('La carga de fotos de perfil aún no está disponible.'),
       true
     );
+    // Texto de foto fuera de contenedor editable/badge
+    const photoText = Array.from(container.querySelectorAll('p')).find((p) =>
+      p.textContent?.includes('La carga de fotos de perfil aún no está disponible.')
+    );
+    assert.ok(photoText);
+    assert.equal(photoText.parentElement?.className.includes('bg-[#F4F5F7]'), false);
+
     assert.equal(container.textContent?.includes('Storage'), false);
     assert.equal(container.textContent?.includes('Instagram'), false);
     assert.equal(container.textContent?.includes('Correo electrónico'), false);
@@ -371,29 +391,92 @@ test('4. ProfileInfoEditModal: bottom sheet estilo canchas, texto definitivo de 
     assert.equal(container.textContent?.includes('Ciudad o localidad'), true);
     assert.equal(container.textContent?.includes('Dirección exacta'), true);
     assert.equal(
-      container.textContent?.includes(`${sampleProfile.description.length} / ${PROFILE_DESCRIPTION_MAX_LENGTH}`),
+      container.textContent?.includes(
+        `${sampleProfile.description.length} / ${PROFILE_DESCRIPTION_MAX_LENGTH}`
+      ),
       true
     );
 
+    // Orden exacto de campos: Nombre -> Descripción -> Alias -> Teléfono -> Ubicación
+    const htmlOrder = container.innerHTML;
+    const idxName = htmlOrder.indexOf('venue-info-name');
+    const idxDesc = htmlOrder.indexOf('venue-info-description');
+    const idxAlias = htmlOrder.indexOf('venue-info-alias');
+    const idxPhone = htmlOrder.indexOf('venue-info-phone');
+    const idxLocation = htmlOrder.indexOf('profile-country');
+    assert.ok(
+      idxName > 0 && idxName < idxDesc && idxDesc < idxAlias && idxAlias < idxPhone && idxPhone < idxLocation,
+      'Los campos deben seguir el orden: Nombre, Descripción, Alias, Teléfono, Ubicación'
+    );
+
+    // Ubicación no debe bloquear el arrastre del sheet con data-court-no-drag="true"
+    assert.equal(container.querySelector('[data-court-no-drag="true"]'), null);
+    // Override de etiquetas de GeoSearchSelect a #999494 y peso normal
+    const locationWrapper = container.querySelector('#profile-country')?.closest('div.space-y-3\\.5');
+    assert.ok(locationWrapper?.className.includes('[&_label]:!text-[#999494]'));
+    assert.ok(locationWrapper?.className.includes('[&_label]:!font-normal'));
+    assert.ok(locationWrapper?.className.includes('[&_button[data-geo-select]]:!h-[42px]'));
+
+    // Placeholder orientado al jugador e indicador FileText ámbar
+    const descTextarea = container.querySelector('#venue-info-description') as HTMLTextAreaElement;
+    assert.ok(
+      descTextarea.placeholder.includes('Contale a los jugadores'),
+      'La descripción debe tener placeholder orientado a jugadores'
+    );
+    assert.equal(descTextarea.placeholder.includes('sus instalaciones'), false);
+    const fileTextIcon = descTextarea.parentElement?.querySelector('svg');
+    assert.ok(fileTextIcon?.getAttribute('class')?.includes('text-amber-700/60'));
+
+    // Al abrir sin cambios, Guardar está deshabilitado y gris
+    const getSaveBtn = () =>
+      Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === 'Guardar'
+      )!;
+    assert.equal(getSaveBtn().disabled, true);
+    assert.equal(getSaveBtn().className.includes('bg-[#999494]'), true);
+    await act(async () => {
+      getSaveBtn().click();
+    });
+    assert.equal(saveCalls, 0);
+
     const nameInput = container.querySelector('#venue-info-name') as HTMLInputElement;
-    assert.ok(nameInput);
     const nativeSetter = Object.getOwnPropertyDescriptor(
       dom.window.HTMLInputElement.prototype,
       'value'
     )?.set;
+
+    // Borrar nombre -> error inline obligatorio y Guardar deshabilitado
+    await act(async () => {
+      nativeSetter?.call(nameInput, '   ');
+      nameInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+    assert.equal(getSaveBtn().disabled, true);
+    assert.equal(
+      container.textContent?.includes('Ingresá el nombre del complejo.'),
+      true
+    );
+
+    // Revertir exactamente al valor inicial -> Guardar sigue deshabilitado (no dirty)
+    await act(async () => {
+      nativeSetter?.call(nameInput, sampleProfile.name);
+      nameInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+    assert.equal(getSaveBtn().disabled, true);
+
+    // Editar nombre a valor válido -> Guardar se habilita y pasa a verde Jogo
     await act(async () => {
       nativeSetter?.call(nameInput, 'Complejo Editado');
       nameInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
       nameInput.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
     });
+    assert.equal(getSaveBtn().disabled, false);
+    assert.equal(getSaveBtn().className.includes('bg-[#019F3A]'), true);
 
-    const saveBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Guardar'
-    )!;
+    // Guardar falla -> conserva borrador, no cierra y Guardar sigue habilitado
     await act(async () => {
-      saveBtn.click();
+      getSaveBtn().click();
     });
-
+    assert.equal(saveCalls, 1);
     assert.equal(capturedDraftName, 'Complejo Editado');
     assert.equal(capturedCountry, 'Argentina');
     assert.equal(capturedProvince, 'Buenos Aires');
@@ -402,36 +485,22 @@ test('4. ProfileInfoEditModal: bottom sheet estilo canchas, texto definitivo de 
     assert.equal(capturedInitialDesc, 'Sede principal');
     assert.equal(closeCount, 0);
     assert.equal(nameInput.value, 'Complejo Editado');
+    assert.equal(getSaveBtn().disabled, false);
 
-    await act(async () => {
-      root.render(
-        React.createElement(ProfileInfoEditModal, {
-          profile: sampleProfile,
-          complexContext: sampleProfile,
-          isSaving: false,
-          phoneError: null,
-          saveError: 'No tenés permisos para guardar estos cambios.',
-          onClearPhoneError: () => {},
-          onClearErrors: () => {},
-          onSave: async () => ({ ok: true }),
-          onClose: () => {
-            closeCount += 1;
-          },
-        })
-      );
+    // Guardar exitoso -> limpia dirty state y cierra modal
+    await renderModal({
+      saveError: 'No tenés permisos para guardar estos cambios.',
+      onSave: async () => ({ ok: true }),
     });
-
     assert.equal(
       container.querySelector('[role="alert"]')?.textContent,
       'No tenés permisos para guardar estos cambios.'
     );
-    const saveBtnOk = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Guardar'
-    )!;
     await act(async () => {
-      saveBtnOk.click();
+      getSaveBtn().click();
     });
     assert.equal(closeCount, 1);
+    assert.equal(getSaveBtn().disabled, true);
   } finally {
     await cleanup();
   }
@@ -649,4 +718,346 @@ test('7. Catálogo de 11 características, alias históricos sin duplicados, tog
   } finally {
     await cleanup();
   }
+});
+
+test('8. Tarjetas de canchas (alineación de ícono y menú sin borde con estado pressed) y botón Editar perfil compacto verde', async () => {
+  const { dom, container, root, cleanup } = await setupDom();
+  let editHoursCalled = 0;
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(ProfileInfoCard, {
+            profile: sampleProfile,
+            courts: sampleCourts,
+            isStaff: false,
+            onEditInfo: () => {},
+          }),
+          React.createElement(ProfileCourtsCard, {
+            courts: sampleCourts,
+            isStaff: false,
+            onEditHours: () => {
+              editHoursCalled += 1;
+            },
+            onCreateCourt: () => {},
+            onEditCourt: () => {},
+          })
+        )
+      );
+    });
+
+    // Botón Editar perfil compacto y verde Jogo
+    const editBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Editar perfil'
+    )!;
+    assert.ok(editBtn);
+    assert.equal(editBtn.className.includes('w-fit'), true);
+    assert.equal(editBtn.className.includes('text-[12px]'), true);
+    assert.equal(editBtn.className.includes('font-bold'), true);
+    assert.equal(editBtn.className.includes('bg-[#019F3A]'), true);
+    assert.equal(editBtn.className.includes('w-full'), false);
+
+    // Ícono de cancha en la misma fila horizontal que el nombre en negrita y superficie alineada debajo
+    const courtNameSpan = Array.from(container.querySelectorAll('span')).find(
+      (s) => s.textContent?.trim() === 'Cancha 1'
+    )!;
+    const nameRow = courtNameSpan.parentElement?.parentElement;
+    assert.ok(nameRow?.className.includes('flex items-center gap-2'));
+    assert.notEqual(nameRow?.querySelector('svg'), null);
+    const surfaceSpan = nameRow?.parentElement?.querySelector('span.pl-\\[24px\\]');
+    assert.equal(surfaceSpan?.textContent?.trim(), 'Sintético');
+
+    // Menú Editar horario sin borde, sombra sutil y estado pressed real
+    const trigger = container.querySelector('button[title="Opciones de canchas"]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+
+    const menu = container.querySelector('[role="menu"]') as HTMLElement;
+    assert.ok(menu);
+    assert.equal(menu.className.includes('border-0'), true);
+    assert.equal(menu.className.includes('rounded-[12px]'), true);
+    assert.equal(menu.className.includes('shadow-[0_8px_28px_rgba(0,0,0,0.14)]'), true);
+
+    const hoursItem = menu.querySelector('[data-profile-action="edit-hours"]') as HTMLButtonElement;
+    assert.equal(hoursItem.className.includes('bg-transparent'), true);
+
+    await act(async () => {
+      hoursItem.dispatchEvent(new dom.window.Event('pointerdown', { bubbles: true }));
+    });
+    assert.equal(hoursItem.className.includes('bg-[#F4F5F7]'), true);
+    assert.equal(hoursItem.className.includes('text-[#019F3A]'), true);
+
+    await act(async () => {
+      hoursItem.dispatchEvent(new dom.window.Event('pointerup', { bubbles: true }));
+    });
+    assert.equal(hoursItem.className.includes('bg-transparent'), true);
+
+    await act(async () => {
+      dom.window.document.dispatchEvent(
+        new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })
+      );
+    });
+    assert.equal(container.querySelector('[role="menu"]'), null);
+
+    await act(async () => {
+      trigger.click();
+    });
+    const hoursItem2 = container.querySelector('[data-profile-action="edit-hours"]') as HTMLButtonElement;
+    await act(async () => {
+      hoursItem2.click();
+    });
+    assert.equal(editHoursCalled, 1);
+    assert.equal(container.querySelector('[role="menu"]'), null);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('9. Comparación de dirty state real y handoffFromScroll en useSheetDragDismiss', async () => {
+  // Comparación profunda y normalización
+  assert.deepEqual(
+    normalizeProfileInfoForCompare({
+      name: '  Complejo Norte  ',
+      countryCode: 'ar',
+      description: undefined as any,
+      coordinates: { lat: -34.5700001, lng: -58.4200002 },
+    }).countryCode,
+    'AR'
+  );
+  assert.equal(
+    areProfileInfoDraftsEqual(
+      {
+        name: 'Complejo',
+        description: '  Hola  ',
+        alias: '',
+        phone: undefined as any,
+        country: 'Argentina',
+        countryCode: 'ar',
+        province: 'Buenos Aires',
+        locality: 'Palermo',
+        address: 'Av 1',
+        coordinates: { lat: -34.5700001, lng: -58.4200001 },
+      },
+      {
+        name: '  Complejo ',
+        description: 'Hola',
+        alias: null as any,
+        phone: '',
+        country: 'Argentina',
+        countryCode: 'AR',
+        province: 'Buenos Aires',
+        locality: 'Palermo',
+        address: 'Av 1',
+        coordinates: { lat: -34.5700002, lng: -58.4200002 },
+      }
+    ),
+    true
+  );
+  assert.equal(
+    areProfileInfoDraftsEqual(
+      { name: 'Complejo', coordinates: { lat: -34.57, lng: -58.42 } },
+      { name: 'Complejo', coordinates: { lat: -34.58, lng: -58.42 } }
+    ),
+    false
+  );
+  assert.equal(
+    areProfileInfoDraftsEqual(
+      { name: 'Complejo', coordinates: { lat: -34.57, lng: -58.42 } },
+      { name: 'Complejo', coordinates: null }
+    ),
+    false
+  );
+
+  // Test handoffFromScroll en useSheetDragDismiss
+  const { dom, container, root, cleanup } = await setupDom();
+  let dismissCount = 0;
+
+  const createTouchEvent = (type: string, clientY: number, target: EventTarget) => {
+    const ev = new dom.window.Event(type, { bubbles: true, cancelable: true }) as any;
+    const touch = { clientX: 100, clientY, identifier: 1 };
+    ev.touches = type === 'touchend' || type === 'touchcancel' ? [] : [touch];
+    ev.changedTouches = [touch];
+    Object.defineProperty(ev, 'target', { value: target, enumerable: true });
+    return ev as TouchEvent;
+  };
+
+  const SheetHarness: React.FC<{ handoffFromScroll: boolean }> = ({ handoffFromScroll }) => {
+    const drag = useSheetDragDismiss({
+      onDismissRequest: () => {
+        dismissCount += 1;
+      },
+      handoffFromScroll,
+      distanceThresholdPx: 80,
+    });
+    return React.createElement(
+      'div',
+      { ref: drag.sheetRef, 'data-testid': 'sheet', 'data-offset': String(drag.dragOffsetY) },
+      React.createElement('div', { 'data-testid': 'scroller', style: { overflowY: 'auto' } })
+    );
+  };
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(SheetHarness, { handoffFromScroll: true }));
+    });
+    const sheet = container.querySelector('[data-testid="sheet"]') as HTMLElement;
+    const scroller = container.querySelector('[data-testid="scroller"]') as HTMLElement;
+    Object.defineProperty(scroller, 'scrollHeight', { value: 900, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 400, configurable: true });
+    Object.defineProperty(sheet, 'offsetHeight', { value: 500, configurable: true });
+    let simulatedScrollTop = 120;
+    Object.defineProperty(scroller, 'scrollTop', {
+      get: () => simulatedScrollTop,
+      set: (v: number) => {
+        simulatedScrollTop = v;
+      },
+      configurable: true,
+    });
+
+    // Inicia scrolleado -> llega a 0 -> continúa deslizando hacia abajo -> cierra sheet
+    await act(async () => {
+      sheet.dispatchEvent(createTouchEvent('touchstart', 100, scroller));
+      sheet.dispatchEvent(createTouchEvent('touchmove', 160, scroller));
+    });
+    assert.equal(sheet.getAttribute('data-offset'), '0');
+
+    simulatedScrollTop = 0;
+    await act(async () => {
+      sheet.dispatchEvent(createTouchEvent('touchmove', 280, scroller));
+    });
+    assert.ok(Number(sheet.getAttribute('data-offset')) > 80);
+
+    await act(async () => {
+      sheet.dispatchEvent(createTouchEvent('touchend', 280, scroller));
+    });
+    assert.equal(dismissCount, 1);
+
+    // Con handoffFromScroll: false (comportamiento default de CourtEditModal), queda bloqueado
+    await act(async () => {
+      root.render(React.createElement(SheetHarness, { handoffFromScroll: false }));
+    });
+    simulatedScrollTop = 120;
+    await act(async () => {
+      sheet.dispatchEvent(createTouchEvent('touchstart', 100, scroller));
+      simulatedScrollTop = 0;
+      sheet.dispatchEvent(createTouchEvent('touchmove', 280, scroller));
+      sheet.dispatchEvent(createTouchEvent('touchend', 280, scroller));
+    });
+    assert.equal(dismissCount, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test('10. Contrato de persistencia saveVenueProfileWithAdapter: mapeo exacto y preservación de campos protegidos y hermanos', async () => {
+  const venueStore: Record<string, any> = {
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ownerUid: 'uid_owner_real',
+    members: { uid_owner_real: 'owner' },
+    subscription: { plan: 'pro', active: true },
+    email: 'historico@complejo.test',
+    instagram: '@historico',
+    services: { buffet: true },
+    hours: DEFAULT_WEEKLY_HOURS,
+  };
+  let lastWrittenPayload: Record<string, any> | null = null;
+  const privateOwnerWrites: Array<Record<string, any>> = [];
+
+  const adapter: CatalogMutationAdapter = {
+    environment: 'staging',
+    queryAdapter: {
+      fetchComplejoDoc: async () => ({ id: 'cx_staging_test', ...venueStore }),
+      queryProductsByComplex: async () => [],
+      fetchProductById: async () => null,
+      queryCategoriesByType: async () => [],
+      fetchCategoryById: async () => null,
+    },
+    deleteField: () => ({ __deleteField: true }),
+    serverTimestamp: () => ({ __serverTimestamp: true }),
+    getCurrentAuthUid: () => 'uid_owner_real',
+    setComplejoMerge: async (_complexId, payload) => {
+      lastWrittenPayload = payload;
+      for (const [key, val] of Object.entries(payload)) {
+        if (val && typeof val === 'object' && (val as any).__deleteField) {
+          delete venueStore[key];
+        } else {
+          venueStore[key] = val;
+        }
+      }
+    },
+    updateComplejoFields: async () => {},
+    setComplexPrivateOwnerMerge: async (_complexId, payload) => {
+      privateOwnerWrites.push(payload);
+    },
+    fetchProductDoc: async () => null,
+    setProductDocMerge: async () => {},
+    setProductDoc: async () => {},
+    updateProductFields: async () => {},
+    deleteProductDoc: async () => {},
+    fetchCategoryDoc: async () => null,
+    setCategoryDocMerge: async () => {},
+    updateCategoryFields: async () => {},
+    deleteCategoryDoc: async () => {},
+    setComplexCounterMerge: async () => {},
+    commitDefaultExpenseCategoriesBatch: async () => {},
+  };
+
+  await saveVenueProfileWithAdapter(
+    'cx_staging_test',
+    {
+      name: 'Complejo Actualizado',
+      company: 'Complejo Actualizado',
+      description: 'Canchas techadas y estacionamiento',
+      alias: 'juego.mp',
+      phone: '+5491155551111',
+      country: 'Argentina',
+      countryCode: 'AR',
+      province: 'Buenos Aires',
+      locality: 'Palermo',
+      city: 'Palermo',
+      address: 'Av. Santa Fe 4000',
+      coordinates: { lat: -34.581234, lng: -58.420987 },
+      locationSource: 'gps',
+    },
+    adapter,
+    { scope: 'info', isOwner: true, confirmCommercialPhone: true }
+  );
+
+  assert.ok(lastWrittenPayload);
+  const written = lastWrittenPayload as Record<string, any>;
+  assert.equal(written.name, 'Complejo Actualizado');
+  assert.equal(written.description, 'Canchas techadas y estacionamiento');
+  assert.equal(written.alias, 'juego.mp');
+  assert.equal(written.phone, '+5491155551111');
+  assert.equal(written.country, 'Argentina');
+  assert.equal(written.countryCode, 'AR');
+  assert.equal(written.province, 'Buenos Aires');
+  assert.equal(written.locality, 'Palermo');
+  assert.equal(written.city, 'Palermo');
+  assert.equal(written.address, 'Av. Santa Fe 4000');
+  assert.deepEqual(written.coordinates, { lat: -34.581234, lng: -58.420987 });
+  assert.equal(written.locationSource, 'gps');
+
+  // Ningún campo protegido/ajeno fue escrito ni borrado
+  for (const forbidden of ['complexId', 'ownerUid', 'createdAt', 'members', 'role', 'subscription', 'email', 'instagram']) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(written, forbidden),
+      false,
+      `No debe escribirse ${forbidden}`
+    );
+  }
+  assert.equal(venueStore.createdAt, '2026-01-01T00:00:00.000Z');
+  assert.equal(venueStore.ownerUid, 'uid_owner_real');
+  assert.deepEqual(venueStore.members, { uid_owner_real: 'owner' });
+  assert.deepEqual(venueStore.subscription, { plan: 'pro', active: true });
+  assert.equal(venueStore.email, 'historico@complejo.test');
+  assert.equal(venueStore.instagram, '@historico');
+  assert.deepEqual(venueStore.services, { buffet: true });
+  assert.equal(venueStore.hours, DEFAULT_WEEKLY_HOURS);
+  assert.equal(privateOwnerWrites.length, 1);
+  assert.equal(privateOwnerWrites[0].legacyPhoneReviewStatus, 'confirmed_commercial');
 });

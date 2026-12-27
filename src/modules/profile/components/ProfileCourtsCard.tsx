@@ -47,29 +47,34 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
   onEditCourt,
 }) => {
   const [courtMenuOpen, setCourtMenuOpen] = useState(false);
+  const [isHoursPressed, setIsHoursPressed] = useState(false);
   const menuContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!courtMenuOpen) return;
+    if (!courtMenuOpen) {
+      setIsHoursPressed(false);
+      return;
+    }
 
-    const handlePointerDown = (event: MouseEvent) => {
-      if (
-        menuContainerRef.current &&
-        !menuContainerRef.current.contains(event.target as Node)
-      ) {
+    const handleOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (menuContainerRef.current && target && !menuContainerRef.current.contains(target)) {
         setCourtMenuOpen(false);
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.stopPropagation();
         setCourtMenuOpen(false);
       }
     };
 
-    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
     document.addEventListener('keydown', handleKeyDown);
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [courtMenuOpen]);
@@ -89,6 +94,7 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
               className="p-1.5 -mr-1.5 rounded-full text-[#999494] hover:text-[#535353] dark:hover:text-slate-200 hover:bg-[#F9F9F9] dark:hover:bg-slate-800 transition-colors cursor-pointer"
               title="Opciones de canchas"
               aria-label="Opciones de canchas"
+              aria-haspopup="menu"
               aria-expanded={courtMenuOpen}
             >
               <MoreHorizontal size={22} />
@@ -96,16 +102,28 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
 
             {courtMenuOpen && (
               <div
-                className="absolute right-0 top-9 z-30 bg-[#FFFFFF] dark:bg-slate-900 border border-black/[0.08] dark:border-slate-700 rounded-[6px] shadow-none py-1 w-40"
-                onClick={() => setCourtMenuOpen(false)}
+                role="menu"
+                className="absolute right-0 top-[calc(100%+4px)] z-30 min-w-[144px] bg-white dark:bg-slate-900 border-0 rounded-[12px] shadow-[0_8px_28px_rgba(0,0,0,0.14)] py-1.5 px-1.5"
               >
                 <button
                   type="button"
+                  role="menuitem"
+                  data-profile-action="edit-hours"
+                  onPointerDown={() => setIsHoursPressed(true)}
+                  onPointerUp={() => setIsHoursPressed(false)}
+                  onPointerLeave={() => setIsHoursPressed(false)}
+                  onPointerCancel={() => setIsHoursPressed(false)}
                   onClick={() => {
+                    setIsHoursPressed(false);
                     setCourtMenuOpen(false);
                     onEditHours();
                   }}
-                  className="w-full text-left px-3.5 py-2 text-xs font-semibold text-[#535353] dark:text-slate-200 hover:bg-[#F9F9F9] dark:hover:bg-slate-800 cursor-pointer"
+                  className={cn(
+                    'w-full px-3 py-2 rounded-lg text-left text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap',
+                    isHoursPressed
+                      ? 'bg-[#F4F5F7] text-[#019F3A] dark:bg-slate-800 dark:text-[#019F3A]'
+                      : 'bg-transparent text-[#535353] dark:text-slate-200 hover:bg-[#F4F5F7] hover:text-[#019F3A] active:bg-[#F4F5F7] active:text-[#019F3A] dark:hover:bg-slate-800 dark:hover:text-[#019F3A] dark:active:bg-slate-800 dark:active:text-[#019F3A]'
+                  )}
                 >
                   Editar horario
                 </button>
@@ -136,12 +154,12 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
                   : 'cursor-default'
               )}
             >
-              {/* Izquierda: ícono de cancha deportiva + nombre en negrita + superficie */}
-              <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                <SportsCourtIcon className="w-[18px] h-[18px] text-[#535353] dark:text-slate-300 shrink-0" />
-                <div className="flex flex-col min-w-0 text-left gap-0.5">
+              {/* Izquierda: ícono de cancha deportiva alineado con el nombre en negrita + superficie debajo */}
+              <div className="flex flex-col min-w-0 flex-1 text-left gap-0.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <SportsCourtIcon className="w-4 h-4 text-[#535353] dark:text-slate-300 shrink-0" />
                   <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="text-[12px] font-bold text-[#535353] dark:text-slate-100 truncate">
+                    <span className="text-[12px] font-bold text-[#535353] dark:text-slate-100 leading-tight truncate">
                       {court.name}
                     </span>
                     {isInactive && (
@@ -150,10 +168,10 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
                       </span>
                     )}
                   </div>
-                  <span className="text-[10px] font-normal text-[#999494] dark:text-slate-400">
-                    {surfaceLabel}
-                  </span>
                 </div>
+                <span className="pl-[24px] text-[10px] font-normal text-[#999494] dark:text-slate-400 leading-tight">
+                  {surfaceLabel}
+                </span>
               </div>
 
               {/* Derecha: precio y duración predeterminados + badge de deporte real */}

@@ -38,6 +38,9 @@ export {
   formatCourtDurationLabel,
   getCourtDefaultPriceDisplay,
   deriveIsScheduleOpenNow,
+  normalizeProfileInfoForCompare,
+  areProfileInfoDraftsEqual,
+  type NormalizedProfileInfoForCompare,
 } from './utils/profileDerivations';
 export type {
   ProfileEditSection,

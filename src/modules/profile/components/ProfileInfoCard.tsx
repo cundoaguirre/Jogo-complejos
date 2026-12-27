@@ -127,7 +127,7 @@ export const ProfileInfoCard: React.FC<ProfileInfoCardProps> = ({
         <button
           type="button"
           onClick={onEditInfo}
-          className="w-full mt-5 py-2.5 px-4 rounded-[6px] border-0 shadow-none bg-[#999494]/35 hover:bg-[#999494]/45 dark:bg-slate-700 dark:hover:bg-slate-600 text-[#535353] dark:text-slate-100 text-[17px] font-bold cursor-pointer active:scale-[0.985] transition-[background-color,transform] duration-150 ease-out motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#019F3A]/40"
+          className="w-fit mt-5 px-4 py-2 min-h-[34px] rounded-[6px] border-0 shadow-none bg-[#019F3A] hover:bg-[#018A33] text-white text-[12px] font-bold leading-none cursor-pointer active:scale-[0.985] transition-[background-color,transform] duration-150 ease-out motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#019F3A]/40"
         >
           Editar perfil
         </button>

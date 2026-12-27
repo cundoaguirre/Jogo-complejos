@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Loader2, LocateFixed, Store } from 'lucide-react';
+import { AlertCircle, FileText, Loader2, LocateFixed, Store } from 'lucide-react';
 import { PhoneInput } from '../../../components/shared/PhoneInput';
 import { useSheetDragDismiss } from '../../../components/courts/useSheetDragDismiss';
 import { GeoSearchSelect, type GeoSelectOption } from '../../../components/onboarding/GeoSearchSelect';
@@ -25,7 +25,10 @@ import type {
   SaveProfileResult,
 } from '../types/profile.types';
 import type { SaveInfoMeta } from '../hooks/useComplexProfileMutations';
-import { PROFILE_DESCRIPTION_MAX_LENGTH } from '../utils/profileDerivations';
+import {
+  PROFILE_DESCRIPTION_MAX_LENGTH,
+  areProfileInfoDraftsEqual,
+} from '../utils/profileDerivations';
 
 export interface ProfileInfoEditModalProps {
   profile: ComplexProfileState;
@@ -55,8 +58,26 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
   onSave,
   onClose,
 }) => {
-  const [initialPhone] = useState(() => String(profile.phone || '').trim());
-  const [initialDescription] = useState(() => String(profile.description || ''));
+  const createInitialDraft = (): ComplexInfoDraft => ({
+    name: profile.name || '',
+    country: profile.country || '',
+    countryCode: profile.countryCode || '',
+    province: profile.province || '',
+    locality: profile.locality || '',
+    address: profile.address || '',
+    coordinates: profile.coordinates ?? null,
+    locationSource: profile.locationSource,
+    alias: profile.alias || '',
+    phone: profile.phone || '',
+    description: profile.description || '',
+  });
+
+  const [baseline, setBaseline] = useState<ComplexInfoDraft>(() => createInitialDraft());
+  const [initialPhone, setInitialPhone] = useState(() => String(profile.phone || '').trim());
+  const [initialDescription, setInitialDescription] = useState(() =>
+    String(profile.description || '')
+  );
+  const [nameTouched, setNameTouched] = useState(false);
   const [phoneCountry, setPhoneCountry] = useState<string>(
     () =>
       resolveInitialPhoneCountry({
@@ -69,19 +90,7 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
       }) || ''
   );
 
-  const [draft, setDraft] = useState<ComplexInfoDraft>(() => ({
-    name: profile.name || '',
-    country: profile.country || '',
-    countryCode: profile.countryCode || '',
-    province: profile.province || '',
-    locality: profile.locality || '',
-    address: profile.address || '',
-    coordinates: profile.coordinates ?? null,
-    locationSource: profile.locationSource,
-    alias: profile.alias || '',
-    phone: profile.phone || '',
-    description: profile.description || '',
-  }));
+  const [draft, setDraft] = useState<ComplexInfoDraft>(() => createInitialDraft());
 
   // Catálogos geográficos compartidos con onboarding (sin lecturas Firestore)
   const [countries, setCountries] = useState<readonly GeoCountryOption[]>([]);
@@ -223,6 +232,7 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
   const drag = useSheetDragDismiss({
     disabled: isSaving || isLocating || isReverseGeocoding,
     onDismissRequest: handleClose,
+    handoffFromScroll: true,
   });
 
   const handleRequestGeolocation = async () => {
@@ -387,14 +397,26 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
   const isGpsBusy = isLocating || isReverseGeocoding;
   const hasCountry = Boolean(draft.country.trim() || effectiveCountryCode);
   const hasProvince = Boolean(draft.province.trim());
+  const isNameValid = draft.name.trim().length > 0;
+  const isDirty = !areProfileInfoDraftsEqual(draft, baseline);
+  const canSave = isDirty && isNameValid && !isSaving;
 
   const handleSubmit = async () => {
+    setNameTouched(true);
+    if (!canSave) return;
+
     const result = await onSave(draft, {
       initialPhone,
       phoneCountry,
       initialDescription,
     });
     if (result.ok) {
+      setBaseline({
+        ...draft,
+        coordinates: draft.coordinates ? { ...draft.coordinates } : null,
+      });
+      setInitialPhone(String(draft.phone || '').trim());
+      setInitialDescription(String(draft.description || ''));
       onClose();
     }
   };
@@ -456,36 +478,53 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
             </div>
           )}
 
-          {/* Fotografía de perfil */}
-          <div className="flex items-center gap-3.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800/70 p-3">
+          {/* Fotografía de perfil (texto informativo simple fuera de contenedor editable) */}
+          <div className="flex items-center gap-3.5">
             <div
               aria-label="Foto de perfil del complejo"
-              className="w-12 h-12 rounded-full bg-white dark:bg-slate-900 flex items-center justify-center shrink-0"
+              className="w-12 h-12 rounded-full bg-[#F4F5F7] dark:bg-slate-800 flex items-center justify-center shrink-0"
             >
               <Store size={22} strokeWidth={1.75} className="text-[#999494] dark:text-slate-400" />
             </div>
-            <p className="text-[12px] leading-snug text-[#999494] dark:text-slate-400">
+            <p className="text-[12px] font-normal leading-snug text-[#999494] dark:text-slate-400">
               La carga de fotos de perfil aún no está disponible.
             </p>
           </div>
 
-          {/* Datos generales */}
+          {/* 1. Nombre del complejo *, 2. Descripción, 3. Alias bancario, 4. Teléfono comercial */}
           <div className="space-y-3.5">
             <div>
               <label
                 htmlFor="venue-info-name"
                 className="block text-[12px] font-normal leading-[1.25] text-[#999494] mb-[6px]"
               >
-                Nombre del complejo
+                Nombre del complejo <span aria-hidden="true">*</span>
               </label>
               <input
                 id="venue-info-name"
+                required
+                aria-invalid={!isNameValid && nameTouched}
                 value={draft.name}
                 disabled={isSaving}
-                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                className="w-full h-[42px] px-3.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border border-transparent text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60"
+                onChange={(e) => {
+                  setDraft({ ...draft, name: e.target.value });
+                  if (!nameTouched) setNameTouched(true);
+                  if (saveError) onClearErrors();
+                }}
+                onBlur={() => setNameTouched(true)}
+                className={cn(
+                  'w-full h-[42px] px-3.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60',
+                  !isNameValid && nameTouched
+                    ? 'border-red-400 dark:border-red-500'
+                    : 'border-transparent'
+                )}
                 placeholder="Ej: Complejo Jogo"
               />
+              {!isNameValid && nameTouched && (
+                <p role="alert" className="mt-1 text-[11px] font-normal text-red-600 dark:text-red-400">
+                  Ingresá el nombre del complejo.
+                </p>
+              )}
             </div>
 
             <div>
@@ -498,38 +537,98 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
                 </label>
                 <span
                   className={cn(
-                    'text-[11px] tabular-nums',
+                    'text-[11px] font-normal tabular-nums',
                     isDescriptionOverLimit && descriptionEdited
-                      ? 'font-bold text-red-600 dark:text-red-400'
+                      ? 'text-red-600 dark:text-red-400'
                       : 'text-[#999494] dark:text-slate-400'
                   )}
                 >
                   {descriptionLength} / {PROFILE_DESCRIPTION_MAX_LENGTH}
                 </span>
               </div>
-              <textarea
-                id="venue-info-description"
-                value={draft.description}
-                disabled={isSaving}
-                maxLength={isLegacyLongDescription ? undefined : PROFILE_DESCRIPTION_MAX_LENGTH}
-                onChange={(e) => {
-                  setDraft({ ...draft, description: e.target.value });
-                  if (saveError) onClearErrors();
-                }}
-                className="w-full px-3.5 py-2.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border border-transparent text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60"
-                rows={3}
-                placeholder="Descripción del complejo y sus instalaciones..."
-              />
+              <div className="relative">
+                <FileText
+                  size={15}
+                  aria-hidden="true"
+                  className="absolute left-3.5 top-3 text-amber-700/60 dark:text-amber-300/70 pointer-events-none"
+                />
+                <textarea
+                  id="venue-info-description"
+                  value={draft.description}
+                  disabled={isSaving}
+                  maxLength={isLegacyLongDescription ? undefined : PROFILE_DESCRIPTION_MAX_LENGTH}
+                  onChange={(e) => {
+                    setDraft({ ...draft, description: e.target.value });
+                    if (saveError) onClearErrors();
+                  }}
+                  className="w-full pl-9 pr-3.5 py-2.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border border-transparent text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60"
+                  rows={3}
+                  placeholder="Contale a los jugadores qué hace único a tu complejo o datos útiles antes de reservar..."
+                />
+              </div>
               {isLegacyLongDescription && (
                 <p className="mt-1 text-[11px] text-[#999494] dark:text-slate-400">
                   Tu descripción actual supera los {PROFILE_DESCRIPTION_MAX_LENGTH} caracteres y no se recorta automáticamente. Si la editás, deberás ajustarla a ese límite.
                 </p>
               )}
             </div>
+
+            <div>
+              <label
+                htmlFor="venue-info-alias"
+                className="block text-[12px] font-normal leading-[1.25] text-[#999494] mb-[6px]"
+              >
+                Alias bancario
+              </label>
+              <input
+                id="venue-info-alias"
+                value={draft.alias}
+                disabled={isSaving}
+                onChange={(e) => setDraft({ ...draft, alias: e.target.value })}
+                className="w-full h-[42px] px-3.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border border-transparent text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60"
+                placeholder="Ej: complejo.canchas.mp"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="venue-info-phone"
+                className="block text-[12px] font-normal leading-[1.25] text-[#999494] mb-[6px]"
+              >
+                Teléfono comercial
+              </label>
+              <PhoneInput
+                id="venue-info-phone"
+                variant="modal"
+                value={draft.phone}
+                countryCode={phoneCountry || null}
+                complexContext={{
+                  ...complexContext,
+                  countryCode: draft.countryCode || complexContext?.countryCode,
+                  country: draft.country || complexContext?.country,
+                }}
+                isHistoricalValue={Boolean(initialPhone)}
+                historicalDirty={
+                  Boolean(initialPhone) && String(draft.phone || '').trim() !== initialPhone
+                }
+                onChange={(nextValue, meta) => {
+                  setDraft((prev) => ({ ...prev, phone: nextValue }));
+                  if (meta.countryCode) {
+                    setPhoneCountry(meta.countryCode);
+                  }
+                  if (phoneError) onClearPhoneError();
+                }}
+                onCountryChange={(nextCountryCode) => {
+                  setPhoneCountry(nextCountryCode);
+                  if (phoneError) onClearPhoneError();
+                }}
+                error={phoneError}
+              />
+            </div>
           </div>
 
-          {/* Ubicación reutilizando mecanismos de onboarding */}
-          <div className="space-y-3.5" data-court-no-drag="true">
+          {/* 5. Ubicación reutilizando mecanismos de onboarding sin bloquear el arrastre del sheet */}
+          <div className="space-y-3.5 [&_label]:!text-[#999494] [&_label]:!font-normal [&_label]:!mb-[6px] [&_button[data-geo-select]]:!h-[42px]">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[12px] font-bold text-[#535353] dark:text-slate-200">
                 Ubicación
@@ -636,62 +735,6 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
             </div>
           </div>
 
-          {/* Datos de contacto comercial */}
-          <div className="space-y-3.5">
-            <div>
-              <label
-                htmlFor="venue-info-alias"
-                className="block text-[12px] font-normal leading-[1.25] text-[#999494] mb-[6px]"
-              >
-                Alias bancario del complejo
-              </label>
-              <input
-                id="venue-info-alias"
-                value={draft.alias}
-                disabled={isSaving}
-                onChange={(e) => setDraft({ ...draft, alias: e.target.value })}
-                className="w-full h-[42px] px-3.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border border-transparent text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60"
-                placeholder="Ej: complejo.canchas.mp"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="venue-info-phone"
-                className="block text-[12px] font-normal leading-[1.25] text-[#999494] mb-[6px]"
-              >
-                Teléfono comercial
-              </label>
-              <PhoneInput
-                id="venue-info-phone"
-                variant="modal"
-                value={draft.phone}
-                countryCode={phoneCountry || null}
-                complexContext={{
-                  ...complexContext,
-                  countryCode: draft.countryCode || complexContext?.countryCode,
-                  country: draft.country || complexContext?.country,
-                }}
-                isHistoricalValue={Boolean(initialPhone)}
-                historicalDirty={
-                  Boolean(initialPhone) && String(draft.phone || '').trim() !== initialPhone
-                }
-                onChange={(nextValue, meta) => {
-                  setDraft((prev) => ({ ...prev, phone: nextValue }));
-                  if (meta.countryCode) {
-                    setPhoneCountry(meta.countryCode);
-                  }
-                  if (phoneError) onClearPhoneError();
-                }}
-                onCountryChange={(nextCountryCode) => {
-                  setPhoneCountry(nextCountryCode);
-                  if (phoneError) onClearPhoneError();
-                }}
-                error={phoneError}
-              />
-            </div>
-          </div>
-
           {/* Botones inferiores (mismo patrón que Editar/Agregar cancha) */}
           <div className="pt-2 grid grid-cols-2 gap-3">
             <button
@@ -705,12 +748,12 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
             <button
               type="button"
               onClick={() => void handleSubmit()}
-              disabled={isSaving}
+              disabled={!canSave}
               className={cn(
                 'h-[44px] rounded-[10px] text-white text-[13px] font-bold leading-none flex items-center justify-center transition-[background-color,opacity,transform]',
-                isSaving
-                  ? 'bg-[#999494] cursor-not-allowed'
-                  : 'bg-[#019F3A] hover:bg-[#018A33] cursor-pointer active:scale-[0.99]'
+                canSave
+                  ? 'bg-[#019F3A] hover:bg-[#018A33] cursor-pointer active:scale-[0.99]'
+                  : 'bg-[#999494] cursor-not-allowed'
               )}
             >
               {isSaving ? 'Guardando...' : 'Guardar'}

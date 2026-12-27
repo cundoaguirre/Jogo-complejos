@@ -10,6 +10,8 @@ interface UseSheetDragDismissOptions {
   distanceThresholdPx?: number;
   /** Velocidad mínima en px/ms para cerrar con arrastre corto. */
   velocityThresholdPxPerMs?: number;
+  /** Permite iniciar el toque con scrollTop > 0 y continuar al arrastre de cierre al llegar al tope. */
+  handoffFromScroll?: boolean;
 }
 
 /**
@@ -60,6 +62,7 @@ export function useSheetDragDismiss({
   onDismissRequest,
   distanceThresholdPx = 100,
   velocityThresholdPxPerMs = 0.45,
+  handoffFromScroll = false,
 }: UseSheetDragDismissOptions) {
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const [dragOffsetY, setDragOffsetY] = useState(0);
@@ -67,12 +70,15 @@ export function useSheetDragDismiss({
 
   const disabledRef = useRef(disabled);
   const onDismissRef = useRef(onDismissRequest);
+  const handoffFromScrollRef = useRef(handoffFromScroll);
   disabledRef.current = disabled;
   onDismissRef.current = onDismissRequest;
+  handoffFromScrollRef.current = handoffFromScroll;
 
   const gestureRef = useRef<{
     active: boolean;
     engaged: boolean;
+    waitingForScrollTop: boolean;
     originX: number;
     originY: number;
     lastY: number;
@@ -85,6 +91,7 @@ export function useSheetDragDismiss({
   }>({
     active: false,
     engaged: false,
+    waitingForScrollTop: false,
     originX: 0,
     originY: 0,
     lastY: 0,
@@ -99,6 +106,7 @@ export function useSheetDragDismiss({
   const resetGesture = useCallback(() => {
     gestureRef.current.active = false;
     gestureRef.current.engaged = false;
+    gestureRef.current.waitingForScrollTop = false;
     gestureRef.current.scrollableEl = null;
     setIsDragging(false);
     setDragOffsetY(0);
@@ -112,13 +120,15 @@ export function useSheetDragDismiss({
       return;
     }
     const scrollableEl = fromHandle ? null : getScrollableAncestor(target, sheetRef.current);
-    if (scrollableEl && scrollableEl.scrollTop > 0) {
+    const isScrolled = Boolean(scrollableEl && scrollableEl.scrollTop > 0);
+    if (isScrolled && !handoffFromScrollRef.current) {
       return;
     }
     const now = Date.now();
     gestureRef.current = {
       active: true,
       engaged: fromHandle,
+      waitingForScrollTop: isScrolled && handoffFromScrollRef.current,
       originX: clientX,
       originY: clientY,
       lastY: clientY,
@@ -138,6 +148,28 @@ export function useSheetDragDismiss({
     (clientX: number, clientY: number, onPreventNative?: () => void) => {
       const g = gestureRef.current;
       if (!g.active || disabledRef.current) return;
+
+      const now = Date.now();
+
+      if (g.waitingForScrollTop) {
+        if (g.scrollableEl && g.scrollableEl.scrollTop > 0) {
+          g.lastY = clientY;
+          g.lastTime = now;
+          return;
+        }
+        // Solo enganchar la transición al llegar al tope si el movimiento continúa hacia abajo
+        if (clientY <= g.lastY) {
+          g.lastY = clientY;
+          g.lastTime = now;
+          return;
+        }
+        g.waitingForScrollTop = false;
+        g.originX = clientX;
+        g.originY = g.lastY;
+        g.originTime = g.lastTime;
+        g.prevY = g.lastY;
+        g.prevTime = g.lastTime;
+      }
 
       const deltaY = clientY - g.originY;
       const deltaX = clientX - g.originX;
@@ -162,7 +194,6 @@ export function useSheetDragDismiss({
       }
 
       // Preservar originY y originTime para no perder la velocidad real de un deslizamiento rápido
-      const now = Date.now();
       if (now - g.lastTime > 4) {
         g.prevY = g.lastY;
         g.prevTime = g.lastTime;

@@ -12,6 +12,9 @@ import {
   type DayScheduleSaaS,
 } from '../../../shared/temporal';
 
+import { areValidCoordinates, roundCoordinate, type GeoCoordinates } from '../../../lib/geolocationProvider';
+import type { ComplexInfoDraft } from '../types/profile.types';
+
 export const PROFILE_DESCRIPTION_MAX_LENGTH = 250;
 
 function normalizeSportToken(raw: string): string {
@@ -194,4 +197,89 @@ export function deriveIsScheduleOpenNow(
   }
 
   return false;
+}
+
+export interface NormalizedProfileInfoForCompare {
+  name: string;
+  description: string;
+  alias: string;
+  phone: string;
+  country: string;
+  countryCode: string;
+  province: string;
+  locality: string;
+  address: string;
+  coordinates: GeoCoordinates | null;
+}
+
+/**
+ * Normaliza un borrador de información del complejo para comparar cambios reales
+ * ignorando espacios exteriores, diferencias entre null/undefined/'' y decimales
+ * insignificantes de coordenadas GPS.
+ */
+export function normalizeProfileInfoForCompare(
+  draft: Partial<ComplexInfoDraft> | null | undefined
+): NormalizedProfileInfoForCompare {
+  const cleanStr = (val: unknown): string =>
+    typeof val === 'string' ? val.trim() : val == null ? '' : String(val).trim();
+
+  const rawCoords = draft?.coordinates;
+  const coordinates: GeoCoordinates | null =
+    rawCoords && areValidCoordinates(rawCoords)
+      ? {
+          lat: roundCoordinate(rawCoords.lat),
+          lng: roundCoordinate(rawCoords.lng),
+        }
+      : null;
+
+  return {
+    name: cleanStr(draft?.name),
+    description: cleanStr(draft?.description),
+    alias: cleanStr(draft?.alias),
+    phone: cleanStr(draft?.phone),
+    country: cleanStr(draft?.country),
+    countryCode: cleanStr(draft?.countryCode).toUpperCase(),
+    province: cleanStr(draft?.province),
+    locality: cleanStr(draft?.locality),
+    address: cleanStr(draft?.address),
+    coordinates,
+  };
+}
+
+/**
+ * Compara profundamente dos borradores normalizados de perfil para determinar
+ * si existen cambios pendientes reales que justifiquen habilitar Guardar.
+ */
+export function areProfileInfoDraftsEqual(
+  a: Partial<ComplexInfoDraft> | null | undefined,
+  b: Partial<ComplexInfoDraft> | null | undefined
+): boolean {
+  const normA = normalizeProfileInfoForCompare(a);
+  const normB = normalizeProfileInfoForCompare(b);
+
+  if (
+    normA.name !== normB.name ||
+    normA.description !== normB.description ||
+    normA.alias !== normB.alias ||
+    normA.phone !== normB.phone ||
+    normA.country !== normB.country ||
+    normA.countryCode !== normB.countryCode ||
+    normA.province !== normB.province ||
+    normA.locality !== normB.locality ||
+    normA.address !== normB.address
+  ) {
+    return false;
+  }
+
+  if (normA.coordinates === null && normB.coordinates === null) {
+    return true;
+  }
+  if (normA.coordinates === null || normB.coordinates === null) {
+    return false;
+  }
+
+  return (
+    normA.coordinates.lat === normB.coordinates.lat &&
+    normA.coordinates.lng === normB.coordinates.lng
+  );
 }
