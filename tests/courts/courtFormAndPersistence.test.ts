@@ -611,6 +611,14 @@ test('6. Auditoría estática de modularidad: sin window.confirm, sin storage/im
     path.join(rootDir, 'src', 'components', 'courts', 'CourtEditModal.tsx'),
     'utf8'
   );
+  const deleteFlowSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'components', 'courts', 'useCourtDeleteFlow.ts'),
+    'utf8'
+  );
+  const identityFieldsSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'components', 'courts', 'CourtIdentityFields.tsx'),
+    'utf8'
+  );
   const controllerSrc = fs.readFileSync(
     path.join(rootDir, 'src', 'components', 'courts', 'useCourtFormController.ts'),
     'utf8'
@@ -620,7 +628,9 @@ test('6. Auditoría estática de modularidad: sin window.confirm, sin storage/im
   assert.equal(courtEditSrc.includes('confirm('), false);
   assert.equal(courtEditSrc.includes('type="file"'), false);
   assert.equal(courtEditSrc.includes('firebase/storage'), false);
-  assert.equal(controllerSrc.includes('COURT_DELETE_COUNTDOWN_MS = 6000'), true);
+  assert.equal(identityFieldsSrc.includes('type="file"'), false);
+  assert.equal(deleteFlowSrc.includes('COURT_DELETE_COUNTDOWN_MS = 6000'), true);
+  assert.equal(controllerSrc.includes('useCourtDeleteFlow'), true);
   assert.equal(appSrc.includes('COURT_COLOR_PALETTE'), false);
   assert.equal(appSrc.includes('formatCourtSportBadge'), true);
   assert.equal(appSrc.includes('getSportColor'), true);

@@ -11,12 +11,16 @@ import {
   type CourtStatusValue,
 } from '../../lib/courts/courtFormValidation';
 import { getSportDefinition, normalizeFootballSubtype } from '../../lib/courts/sportsConfig';
+import {
+  COURT_DELETE_COUNTDOWN_MS,
+  useCourtDeleteFlow,
+  type CourtDeleteFlowState,
+} from './useCourtDeleteFlow';
 
-export const COURT_DELETE_COUNTDOWN_MS = 6000;
+export { COURT_DELETE_COUNTDOWN_MS, type CourtDeleteFlowState };
 
 export type CourtDropdownId = 'sport' | 'type' | 'surface' | null;
 export type CourtInfoBadgeId = 'pricing' | 'overlaps' | null;
-export type CourtDeleteFlowState = 'idle' | 'confirm' | 'counting' | 'deleting' | 'error';
 
 export interface UseCourtFormControllerParams {
   /** null o undefined para crear nueva cancha; objeto Court para editar. */
@@ -39,6 +43,7 @@ export function useCourtFormController({
   deleteCountdownMs = COURT_DELETE_COUNTDOWN_MS,
 }: UseCourtFormControllerParams) {
   const isEditing = Boolean(court && court.id !== undefined && court.id !== null && String(court.id) !== '');
+  const courtResetKey = isEditing ? String(court?.id ?? '') : '__new__';
 
   const initialValues = useMemo<CourtFormValues>(() => {
     if (isEditing && court) {
@@ -46,38 +51,26 @@ export function useCourtFormController({
     }
     return createDefaultCourtFormValues(courts);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isEditing ? String(court?.id ?? '') : '__new__']);
+  }, [courtResetKey]);
 
   const [values, setValues] = useState<CourtFormValues>(initialValues);
   const [openDropdown, setOpenDropdown] = useState<CourtDropdownId>(null);
   const [openInfoBadge, setOpenInfoBadge] = useState<CourtInfoBadgeId>(null);
   const [isActionsMenuOpen, setIsActionsMenuOpen] = useState(false);
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
-  const [deleteFlowState, setDeleteFlowState] = useState<CourtDeleteFlowState>('idle');
-  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showValidationErrors, setShowValidationErrors] = useState(false);
 
   const mountedRef = useRef(true);
-  const deleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const deleteInFlightRef = useRef(false);
   const saveInFlightRef = useRef(false);
-
-  const clearDeleteTimer = useCallback(() => {
-    if (deleteTimerRef.current !== null) {
-      clearTimeout(deleteTimerRef.current);
-      deleteTimerRef.current = null;
-    }
-  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      clearDeleteTimer();
     };
-  }, [clearDeleteTimer]);
+  }, []);
 
   useEffect(() => {
     setValues(initialValues);
@@ -85,13 +78,9 @@ export function useCourtFormController({
     setOpenInfoBadge(null);
     setIsActionsMenuOpen(false);
     setShowDiscardConfirm(false);
-    setDeleteFlowState('idle');
-    setDeleteError(null);
     setSaveError(null);
     setShowValidationErrors(false);
-    clearDeleteTimer();
-    deleteInFlightRef.current = false;
-  }, [initialValues, clearDeleteTimer]);
+  }, [initialValues]);
 
   const isDirty = useMemo(
     () => !areCourtFormsEqual(values, initialValues),
@@ -100,7 +89,6 @@ export function useCourtFormController({
 
   const validation = useMemo(() => validateCourtForm(values), [values]);
   const isBusy = isSubmitting || externalIsSaving;
-  const hasOverlayDialog = showDiscardConfirm || deleteFlowState !== 'idle';
 
   const closeAllFloatingMenus = useCallback(() => {
     setOpenDropdown(null);
@@ -246,8 +234,20 @@ export function useCourtFormController({
     }
   }, [closeAllFloatingMenus, court, externalIsSaving, isEditing, onSave, values]);
 
+  const deleteFlow = useCourtDeleteFlow({
+    isEditing,
+    courtId: court?.id,
+    isBusy,
+    onBeforeOpenConfirm: closeAllFloatingMenus,
+    onDelete,
+    deleteCountdownMs,
+    resetKey: courtResetKey,
+  });
+
+  const hasOverlayDialog = showDiscardConfirm || deleteFlow.hasDeleteDialog;
+
   const requestClose = useCallback(() => {
-    if (isBusy || deleteFlowState === 'counting' || deleteFlowState === 'deleting') {
+    if (isBusy || deleteFlow.isDeleteLocked) {
       return;
     }
     closeAllFloatingMenus();
@@ -256,7 +256,7 @@ export function useCourtFormController({
       return;
     }
     setShowDiscardConfirm(true);
-  }, [closeAllFloatingMenus, deleteFlowState, isBusy, isDirty, onClose]);
+  }, [closeAllFloatingMenus, deleteFlow.isDeleteLocked, isBusy, isDirty, onClose]);
 
   const cancelDiscardConfirm = useCallback(() => {
     setShowDiscardConfirm(false);
@@ -264,60 +264,13 @@ export function useCourtFormController({
 
   const confirmDiscardChanges = useCallback(() => {
     setShowDiscardConfirm(false);
-    clearDeleteTimer();
+    deleteFlow.clearDeleteTimer();
     onClose();
-  }, [clearDeleteTimer, onClose]);
+  }, [deleteFlow, onClose]);
 
   const handleSaveFromDiscard = useCallback(async () => {
     await executeSave();
   }, [executeSave]);
-
-  // Flujo de eliminación con confirmación y período de cancelación de 6 segundos
-  const requestDeleteConfirm = useCallback(() => {
-    if (!isEditing || isBusy || deleteFlowState !== 'idle') return;
-    closeAllFloatingMenus();
-    setDeleteError(null);
-    setDeleteFlowState('confirm');
-  }, [closeAllFloatingMenus, deleteFlowState, isBusy, isEditing]);
-
-  const cancelDeleteConfirm = useCallback(() => {
-    if (deleteFlowState === 'deleting') return;
-    clearDeleteTimer();
-    deleteInFlightRef.current = false;
-    setDeleteError(null);
-    setDeleteFlowState('idle');
-  }, [clearDeleteTimer, deleteFlowState]);
-
-  const runRealDelete = useCallback(async () => {
-    if (!isEditing || !court?.id || deleteInFlightRef.current) return;
-    deleteInFlightRef.current = true;
-    clearDeleteTimer();
-    setDeleteFlowState('deleting');
-    setDeleteError(null);
-    try {
-      await onDelete(court.id);
-    } catch (err: any) {
-      deleteInFlightRef.current = false;
-      if (mountedRef.current) {
-        setDeleteError(
-          err?.message || 'No pudimos eliminar la cancha. Intentá nuevamente.'
-        );
-        setDeleteFlowState('error');
-      }
-    }
-  }, [clearDeleteTimer, court?.id, isEditing, onDelete]);
-
-  const confirmDeleteWithCountdown = useCallback(() => {
-    if (!isEditing || !court?.id || deleteInFlightRef.current) return;
-    clearDeleteTimer();
-    setDeleteError(null);
-    setDeleteFlowState('counting');
-    deleteTimerRef.current = setTimeout(() => {
-      deleteTimerRef.current = null;
-      if (!mountedRef.current) return;
-      void runRealDelete();
-    }, deleteCountdownMs);
-  }, [clearDeleteTimer, court?.id, deleteCountdownMs, isEditing, runRealDelete]);
 
   return {
     isEditing,
@@ -331,8 +284,8 @@ export function useCourtFormController({
     openInfoBadge,
     isActionsMenuOpen,
     showDiscardConfirm,
-    deleteFlowState,
-    deleteError,
+    deleteFlowState: deleteFlow.deleteFlowState,
+    deleteError: deleteFlow.deleteError,
     hasOverlayDialog,
     toggleDropdown,
     toggleInfoBadge,
@@ -355,9 +308,9 @@ export function useCourtFormController({
     cancelDiscardConfirm,
     confirmDiscardChanges,
     handleSaveFromDiscard,
-    requestDeleteConfirm,
-    cancelDeleteConfirm,
-    confirmDeleteWithCountdown,
-    retryDelete: runRealDelete,
+    requestDeleteConfirm: deleteFlow.requestDeleteConfirm,
+    cancelDeleteConfirm: deleteFlow.cancelDeleteConfirm,
+    confirmDeleteWithCountdown: deleteFlow.confirmDeleteWithCountdown,
+    retryDelete: deleteFlow.retryDelete,
   };
 }

@@ -397,8 +397,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
         onZoomStep={updateZoomStep}
       />
 
-      {/* Manejo de Canchas Vacías */}
-      {isCourtsLoaded && courts.length === 0 ? (
+      {/* Manejo de Canchas Vacías (solo reemplaza la grilla de Calendario; Lista conserva el acceso al historial) */}
+      {isCourtsLoaded && courts.length === 0 && viewMode === 'calendar' ? (
         <div className="bg-[#FFFFFF] dark:bg-slate-900 border-0 outline-none shadow-none rounded-[6px] p-8 md:p-12 text-center my-2">
           <div className="w-14 h-14 rounded-2xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto mb-4">
             <AlertCircle size={28} />
