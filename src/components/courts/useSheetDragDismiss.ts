@@ -22,7 +22,7 @@ interface UseSheetDragDismissOptions {
  * permitir cerrar arrastrando desde cualquier zona no interactiva del formulario.
  */
 const INTERACTIVE_SELECTOR =
-  'input, textarea, select, button, a, [role="checkbox"], [role="radio"], [role="listbox"], [role="option"], [role="menu"], [data-court-no-drag="true"], [data-court-dropdown-panel="true"], [data-court-actions-menu="true"]';
+  'input, textarea, select, button, a, [role="checkbox"], [role="radio"], [role="listbox"], [role="option"], [role="menu"], [data-court-no-drag="true"], [data-court-dropdown-panel="true"], [data-court-actions-menu="true"], [data-geo-select-panel]';
 
 const BODY_ENGAGE_PX = 6;
 

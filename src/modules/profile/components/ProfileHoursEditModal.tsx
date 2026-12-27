@@ -8,6 +8,7 @@ import {
 import { buildProfileTimezoneOptions } from '../constants/profileTimezones';
 import type { ComplexHoursDraft, SaveProfileResult } from '../types/profile.types';
 import { OpenClosedSegmented } from './OpenClosedSegmented';
+import { Time24HourInput } from './Time24HourInput';
 
 export interface ProfileHoursEditModalProps {
   initialHours: DayScheduleSaaS[];
@@ -75,7 +76,7 @@ export const ProfileHoursEditModal: React.FC<ProfileHoursEditModalProps> = ({
               Editar horario
             </h3>
             <p className="text-xs text-[#999494] mt-0.5">
-              Días y franjas de apertura del complejo
+              Días y franjas de apertura (formato 24 hs)
             </p>
           </div>
           <button
@@ -125,30 +126,28 @@ export const ProfileHoursEditModal: React.FC<ProfileHoursEditModalProps> = ({
                       {crossesNextDay ? 'Cierra día siguiente' : 'Franja horaria'}
                     </span>
                     <div className="flex items-center gap-1.5 border-b border-[#999494]/60 dark:border-slate-500 pb-0.5 text-sm font-semibold text-[#535353] dark:text-slate-100">
-                      <input
-                        type="time"
-                        aria-label={`Hora de apertura ${h.day}`}
+                      <Time24HourInput
+                        ariaLabel={`Hora de apertura ${h.day}`}
                         value={startVal}
-                        onChange={(e) => {
+                        disabled={isSaving}
+                        onChange={(nextStart) => {
                           const nextHours = [...hoursDraft];
-                          nextHours[i] = { ...nextHours[i], start: e.target.value };
+                          nextHours[i] = { ...nextHours[i], start: nextStart };
                           onClearErrors();
                           setHoursDraft(nextHours);
                         }}
-                        className="bg-transparent text-xs sm:text-sm font-semibold outline-none w-16 text-center cursor-pointer text-[#535353] dark:text-slate-100 tabular-nums"
                       />
                       <span className="text-[#999494]">-</span>
-                      <input
-                        type="time"
-                        aria-label={`Hora de cierre ${h.day}`}
+                      <Time24HourInput
+                        ariaLabel={`Hora de cierre ${h.day}`}
                         value={endVal}
-                        onChange={(e) => {
+                        disabled={isSaving}
+                        onChange={(nextEnd) => {
                           const nextHours = [...hoursDraft];
-                          nextHours[i] = { ...nextHours[i], end: e.target.value };
+                          nextHours[i] = { ...nextHours[i], end: nextEnd };
                           onClearErrors();
                           setHoursDraft(nextHours);
                         }}
-                        className="bg-transparent text-xs sm:text-sm font-semibold outline-none w-16 text-center cursor-pointer text-[#535353] dark:text-slate-100 tabular-nums"
                       />
                     </div>
                   </div>

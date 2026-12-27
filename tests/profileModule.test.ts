@@ -20,6 +20,8 @@ import { OpenClosedSegmented } from '../src/modules/profile/components/OpenClose
 import { ProfileQuickActions } from '../src/modules/profile/components/ProfileQuickActions';
 import { ProfileInfoEditModal } from '../src/modules/profile/components/ProfileInfoEditModal';
 import { ProfileHoursEditModal } from '../src/modules/profile/components/ProfileHoursEditModal';
+import { doesCrossMidnightReal, parseClockTime } from '../src/shared/temporal';
+import { formatListCardDateTime } from '../src/modules/agenda/formatters/agendaDisplayFormatters';
 import {
   PROFILE_DESCRIPTION_MAX_LENGTH,
   areProfileInfoDraftsEqual,
@@ -32,7 +34,11 @@ import {
   resolveCourtSport,
 } from '../src/modules/profile/utils/profileDerivations';
 import { useSheetDragDismiss } from '../src/components/courts/useSheetDragDismiss';
-import { saveVenueProfileWithAdapter, type CatalogMutationAdapter } from '../src/lib/catalogs';
+import {
+  mapComplejoDocToVenueProfile,
+  saveVenueProfileWithAdapter,
+  type CatalogMutationAdapter,
+} from '../src/lib/catalogs';
 import { DEFAULT_WEEKLY_HOURS, type DayScheduleSaaS } from '../src/shared/temporal';
 import type { ComplexProfileState } from '../src/modules/profile/types/profile.types';
 import type { Court } from '../src/types';
@@ -1113,6 +1119,32 @@ test('10. Contrato de persistencia saveVenueProfileWithAdapter: mapeo exacto y p
   assert.equal(venueStore.hours, DEFAULT_WEEKLY_HOURS);
   assert.equal(privateOwnerWrites.length, 1);
   assert.equal(privateOwnerWrites[0].legacyPhoneReviewStatus, 'confirmed_commercial');
+
+  // Round-trip de recuperación real mediante mapComplejoDocToVenueProfile (incluyendo compatibilidad legacy city -> locality)
+  const recovered = mapComplejoDocToVenueProfile('cx_staging_test', venueStore);
+  assert.equal(recovered.country, 'Argentina');
+  assert.equal(recovered.countryCode, 'AR');
+  assert.equal(recovered.province, 'Buenos Aires');
+  assert.equal(recovered.locality, 'Palermo');
+  assert.equal(recovered.city, 'Palermo');
+  assert.equal(recovered.address, 'Av. Santa Fe 4000');
+  assert.deepEqual(recovered.coordinates, { lat: -34.581234, lng: -58.420987 });
+  assert.equal(recovered.locationSource, 'gps');
+
+  const legacyRecovered = mapComplejoDocToVenueProfile('cx_legacy', {
+    name: 'Club Legacy',
+    country: 'Uruguay',
+    countryCode: 'UY',
+    province: 'Montevideo',
+    city: 'Pocitos',
+    address: 'Bv. España 123',
+  });
+  assert.equal(legacyRecovered.locality, 'Pocitos');
+  assert.equal(legacyRecovered.city, 'Pocitos');
+  assert.equal(legacyRecovered.country, 'Uruguay');
+  assert.equal(legacyRecovered.countryCode, 'UY');
+  assert.equal(legacyRecovered.province, 'Montevideo');
+  assert.equal(legacyRecovered.address, 'Bv. España 123');
 });
 
 test('11. MostradorBottomSheet (Editar mostrador / Editar gastos): useSheetDragDismiss con isOpen/handoff, AnimatePresence de cierre, sin X y protección contra recarga', async () => {
@@ -1201,3 +1233,208 @@ test('11. MostradorBottomSheet (Editar mostrador / Editar gastos): useSheetDragD
     await cleanup();
   }
 });
+
+test('12. Altura estable y transiciones mode="wait" en Editar mostrador + adaptación al teclado móvil en Editar perfil', async () => {
+  const mostradorSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/MostradorBottomSheet.tsx'),
+    'utf8'
+  );
+  const profileModalSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/modules/profile/components/ProfileInfoEditModal.tsx'),
+    'utf8'
+  );
+  const dragHookSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/courts/useSheetDragDismiss.ts'),
+    'utf8'
+  );
+
+  // Altura compartida estable para Categorías, Productos y Rubros (sin crecer ni achicarse)
+  assert.match(mostradorSrc, /h-\[85dvh\] max-h-\[85dvh\]/);
+  assert.match(mostradorSrc, /data-mostrador-scroll="true"/);
+  assert.match(mostradorSrc, /<AnimatePresence mode="wait" initial=\{false\}>/);
+  assert.match(mostradorSrc, /view-expenses/);
+  assert.match(mostradorSrc, /view-products/);
+  assert.match(mostradorSrc, /view-categories/);
+  assert.match(mostradorSrc, /mainScrollRef\.current\.scrollTop = 0/);
+  assert.match(mostradorSrc, /flex-1 min-h-\[260px\] flex flex-col items-center justify-center/);
+
+  // Adaptación al teclado móvil con visualViewport y auto-scroll en selectores geográficos
+  assert.match(profileModalSrc, /window\.visualViewport/);
+  assert.match(profileModalSrc, /onOpen=\{\(\) => handleGeoOpen\('profile-country'\)\}/);
+  assert.match(profileModalSrc, /onOpen=\{\(\) => handleGeoOpen\('profile-province'\)\}/);
+  assert.match(profileModalSrc, /onOpen=\{\(\) => handleGeoOpen\('profile-locality'\)\}/);
+  assert.match(profileModalSrc, /pb-\[280px\]/);
+  assert.match(dragHookSrc, /\[data-geo-select-panel\]/);
+});
+
+test('13. Horarios estrictamente en formato 24 horas (00:00–23:59): 01:00 vs 13:00, 00:00, 12:00, legado 24:00 y normalización', async () => {
+  const { dom, container, root, cleanup } = await setupDom();
+  let savedHours: Array<{ day: string; open: boolean; start: string; end: string }> | null = null;
+
+  const initialHours = [
+    { day: 'Lunes', open: true, start: '00:00', end: '12:00' },
+    { day: 'Martes', open: true, start: '14:00', end: '01:00' },
+    { day: 'Miércoles', open: true, start: '08:00', end: '13:00' },
+    { day: 'Jueves', open: true, start: '1:00', end: '23:59' },
+    { day: 'Viernes', open: true, start: '14:00', end: '24:00' },
+    { day: 'Sábado', open: false, start: '14:00', end: '00:00' },
+    { day: 'Domingo', open: false, start: '14:00', end: '00:00' },
+  ];
+
+  const changeSelect = async (ariaLabel: string, nextValue: string) => {
+    const select = container.querySelector(
+      `select[aria-label="${ariaLabel}"]`
+    ) as HTMLSelectElement | null;
+    assert.ok(select, `Debe existir select "${ariaLabel}"`);
+    const setter = Object.getOwnPropertyDescriptor(
+      dom.window.HTMLSelectElement.prototype,
+      'value'
+    )?.set;
+    await act(async () => {
+      setter?.call(select, nextValue);
+      select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    });
+  };
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(ProfileHoursEditModal, {
+          initialHours,
+          initialTimeZone: sampleProfile.timeZone,
+          isSaving: false,
+          validationError: null,
+          saveError: null,
+          onClearErrors: () => {},
+          onSave: async (draft) => {
+            savedHours = draft.hours.map((entry) => ({ ...entry }));
+            return { ok: true };
+          },
+          onClose: () => {},
+        })
+      );
+    });
+
+    // Sin <input type="time"> nativos que dependan del locale 12h del dispositivo
+    assert.equal(container.querySelectorAll('input[type="time"]').length, 0);
+    const groups = Array.from(container.querySelectorAll('[data-time-format="24h"]'));
+    assert.equal(groups.length, 10);
+
+    // Opciones completas 00..23 y 00..59
+    const mondayStartHour = container.querySelector(
+      'select[aria-label="Hora de apertura Lunes (horas)"]'
+    ) as HTMLSelectElement;
+    const mondayStartMin = container.querySelector(
+      'select[aria-label="Hora de apertura Lunes (minutos)"]'
+    ) as HTMLSelectElement;
+    assert.equal(mondayStartHour.options.length, 24);
+    assert.equal(mondayStartHour.options[0].value, '00');
+    assert.equal(mondayStartHour.options[1].value, '01');
+    assert.equal(mondayStartHour.options[12].value, '12');
+    assert.equal(mondayStartHour.options[13].value, '13');
+    assert.equal(mondayStartHour.options[23].value, '23');
+    assert.equal(mondayStartMin.options.length, 60);
+    assert.equal(mondayStartMin.options[0].value, '00');
+    assert.equal(mondayStartMin.options[59].value, '59');
+
+    // Representación visual exacta sin AM/PM ni colapso 1:00
+    assert.equal(
+      container.querySelector('[aria-label="Hora de apertura Lunes"]')?.getAttribute('data-time-value'),
+      '00:00'
+    );
+    assert.equal(
+      container.querySelector('[aria-label="Hora de cierre Lunes"]')?.getAttribute('data-time-value'),
+      '12:00'
+    );
+    assert.equal(
+      container.querySelector('[aria-label="Hora de cierre Martes"]')?.getAttribute('data-time-value'),
+      '01:00'
+    );
+    assert.equal(
+      container.querySelector('[aria-label="Hora de cierre Miércoles"]')?.getAttribute('data-time-value'),
+      '13:00'
+    );
+    assert.equal(
+      container.querySelector('[aria-label="Hora de apertura Jueves"]')?.getAttribute('data-time-value'),
+      '01:00'
+    );
+    assert.equal(
+      container.querySelector('[aria-label="Hora de cierre Jueves"]')?.getAttribute('data-time-value'),
+      '23:59'
+    );
+    assert.equal(
+      container.querySelector('[aria-label="Hora de cierre Viernes"]')?.getAttribute('data-time-value'),
+      '00:00'
+    );
+
+    // Editar Martes cierre -> 13:00 (tarde) y Miércoles apertura -> 01:00 (madrugada)
+    await changeSelect('Hora de cierre Martes (horas)', '13');
+    await changeSelect('Hora de apertura Miércoles (horas)', '01');
+    await changeSelect('Hora de apertura Miércoles (minutos)', '30');
+
+    const saveBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Guardar'
+    )!;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    assert.ok(savedHours);
+    assert.equal(savedHours[0].start, '00:00');
+    assert.equal(savedHours[0].end, '12:00');
+    assert.equal(savedHours[1].start, '14:00');
+    assert.equal(savedHours[1].end, '13:00');
+    assert.equal(savedHours[2].start, '01:30');
+    assert.equal(savedHours[2].end, '13:00');
+    // Jueves y Viernes no editados conservan valores originales exactos
+    assert.equal(savedHours[3].start, '1:00');
+    assert.equal(savedHours[3].end, '23:59');
+    assert.equal(savedHours[4].end, '24:00');
+
+    // Reabrir con lo guardado conserva exactamente 00:00, 01:30, 12:00, 13:00, 23:59
+    await act(async () => {
+      root.render(
+        React.createElement(ProfileHoursEditModal, {
+          initialHours: savedHours!,
+          initialTimeZone: sampleProfile.timeZone,
+          isSaving: false,
+          validationError: null,
+          saveError: null,
+          onClearErrors: () => {},
+          onSave: async () => ({ ok: true }),
+          onClose: () => {},
+        })
+      );
+    });
+    assert.equal(
+      container.querySelector('[aria-label="Hora de cierre Martes"]')?.getAttribute('data-time-value'),
+      '13:00'
+    );
+    assert.equal(
+      container.querySelector('[aria-label="Hora de apertura Miércoles"]')?.getAttribute('data-time-value'),
+      '01:30'
+    );
+
+    // Interpretación semántica 24h: madrugada vs tarde
+    const oneAm = parseClockTime('01:00');
+    const onePm = parseClockTime('13:00');
+    assert.equal(oneAm.ok && oneAm.minutesFromMidnight, 60);
+    assert.equal(onePm.ok && onePm.minutesFromMidnight, 780);
+    assert.equal(doesCrossMidnightReal('14:00', '01:00'), true);
+    assert.equal(doesCrossMidnightReal('08:00', '13:00'), false);
+    assert.equal(doesCrossMidnightReal('14:00', '24:00'), false);
+
+    // Formateo de respaldo en Agenda siempre HH:mm con cero a la izquierda
+    assert.equal(
+      formatListCardDateTime('2026-12-27', '1:00', { endTimeStr: '13:00' }).endsWith('01:00 a 13:00'),
+      true
+    );
+    assert.equal(
+      formatListCardDateTime('2026-12-27', '8:00', { endTimeStr: '00:00' }).endsWith('08:00 a 00:00'),
+      true
+    );
+  } finally {
+    await cleanup();
+  }
+});
+

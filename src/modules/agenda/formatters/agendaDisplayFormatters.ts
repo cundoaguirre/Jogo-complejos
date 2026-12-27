@@ -9,6 +9,7 @@ import {
   getTodayYmdInTimeZone,
   getWeekdayIndexFromYmd,
   isValidYmd,
+  parseClockTime,
   parseYmdParts,
   resolveComplexTimeZone,
   type ResolvedBookingTemporal,
@@ -139,8 +140,15 @@ export function formatListCardDateTime(
     timeZone = DEFAULT_COMPLEX_TIMEZONE,
     nowMs = Date.now(),
   } = options;
-  const cleanStart = timeStr ? String(timeStr).trim().substring(0, 5) : '';
-  const cleanEnd = endTimeStr ? String(endTimeStr).trim().substring(0, 5) : '';
+  const normalizeDisplayClock = (raw?: string): string => {
+    if (!raw) return '';
+    const trimmed = String(raw).trim();
+    const parsed = parseClockTime(trimmed);
+    if (parsed.ok) return parsed.hhmm;
+    return trimmed.substring(0, 5);
+  };
+  const cleanStart = normalizeDisplayClock(timeStr);
+  const cleanEnd = normalizeDisplayClock(endTimeStr);
   const timeRange =
     cleanStart && cleanEnd
       ? `${cleanStart} a ${cleanEnd}`

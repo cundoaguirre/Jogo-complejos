@@ -1,5 +1,6 @@
 import type { Court, ExpenseEntity, ExpenseEntityType, LegacyPhoneReviewStatus, Product, ProductBatch, ProductCategory } from '../../types';
 import { normalizeUnifiedCourt, resolveUnifiedSchedule } from '../complexProfileSync';
+import { areValidCoordinates } from '../geolocationProvider';
 import {
   CatalogQueryError,
   type CatalogQueryOperation,
@@ -215,6 +216,23 @@ export function mapComplejoDocToVenueProfile(
     phone: data.phone || '',
     email: data.email || '',
     address: data.address || '',
+    country: typeof data.country === 'string' ? data.country : '',
+    countryCode: typeof data.countryCode === 'string' ? data.countryCode : '',
+    province: typeof data.province === 'string' ? data.province : '',
+    locality:
+      typeof data.locality === 'string' && data.locality.trim()
+        ? data.locality
+        : typeof data.city === 'string'
+          ? data.city
+          : '',
+    city: typeof data.city === 'string' ? data.city : '',
+    coordinates:
+      data.coordinates && areValidCoordinates(data.coordinates)
+        ? { lat: Number(data.coordinates.lat), lng: Number(data.coordinates.lng) }
+        : null,
+    ...(typeof data.locationSource === 'string' && data.locationSource.trim()
+      ? { locationSource: data.locationSource.trim() }
+      : {}),
     instagram: data.instagram || '',
     description: data.description || data.notes || '',
     alias: data.alias || '',

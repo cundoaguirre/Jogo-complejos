@@ -37,6 +37,13 @@ export interface VenueProfileRecord {
   phone: string;
   email: string;
   address: string;
+  country?: string;
+  countryCode?: string;
+  province?: string;
+  locality?: string;
+  city?: string;
+  coordinates?: { lat: number; lng: number } | null;
+  locationSource?: string;
   instagram: string;
   description: string;
   alias: string;

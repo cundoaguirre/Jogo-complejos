@@ -104,14 +104,113 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
   const [isReverseGeocoding, setIsReverseGeocoding] = useState(false);
   const [locationFeedback, setLocationFeedback] = useState<LocationFeedback | null>(null);
   const geocodeAbortRef = useRef<AbortController | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const activeGeoScrollTimerRef = useRef<number | null>(null);
+  const [openGeoFieldId, setOpenGeoFieldId] = useState<string | null>(null);
+  const [viewportMetrics, setViewportMetrics] = useState<{
+    height: number | null;
+    offsetTop: number;
+    keyboardOpen: boolean;
+  }>({ height: null, offsetTop: 0, keyboardOpen: false });
 
   useEffect(() => {
     return () => {
       if (geocodeAbortRef.current) {
         geocodeAbortRef.current.abort();
       }
+      if (activeGeoScrollTimerRef.current !== null) {
+        window.clearTimeout(activeGeoScrollTimerRef.current);
+      }
     };
   }, []);
+
+  // Adapta el bottom sheet al teclado móvil mediante visualViewport (sin encoger campos)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    let baseHeight = window.innerHeight || vv.height;
+
+    const syncViewport = () => {
+      const currentInner = window.innerHeight || vv.height;
+      if (currentInner > baseHeight) {
+        baseHeight = currentInner;
+      }
+      const keyboardHeight = Math.max(0, baseHeight - (vv.height + vv.offsetTop));
+      const keyboardOpen = keyboardHeight > 90;
+      setViewportMetrics({
+        height: keyboardOpen ? Math.round(vv.height) : null,
+        offsetTop: keyboardOpen ? Math.round(vv.offsetTop) : 0,
+        keyboardOpen,
+      });
+    };
+
+    syncViewport();
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    return () => {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+    };
+  }, []);
+
+  const scrollFieldToTop = (fieldId: string) => {
+    const scroller = scrollContainerRef.current;
+    const targetEl = document.getElementById(fieldId);
+    if (!scroller || !targetEl) return;
+    const fieldWrapper = targetEl.closest('div.relative') || targetEl;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const targetRect = fieldWrapper.getBoundingClientRect();
+    const nextScrollTop = scroller.scrollTop + (targetRect.top - scrollerRect.top) - 16;
+    if (typeof scroller.scrollTo === 'function') {
+      scroller.scrollTo({ top: Math.max(0, nextScrollTop), behavior: 'smooth' });
+    } else {
+      scroller.scrollTop = Math.max(0, nextScrollTop);
+    }
+  };
+
+  const handleGeoOpen = (fieldId: string) => {
+    setOpenGeoFieldId(fieldId);
+    if (activeGeoScrollTimerRef.current !== null) {
+      window.clearTimeout(activeGeoScrollTimerRef.current);
+    }
+    activeGeoScrollTimerRef.current = window.setTimeout(() => {
+      scrollFieldToTop(fieldId);
+    }, 90);
+  };
+
+  useEffect(() => {
+    if (!openGeoFieldId) return;
+    const handleOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Element | null;
+      if (!target) return;
+      if (target.closest('[data-geo-select]') || target.closest('[data-geo-select-panel]')) {
+        return;
+      }
+      setOpenGeoFieldId(null);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, [openGeoFieldId]);
+
+  // Cuando el teclado termina de abrirse, asegurar que el selector o input activo siga visible
+  useEffect(() => {
+    if (!viewportMetrics.keyboardOpen) return;
+    const timer = window.setTimeout(() => {
+      if (openGeoFieldId) {
+        scrollFieldToTop(openGeoFieldId);
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && scrollContainerRef.current?.contains(activeEl)) {
+        activeEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+      }
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [viewportMetrics.keyboardOpen, viewportMetrics.height, openGeoFieldId]);
 
   useEffect(() => {
     let active = true;
@@ -348,6 +447,7 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
       cleanCode !== draft.countryCode.trim().toUpperCase() ||
       normalizeGeoSearchText(nextCountryName) !== normalizeGeoSearchText(draft.country);
 
+    setOpenGeoFieldId(null);
     setLocationFeedback(null);
     setDraft((prev) => ({
       ...prev,
@@ -367,6 +467,7 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
   const handleSelectProvince = (nextProvince: string) => {
     const provinceChanged =
       normalizeGeoSearchText(nextProvince) !== normalizeGeoSearchText(draft.province);
+    setOpenGeoFieldId(null);
     setLocationFeedback(null);
     setDraft((prev) => ({
       ...prev,
@@ -382,6 +483,7 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
   };
 
   const handleSelectCity = (nextCity: string) => {
+    setOpenGeoFieldId(null);
     setLocationFeedback(null);
     setDraft((prev) => ({
       ...prev,
@@ -425,6 +527,15 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
     <div
       data-profile-sheet-backdrop="true"
       data-no-drawer-swipe="true"
+      style={
+        viewportMetrics.height !== null
+          ? {
+              top: `${viewportMetrics.offsetTop}px`,
+              height: `${viewportMetrics.height}px`,
+              bottom: 'auto',
+            }
+          : undefined
+      }
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-[1px] overscroll-contain"
       onClick={handleClose}
     >
@@ -444,6 +555,10 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
           transition: drag.isDragging
             ? 'none'
             : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+          maxHeight:
+            viewportMetrics.height !== null
+              ? `${Math.max(260, viewportMetrics.height - 12)}px`
+              : undefined,
         }}
         className="w-full max-w-[480px] bg-white dark:bg-slate-900 rounded-t-[28px] shadow-[0_-10px_40px_rgba(0,0,0,0.16)] max-h-[92dvh] flex flex-col font-['Source_Sans_3',system-ui,sans-serif] overscroll-contain will-change-transform"
         {...drag.sheetHandlers}
@@ -467,7 +582,40 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
         </div>
 
         {/* Contenido scrollable */}
-        <div className="flex-1 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y px-6 pb-[calc(env(safe-area-inset-bottom)+24px)] space-y-5">
+        <div
+          ref={scrollContainerRef}
+          onFocusCapture={(e) => {
+            const target = e.target as HTMLElement | null;
+            if (!target) return;
+            const geoPanel = target.closest('[data-geo-select-panel]');
+            if (geoPanel) {
+              const panelId = geoPanel.getAttribute('data-geo-select-panel');
+              const mapId =
+                panelId === 'profile-country'
+                  ? 'profile-country'
+                  : panelId === 'profile-province'
+                    ? 'profile-province'
+                    : panelId === 'profile-city'
+                      ? 'profile-locality'
+                      : null;
+              if (mapId) {
+                window.setTimeout(() => scrollFieldToTop(mapId), 80);
+              }
+              return;
+            }
+            if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+              window.setTimeout(() => {
+                target.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+              }, 120);
+            }
+          }}
+          className={cn(
+            'flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y px-6 space-y-5',
+            openGeoFieldId || viewportMetrics.keyboardOpen
+              ? 'pb-[280px]'
+              : 'pb-[calc(env(safe-area-inset-bottom)+24px)]'
+          )}
+        >
           {saveError && (
             <div
               role="alert"
@@ -680,6 +828,7 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
               loading={countriesLoading}
               searchPlaceholder="Buscar país..."
               emptyMessage="No se encontraron países."
+              onOpen={() => handleGeoOpen('profile-country')}
               onSelect={(option) => handleSelectCountry(option.label, option.value)}
             />
 
@@ -695,6 +844,7 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
               emptyMessage={`No se encontró en el catálogo de ${subdivisionLabel.toLowerCase()}s.`}
               allowCustomValue
               customValueHelperLabel={`Usar "${subdivisionLabel}" manual`}
+              onOpen={() => handleGeoOpen('profile-province')}
               onSelect={(option) => handleSelectProvince(option.label)}
               onCustomValue={(custom) => handleSelectProvince(custom)}
             />
@@ -711,6 +861,7 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
               emptyMessage="No encontramos esa ciudad en el catálogo."
               allowCustomValue
               customValueHelperLabel="Usar ciudad manual"
+              onOpen={() => handleGeoOpen('profile-locality')}
               onSelect={(option) => handleSelectCity(option.label)}
               onCustomValue={(custom) => handleSelectCity(custom)}
             />

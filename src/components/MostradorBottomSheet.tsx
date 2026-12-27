@@ -121,6 +121,13 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
   }, [isOpen, mode]);
   // Selected category context when navigating into a specific category
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  const mainScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (mainScrollRef.current) {
+      mainScrollRef.current.scrollTop = 0;
+    }
+  }, [activeTab, selectedCategory, mode, isOpen]);
 
   // Data states
   const [categories, setCategories] = useState<string[]>([]);
@@ -1503,7 +1510,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
           animate={{ y: 0 }}
           exit={{ y: '100%' }}
           transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-          className="relative w-full max-h-[92vh] z-10 flex flex-col"
+          className="relative w-full h-[85dvh] max-h-[85dvh] z-10 flex flex-col"
         >
           <div
             ref={drag.sheetRef}
@@ -1519,7 +1526,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                 ? 'none'
                 : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
             }}
-            className="w-full max-h-[92vh] min-h-0 bg-white dark:bg-slate-900 rounded-t-[2.5rem] shadow-2xl border-t border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden overscroll-contain will-change-transform"
+            className="w-full h-full min-h-0 bg-white dark:bg-slate-900 rounded-t-[2.5rem] shadow-2xl border-t border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden overscroll-contain will-change-transform"
             {...drag.sheetHandlers}
           >
           {/* Drag handle */}
@@ -1610,9 +1617,9 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
               </div>
             </div>
           ) : mode === 'gastos' ? null : (
-            /* Main Segmented Switcher: Categorías | Productos (Gastos oculto en modo mostrador) */
-            <div className="px-5 py-3 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center p-1 bg-slate-100 dark:bg-slate-800/80 rounded-2xl flex-1 min-w-[280px] max-w-md">
+            /* Main Segmented Switcher: Categorías | Productos (altura fija para evitar saltos) */
+            <div className="px-5 py-3 border-b border-slate-100 dark:border-slate-800 shrink-0">
+              <div className="flex items-center p-1 bg-slate-100 dark:bg-slate-800/80 rounded-2xl w-full max-w-md">
                 <button
                   type="button"
                   onClick={() => {
@@ -1644,38 +1651,37 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                   Productos
                 </button>
               </div>
-
-              {activeTab === 'products' && (
-                <div className="relative flex-1 min-w-[180px] max-w-xs">
-                  <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
-                  <input
-                    type="text"
-                    placeholder="Buscar producto..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="w-full pl-8 pr-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
-                  />
-                  {searchQuery && (
-                    <button
-                      type="button"
-                      onClick={() => setSearchQuery('')}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                    >
-                      <X size={12} />
-                    </button>
-                  )}
-                </div>
-              )}
             </div>
           )}
 
-          {/* Main Content Area */}
-          <div className="flex-1 overflow-y-auto overscroll-contain touch-pan-y px-5 py-4 pb-28 space-y-3">
+          {/* Main Content Area (altura estable + transición fluida sin montaje simultáneo) */}
+          <div
+            ref={mainScrollRef}
+            data-mostrador-scroll="true"
+            className="flex-1 min-h-0 overflow-y-auto overscroll-contain touch-pan-y px-5 py-4 pb-28 flex flex-col"
+          >
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.div
+                key={
+                  mode === 'gastos' || activeTab === 'expenses'
+                    ? 'view-expenses'
+                    : selectedCategory
+                      ? `view-category-${selectedCategory}`
+                      : activeTab === 'products'
+                        ? 'view-products'
+                        : 'view-categories'
+                }
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+                className="flex-1 flex flex-col space-y-3"
+              >
             {/* 1. Vista "Categorías" */}
             {mode !== 'gastos' && activeTab === 'categories' && !selectedCategory && (
               <>
                 {categories.length === 0 ? (
-                  <div className="h-64 flex flex-col items-center justify-center text-center p-6 space-y-3">
+                  <div className="flex-1 min-h-[260px] flex flex-col items-center justify-center text-center p-6 space-y-3">
                     <div className="w-16 h-16 rounded-3xl bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center">
                       <Tag size={28} />
                     </div>
@@ -1730,8 +1736,30 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
             {/* 2. Vista "Productos" */}
             {mode !== 'gastos' && (selectedCategory || activeTab === 'products') && (
               <>
+                {!selectedCategory && activeTab === 'products' && (
+                  <div className="relative w-full">
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                    <input
+                      type="text"
+                      placeholder="Buscar producto..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      className="w-full pl-8 pr-8 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {displayedProducts.length === 0 ? (
-                  <div className="h-64 flex flex-col items-center justify-center text-center p-6 space-y-3">
+                  <div className="flex-1 min-h-[260px] flex flex-col items-center justify-center text-center p-6 space-y-3">
                     <div className="w-16 h-16 rounded-3xl bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center">
                       <Package size={28} />
                     </div>
@@ -1934,6 +1962,8 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                   </div>
               </div>
             )}
+              </motion.div>
+            </AnimatePresence>
           </div>
 
           {/* Floating Action Button (FAB): Bottom Right Corner */}
