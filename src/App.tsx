@@ -4,7 +4,7 @@ import {
   LayoutDashboard, Users, Calendar, TrendingUp, TrendingDown, DollarSign, CalendarCheck, Percent, Clock, 
   Search, Bell, Menu, X, Phone, MapPin, Star, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, List, Plus, Sparkles,
   ArrowLeft, ArrowRight, Wallet, ArrowUpRight, ArrowDownRight, ArrowDownLeft, Store, Instagram, Check, ShieldCheck, 
-  Car, Utensils, Wifi, Coffee, Shirt, Camera, Edit3, Trash2, ShoppingBag, ShoppingBasket, Flame, Moon, Sun, Eye, EyeOff, User as UserIcon, UserCheck, UserPlus, BarChart2, MoreVertical, MoreHorizontal, FileText, Download,
+  Car, Utensils, Wifi, Coffee, Shirt, Camera, Edit3, Trash2, ShoppingBag, ShoppingBasket, Flame, Moon, Sun, Eye, EyeOff, User as UserIcon, UserCheck, UserPlus, BarChart2, MoreVertical, FileText, Download,
   MessageSquare, MessageCircle, Send, Bug, Lightbulb, Headphones, MousePointer, Activity, Target, Trophy, Wrench, Package, Zap, LogOut, LogIn, AlertCircle, AlertTriangle,
   Coins, Receipt, CheckCircle2, Mail, Copy, Building2, CreditCard, Info, Pencil, Footprints, Share2,
   Loader2, FileDown
@@ -67,14 +67,9 @@ import { computeRetentionCohortsFromDirectory } from './lib/analyticsCohortQueri
 import { createSaasInvitation, parseTrialExpiration } from './lib/invitations';
 import { calculateUserLifecycleMetrics, formatDDMMYY, parseYMD, differenceInCalendarDays, isBookingPlayed, type UserLifecycleMetrics } from './lib/userMetrics';
 import { buildCrmActivityIndex, normalizePhoneNumber, isGenericPlaceholderName, findMatchingLocalUser, isUserHiddenForComplex } from './lib/crmActivityIndex';
-import { sanitizeComplexDocForRole } from './lib/complexPrivacy';
 import {
-  normalizePhoneCountryCode,
   resolveComplexPhoneCountryCode,
-  resolveInitialPhoneCountry,
   resolveWhatsappDigits,
-  toE164Phone,
-  validateStructuredPhoneInput,
 } from './shared/phone';
 import {
   FinanceView,
@@ -92,6 +87,7 @@ import {
   registerComplexClientWithValidation,
   validateUniquePhoneForClient,
 } from './modules/users';
+import { ProfileView } from './modules/profile';
 import {
   fetchBookingById,
   subscribeToBookingsCacheInvalidation,
@@ -106,8 +102,6 @@ import {
   updateBookingInFirestore,
   deleteBookingInFirestore,
   subscribeToCourts,
-  saveCourtInFirestore,
-  deleteCourtInFirestore,
   fetchClientById,
   findClientByPhone,
   getHiddenClientsForComplex,
@@ -116,7 +110,6 @@ import {
   deleteClientInFirestore,
   subscribeToVenueProfile,
   getCachedVenueProfile,
-  saveVenueProfileInFirestore,
   registerBookingPaymentInFirestore
 } from './lib/firestoreSync';
 import type { OperationDocument, FinancialMovementDocument, FinancialPaymentMethod } from './types';
@@ -135,7 +128,6 @@ import { CancelBookingModal } from './components/CancelBookingModal';
 import { DeleteBookingModal } from './components/DeleteBookingModal';
 import { CreateUserModal } from './components/CreateUserModal';
 import { NewUserModal } from './components/NewUserModal';
-import { PhoneInput } from './components/shared/PhoneInput';
 import { requestNotificationPermissionAndGetToken, initForegroundNotificationListener } from './lib/notifications';
 import {
   getCourtPriceForDuration,
@@ -144,9 +136,6 @@ import {
 import {
   addDaysToYmd,
   addMonthsToYmd,
-  DEFAULT_COMPLEX_TIMEZONE,
-  DEFAULT_WEEKLY_HOURS,
-  doesCrossMidnightReal,
   extractCalendarYmdInTimeZone,
   formatCalendarDateEs,
   formatTimelineGroupInTimeZone,
@@ -156,13 +145,9 @@ import {
   parseTemporalValue,
   parseYmdParts,
   resolveBookingTemporal,
-  resolveComplexTimeZone,
   resolveTemporalTimeZone,
-  validateComplexSchedule,
   type TemporalContext,
 } from './shared/temporal';
-import { CourtEditModal } from './components/courts/CourtEditModal';
-import { formatCourtSportBadge, getSportColor } from './lib/courts/sportsConfig';
 
 // --- Components ---
 
@@ -3206,831 +3191,6 @@ const AnalyticsView = ({ complexId = '', complexDoc }: { complexId?: string; com
   );
 };
 
-const ProfileView = ({
-  complexId = '',
-  onOpenMostradorSheet,
-}: {
-  isDarkMode?: boolean;
-  onToggleDarkMode?: () => void;
-  complexId?: string;
-  onOpenMostradorSheet?: (mode: 'mostrador' | 'gastos') => void;
-}) => {
-  const { user, activeComplex, isStaff, isOwner } = useFirebase();
-  const targetId = String(complexId || '').trim();
-  const [isLoading, setIsLoading] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [isEditing, setIsEditing] = useState(false);
-  const [hasChanges, setHasChanges] = useState(false);
-
-  const defaultHours = DEFAULT_WEEKLY_HOURS.map((h) => ({ ...h }));
-
-  const initialProfile = {
-    name: activeComplex?.name || activeComplex?.company || '',
-    company: activeComplex?.company || activeComplex?.name || '',
-    address: activeComplex?.address || '',
-    phone: activeComplex?.phone || '',
-    email: activeComplex?.email || '',
-    instagram: activeComplex?.instagram || '',
-    description: activeComplex?.description || activeComplex?.notes || '',
-    alias: activeComplex?.alias || '',
-    hours: Array.isArray(activeComplex?.hours) && activeComplex.hours.length > 0 ? activeComplex.hours : defaultHours,
-    timeZone: resolveComplexTimeZone(activeComplex?.timeZone),
-    services: activeComplex?.services || {},
-    photos: Array.isArray(activeComplex?.photos) ? activeComplex.photos : []
-  };
-
-  const [profile, setProfile] = useState<any>(initialProfile);
-  const safeHours: any[] = Array.isArray(profile?.hours) && profile.hours.length > 0 ? profile.hours : defaultHours;
-  const [hoursValidationError, setHoursValidationError] = useState<string | null>(null);
-  const [courts, setCourts] = useState<Court[]>([]);
-  const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
-  
-  // Modals
-  const [editSection, setEditSection] = useState<'info' | 'hours' | 'court' | null>(null);
-  const [initialInfoModalPhone, setInitialInfoModalPhone] = useState<string>('');
-  const [infoPhoneCountry, setInfoPhoneCountry] = useState<string>('');
-  const [infoPhoneError, setInfoPhoneError] = useState<string | null>(null);
-  const [editingCourt, setEditingCourt] = useState<Court | null>(null);
-  const [editingHourIndex, setEditingHourIndex] = useState<number | null>(null);
-  const [photos, setPhotos] = useState<Array<{ id: string; url: string }>>(() => {
-    if (Array.isArray(activeComplex?.photos)) {
-      return activeComplex.photos.map((p: any, idx: number) => 
-        typeof p === 'string' ? { id: `p_${idx}`, url: p } : { id: p.id || `p_${idx}`, url: p.url || '' }
-      );
-    }
-    return [];
-  });
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const [createdInviteUrl, setCreatedInviteUrl] = useState<string | null>(null);
-  const [isGeneratingInvite, setIsGeneratingInvite] = useState(false);
-  const [inviteCopied, setInviteCopied] = useState(false);
-  const [aliasCopied, setAliasCopied] = useState(false);
-
-  const handleCopyAlias = () => {
-    if (!profile?.alias) return;
-    try {
-      navigator.clipboard.writeText(profile.alias);
-      setAliasCopied(true);
-      setTimeout(() => setAliasCopied(false), 2000);
-    } catch (e) {
-      console.warn('Error copying alias:', e);
-    }
-  };
-
-  const compressImage = (file: File, maxWidth: number = 720, quality: number = 0.75): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.readAsDataURL(file);
-      reader.onload = (event) => {
-        const img = new Image();
-        img.src = event.target?.result as string;
-        img.onload = () => {
-          let width = img.width;
-          let height = img.height;
-          if (width > maxWidth) {
-            height = Math.round((height * maxWidth) / width);
-            width = maxWidth;
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            resolve(event.target?.result as string);
-            return;
-          }
-          ctx.drawImage(img, 0, 0, width, height);
-          const dataUrl = canvas.toDataURL('image/jpeg', quality);
-          resolve(dataUrl);
-        };
-        img.onerror = (err) => reject(err);
-      };
-      reader.onerror = (err) => reject(err);
-    });
-  };
-
-  const handleUploadPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      const file = e.target.files[0];
-      try {
-        const compressedDataUrl = await compressImage(file, 720, 0.75);
-        const newPhoto = { id: `photo_${Date.now()}`, url: compressedDataUrl };
-        const updatedPhotos = [...photos, newPhoto];
-        setPhotos(updatedPhotos);
-        const updatedProfile = { ...profile, photos: updatedPhotos };
-        setProfile(updatedProfile);
-        await saveVenueProfileInFirestore(
-          complexId,
-          { photos: updatedPhotos },
-          { scope: 'photos', isOwner }
-        );
-      } catch (err) {
-        console.error('Error compressing or saving photo:', err);
-      } finally {
-        if (e.target) e.target.value = '';
-      }
-    }
-  };
-
-  const handleDeletePhoto = async (photoId: string) => {
-    const updatedPhotos = photos.filter(p => p.id !== photoId);
-    setPhotos(updatedPhotos);
-    const updatedProfile = { ...profile, photos: updatedPhotos };
-    setProfile(updatedProfile);
-    try {
-      await saveVenueProfileInFirestore(
-        complexId,
-        { photos: updatedPhotos },
-        { scope: 'photos', isOwner }
-      );
-    } catch (err) {
-      console.error('Error deleting photo:', err);
-    }
-  };
-
-  useEffect(() => {
-    if (!targetId) {
-      setIsLoading(false);
-      setLoading(false);
-      return;
-    }
-    let isMounted = true;
-    setIsLoading(true);
-    setLoading(true);
-
-    const unsubVenue = subscribeToVenueProfile(targetId, (rawVenueData) => {
-      if (!isMounted) return;
-      const effectiveRole = isOwner ? 'owner' : isStaff ? 'staff' : 'manager';
-      const vData = sanitizeComplexDocForRole(rawVenueData, effectiveRole);
-      if (vData) {
-        setProfile((prev: any) => ({
-          ...prev,
-          name: vData.name ?? '',
-          company: vData.company ?? vData.name ?? '',
-          address: vData.address ?? '',
-          phone: vData.phone ?? '',
-          email: vData.email ?? '',
-          alias: vData.alias ?? '',
-          instagram: vData.instagram ?? '',
-          description: vData.description ?? '',
-          hours: Array.isArray(vData.hours) && vData.hours.length > 0 ? vData.hours : (Array.isArray(prev?.hours) && prev.hours.length > 0 ? prev.hours : defaultHours),
-          timeZone: resolveComplexTimeZone(vData.timeZone || activeComplex?.timeZone || prev?.timeZone),
-          services: vData.services || prev?.services || ['Estacionamiento', 'Vestuarios', 'Buffet', 'Césped Sintético'],
-          photos: Array.isArray(vData.photos) ? vData.photos : (prev?.photos || []),
-        }));
-        if (Array.isArray(vData.photos)) {
-          setPhotos(vData.photos.map((p: any, idx: number) =>
-            typeof p === 'string' ? { id: `p_${idx}`, url: p } : { id: p.id || `p_${idx}`, url: p.url || '' }
-          ));
-        }
-      }
-      setIsLoading(false);
-      setLoading(false);
-    });
-
-    const unsubCourts = subscribeToCourts(targetId, (cList) => {
-      if (Array.isArray(cList) && isMounted) {
-        setCourts(cList);
-      }
-    });
-
-    return () => {
-      isMounted = false;
-      unsubVenue();
-      unsubCourts();
-    };
-  }, [complexId]);
-
-  const [isSaving, setIsSaving] = useState(false);
-  const [courtMenuOpen, setCourtMenuOpen] = useState(false);
-
-  const handleSaveProfile = async () => {
-    if (editSection === 'hours') {
-      const validation = validateComplexSchedule({
-        hours: safeHours,
-        timeZone: profile?.timeZone || DEFAULT_COMPLEX_TIMEZONE,
-      });
-      if (!validation.valid) {
-        setHoursValidationError(validation.issues[0]?.message || 'Horario inválido.');
-        return;
-      }
-      setHoursValidationError(null);
-    } else {
-      const cleanPhone = String(profile?.phone || '').trim();
-      const phoneEdited = cleanPhone !== initialInfoModalPhone;
-      if (cleanPhone && phoneEdited) {
-        const phoneValidation = validateStructuredPhoneInput({
-          rawInput: cleanPhone,
-          countryCode: infoPhoneCountry || null,
-          complexContext: activeComplex || profile,
-        });
-        if (!phoneValidation.isValid) {
-          setInfoPhoneError(phoneValidation.errorMessage || 'Ingresá un número de teléfono válido.');
-          return;
-        }
-      }
-      setInfoPhoneError(null);
-    }
-
-    setIsSaving(true);
-    try {
-      if (editSection === 'hours') {
-        await saveVenueProfileInFirestore(
-          complexId,
-          {
-            hours: safeHours,
-            timeZone: resolveComplexTimeZone(profile?.timeZone),
-          },
-          { scope: 'hours', isOwner }
-        );
-      } else {
-        const cleanPhone = String(profile?.phone || '').trim();
-        const phoneEdited = cleanPhone !== initialInfoModalPhone;
-        const resolvedPhoneCountry =
-          normalizePhoneCountryCode(infoPhoneCountry) ??
-          resolveInitialPhoneCountry({
-            existingPhone: cleanPhone,
-            complexContext: activeComplex || profile,
-          });
-        const persistedPhone =
-          cleanPhone && phoneEdited
-            ? toE164Phone(cleanPhone, resolvedPhoneCountry) || cleanPhone
-            : cleanPhone;
-
-        await saveVenueProfileInFirestore(
-          complexId,
-          {
-            name: profile?.name || '',
-            company: profile?.name || profile?.company || '',
-            address: profile?.address || '',
-            alias: profile?.alias || '',
-            phone: persistedPhone,
-            instagram: profile?.instagram || '',
-            email: profile?.email || '',
-            description: profile?.description || '',
-          },
-          {
-            scope: 'info',
-            isOwner,
-            confirmCommercialPhone: Boolean(isOwner && phoneEdited && persistedPhone.length > 0),
-          }
-        );
-      }
-    } catch (e) {
-      console.warn('Error saving venue to Firestore:', e);
-    }
-    setIsSaving(false);
-    setHasChanges(false);
-    setEditSection(null);
-  };
-
-  const handleSaveCourt = async (courtPayload: Partial<Court>) => {
-    setIsSaving(true);
-    try {
-      await saveCourtInFirestore(complexId, courtPayload);
-      setEditingCourt(null);
-      setEditSection(null);
-    } catch (e) {
-      console.warn('Error saving court to Firestore:', e);
-      throw e;
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const handleDeleteCourt = async (id: number | string) => {
-    try {
-      await deleteCourtInFirestore(id, complexId);
-      setEditingCourt(null);
-      setEditSection(null);
-    } catch (e) {
-      console.warn('Error deleting court in Firestore:', e);
-      throw e;
-    }
-  };
-
-  return (
-    <div className="bg-[#f4f5f7] dark:bg-slate-900 min-h-full pb-24 px-4 sm:px-6 pt-2 space-y-4 max-w-2xl mx-auto">
-      {/* 1. Tarjeta de Información del Complejo */}
-      <div className="bg-white dark:bg-slate-800 rounded-[28px] border border-gray-200/90 dark:border-slate-700/80 p-5 sm:p-6 shadow-2xs relative">
-        {/* 3 puntos para editar información (oculto para Staff) */}
-        {!isStaff && (
-          <div className="absolute top-5 right-5">
-            <button
-              type="button"
-              onClick={() => {
-                const currentPhone = String(profile?.phone || '').trim();
-                setInitialInfoModalPhone(currentPhone);
-                setInfoPhoneCountry(
-                  resolveInitialPhoneCountry({
-                    existingPhone: currentPhone,
-                    complexContext: activeComplex || profile,
-                  }) || ''
-                );
-                setInfoPhoneError(null);
-                setEditSection('info');
-              }}
-              className="p-1.5 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-              title="Editar información"
-            >
-              <MoreHorizontal size={22} />
-            </button>
-          </div>
-        )}
-
-        <h3 className="text-xl sm:text-2xl font-bold text-slate-700 dark:text-slate-100 tracking-tight leading-tight pr-10">
-          {profile.name || activeComplex?.name || 'Mi Complejo'}
-        </h3>
-
-        <div className="flex items-center gap-1.5 text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-          <MapPin size={16} className="text-slate-400 shrink-0" />
-          <span className="truncate">{profile.address || 'Sin dirección'}</span>
-        </div>
-
-        <div className="grid grid-cols-3 gap-2 mt-6 pt-1 text-left">
-          <div>
-            <span className="text-[11px] font-medium text-slate-400 block">Alias</span>
-            <div 
-              onClick={handleCopyAlias}
-              className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 truncate mt-0.5 cursor-pointer hover:text-[#129D44] transition-colors"
-              title="Tocar para copiar alias"
-            >
-              {aliasCopied ? '¡Copiado!' : (profile.alias || 'Sin alias')}
-            </div>
-          </div>
-
-          <div>
-            <span className="text-[11px] font-medium text-slate-400 block">Teléfono</span>
-            <div className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 truncate mt-0.5">
-              {profile.phone || 'Sin teléfono'}
-            </div>
-          </div>
-
-          <div>
-            <span className="text-[11px] font-medium text-slate-400 block">Instagram</span>
-            <div className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 truncate mt-0.5">
-              {profile.instagram || '—'}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* 2. Tarjeta de Canchas */}
-      <div className="bg-white dark:bg-slate-800 rounded-[28px] border border-gray-200/90 dark:border-slate-700/80 p-5 sm:p-6 shadow-2xs relative">
-        <div className="flex items-start justify-between">
-          <h3 className="text-lg sm:text-xl font-bold text-slate-700 dark:text-slate-100 tracking-tight">
-            Canchas
-          </h3>
-
-          {!isStaff && (
-            <div className="flex flex-col items-end relative">
-              {/* 3 puntos con menú contextual para editar horario */}
-              <button
-                type="button"
-                onClick={() => setCourtMenuOpen(!courtMenuOpen)}
-                className="p-1.5 -mr-1.5 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-                title="Opciones de canchas"
-              >
-                <MoreHorizontal size={22} />
-              </button>
-
-              {courtMenuOpen && (
-                <div 
-                  className="absolute right-0 top-8 z-30 bg-white dark:bg-slate-900 border border-gray-100 dark:border-slate-700 rounded-xl shadow-lg py-1 w-36"
-                  onClick={() => setCourtMenuOpen(false)}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCourtMenuOpen(false);
-                      setHoursValidationError(null);
-                      setEditSection('hours');
-                    }}
-                    className="w-full text-left px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    Editar horario
-                  </button>
-                </div>
-              )}
-
-              {/* Botón + nueva cancha debajo de los 3 puntos */}
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingCourt(null);
-                  setEditSection('court');
-                }}
-                className="text-xs sm:text-sm font-bold text-[#129D44] hover:text-emerald-700 transition-colors cursor-pointer mt-0.5"
-              >
-                + nueva cancha
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Lista de píldoras de canchas */}
-        <div className="space-y-2.5 mt-3">
-          {courts.map((court, cIdx) => {
-            const priceNum = Number(court.price_per_hour ?? (court as any).price ?? 0);
-            const sportBadgeText = formatCourtSportBadge(court);
-            const isInactive = court.status === 'inactiva';
-
-            return (
-              <div
-                key={`profile-court-pill-${court.id || cIdx}-${cIdx}`}
-                onClick={!isStaff ? () => {
-                  setEditingCourt(court);
-                  setEditSection('court');
-                } : undefined}
-                className={cn(
-                  "rounded-full border border-gray-200 dark:border-slate-700 px-4 py-2.5 flex items-center justify-between gap-3 bg-white dark:bg-slate-800/60 transition-all",
-                  !isStaff ? "hover:border-[#129D44]/50 cursor-pointer" : "cursor-default"
-                )}
-              >
-                {/* Lado izquierdo: Ícono + Nombre + Superficie */}
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="text-slate-400 dark:text-slate-500 shrink-0">
-                    <LayoutDashboard size={18} />
-                  </div>
-                  <div className="flex flex-col min-w-0 text-left">
-                    <div className="flex items-center gap-1.5 truncate">
-                      <span className="text-sm font-bold text-slate-800 dark:text-slate-100 truncate">
-                        {court.name}
-                      </span>
-                      {isInactive && (
-                        <span className="text-[11px] text-red-500 font-semibold shrink-0">
-                          (Inactiva)
-                        </span>
-                      )}
-                    </div>
-                    <span className="text-[11px] text-slate-400 dark:text-slate-400 capitalize -mt-0.5">
-                      {court.surface || 'Sintético'}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Lado derecho: Precio + Pill de Deporte */}
-                <div className="flex flex-col items-end shrink-0">
-                  <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                    ${priceNum.toLocaleString('es-AR')}<span className="font-normal text-slate-700 dark:text-slate-300">h</span>
-                  </span>
-                  <span
-                    style={{ backgroundColor: getSportColor(court.sport || court.type) }}
-                    className="px-2.5 py-0.5 rounded-full text-white text-[10px] font-bold text-center mt-0.5"
-                  >
-                    {sportBadgeText}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-
-          {courts.length === 0 && (
-            <div className="py-6 text-center text-xs text-slate-400">
-              Aún no has registrado canchas en esta sede.
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Botones inferiores: Staff solo ve "Editar mostrador" a ancho completo */}
-      <div className={cn("grid gap-3 sm:gap-4 mt-4", isStaff ? "grid-cols-1" : "grid-cols-2")}>
-        <button
-          type="button"
-          onClick={() => onOpenMostradorSheet?.('mostrador')}
-          className="rounded-2xl border border-gray-200/90 dark:border-slate-700/80 bg-white dark:bg-slate-800 py-3.5 px-4 text-center font-bold text-sm text-slate-700 dark:text-slate-200 hover:bg-gray-50 dark:hover:bg-slate-750 transition-all shadow-2xs cursor-pointer flex items-center justify-center gap-2"
-        >
-          Editar mostrador
-        </button>
-
-        {!isStaff && (
-          <button
-            type="button"
-            onClick={() => onOpenMostradorSheet?.('gastos')}
-            className="rounded-2xl border border-gray-200/90 dark:border-slate-700/80 bg-white dark:bg-slate-800 py-3.5 px-4 text-center font-bold text-sm text-slate-700 dark:text-slate-200 hover:bg-gray-50 dark:hover:bg-slate-750 transition-all shadow-2xs cursor-pointer flex items-center justify-center gap-2"
-          >
-            Editar gastos
-          </button>
-        )}
-      </div>
-
-      {/* Edit Info Modal */}
-      {editSection === 'info' && !isStaff && (
-        <div 
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs" 
-          onClick={() => setEditSection(null)}
-        >
-          <div 
-            className="bg-white dark:bg-slate-900 w-full max-w-md rounded-[28px] border border-gray-100 dark:border-slate-800 p-6 shadow-2xl relative space-y-4 max-h-[85vh] overflow-y-auto" 
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="flex justify-between items-center pb-2 border-b border-gray-100 dark:border-slate-800">
-              <h3 className="font-bold text-xl text-slate-800 dark:text-slate-100">Editar Información</h3>
-              <button 
-                type="button" 
-                onClick={() => setEditSection(null)} 
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-              >
-                <X size={20} />
-              </button>
-            </div>
-            <div className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">Nombre</label>
-                <input 
-                  value={profile.name || ''} 
-                  onChange={e => setProfile({...profile, name: e.target.value})}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#129D44] text-sm text-slate-800 dark:text-white"
-                  placeholder="Ej: Complejo Jogo"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">Dirección</label>
-                <input 
-                  value={profile.address || ''} 
-                  onChange={e => setProfile({...profile, address: e.target.value})}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#129D44] text-sm text-slate-800 dark:text-white"
-                  placeholder="Ej: Av. San Martín 1234"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">Alias bancario del complejo</label>
-                <input 
-                  value={profile.alias || ''} 
-                  onChange={e => setProfile({...profile, alias: e.target.value})}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#129D44] text-sm text-slate-800 dark:text-white"
-                  placeholder="Ej: complejo.canchas.mp"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="venue-info-phone"
-                  className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1"
-                >
-                  Teléfono general
-                </label>
-                <PhoneInput
-                  id="venue-info-phone"
-                  variant="modal"
-                  value={profile.phone || ''}
-                  countryCode={infoPhoneCountry || null}
-                  complexContext={activeComplex || profile}
-                  isHistoricalValue={Boolean(initialInfoModalPhone)}
-                  historicalDirty={
-                    Boolean(initialInfoModalPhone) &&
-                    String(profile?.phone || '').trim() !== initialInfoModalPhone
-                  }
-                  onChange={(nextValue, meta) => {
-                    setProfile({ ...profile, phone: nextValue });
-                    if (meta.countryCode) {
-                      setInfoPhoneCountry(meta.countryCode);
-                    }
-                    if (infoPhoneError) setInfoPhoneError(null);
-                  }}
-                  onCountryChange={(nextCountryCode) => {
-                    setInfoPhoneCountry(nextCountryCode);
-                    if (infoPhoneError) setInfoPhoneError(null);
-                  }}
-                  error={infoPhoneError}
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">Instagram</label>
-                <input 
-                  value={profile.instagram || ''} 
-                  onChange={e => setProfile({...profile, instagram: e.target.value})}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#129D44] text-sm text-slate-800 dark:text-white"
-                  placeholder="Ej: @complejojogo"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">Correo electrónico</label>
-                <input 
-                  type="email"
-                  value={profile.email || ''} 
-                  onChange={e => setProfile({...profile, email: e.target.value})}
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#129D44] text-sm text-slate-800 dark:text-white"
-                  placeholder="Ej: contacto@complejo.com"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">Descripción</label>
-                <textarea 
-                  value={profile.description || ''} 
-                  onChange={e => setProfile({...profile, description: e.target.value})}
-                  className="w-full px-3.5 py-2 bg-slate-50 dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#129D44] text-sm text-slate-800 dark:text-white"
-                  rows={2}
-                  placeholder="Descripción del complejo y sus instalaciones..."
-                />
-              </div>
-              
-              <div className="pt-2 flex flex-col gap-2">
-                <button 
-                  type="button" 
-                  onClick={handleSaveProfile} 
-                  disabled={isSaving} 
-                  className="w-full bg-[#129D44] hover:bg-emerald-700 text-white py-3 rounded-xl font-bold transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  {isSaving ? 'Guardando...' : 'Guardar'}
-                </button>
-                <button 
-                  type="button" 
-                  onClick={() => setEditSection(null)} 
-                  className="w-full py-2.5 text-slate-500 hover:text-slate-700 dark:text-slate-400 font-semibold text-sm cursor-pointer"
-                >
-                  Cancelar
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Edit Hours Modal */}
-      {editSection === 'hours' && !isStaff && (
-        <div 
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs"
-          onClick={() => {
-            setHoursValidationError(null);
-            setEditSection(null);
-          }}
-        >
-          <div 
-            className="bg-white dark:bg-slate-900 w-full max-w-md rounded-[28px] border border-gray-100 dark:border-slate-800 p-6 shadow-2xl relative space-y-5"
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between pb-2 border-b border-gray-100 dark:border-slate-800">
-              <div>
-                <h3 className="text-xl font-bold text-slate-800 dark:text-slate-100 tracking-tight">Editar horario</h3>
-                <p className="text-xs text-slate-400 mt-0.5">Días y franjas de apertura del complejo</p>
-              </div>
-              <button 
-                type="button" 
-                onClick={() => {
-                  setHoursValidationError(null);
-                  setEditSection(null);
-                }} 
-                className="p-1 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-              >
-                <X size={20} />
-              </button>
-            </div>
-
-            <div className="space-y-3.5 max-h-[55vh] overflow-y-auto pr-1">
-              {safeHours.map((h: any, i: number) => {
-                const isOpen = Boolean(h.open);
-                const startVal = h.start || '14:00';
-                const endVal = h.end || '00:00';
-                const crossesNextDay = isOpen && doesCrossMidnightReal(startVal, endVal);
-                return (
-                  <div key={`edit-hour-row-${h.day || i}-${i}`} className="flex items-center justify-between py-1 gap-2">
-                    {/* Botón circular verde/rojo + Nombre del día */}
-                    <div className="flex items-center gap-3 min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const newHours = [...safeHours];
-                          newHours[i] = { ...newHours[i], open: !isOpen };
-                          setHoursValidationError(null);
-                          setProfile({ ...profile, hours: newHours });
-                        }}
-                        className={cn(
-                          "w-4.5 h-4.5 rounded-full cursor-pointer transition-transform active:scale-90 shadow-2xs shrink-0",
-                          isOpen ? "bg-[#129D44]" : "bg-[#e41e26]"
-                        )}
-                        title={isOpen ? "Abierto (tocar para cerrar)" : "Cerrado (tocar para abrir)"}
-                      />
-                      <span className="text-sm font-semibold text-slate-700 dark:text-slate-200 capitalize truncate">
-                        {h.day}
-                      </span>
-                    </div>
-
-                    {/* Horario o Cerrado */}
-                    {isOpen ? (
-                      <div className="flex flex-col items-end">
-                        <div className="flex items-center gap-1.5 border-b border-slate-400 dark:border-slate-500 pb-0.5 text-sm font-semibold text-slate-800 dark:text-slate-100">
-                          <input
-                            type="time"
-                            value={startVal}
-                            onChange={e => {
-                              const newHours = [...safeHours];
-                              newHours[i] = { ...newHours[i], start: e.target.value };
-                              setHoursValidationError(null);
-                              setProfile({ ...profile, hours: newHours });
-                            }}
-                            className="bg-transparent text-xs sm:text-sm font-semibold outline-none w-16 text-center cursor-pointer text-slate-800 dark:text-slate-100"
-                          />
-                          <span className="text-slate-400">-</span>
-                          <input
-                            type="time"
-                            value={endVal}
-                            onChange={e => {
-                              const newHours = [...safeHours];
-                              newHours[i] = { ...newHours[i], end: e.target.value };
-                              setHoursValidationError(null);
-                              setProfile({ ...profile, hours: newHours });
-                            }}
-                            className="bg-transparent text-xs sm:text-sm font-semibold outline-none w-16 text-center cursor-pointer text-slate-800 dark:text-slate-100"
-                          />
-                        </div>
-                        {crossesNextDay && (
-                          <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400 mt-0.5">
-                            Cierra día siguiente
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <span className="text-sm font-medium text-slate-400">
-                        Cerrado
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
-                Zona horaria del complejo
-              </label>
-              <select
-                value={resolveComplexTimeZone(profile?.timeZone)}
-                onChange={e => {
-                  setHoursValidationError(null);
-                  setProfile({ ...profile, timeZone: e.target.value });
-                }}
-                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#129D44] text-xs text-slate-800 dark:text-white"
-              >
-                {Array.from(new Set([
-                  DEFAULT_COMPLEX_TIMEZONE,
-                  'America/Argentina/Cordoba',
-                  'America/Argentina/Mendoza',
-                  'America/Montevideo',
-                  'America/Santiago',
-                  'America/Asuncion',
-                  'America/Sao_Paulo',
-                  'America/Mexico_City',
-                  'America/Bogota',
-                  'America/Lima',
-                  'Europe/Madrid',
-                  'America/New_York',
-                  resolveComplexTimeZone(profile?.timeZone),
-                ])).map((tz) => (
-                  <option key={tz} value={tz}>
-                    {tz}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {hoursValidationError && (
-              <div className="px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs font-semibold text-red-600 dark:text-red-400">
-                {hoursValidationError}
-              </div>
-            )}
-
-            <div className="pt-2 flex flex-col gap-2">
-              <button
-                type="button"
-                onClick={handleSaveProfile}
-                disabled={isSaving}
-                className="w-full py-3 rounded-xl bg-[#129D44] hover:bg-emerald-700 text-white font-bold text-sm shadow-md transition-all active:scale-[0.98] cursor-pointer disabled:opacity-50"
-              >
-                {isSaving ? 'Guardando...' : 'Guardar'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setHoursValidationError(null);
-                  setEditSection(null);
-                }}
-                className="w-full py-2.5 rounded-xl text-slate-500 hover:text-slate-700 dark:text-slate-400 font-semibold text-sm cursor-pointer"
-              >
-                Cancelar
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Edit Court Modal */}
-      {editSection === 'court' && !isStaff && (
-        <CourtEditModal
-          editingCourt={editingCourt}
-          courts={courts}
-          isSaving={isSaving}
-          onSave={handleSaveCourt}
-          onDelete={handleDeleteCourt}
-          onClose={() => {
-            setEditingCourt(null);
-            setEditSection(null);
-          }}
-        />
-      )}
-    </div>
-  );
-};
-
 const BottomNav = ({ active, onNavigate, isBlocked = false }: { active: NavTabId | string, onNavigate: (id: NavTabId) => void, isBlocked?: boolean }) => {
   return (
     <nav 
@@ -5575,7 +4735,7 @@ export default function App() {
     <POSCartProvider complexId={activeComplexId}>
       <div className={cn(
         "flex w-full h-[100dvh] overflow-hidden font-sans text-slate-900 dark:text-slate-100 transition-colors",
-        (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users')
+        (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile')
           ? "bg-[#F4F5F7] dark:bg-slate-950"
           : "bg-white dark:bg-slate-950"
       )}>
@@ -5607,13 +4767,11 @@ export default function App() {
         {/* Header */}
         <header className={cn(
           "h-16 md:h-20 flex items-center justify-between px-4 md:px-6 transition-colors",
-          (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users')
+          (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile')
             ? "absolute top-0 inset-x-0 z-30 pointer-events-none text-[#535353] dark:text-slate-100"
-            : activeTab === 'profile'
-              ? "relative z-20 bg-[#f4f5f7] dark:bg-slate-900 text-slate-700 dark:text-slate-100 border-b border-transparent"
-              : "relative z-20 bg-[#129D44] dark:bg-[#129D44] text-white"
+            : "relative z-20 bg-[#129D44] dark:bg-[#129D44] text-white"
         )}>
-          {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') && (
+          {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile') && (
             <div
               aria-hidden="true"
               className={cn(
@@ -5622,23 +4780,21 @@ export default function App() {
               )}
             />
           )}
-          <div className={cn("flex items-center gap-3 sm:gap-3.5 min-w-0", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') && "pointer-events-auto")}>
+          <div className={cn("flex items-center gap-3 sm:gap-3.5 min-w-0", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile') && "pointer-events-auto")}>
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
               className={cn(
                 "lg:hidden p-1 -ml-1 cursor-pointer transition-colors shrink-0",
-                (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users')
+                (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile')
                   ? "text-[#111827] dark:text-slate-100 hover:text-black"
-                  : activeTab === 'profile'
-                    ? "text-slate-600 dark:text-slate-100 hover:text-slate-800"
-                    : "text-white hover:text-white/80"
+                  : "text-white hover:text-white/80"
               )}
               aria-label="Abrir menú lateral"
             >
-              <Menu size={(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') ? 24 : activeTab === 'profile' ? 30 : 32} strokeWidth={2.5} />
+              <Menu size={(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile') ? 24 : 32} strokeWidth={2.5} />
             </button>
-            {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || APP_BRANDING.isStaging) && (
+            {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile' || APP_BRANDING.isStaging) && (
               APP_BRANDING.isStaging ? (
                 <div className="w-8 h-8 md:w-9 md:h-9 rounded-[6px] bg-white border border-slate-200 dark:border-slate-700 flex items-center justify-center p-0.5 shrink-0 select-none shadow-xs">
                   <img
@@ -5673,15 +4829,12 @@ export default function App() {
             <div className="flex flex-col min-w-0">
               {activeTab !== 'schedule' && (
                 <h2 className={cn(
-                  (activeTab === 'finance' || activeTab === 'users')
+                  (activeTab === 'finance' || activeTab === 'users' || activeTab === 'profile')
                     ? "text-[14px] md:text-base font-bold text-[#535353] dark:text-slate-100 tracking-tight leading-tight truncate"
-                    : activeTab === 'profile'
-                      ? "text-2xl sm:text-3xl font-bold text-slate-600 dark:text-slate-100 tracking-tight leading-tight"
-                      : "text-[22px] md:text-[26px] font-bold tracking-tight leading-tight text-white"
+                    : "text-[22px] md:text-[26px] font-bold tracking-tight leading-tight text-white"
                 )}>
                   {
-                    (activeTab === 'finance' || activeTab === 'users') ? capitalizedTodayDate :
-                    activeTab === 'profile' ? 'Mí perfil' :
+                    (activeTab === 'finance' || activeTab === 'users' || activeTab === 'profile') ? capitalizedTodayDate :
                     activeTab === 'analytics' ? 'Analíticas' : activeTab}
                 </h2>
               )}
@@ -5709,8 +4862,8 @@ export default function App() {
               ) : null}
             </div>
           </div>
-          <div className={cn("flex items-center gap-2 sm:gap-4 shrink-0", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') && "pointer-events-auto")}>
-            {(activeTab === 'users' || activeTab === 'schedule') ? (
+          <div className={cn("flex items-center gap-2 sm:gap-4 shrink-0", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile') && "pointer-events-auto")}>
+            {(activeTab === 'users' || activeTab === 'schedule' || activeTab === 'profile') ? (
               null
             ) : activeTab === 'finance' ? (
               <button
@@ -5727,8 +4880,6 @@ export default function App() {
                   <Eye size={15} strokeWidth={2} />
                 )}
               </button>
-            ) : activeTab === 'profile' ? (
-              null
             ) : (
               <>
                 {/* Perfil del operador autenticado & Cerrar Sesión */}
@@ -5788,7 +4939,7 @@ export default function App() {
           id="main-scroll" 
           className={cn(
             "flex-1 relative", 
-            (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users')
+            (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile')
               ? "bg-[#F4F5F7] dark:bg-slate-950 pt-16 md:pt-20 px-3 md:px-6 pb-0 overflow-y-auto flex flex-col"
               : "bg-[#f0f2f5] dark:bg-slate-900 pt-0 px-3 md:px-6 pb-24 lg:pb-6 overflow-y-auto" 
           )}
@@ -5816,7 +4967,7 @@ export default function App() {
           )}
 
           <ErrorBoundary key={`section-boundary-${activeTab}`} sectionName={activeTab}>
-            <div className={cn("w-full", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users') ? "flex-1 flex flex-col pt-1 md:pt-2" : "pt-3 md:pt-5")}>
+            <div className={cn("w-full", (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile') ? "flex-1 flex flex-col pt-1 md:pt-2" : "pt-3 md:pt-5")}>
               {activeTab === 'schedule' && (
                 <ScheduleView 
                   key="view-schedule"
@@ -5872,8 +5023,7 @@ export default function App() {
                 <ProfileView
                   key="view-profile"
                   complexId={activeComplexId}
-                  isDarkMode={isDarkMode}
-                  onToggleDarkMode={toggleDarkMode}
+                  courts={courts}
                   onOpenMostradorSheet={(mode) =>
                     setMostradorSheetState({ mode })
                   }

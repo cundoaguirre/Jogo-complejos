@@ -309,12 +309,20 @@ test('4. Auditoría estructural: ProfileView accesible para todo rol, PhoneInput
   const invitationsSource = fs.readFileSync(path.join(ROOT_DIR, 'src', 'lib', 'invitations.ts'), 'utf8');
   const stagingRules = fs.readFileSync(path.join(ROOT_DIR, 'firestore.staging.rules'), 'utf8');
 
+  const profileInfoModalSource = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'modules', 'profile', 'components', 'ProfileInfoEditModal.tsx'),
+    'utf8'
+  );
+  const profileDataHookSource = fs.readFileSync(
+    path.join(ROOT_DIR, 'src', 'modules', 'profile', 'hooks', 'useComplexProfileData.ts'),
+    'utf8'
+  );
   // SidebarUserFooter tiene acceso directo a Mi información personal para Owner, Manager y Staff
   assert.match(sidebarUserFooterSource, /data-open-personal-info="true"/);
   assert.match(appSource, /onOpenPersonalInfo=\{\(\) => setShowPersonalInfoModal\(true\)\}/);
-  // ProfileView integra PhoneInput en edición del complejo y sanitiza suscripción por rol
-  assert.match(appSource, /id="venue-info-phone"/);
-  assert.match(appSource, /sanitizeComplexDocForRole\(rawVenueData,/);
+  // ProfileView (extraído a src/modules/profile) integra PhoneInput en edición del complejo y sanitiza suscripción por rol
+  assert.match(profileInfoModalSource, /id="venue-info-phone"/);
+  assert.match(profileDataHookSource, /sanitizeComplexDocForRole\(rawVenueData,/);
 
   // MembersModal no suscribe ni muestra datos si !isOwner
   assert.match(membersSource, /if \(!isOpen \|\| !complexId \|\| !isOwner\)/);

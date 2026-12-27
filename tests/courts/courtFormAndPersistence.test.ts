@@ -624,6 +624,10 @@ test('6. Auditoría estática de modularidad: sin window.confirm, sin storage/im
     'utf8'
   );
   const appSrc = fs.readFileSync(path.join(rootDir, 'src', 'App.tsx'), 'utf8');
+  const profileCourtsCardSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'modules', 'profile', 'components', 'ProfileCourtsCard.tsx'),
+    'utf8'
+  );
 
   assert.equal(courtEditSrc.includes('confirm('), false);
   assert.equal(courtEditSrc.includes('type="file"'), false);
@@ -632,8 +636,8 @@ test('6. Auditoría estática de modularidad: sin window.confirm, sin storage/im
   assert.equal(deleteFlowSrc.includes('COURT_DELETE_COUNTDOWN_MS = 6000'), true);
   assert.equal(controllerSrc.includes('useCourtDeleteFlow'), true);
   assert.equal(appSrc.includes('COURT_COLOR_PALETTE'), false);
-  assert.equal(appSrc.includes('formatCourtSportBadge'), true);
-  assert.equal(appSrc.includes('getSportColor'), true);
+  assert.equal(profileCourtsCardSrc.includes('formatCourtSportBadge'), true);
+  assert.equal(profileCourtsCardSrc.includes('getSportColor'), true);
 });
 
 test('7. Correcciones QA: badges dentro del viewport, confirmación alineada con badge gris y arrastre no pasivo desde cualquier zona no interactiva', async () => {

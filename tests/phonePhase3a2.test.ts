@@ -953,10 +953,19 @@ test('15.3 (3A.2). Anti-recontaminación en ProfileView / catalogMutations y ais
 
 test('15.3b (3A.2). Verificación estática: comprobantes sin fallback a ownerPhone/collaborators, ProfileView limpio y Producción intacta', () => {
   const appCode = fs.readFileSync(path.join(ROOT_DIR, 'src/App.tsx'), 'utf8');
-  assert.match(appCode, /confirmCommercialPhone/);
-  assert.match(appCode, /scope:\s*'photos'/);
-  assert.match(appCode, /scope:\s*'hours'/);
-  assert.doesNotMatch(appCode, /vData\.phone\s*\|\|\s*activeComplex\?\.phone\s*\|\|\s*prev\?\.phone/);
+  const profileMutationsCode = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/modules/profile/hooks/useComplexProfileMutations.ts'),
+    'utf8'
+  );
+  const profileDataCode = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/modules/profile/hooks/useComplexProfileData.ts'),
+    'utf8'
+  );
+  assert.doesNotMatch(appCode, /const ProfileView\s*=/);
+  assert.match(profileMutationsCode, /confirmCommercialPhone/);
+  assert.match(profileMutationsCode, /scope:\s*'hours'/);
+  assert.doesNotMatch(profileDataCode, /vData\.phone\s*\|\|\s*activeComplex\?\.phone\s*\|\|\s*prev\?\.phone/);
+  assert.doesNotMatch(profileDataCode, /scope:\s*'photos'/);
 
   const ticketModalCode = fs.readFileSync(path.join(ROOT_DIR, 'src/components/TicketModal.tsx'), 'utf8');
   assert.doesNotMatch(ticketModalCode, /ownerPhone|collaborators/);
