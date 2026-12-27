@@ -1,6 +1,22 @@
-import React, { useState } from 'react';
-import { Store, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, Loader2, LocateFixed, Store } from 'lucide-react';
 import { PhoneInput } from '../../../components/shared/PhoneInput';
+import { useSheetDragDismiss } from '../../../components/courts/useSheetDragDismiss';
+import { GeoSearchSelect, type GeoSelectOption } from '../../../components/onboarding/GeoSearchSelect';
+import {
+  findGeoCountry,
+  getSubdivisionLabel,
+  loadGeoCities,
+  loadGeoCountries,
+  loadGeoSubdivisions,
+  matchGeoSubdivisionKey,
+  normalizeGeoSearchText,
+  type GeoCityOption,
+  type GeoCountryOption,
+  type GeoSubdivisionOption,
+} from '../../../lib/geoCatalog';
+import { requestBrowserGeolocation } from '../../../lib/geolocationProvider';
+import { resolveLocationFromCoordinates } from '../../../lib/locationResolution';
 import { resolveInitialPhoneCountry } from '../../../shared/phone';
 import { cn } from '../../../lib/utils';
 import type {
@@ -23,6 +39,11 @@ export interface ProfileInfoEditModalProps {
   onClose: () => void;
 }
 
+interface LocationFeedback {
+  type: 'info' | 'warning' | 'success';
+  text: string;
+}
+
 export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
   profile,
   complexContext,
@@ -40,29 +61,332 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
     () =>
       resolveInitialPhoneCountry({
         existingPhone: String(profile.phone || '').trim(),
-        complexContext: complexContext || profile,
+        complexContext: {
+          ...complexContext,
+          countryCode: profile.countryCode || complexContext?.countryCode,
+          country: profile.country || complexContext?.country,
+        },
       }) || ''
   );
+
   const [draft, setDraft] = useState<ComplexInfoDraft>(() => ({
     name: profile.name || '',
+    country: profile.country || '',
+    countryCode: profile.countryCode || '',
+    province: profile.province || '',
+    locality: profile.locality || '',
     address: profile.address || '',
+    coordinates: profile.coordinates ?? null,
+    locationSource: profile.locationSource,
     alias: profile.alias || '',
     phone: profile.phone || '',
-    instagram: profile.instagram || '',
-    email: profile.email || '',
     description: profile.description || '',
   }));
+
+  // Catálogos geográficos compartidos con onboarding (sin lecturas Firestore)
+  const [countries, setCountries] = useState<readonly GeoCountryOption[]>([]);
+  const [countriesLoading, setCountriesLoading] = useState(false);
+  const [subdivisions, setSubdivisions] = useState<readonly GeoSubdivisionOption[]>([]);
+  const [subdivisionsLoading, setSubdivisionsLoading] = useState(false);
+  const [cities, setCities] = useState<readonly GeoCityOption[]>([]);
+  const [citiesLoading, setCitiesLoading] = useState(false);
+
+  const [isLocating, setIsLocating] = useState(false);
+  const [isReverseGeocoding, setIsReverseGeocoding] = useState(false);
+  const [locationFeedback, setLocationFeedback] = useState<LocationFeedback | null>(null);
+  const geocodeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (geocodeAbortRef.current) {
+        geocodeAbortRef.current.abort();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    setCountriesLoading(true);
+    void loadGeoCountries()
+      .then((list) => {
+        if (active) setCountries(list);
+      })
+      .catch(() => {
+        if (active) setCountries([]);
+      })
+      .finally(() => {
+        if (active) setCountriesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const effectiveCountryCode = useMemo(() => {
+    const direct = draft.countryCode.trim().toUpperCase();
+    if (direct) return direct;
+    const matched = findGeoCountry(countries, { countryName: draft.country });
+    return matched?.code || '';
+  }, [draft.countryCode, draft.country, countries]);
+
+  useEffect(() => {
+    if (!effectiveCountryCode) {
+      setSubdivisions([]);
+      setSubdivisionsLoading(false);
+      return;
+    }
+    let active = true;
+    setSubdivisionsLoading(true);
+    void loadGeoSubdivisions(effectiveCountryCode)
+      .then((list) => {
+        if (active) setSubdivisions(list);
+      })
+      .catch(() => {
+        if (active) setSubdivisions([]);
+      })
+      .finally(() => {
+        if (active) setSubdivisionsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [effectiveCountryCode]);
+
+  const matchedSubdivision = useMemo(
+    () => (draft.province ? matchGeoSubdivisionKey(subdivisions, draft.province) : null),
+    [subdivisions, draft.province]
+  );
+
+  useEffect(() => {
+    if (!effectiveCountryCode || !draft.province.trim()) {
+      setCities([]);
+      setCitiesLoading(false);
+      return;
+    }
+    let active = true;
+    setCitiesLoading(true);
+    const targetKey = matchedSubdivision?.key || draft.province.trim();
+    void loadGeoCities(effectiveCountryCode, targetKey)
+      .then((list) => {
+        if (active) setCities(list);
+      })
+      .catch(() => {
+        if (active) setCities([]);
+      })
+      .finally(() => {
+        if (active) setCitiesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [effectiveCountryCode, draft.province, matchedSubdivision]);
+
+  const subdivisionLabel = getSubdivisionLabel(effectiveCountryCode);
+
+  const countryOptions = useMemo<GeoSelectOption[]>(
+    () =>
+      countries.map((item) => ({
+        value: item.code,
+        label: item.nameEs,
+        secondaryLabel: item.code,
+      })),
+    [countries]
+  );
+
+  const subdivisionOptions = useMemo<GeoSelectOption[]>(
+    () =>
+      subdivisions.map((item) => ({
+        value: item.key,
+        label: item.label,
+      })),
+    [subdivisions]
+  );
+
+  const cityOptions = useMemo<GeoSelectOption[]>(
+    () =>
+      cities.map((item) => ({
+        value: item.name,
+        label: item.name,
+      })),
+    [cities]
+  );
+
+  const handleClose = () => {
+    if (isSaving) return;
+    if (geocodeAbortRef.current) {
+      geocodeAbortRef.current.abort();
+    }
+    onClearErrors();
+    onClose();
+  };
+
+  const drag = useSheetDragDismiss({
+    disabled: isSaving || isLocating || isReverseGeocoding,
+    onDismissRequest: handleClose,
+  });
+
+  const handleRequestGeolocation = async () => {
+    setIsLocating(true);
+    setLocationFeedback(null);
+
+    const geo = await requestBrowserGeolocation();
+    setIsLocating(false);
+
+    if (!geo.ok || !geo.coordinates) {
+      setLocationFeedback({
+        type: 'warning',
+        text:
+          geo.message ||
+          'No pudimos acceder a tu ubicación. Podés completar los datos manualmente.',
+      });
+      return;
+    }
+
+    if (geocodeAbortRef.current) {
+      geocodeAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    geocodeAbortRef.current = controller;
+    setIsReverseGeocoding(true);
+
+    try {
+      const resolved = await resolveLocationFromCoordinates(geo.coordinates, {
+        coordinateSource: 'gps',
+        signal: controller.signal,
+        language: 'es',
+      });
+      if (controller.signal.aborted || resolved.reverseGeocodeErrorCode === 'aborted') {
+        return;
+      }
+
+      if (resolved.reverseGeocodeOk) {
+        let nextCountry = resolved.country;
+        let nextCountryCode = resolved.countryCode;
+        let nextProvince = resolved.province;
+
+        if (resolved.country || resolved.countryCode) {
+          try {
+            const catalogCountries = await loadGeoCountries();
+            const matchedCountry = findGeoCountry(catalogCountries, {
+              countryCode: resolved.countryCode,
+              countryName: resolved.country,
+            });
+            if (matchedCountry) {
+              nextCountry = matchedCountry.nameEs;
+              nextCountryCode = matchedCountry.code;
+              if (resolved.province) {
+                const catalogSubdivisions = await loadGeoSubdivisions(matchedCountry.code);
+                const matchedSub = matchGeoSubdivisionKey(
+                  catalogSubdivisions,
+                  resolved.province
+                );
+                if (matchedSub) {
+                  nextProvince = matchedSub.label;
+                }
+              }
+            }
+          } catch {
+            // Conservar valores devueltos por geocodificación inversa si falla el catálogo local.
+          }
+        }
+
+        setDraft((prev) => ({
+          ...prev,
+          country: nextCountry || prev.country,
+          countryCode: nextCountryCode || prev.countryCode,
+          province: nextProvince || prev.province,
+          locality: resolved.locality || prev.locality,
+          address: resolved.address || prev.address,
+          coordinates: resolved.coordinates || geo.coordinates,
+          locationSource: 'gps',
+        }));
+
+        setLocationFeedback(
+          resolved.completeness === 'complete'
+            ? {
+                type: 'success',
+                text: 'Ubicación actualizada. Podés ajustar cualquier campo manualmente.',
+              }
+            : {
+                type: 'warning',
+                text: 'Ubicación detectada de forma parcial. Revisá y completá los campos faltantes.',
+              }
+        );
+      } else {
+        setDraft((prev) => ({
+          ...prev,
+          coordinates: resolved.coordinates || geo.coordinates,
+          locationSource: 'gps',
+        }));
+        setLocationFeedback({
+          type: 'warning',
+          text:
+            resolved.reverseGeocodeMessage ||
+            'No pudimos completar la dirección automáticamente. Podés hacerlo manualmente.',
+        });
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsReverseGeocoding(false);
+      }
+    }
+  };
+
+  const handleSelectCountry = (nextCountryName: string, nextCountryCode: string) => {
+    const cleanCode = nextCountryCode.trim().toUpperCase();
+    const countryChanged =
+      cleanCode !== draft.countryCode.trim().toUpperCase() ||
+      normalizeGeoSearchText(nextCountryName) !== normalizeGeoSearchText(draft.country);
+
+    setLocationFeedback(null);
+    setDraft((prev) => ({
+      ...prev,
+      country: nextCountryName,
+      countryCode: cleanCode,
+      ...(countryChanged
+        ? {
+            province: '',
+            locality: '',
+            coordinates: null,
+            locationSource: 'manual',
+          }
+        : {}),
+    }));
+  };
+
+  const handleSelectProvince = (nextProvince: string) => {
+    const provinceChanged =
+      normalizeGeoSearchText(nextProvince) !== normalizeGeoSearchText(draft.province);
+    setLocationFeedback(null);
+    setDraft((prev) => ({
+      ...prev,
+      province: nextProvince,
+      ...(provinceChanged
+        ? {
+            locality: '',
+            coordinates: null,
+            locationSource: 'manual',
+          }
+        : {}),
+    }));
+  };
+
+  const handleSelectCity = (nextCity: string) => {
+    setLocationFeedback(null);
+    setDraft((prev) => ({
+      ...prev,
+      locality: nextCity,
+      locationSource: 'manual',
+    }));
+  };
 
   const isLegacyLongDescription = initialDescription.length > PROFILE_DESCRIPTION_MAX_LENGTH;
   const descriptionLength = draft.description.length;
   const isDescriptionOverLimit = descriptionLength > PROFILE_DESCRIPTION_MAX_LENGTH;
   const descriptionEdited = draft.description !== initialDescription;
-
-  const handleClose = () => {
-    if (isSaving) return;
-    onClearErrors();
-    onClose();
-  };
+  const isGpsBusy = isLocating || isReverseGeocoding;
+  const hasCountry = Boolean(draft.country.trim() || effectiveCountryCode);
+  const hasProvince = Boolean(draft.province.trim());
 
   const handleSubmit = async () => {
     const result = await onSave(draft, {
@@ -77,198 +401,319 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs"
+      data-profile-sheet-backdrop="true"
+      data-no-drawer-swipe="true"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-[1px] overscroll-contain"
       onClick={handleClose}
     >
       <div
-        className="bg-white dark:bg-slate-900 w-full max-w-md rounded-[28px] border border-gray-100 dark:border-slate-800 p-6 shadow-2xl relative space-y-4 max-h-[85vh] overflow-y-auto"
+        ref={drag.sheetRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="profile-info-sheet-title"
+        data-profile-sheet="true"
+        data-no-drawer-swipe="true"
         onClick={(e) => e.stopPropagation()}
+        style={{
+          transform:
+            drag.dragOffsetY > 0
+              ? `translate3d(0, ${drag.dragOffsetY}px, 0)`
+              : 'translate3d(0, 0, 0)',
+          transition: drag.isDragging
+            ? 'none'
+            : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+        }}
+        className="w-full max-w-[480px] bg-white dark:bg-slate-900 rounded-t-[28px] shadow-[0_-10px_40px_rgba(0,0,0,0.16)] max-h-[92dvh] flex flex-col font-['Source_Sans_3',system-ui,sans-serif] overscroll-contain will-change-transform"
+        {...drag.sheetHandlers}
       >
-        <div className="flex justify-between items-center pb-2 border-b border-gray-100 dark:border-slate-800">
-          <h3 className="font-bold text-xl text-[#535353] dark:text-slate-100">
+        {/* Barra superior de arrastre (mismo patrón que Editar/Agregar cancha) */}
+        <div
+          data-court-drag-handle="true"
+          className="pt-3 pb-1 flex justify-center cursor-grab active:cursor-grabbing shrink-0 touch-none"
+        >
+          <span className="w-16 h-[4px] rounded-full bg-[#B5B5B5] dark:bg-slate-600" />
+        </div>
+
+        {/* Encabezado */}
+        <div className="px-6 pt-2 pb-3 flex items-center justify-between gap-3 shrink-0 touch-none">
+          <h3
+            id="profile-info-sheet-title"
+            className="m-0 text-[20px] font-bold leading-[1.2] text-[#535353] dark:text-slate-100"
+          >
             Editar perfil
           </h3>
-          <button
-            type="button"
-            onClick={handleClose}
-            disabled={isSaving}
-            aria-label="Cerrar"
-            className="text-[#999494] hover:text-[#535353] dark:hover:text-slate-200 cursor-pointer disabled:opacity-50"
-          >
-            <X size={20} />
-          </button>
         </div>
 
-        {/* Estado honesto de foto de perfil (pendiente de Firebase Storage) */}
-        <div className="flex items-center gap-3.5 rounded-2xl bg-[#F9F9F9] dark:bg-slate-800/70 p-3">
-          <div
-            aria-label="Foto de perfil del complejo"
-            className="w-12 h-12 rounded-full bg-white dark:bg-slate-900 flex items-center justify-center shrink-0"
-          >
-            <Store size={22} strokeWidth={1.75} className="text-[#999494] dark:text-slate-400" />
-          </div>
-          <p className="text-[11px] leading-snug text-[#999494] dark:text-slate-400">
-            La carga de foto de perfil aún no está disponible porque requiere configurar almacenamiento de archivos (Storage).
-          </p>
-        </div>
-
-        <div className="space-y-3.5">
-          <div>
-            <label className="block text-xs font-bold text-[#535353] dark:text-slate-300 mb-1">
-              Nombre
-            </label>
-            <input
-              value={draft.name}
-              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              className="w-full px-3.5 py-2.5 bg-[#F9F9F9] dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#019F3A] text-sm text-[#535353] dark:text-white"
-              placeholder="Ej: Complejo Jogo"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-[#535353] dark:text-slate-300 mb-1">
-              Dirección
-            </label>
-            <input
-              value={draft.address}
-              onChange={(e) => setDraft({ ...draft, address: e.target.value })}
-              className="w-full px-3.5 py-2.5 bg-[#F9F9F9] dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#019F3A] text-sm text-[#535353] dark:text-white"
-              placeholder="Ej: Av. San Martín 1234"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-[#535353] dark:text-slate-300 mb-1">
-              Alias bancario del complejo
-            </label>
-            <input
-              value={draft.alias}
-              onChange={(e) => setDraft({ ...draft, alias: e.target.value })}
-              className="w-full px-3.5 py-2.5 bg-[#F9F9F9] dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#019F3A] text-sm text-[#535353] dark:text-white"
-              placeholder="Ej: complejo.canchas.mp"
-            />
-          </div>
-
-          <div>
-            <label
-              htmlFor="venue-info-phone"
-              className="block text-xs font-bold text-[#535353] dark:text-slate-300 mb-1"
-            >
-              Teléfono comercial
-            </label>
-            <PhoneInput
-              id="venue-info-phone"
-              variant="modal"
-              value={draft.phone}
-              countryCode={phoneCountry || null}
-              complexContext={complexContext || profile}
-              isHistoricalValue={Boolean(initialPhone)}
-              historicalDirty={
-                Boolean(initialPhone) && String(draft.phone || '').trim() !== initialPhone
-              }
-              onChange={(nextValue, meta) => {
-                setDraft({ ...draft, phone: nextValue });
-                if (meta.countryCode) {
-                  setPhoneCountry(meta.countryCode);
-                }
-                if (phoneError) onClearPhoneError();
-              }}
-              onCountryChange={(nextCountryCode) => {
-                setPhoneCountry(nextCountryCode);
-                if (phoneError) onClearPhoneError();
-              }}
-              error={phoneError}
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-[#535353] dark:text-slate-300 mb-1">
-              Instagram
-            </label>
-            <input
-              value={draft.instagram}
-              onChange={(e) => setDraft({ ...draft, instagram: e.target.value })}
-              className="w-full px-3.5 py-2.5 bg-[#F9F9F9] dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#019F3A] text-sm text-[#535353] dark:text-white"
-              placeholder="Ej: @complejojogo"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-[#535353] dark:text-slate-300 mb-1">
-              Correo electrónico
-            </label>
-            <input
-              type="email"
-              value={draft.email}
-              onChange={(e) => setDraft({ ...draft, email: e.target.value })}
-              className="w-full px-3.5 py-2.5 bg-[#F9F9F9] dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#019F3A] text-sm text-[#535353] dark:text-white"
-              placeholder="Ej: contacto@complejo.com"
-            />
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between mb-1">
-              <label
-                htmlFor="venue-info-description"
-                className="block text-xs font-bold text-[#535353] dark:text-slate-300"
-              >
-                Descripción
-              </label>
-              <span
-                className={cn(
-                  'text-[11px] tabular-nums',
-                  isDescriptionOverLimit && descriptionEdited
-                    ? 'font-bold text-red-600 dark:text-red-400'
-                    : 'text-[#999494] dark:text-slate-400'
-                )}
-              >
-                {descriptionLength} / {PROFILE_DESCRIPTION_MAX_LENGTH}
-              </span>
-            </div>
-            <textarea
-              id="venue-info-description"
-              value={draft.description}
-              maxLength={isLegacyLongDescription ? undefined : PROFILE_DESCRIPTION_MAX_LENGTH}
-              onChange={(e) => {
-                setDraft({ ...draft, description: e.target.value });
-                if (saveError) onClearErrors();
-              }}
-              className="w-full px-3.5 py-2 bg-[#F9F9F9] dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 font-medium outline-none focus:ring-2 focus:ring-[#019F3A] text-sm text-[#535353] dark:text-white"
-              rows={3}
-              placeholder="Descripción del complejo y sus instalaciones..."
-            />
-            {isLegacyLongDescription && (
-              <p className="mt-1 text-[11px] text-[#999494] dark:text-slate-400">
-                Tu descripción actual supera los {PROFILE_DESCRIPTION_MAX_LENGTH} caracteres y no se recorta automáticamente. Si la editás, deberás ajustarla a ese límite.
-              </p>
-            )}
-          </div>
-
+        {/* Contenido scrollable */}
+        <div className="flex-1 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y px-6 pb-[calc(env(safe-area-inset-bottom)+24px)] space-y-5">
           {saveError && (
             <div
               role="alert"
-              className="px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs font-semibold text-red-600 dark:text-red-400"
+              className="flex items-start gap-2 rounded-[10px] bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 px-3 py-2.5 text-[11px] font-medium text-red-700 dark:text-red-300"
             >
-              {saveError}
+              <AlertCircle size={14} className="shrink-0 mt-0.5" />
+              <span>{saveError}</span>
             </div>
           )}
 
-          <div className="pt-2 flex flex-col gap-2">
-            <button
-              type="button"
-              onClick={handleSubmit}
-              disabled={isSaving}
-              className="w-full bg-[#019F3A] hover:bg-[#018530] text-white py-3 rounded-xl font-bold transition-colors cursor-pointer disabled:opacity-50"
+          {/* Fotografía de perfil */}
+          <div className="flex items-center gap-3.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800/70 p-3">
+            <div
+              aria-label="Foto de perfil del complejo"
+              className="w-12 h-12 rounded-full bg-white dark:bg-slate-900 flex items-center justify-center shrink-0"
             >
-              {isSaving ? 'Guardando...' : 'Guardar'}
-            </button>
+              <Store size={22} strokeWidth={1.75} className="text-[#999494] dark:text-slate-400" />
+            </div>
+            <p className="text-[12px] leading-snug text-[#999494] dark:text-slate-400">
+              La carga de fotos de perfil aún no está disponible.
+            </p>
+          </div>
+
+          {/* Datos generales */}
+          <div className="space-y-3.5">
+            <div>
+              <label
+                htmlFor="venue-info-name"
+                className="block text-[12px] font-normal leading-[1.25] text-[#999494] mb-[6px]"
+              >
+                Nombre del complejo
+              </label>
+              <input
+                id="venue-info-name"
+                value={draft.name}
+                disabled={isSaving}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                className="w-full h-[42px] px-3.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border border-transparent text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60"
+                placeholder="Ej: Complejo Jogo"
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-[6px]">
+                <label
+                  htmlFor="venue-info-description"
+                  className="block text-[12px] font-normal leading-[1.25] text-[#999494]"
+                >
+                  Descripción
+                </label>
+                <span
+                  className={cn(
+                    'text-[11px] tabular-nums',
+                    isDescriptionOverLimit && descriptionEdited
+                      ? 'font-bold text-red-600 dark:text-red-400'
+                      : 'text-[#999494] dark:text-slate-400'
+                  )}
+                >
+                  {descriptionLength} / {PROFILE_DESCRIPTION_MAX_LENGTH}
+                </span>
+              </div>
+              <textarea
+                id="venue-info-description"
+                value={draft.description}
+                disabled={isSaving}
+                maxLength={isLegacyLongDescription ? undefined : PROFILE_DESCRIPTION_MAX_LENGTH}
+                onChange={(e) => {
+                  setDraft({ ...draft, description: e.target.value });
+                  if (saveError) onClearErrors();
+                }}
+                className="w-full px-3.5 py-2.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border border-transparent text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60"
+                rows={3}
+                placeholder="Descripción del complejo y sus instalaciones..."
+              />
+              {isLegacyLongDescription && (
+                <p className="mt-1 text-[11px] text-[#999494] dark:text-slate-400">
+                  Tu descripción actual supera los {PROFILE_DESCRIPTION_MAX_LENGTH} caracteres y no se recorta automáticamente. Si la editás, deberás ajustarla a ese límite.
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* Ubicación reutilizando mecanismos de onboarding */}
+          <div className="space-y-3.5" data-court-no-drag="true">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12px] font-bold text-[#535353] dark:text-slate-200">
+                Ubicación
+              </span>
+              <button
+                type="button"
+                disabled={isSaving || isGpsBusy}
+                onClick={() => void handleRequestGeolocation()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[8px] bg-[#019F3A]/10 hover:bg-[#019F3A]/15 text-[#019F3A] text-[11px] font-bold cursor-pointer disabled:opacity-60 disabled:cursor-wait transition-colors"
+              >
+                {isGpsBusy ? (
+                  <Loader2 size={13} className="animate-spin shrink-0" aria-hidden="true" />
+                ) : (
+                  <LocateFixed size={13} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {isLocating
+                    ? 'Obteniendo ubicación...'
+                    : isReverseGeocoding
+                      ? 'Completando...'
+                      : 'Usar mi ubicación actual'}
+                </span>
+              </button>
+            </div>
+
+            {locationFeedback && (
+              <p
+                role={locationFeedback.type === 'warning' ? 'alert' : 'status'}
+                className={cn(
+                  'px-3 py-2 rounded-[8px] text-[11px] leading-[1.4]',
+                  locationFeedback.type === 'success'
+                    ? 'bg-[#E8F6EE] text-[#0E6A2F]'
+                    : locationFeedback.type === 'warning'
+                      ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+                      : 'bg-[#F4F5F7] text-[#535353] dark:bg-slate-800 dark:text-slate-300'
+                )}
+              >
+                {locationFeedback.text}
+              </p>
+            )}
+
+            <GeoSearchSelect
+              id="profile-country"
+              testId="profile-country"
+              label="País"
+              value={draft.country}
+              options={countryOptions}
+              disabled={isSaving}
+              loading={countriesLoading}
+              searchPlaceholder="Buscar país..."
+              emptyMessage="No se encontraron países."
+              onSelect={(option) => handleSelectCountry(option.label, option.value)}
+            />
+
+            <GeoSearchSelect
+              id="profile-province"
+              testId="profile-province"
+              label={subdivisionLabel}
+              value={draft.province}
+              options={subdivisionOptions}
+              disabled={isSaving || !hasCountry}
+              loading={subdivisionsLoading}
+              searchPlaceholder={`Buscar ${subdivisionLabel.toLowerCase()}...`}
+              emptyMessage={`No se encontró en el catálogo de ${subdivisionLabel.toLowerCase()}s.`}
+              allowCustomValue
+              customValueHelperLabel={`Usar "${subdivisionLabel}" manual`}
+              onSelect={(option) => handleSelectProvince(option.label)}
+              onCustomValue={(custom) => handleSelectProvince(custom)}
+            />
+
+            <GeoSearchSelect
+              id="profile-locality"
+              testId="profile-city"
+              label="Ciudad o localidad"
+              value={draft.locality}
+              options={cityOptions}
+              disabled={isSaving || !hasCountry || !hasProvince}
+              loading={citiesLoading}
+              searchPlaceholder="Buscar ciudad..."
+              emptyMessage="No encontramos esa ciudad en el catálogo."
+              allowCustomValue
+              customValueHelperLabel="Usar ciudad manual"
+              onSelect={(option) => handleSelectCity(option.label)}
+              onCustomValue={(custom) => handleSelectCity(custom)}
+            />
+
+            <div>
+              <label
+                htmlFor="venue-info-address"
+                className="block text-[12px] font-normal leading-[1.25] text-[#999494] mb-[6px]"
+              >
+                Dirección exacta
+              </label>
+              <input
+                id="venue-info-address"
+                type="text"
+                autoComplete="street-address"
+                value={draft.address}
+                disabled={isSaving}
+                onChange={(e) => setDraft({ ...draft, address: e.target.value })}
+                className="w-full h-[42px] px-3.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border border-transparent text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60"
+                placeholder="Ej: Av. San Martín 1234"
+              />
+            </div>
+          </div>
+
+          {/* Datos de contacto comercial */}
+          <div className="space-y-3.5">
+            <div>
+              <label
+                htmlFor="venue-info-alias"
+                className="block text-[12px] font-normal leading-[1.25] text-[#999494] mb-[6px]"
+              >
+                Alias bancario del complejo
+              </label>
+              <input
+                id="venue-info-alias"
+                value={draft.alias}
+                disabled={isSaving}
+                onChange={(e) => setDraft({ ...draft, alias: e.target.value })}
+                className="w-full h-[42px] px-3.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border border-transparent text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60"
+                placeholder="Ej: complejo.canchas.mp"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="venue-info-phone"
+                className="block text-[12px] font-normal leading-[1.25] text-[#999494] mb-[6px]"
+              >
+                Teléfono comercial
+              </label>
+              <PhoneInput
+                id="venue-info-phone"
+                variant="modal"
+                value={draft.phone}
+                countryCode={phoneCountry || null}
+                complexContext={{
+                  ...complexContext,
+                  countryCode: draft.countryCode || complexContext?.countryCode,
+                  country: draft.country || complexContext?.country,
+                }}
+                isHistoricalValue={Boolean(initialPhone)}
+                historicalDirty={
+                  Boolean(initialPhone) && String(draft.phone || '').trim() !== initialPhone
+                }
+                onChange={(nextValue, meta) => {
+                  setDraft((prev) => ({ ...prev, phone: nextValue }));
+                  if (meta.countryCode) {
+                    setPhoneCountry(meta.countryCode);
+                  }
+                  if (phoneError) onClearPhoneError();
+                }}
+                onCountryChange={(nextCountryCode) => {
+                  setPhoneCountry(nextCountryCode);
+                  if (phoneError) onClearPhoneError();
+                }}
+                error={phoneError}
+              />
+            </div>
+          </div>
+
+          {/* Botones inferiores (mismo patrón que Editar/Agregar cancha) */}
+          <div className="pt-2 grid grid-cols-2 gap-3">
             <button
               type="button"
               onClick={handleClose}
               disabled={isSaving}
-              className="w-full py-2.5 text-[#999494] hover:text-[#535353] dark:text-slate-400 font-semibold text-sm cursor-pointer disabled:opacity-50"
+              className="h-[44px] rounded-[10px] bg-[#999494] text-white text-[13px] font-bold leading-none flex items-center justify-center cursor-pointer hover:opacity-90 active:scale-[0.99] transition-[opacity,transform] disabled:opacity-60"
             >
               Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSubmit()}
+              disabled={isSaving}
+              className={cn(
+                'h-[44px] rounded-[10px] text-white text-[13px] font-bold leading-none flex items-center justify-center transition-[background-color,opacity,transform]',
+                isSaving
+                  ? 'bg-[#999494] cursor-not-allowed'
+                  : 'bg-[#019F3A] hover:bg-[#018A33] cursor-pointer active:scale-[0.99]'
+              )}
+            >
+              {isSaving ? 'Guardando...' : 'Guardar'}
             </button>
           </div>
         </div>

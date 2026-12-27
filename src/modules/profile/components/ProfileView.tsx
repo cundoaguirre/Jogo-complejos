@@ -65,7 +65,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   return (
-    <div className="w-full max-w-2xl mx-auto pb-24 pt-1 space-y-4">
+    <div className="w-full max-w-4xl lg:max-w-7xl mx-auto flex-1 flex flex-col pt-[34px] sm:pt-[36px] pb-24 lg:pb-8 space-y-3">
       <ProfileInfoCard
         profile={profile}
         courts={courts}
@@ -82,15 +82,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         isStaff={isStaff}
         savingServiceKey={savingServiceKey}
         saveError={servicesSaveError}
-        onToggleService={(serviceKey, nextValue) => {
-          void toggleService(profile.services, serviceKey, nextValue);
+        onToggleService={(targetKey, nextValue, busyId) => {
+          void toggleService(profile.services, targetKey, nextValue, busyId);
         }}
       />
 
       <ProfileCourtsCard
         courts={courts}
-        hours={safeHours}
-        timeZone={profile.timeZone}
         isStaff={isStaff}
         onEditHours={() => {
           clearHoursErrors();

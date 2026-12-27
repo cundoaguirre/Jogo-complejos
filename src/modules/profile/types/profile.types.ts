@@ -1,4 +1,5 @@
 import type { Court } from '../../../types';
+import type { GeoCoordinates } from '../../../lib/geolocationProvider';
 import type { DayScheduleSaaS } from '../../../shared/temporal';
 
 export type ProfileEditSection = 'info' | 'hours' | 'court' | null;
@@ -8,10 +9,14 @@ export type ComplexProfileRole = 'owner' | 'manager' | 'staff';
 export interface ComplexProfileState {
   name: string;
   company: string;
+  country: string;
+  countryCode: string;
+  province: string;
+  locality: string;
   address: string;
+  coordinates: GeoCoordinates | null;
+  locationSource?: string;
   phone: string;
-  email: string;
-  instagram: string;
   description: string;
   alias: string;
   hours: DayScheduleSaaS[];
@@ -21,11 +26,15 @@ export interface ComplexProfileState {
 
 export interface ComplexInfoDraft {
   name: string;
+  country: string;
+  countryCode: string;
+  province: string;
+  locality: string;
   address: string;
+  coordinates: GeoCoordinates | null;
+  locationSource?: string;
   alias: string;
   phone: string;
-  instagram: string;
-  email: string;
   description: string;
 }
 

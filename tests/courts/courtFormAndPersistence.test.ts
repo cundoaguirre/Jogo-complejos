@@ -636,7 +636,7 @@ test('6. Auditoría estática de modularidad: sin window.confirm, sin storage/im
   assert.equal(deleteFlowSrc.includes('COURT_DELETE_COUNTDOWN_MS = 6000'), true);
   assert.equal(controllerSrc.includes('useCourtDeleteFlow'), true);
   assert.equal(appSrc.includes('COURT_COLOR_PALETTE'), false);
-  assert.equal(profileCourtsCardSrc.includes('formatCourtSportBadge'), true);
+  assert.equal(profileCourtsCardSrc.includes('resolveCourtSport'), true);
   assert.equal(profileCourtsCardSrc.includes('getSportColor'), true);
 });
 

@@ -1,5 +1,5 @@
 import type { Court } from '../../../types';
-import { resolveSportValue } from '../../../lib/courts/sportsConfig';
+import { COURT_SPORTS, type SportDefinition } from '../../../lib/courts/sportsConfig';
 import {
   getCourtDefaultDuration,
   getCourtPriceForDuration,
@@ -14,23 +14,113 @@ import {
 
 export const PROFILE_DESCRIPTION_MAX_LENGTH = 250;
 
+function normalizeSportToken(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+function matchCanonicalSport(raw: string | null | undefined): SportDefinition | null {
+  const norm = normalizeSportToken(raw || '');
+  if (!norm) return null;
+
+  if (norm.includes('futbol') || norm.includes('football') || norm === 'fut') {
+    return COURT_SPORTS.find((s) => s.value === 'Fútbol') ?? null;
+  }
+  if (norm.includes('padel')) {
+    return COURT_SPORTS.find((s) => s.value === 'Pádel') ?? null;
+  }
+  if (norm.includes('tenis') || norm.includes('tennis')) {
+    return COURT_SPORTS.find((s) => s.value === 'Tenis') ?? null;
+  }
+  if (norm.includes('pickleball')) {
+    return COURT_SPORTS.find((s) => s.value === 'Pickleball') ?? null;
+  }
+  if (norm.includes('squash')) {
+    return COURT_SPORTS.find((s) => s.value === 'Squash') ?? null;
+  }
+  if (norm.includes('voley') || norm.includes('volley')) {
+    return COURT_SPORTS.find((s) => s.value === 'Vóley') ?? null;
+  }
+  if (norm.includes('basquet') || norm.includes('basket')) {
+    return COURT_SPORTS.find((s) => s.value === 'Básquet') ?? null;
+  }
+  if (norm.includes('hockey')) {
+    return COURT_SPORTS.find((s) => s.value === 'Hockey') ?? null;
+  }
+  if (norm.includes('handball')) {
+    return COURT_SPORTS.find((s) => s.value === 'Handball') ?? null;
+  }
+  if (norm === 'otro') {
+    return COURT_SPORTS.find((s) => s.value === 'Otro') ?? null;
+  }
+  return null;
+}
+
+/**
+ * Resuelve el deporte canónico real de una cancha priorizando el campo explícito `sport`.
+ * Solo consulta `type` si `sport` no está definido o no es reconocible.
+ * Devuelve `null` si no se puede determinar con certeza (no inventa "Fútbol").
+ */
+export function resolveCourtSport(
+  court: { sport?: string | null; type?: string | null } | null | undefined
+): SportDefinition | null {
+  if (!court) return null;
+  const fromSport = matchCanonicalSport(court.sport);
+  if (fromSport) return fromSport;
+  return matchCanonicalSport(court.type);
+}
+
 /**
  * Extrae la lista deduplicada de deportes reales a partir de las canchas del complejo,
- * preservando el orden de aparición y usando el resolver canónico de sportsConfig.ts.
+ * preservando el orden de aparición y sin inventar deportes para canchas indeterminadas.
  */
 export function extractUniqueComplexSports(courts: Court[]): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
 
   for (const court of courts) {
-    if (!court) continue;
-    const sport = resolveSportValue(court.sport, court.type);
-    if (!sport || seen.has(sport)) continue;
-    seen.add(sport);
-    result.push(sport);
+    const sportDef = resolveCourtSport(court);
+    if (!sportDef || seen.has(sportDef.value)) continue;
+    seen.add(sportDef.value);
+    result.push(sportDef.value);
   }
 
   return result;
+}
+
+/**
+ * Formatea la ubicación real del complejo combinando dirección exacta y jerarquía
+ * geográfica almacenada sin inventar ni completar datos faltantes.
+ */
+export function formatComplexLocationLine(location: {
+  address?: string | null;
+  locality?: string | null;
+  province?: string | null;
+  country?: string | null;
+}): { primary: string; secondary: string | null } {
+  const address = String(location.address || '').trim();
+  const locality = String(location.locality || '').trim();
+  const province = String(location.province || '').trim();
+  const country = String(location.country || '').trim();
+
+  const regionParts: string[] = [];
+  for (const part of [locality, province, country]) {
+    if (!part) continue;
+    if (regionParts.some((existing) => existing.toLowerCase() === part.toLowerCase())) continue;
+    regionParts.push(part);
+  }
+  const regionLine = regionParts.length > 0 ? regionParts.join(', ') : null;
+
+  if (address) {
+    return { primary: address, secondary: regionLine };
+  }
+  if (regionLine) {
+    return { primary: regionLine, secondary: null };
+  }
+  return { primary: 'Sin dirección', secondary: null };
 }
 
 /**

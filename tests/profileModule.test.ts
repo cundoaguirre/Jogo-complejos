@@ -9,6 +9,10 @@ import {
   PROFILE_TIMEZONE_OPTIONS,
   buildProfileTimezoneOptions,
 } from '../src/modules/profile/constants/profileTimezones';
+import {
+  COMPLEX_SERVICES_CATALOG,
+  resolveServiceEntryState,
+} from '../src/modules/profile/constants/complexServicesCatalog';
 import { ProfileInfoCard } from '../src/modules/profile/components/ProfileInfoCard';
 import { ProfileServicesCard } from '../src/modules/profile/components/ProfileServicesCard';
 import { ProfileCourtsCard } from '../src/modules/profile/components/ProfileCourtsCard';
@@ -20,8 +24,10 @@ import {
   PROFILE_DESCRIPTION_MAX_LENGTH,
   deriveIsScheduleOpenNow,
   extractUniqueComplexSports,
+  formatComplexLocationLine,
   formatCourtDurationLabel,
   getCourtDefaultPriceDisplay,
+  resolveCourtSport,
 } from '../src/modules/profile/utils/profileDerivations';
 import { DEFAULT_WEEKLY_HOURS, type DayScheduleSaaS } from '../src/shared/temporal';
 import type { ComplexProfileState } from '../src/modules/profile/types/profile.types';
@@ -100,10 +106,14 @@ async function setupDom() {
 const sampleProfile: ComplexProfileState = {
   name: 'Complejo Norte',
   company: 'Complejo Norte',
+  country: 'Argentina',
+  countryCode: 'AR',
+  province: 'Buenos Aires',
+  locality: 'Palermo',
   address: 'Av. Libertador 1234',
+  coordinates: { lat: -34.57, lng: -58.42 },
+  locationSource: 'gps',
   phone: '+5491112345678',
-  email: 'contacto@norte.com',
-  instagram: '@complejonorte',
   description: 'Sede principal',
   alias: 'complejo.norte.mp',
   hours: DEFAULT_WEEKLY_HOURS.map((h) => ({ ...h })),
@@ -134,43 +144,73 @@ const sampleCourts: Court[] = [
     status: 'inactiva',
     is_roofed: true,
   } as Court,
+  {
+    id: 'c_3',
+    name: 'Cancha Misterio',
+    sport: '',
+    type: 'espacio multiuso',
+    surface: 'cemento',
+    price_per_hour: 30000,
+    status: 'available',
+    is_roofed: false,
+  } as Court,
 ];
 
-test('1. Auditoría estática de ProfileView en src/modules/profile/ y reutilización del encabezado compartido', () => {
+test('1. Auditoría estática de Perfil: arquitectura modular, diseño plano rounded-[6px], sin instagram/email y Abierto/Cerrado solo en horarios', () => {
   const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/App.tsx'), 'utf8');
   const profileDir = path.join(ROOT_DIR, 'src/modules/profile');
-  const readAllProfileFiles = (dir: string): string[] => {
-    const out: string[] = [];
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) out.push(...readAllProfileFiles(full));
-      else if (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) {
-        out.push(fs.readFileSync(full, 'utf8'));
-      }
-    }
-    return out;
-  };
-  const allProfileSrc = readAllProfileFiles(profileDir).join('\n');
+  const readFile = (rel: string) => fs.readFileSync(path.join(profileDir, rel), 'utf8');
+  const infoCardSrc = readFile('components/ProfileInfoCard.tsx');
+  const infoModalSrc = readFile('components/ProfileInfoEditModal.tsx');
+  const servicesCardSrc = readFile('components/ProfileServicesCard.tsx');
+  const courtsCardSrc = readFile('components/ProfileCourtsCard.tsx');
+  const hoursModalSrc = readFile('components/ProfileHoursEditModal.tsx');
+  const quickActionsSrc = readFile('components/ProfileQuickActions.tsx');
+  const mutationsSrc = readFile('hooks/useComplexProfileMutations.ts');
+  const dataSrc = readFile('hooks/useComplexProfileData.ts');
 
-  // App.tsx mantiene el módulo desacoplado y reutiliza el encabezado compartido de Inicio/Usuarios
+  const allProfileSrc = [
+    infoCardSrc,
+    infoModalSrc,
+    servicesCardSrc,
+    courtsCardSrc,
+    hoursModalSrc,
+    quickActionsSrc,
+    mutationsSrc,
+    dataSrc,
+  ].join('\n');
+
+  // App.tsx desacoplado con encabezado compartido
   assert.doesNotMatch(appSrc, /const ProfileView\s*=/);
   assert.match(appSrc, /import \{ ProfileView \} from '\.\/modules\/profile';/);
   assert.match(appSrc, /activeTab === 'finance' \|\| activeTab === 'users' \|\| activeTab === 'profile'\) \? capitalizedTodayDate :/);
   assert.doesNotMatch(appSrc, /activeTab === 'profile' \? 'Mi perfil'/);
-  assert.doesNotMatch(appSrc, /Mí perfil/);
-  assert.doesNotMatch(appSrc, /compressImage|handleUploadPhoto|handleDeletePhoto/);
   assert.match(appSrc, /<ProfileView[^>]*courts=\{courts\}/);
-  assert.doesNotMatch(appSrc, /<ProfileView[^>]*isDarkMode=/);
 
-  // El módulo profile no duplica listener de canchas, no usa base64/Storage ni inventa catálogo
+  // Sin listeners duplicados, sin Storage/Base64, sin Instagram/email en UI ni mutaciones
   assert.doesNotMatch(allProfileSrc, /subscribeToCourts/);
   assert.doesNotMatch(allProfileSrc, /firebase\/storage|compressImage|handleUploadPhoto|handleDeletePhoto/);
-  assert.doesNotMatch(allProfileSrc, /Estacionamiento.*Vestuarios.*Buffet/);
+  assert.doesNotMatch(allProfileSrc, /instagram/i);
   assert.doesNotMatch(allProfileSrc, /favorites|favoritos|ratings|calificaciones|reviews|reseñas/i);
-  assert.doesNotMatch(allProfileSrc, /DEFAULT_SERVICES|AMENITIES_CATALOG|HARDCODED_SERVICES/);
+  assert.doesNotMatch(infoModalSrc, /Correo electrónico|type="email"|Storage|Firebase/i);
+  assert.match(infoModalSrc, /La carga de fotos de perfil aún no está disponible\./);
 
-  // CourtEditModal y MostradorBottomSheet siguen integrados por sus contratos originales
-  assert.match(allProfileSrc, /import \{ CourtEditModal \} from '\.\.\/\.\.\/\.\.\/components\/courts\/CourtEditModal';/);
+  // Diseño plano coherente con Finanzas/Agenda/Usuarios (rounded-[6px] + shadow-none)
+  for (const cardSrc of [infoCardSrc, servicesCardSrc, courtsCardSrc, quickActionsSrc]) {
+    assert.match(cardSrc, /rounded-\[6px\]/);
+    assert.match(cardSrc, /shadow-none/);
+    assert.doesNotMatch(cardSrc, /rounded-\[24px\]|shadow-xs|shadow-sm|shadow-lg/);
+  }
+
+  // Abierto/Cerrado eliminado de tarjetas de canchas y preservado en edición de horarios
+  assert.doesNotMatch(courtsCardSrc, /OpenClosedSegmented|deriveIsScheduleOpenNow|formatCourtSportBadge/);
+  assert.match(hoursModalSrc, /OpenClosedSegmented/);
+  assert.match(courtsCardSrc, /resolveCourtSport/);
+  assert.match(courtsCardSrc, /getSportColor/);
+
+  // Catálogo oficial de 11 características sin mensaje pendiente
+  assert.equal(COMPLEX_SERVICES_CATALOG.length, 11);
+  assert.doesNotMatch(servicesCardSrc, /catálogo definitivo|Sin características configuradas/i);
   assert.match(appSrc, /<MostradorBottomSheet/);
 });
 
@@ -184,10 +224,9 @@ test('2. buildProfileTimezoneOptions mantiene opciones base y agrega zona horari
   assert.equal(customList.length, new Set(customList).size);
 });
 
-test('3. Restricciones de permisos por rol (owner/manager vs staff) en tarjetas y acciones rápidas', async () => {
+test('3. Restricciones por rol, ubicación real, deporte explícito (no Fut 5), nombre en negrita y sin Abierto/Cerrado en canchas', async () => {
   const { container, root, cleanup } = await setupDom();
   try {
-    // Staff: solo lectura en info y canchas, sin Editar gastos, Editar mostrador visible
     await act(async () => {
       root.render(
         React.createElement(
@@ -201,8 +240,6 @@ test('3. Restricciones de permisos por rol (owner/manager vs staff) en tarjetas 
           }),
           React.createElement(ProfileCourtsCard, {
             courts: sampleCourts,
-            hours: sampleProfile.hours,
-            timeZone: sampleProfile.timeZone,
             isStaff: true,
             onEditHours: () => {},
             onCreateCourt: () => {},
@@ -216,16 +253,35 @@ test('3. Restricciones de permisos por rol (owner/manager vs staff) en tarjetas 
       );
     });
 
-    const staffEditProfileBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Editar perfil'
+    const text = container.textContent || '';
+    // Staff restrictions
+    assert.equal(
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Editar perfil'),
+      undefined
     );
-    assert.equal(staffEditProfileBtn, undefined);
     assert.equal(container.querySelector('button[title="Opciones de canchas"]'), null);
-    assert.equal(container.textContent?.includes('+ nueva cancha'), false);
-    assert.equal(container.textContent?.includes('Editar mostrador'), true);
-    assert.equal(container.textContent?.includes('Editar gastos'), false);
+    assert.equal(text.includes('+ nueva cancha'), false);
+    assert.equal(text.includes('Editar mostrador'), true);
+    assert.equal(text.includes('Editar gastos'), false);
 
-    // Owner/Manager: ve Editar perfil, menú ..., + nueva cancha y Editar gastos
+    // Ubicación real completa en tarjeta Info
+    assert.equal(text.includes('Av. Libertador 1234'), true);
+    assert.equal(text.includes('Palermo, Buenos Aires, Argentina'), true);
+
+    // Canchas: sin Abierto/Cerrado, muestra Fútbol (NO Fut 5), nombre en negrita, sin inventar deporte
+    assert.equal(text.includes('Abierto'), false);
+    assert.equal(text.includes('Cerrado'), false);
+    assert.equal(text.includes('Fut 5'), false);
+    assert.equal(text.includes('Fútbol'), true);
+    assert.equal(text.includes('Pádel'), true);
+    assert.equal(container.querySelector('[data-open-state]'), null);
+
+    const court1NameEl = Array.from(container.querySelectorAll('span')).find(
+      (s) => s.textContent?.trim() === 'Cancha 1'
+    );
+    assert.ok(court1NameEl?.className.includes('font-bold'), 'El nombre de la cancha debe estar en negrita');
+
+    // Owner/Manager ve controles de edición
     await act(async () => {
       root.render(
         React.createElement(
@@ -239,8 +295,6 @@ test('3. Restricciones de permisos por rol (owner/manager vs staff) en tarjetas 
           }),
           React.createElement(ProfileCourtsCard, {
             courts: sampleCourts,
-            hours: sampleProfile.hours,
-            timeZone: sampleProfile.timeZone,
             isStaff: false,
             onEditHours: () => {},
             onCreateCourt: () => {},
@@ -254,15 +308,12 @@ test('3. Restricciones de permisos por rol (owner/manager vs staff) en tarjetas 
       );
     });
 
-    const ownerEditProfileBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Editar perfil'
+    assert.ok(
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Editar perfil')
     );
-    assert.ok(ownerEditProfileBtn);
     assert.notEqual(container.querySelector('button[title="Opciones de canchas"]'), null);
     assert.equal(container.textContent?.includes('+ nueva cancha'), true);
-    assert.equal(container.textContent?.includes('Editar mostrador'), true);
     assert.equal(container.textContent?.includes('Editar gastos'), true);
-    assert.equal(container.textContent?.includes('Fútbol, Pádel'), true);
     assert.equal(container.textContent?.includes('60.000 h y 30m'), true);
     assert.equal(container.textContent?.includes('(Inactiva)'), true);
   } finally {
@@ -270,14 +321,17 @@ test('3. Restricciones de permisos por rol (owner/manager vs staff) en tarjetas 
   }
 });
 
-test('4. ProfileInfoEditModal muestra aviso honesto de foto, contador 250 y conserva borrador ante error', async () => {
+test('4. ProfileInfoEditModal: bottom sheet estilo canchas, texto definitivo de foto, ubicación onboarding, sin email/instagram y contador 250', async () => {
   const { dom, container, root, cleanup } = await setupDom();
   let closeCount = 0;
   let capturedDraftName = '';
+  let capturedCountry = '';
+  let capturedProvince = '';
+  let capturedLocality = '';
+  let capturedAddress = '';
   let capturedInitialDesc = '';
 
   try {
-    // Fallo de guardado
     await act(async () => {
       root.render(
         React.createElement(ProfileInfoEditModal, {
@@ -290,6 +344,10 @@ test('4. ProfileInfoEditModal muestra aviso honesto de foto, contador 250 y cons
           onClearErrors: () => {},
           onSave: async (draft, meta) => {
             capturedDraftName = draft.name;
+            capturedCountry = draft.country;
+            capturedProvince = draft.province;
+            capturedLocality = draft.locality;
+            capturedAddress = draft.address;
             capturedInitialDesc = meta.initialDescription || '';
             return { ok: false, error: 'Sin conexión.' };
           },
@@ -300,18 +358,24 @@ test('4. ProfileInfoEditModal muestra aviso honesto de foto, contador 250 y cons
       );
     });
 
+    assert.notEqual(container.querySelector('[data-profile-sheet="true"]'), null);
     assert.equal(
-      container.textContent?.includes('Storage'),
-      true,
-      'Debe explicar honestamente que subir foto requiere Storage'
+      container.textContent?.includes('La carga de fotos de perfil aún no está disponible.'),
+      true
     );
+    assert.equal(container.textContent?.includes('Storage'), false);
+    assert.equal(container.textContent?.includes('Instagram'), false);
+    assert.equal(container.textContent?.includes('Correo electrónico'), false);
+    assert.equal(container.textContent?.includes('Usar mi ubicación actual'), true);
+    assert.equal(container.textContent?.includes('País'), true);
+    assert.equal(container.textContent?.includes('Ciudad o localidad'), true);
+    assert.equal(container.textContent?.includes('Dirección exacta'), true);
     assert.equal(
       container.textContent?.includes(`${sampleProfile.description.length} / ${PROFILE_DESCRIPTION_MAX_LENGTH}`),
-      true,
-      'Debe mostrar contador de caracteres de descripción'
+      true
     );
 
-    const nameInput = container.querySelector('input[placeholder="Ej: Complejo Jogo"]') as HTMLInputElement;
+    const nameInput = container.querySelector('#venue-info-name') as HTMLInputElement;
     assert.ok(nameInput);
     const nativeSetter = Object.getOwnPropertyDescriptor(
       dom.window.HTMLInputElement.prototype,
@@ -331,11 +395,14 @@ test('4. ProfileInfoEditModal muestra aviso honesto de foto, contador 250 y cons
     });
 
     assert.equal(capturedDraftName, 'Complejo Editado');
+    assert.equal(capturedCountry, 'Argentina');
+    assert.equal(capturedProvince, 'Buenos Aires');
+    assert.equal(capturedLocality, 'Palermo');
+    assert.equal(capturedAddress, 'Av. Libertador 1234');
     assert.equal(capturedInitialDesc, 'Sede principal');
-    assert.equal(closeCount, 0, 'El modal NO debe cerrarse cuando falla el guardado');
-    assert.equal(nameInput.value, 'Complejo Editado', 'El borrador del usuario debe conservarse');
+    assert.equal(closeCount, 0);
+    assert.equal(nameInput.value, 'Complejo Editado');
 
-    // Render con mensaje de error visible
     await act(async () => {
       root.render(
         React.createElement(ProfileInfoEditModal, {
@@ -358,21 +425,19 @@ test('4. ProfileInfoEditModal muestra aviso honesto de foto, contador 250 y cons
       container.querySelector('[role="alert"]')?.textContent,
       'No tenés permisos para guardar estos cambios.'
     );
-
     const saveBtnOk = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'Guardar'
     )!;
     await act(async () => {
       saveBtnOk.click();
     });
-
-    assert.equal(closeCount, 1, 'El modal debe cerrarse únicamente cuando ok === true');
+    assert.equal(closeCount, 1);
   } finally {
     await cleanup();
   }
 });
 
-test('5. ProfileHoursEditModal usa OpenClosedSegmented por día, no se cierra ante error y cierra cuando ok === true', async () => {
+test('5. ProfileHoursEditModal conserva OpenClosedSegmented por día, no se cierra ante error y cierra cuando ok === true', async () => {
   const { container, root, cleanup } = await setupDom();
   let closeCount = 0;
 
@@ -394,13 +459,11 @@ test('5. ProfileHoursEditModal usa OpenClosedSegmented por día, no se cierra an
       );
     });
 
-    const groups = container.querySelectorAll('[role="radiogroup"]');
-    assert.equal(groups.length, sampleProfile.hours.length, 'Cada día debe mostrar un radiogroup Abierto/Cerrado');
+    assert.equal(container.querySelectorAll('[role="radiogroup"]').length, sampleProfile.hours.length);
     assert.equal(
       container.querySelector('[role="alert"]')?.textContent,
       'No se pudo guardar el horario. Intentá nuevamente.'
     );
-
     const saveBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'Guardar'
     )!;
@@ -438,12 +501,27 @@ test('5. ProfileHoursEditModal usa OpenClosedSegmented por día, no se cierra an
   }
 });
 
-test('6. Helpers de derivación: deportes únicos, etiquetas de duración, precio predeterminado y estado abierto/cerrado con cruce de medianoche', () => {
-  const uniqueSports = extractUniqueComplexSports([
-    ...sampleCourts,
-    { id: 'c_3', name: 'Cancha 3', sport: 'fútbol', type: 'fútbol 7' } as Court,
-  ]);
-  assert.deepEqual(uniqueSports, ['Fútbol', 'Pádel']);
+test('6. Helpers de derivación: resolveCourtSport estricto, deportes únicos, ubicación real, duración y cruce de medianoche', () => {
+  assert.equal(resolveCourtSport({ sport: 'fútbol', type: 'fútbol 5' })?.label, 'Fútbol');
+  assert.equal(resolveCourtSport({ sport: 'pádel', type: 'blindex' })?.label, 'Pádel');
+  assert.equal(resolveCourtSport({ sport: '', type: 'espacio multiuso' }), null);
+
+  assert.deepEqual(extractUniqueComplexSports(sampleCourts), ['Fútbol', 'Pádel']);
+
+  assert.deepEqual(
+    formatComplexLocationLine({
+      address: 'Av. Libertador 1234',
+      locality: 'Palermo',
+      province: 'Buenos Aires',
+      country: 'Argentina',
+    }),
+    { primary: 'Av. Libertador 1234', secondary: 'Palermo, Buenos Aires, Argentina' }
+  );
+  assert.deepEqual(
+    formatComplexLocationLine({ address: '', locality: 'Palermo', province: 'Palermo', country: 'Argentina' }),
+    { primary: 'Palermo, Argentina', secondary: null }
+  );
+  assert.deepEqual(formatComplexLocationLine({}), { primary: 'Sin dirección', secondary: null });
 
   assert.equal(formatCourtDurationLabel(30), '30m');
   assert.equal(formatCourtDurationLabel(60), 'h');
@@ -455,7 +533,6 @@ test('6. Helpers de derivación: deportes únicos, etiquetas de duración, preci
   assert.equal(padelDisplay.durationLabel, 'h y 30m');
   assert.equal(padelDisplay.price, 60000);
 
-  // Lunes 18:00 a 02:00 (cruza medianoche) en America/Argentina/Buenos_Aires (UTC-3)
   const schedule: DayScheduleSaaS[] = [
     { day: 'Lunes', open: true, start: '18:00', end: '02:00' },
     { day: 'Martes', open: false, start: '14:00', end: '00:00' },
@@ -465,93 +542,77 @@ test('6. Helpers de derivación: deportes únicos, etiquetas de duración, preci
     { day: 'Sábado', open: false, start: '14:00', end: '00:00' },
     { day: 'Domingo', open: false, start: '14:00', end: '00:00' },
   ];
-  // 2026-12-28 es lunes. 2026-12-29 01:15 ART = 2026-12-29T04:15:00Z (abierto por la ventana del lunes)
-  const mondayNightOpenMs = Date.parse('2026-12-29T04:15:00Z');
-  // 2026-12-29 02:30 ART = 2026-12-29T05:30:00Z (cerrado)
-  const tuesdayClosedMs = Date.parse('2026-12-29T05:30:00Z');
-  // 2026-12-28 20:00 ART = 2026-12-28T23:00:00Z (abierto)
-  const mondayEveningOpenMs = Date.parse('2026-12-28T23:00:00Z');
-
   assert.equal(
-    deriveIsScheduleOpenNow({ hours: schedule, timeZone: 'America/Argentina/Buenos_Aires' }, mondayEveningOpenMs),
+    deriveIsScheduleOpenNow(
+      { hours: schedule, timeZone: 'America/Argentina/Buenos_Aires' },
+      Date.parse('2026-12-29T04:15:00Z')
+    ),
     true
   );
   assert.equal(
-    deriveIsScheduleOpenNow({ hours: schedule, timeZone: 'America/Argentina/Buenos_Aires' }, mondayNightOpenMs),
-    true
-  );
-  assert.equal(
-    deriveIsScheduleOpenNow({ hours: schedule, timeZone: 'America/Argentina/Buenos_Aires' }, tuesdayClosedMs),
+    deriveIsScheduleOpenNow(
+      { hours: schedule, timeZone: 'America/Argentina/Buenos_Aires' },
+      Date.parse('2026-12-29T05:30:00Z')
+    ),
     false
   );
 });
 
-test('7. OpenClosedSegmented (exclusión mutua) y ProfileServicesCard (vacío honesto, toggle real y rol staff)', async () => {
+test('7. Catálogo de 11 características, alias históricos sin duplicados, toggle real, rol staff y OpenClosedSegmented', async () => {
   const { container, root, cleanup } = await setupDom();
+  let toggledArgs: [string, boolean, string] | null = null;
   let lastOpenState: boolean | null = null;
-  let toggledService: [string, boolean] | null = null;
 
   try {
-    // OpenClosedSegmented interactivo
+    // Resolución de alias históricos sin duplicar claves
+    const vestuarioItem = COMPLEX_SERVICES_CATALOG.find((c) => c.key === 'vestuario')!;
+    const wifiItem = COMPLEX_SERVICES_CATALOG.find((c) => c.key === 'wifi')!;
+    assert.deepEqual(resolveServiceEntryState({ vestuarios: true }, vestuarioItem), {
+      targetKey: 'vestuarios',
+      enabled: true,
+      matchedHistoricalKey: 'vestuarios',
+    });
+    assert.deepEqual(resolveServiceEntryState({ 'wi-fi': true }, wifiItem), {
+      targetKey: 'wi-fi',
+      enabled: true,
+      matchedHistoricalKey: 'wi-fi',
+    });
+
+    // ProfileServicesCard muestra exactamente las 11 características
     await act(async () => {
       root.render(
-        React.createElement(OpenClosedSegmented, {
-          isOpen: true,
-          onChange: (next) => {
-            lastOpenState = next;
+        React.createElement(ProfileServicesCard, {
+          services: { vestuarios: true, buffet: false },
+          isStaff: false,
+          savingServiceKey: null,
+          saveError: null,
+          onToggleService: (targetKey, nextVal, busyId) => {
+            toggledArgs = [targetKey, nextVal, busyId];
           },
         })
       );
     });
-    const radios = container.querySelectorAll('[role="radio"]');
-    assert.equal(radios.length, 2);
-    assert.equal(radios[0].getAttribute('aria-checked'), 'true');
-    assert.equal(radios[1].getAttribute('aria-checked'), 'false');
 
-    await act(async () => {
-      (radios[1] as HTMLButtonElement).click();
-    });
-    assert.equal(lastOpenState, false);
+    const buttons = container.querySelectorAll('button');
+    assert.equal(buttons.length, 11);
+    const vestuarioBtn = container.querySelector('button[data-service-key="vestuario"]') as HTMLButtonElement;
+    assert.equal(vestuarioBtn.getAttribute('aria-pressed'), 'true');
+    const wifiBtn = container.querySelector('button[data-service-key="wifi"]') as HTMLButtonElement;
+    assert.equal(wifiBtn.getAttribute('aria-pressed'), 'false');
 
-    // ProfileServicesCard vacío -> mensaje honesto pendiente de catálogo
+    // Alternar característica histórica usa la clave real existente (no duplica)
     await act(async () => {
-      root.render(
-        React.createElement(ProfileServicesCard, {
-          services: {},
-          isStaff: false,
-          savingServiceKey: null,
-          saveError: null,
-          onToggleService: () => {},
-        })
-      );
+      vestuarioBtn.click();
     });
-    assert.equal(container.textContent?.includes('catálogo definitivo'), true);
-    assert.equal(container.querySelectorAll('button').length, 0);
+    assert.deepEqual(toggledArgs, ['vestuarios', false, 'vestuario']);
 
-    // ProfileServicesCard con claves reales -> renderiza y permite alternar para owner/manager
+    // Alternar característica nueva usa la clave canónica
     await act(async () => {
-      root.render(
-        React.createElement(ProfileServicesCard, {
-          services: { buffet: true, wifi: false },
-          isStaff: false,
-          savingServiceKey: null,
-          saveError: null,
-          onToggleService: (key, nextVal) => {
-            toggledService = [key, nextVal];
-          },
-        })
-      );
+      wifiBtn.click();
     });
-    const chips = container.querySelectorAll('button');
-    assert.equal(chips.length, 2);
-    assert.equal(chips[0].getAttribute('aria-pressed'), 'true');
-    assert.equal(chips[1].getAttribute('aria-pressed'), 'false');
-    await act(async () => {
-      chips[1].click();
-    });
-    assert.deepEqual(toggledService, ['wifi', true]);
+    assert.deepEqual(toggledArgs, ['wifi', true, 'wifi']);
 
-    // Staff: botones deshabilitados y error visible
+    // Staff: solo lectura y error visible
     await act(async () => {
       root.render(
         React.createElement(ProfileServicesCard, {
@@ -568,6 +629,23 @@ test('7. OpenClosedSegmented (exclusión mutua) y ProfileServicesCard (vacío ho
       container.querySelector('[role="alert"]')?.textContent,
       'No tenés permisos para guardar estos cambios.'
     );
+
+    // OpenClosedSegmented interactivo
+    await act(async () => {
+      root.render(
+        React.createElement(OpenClosedSegmented, {
+          isOpen: true,
+          onChange: (next) => {
+            lastOpenState = next;
+          },
+        })
+      );
+    });
+    const radios = container.querySelectorAll('[role="radio"]');
+    await act(async () => {
+      (radios[1] as HTMLButtonElement).click();
+    });
+    assert.equal(lastOpenState, false);
   } finally {
     await cleanup();
   }

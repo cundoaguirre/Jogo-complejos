@@ -1,52 +1,46 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MoreHorizontal } from 'lucide-react';
 import type { Court } from '../../../types';
-import type { DayScheduleSaaS } from '../../../shared/temporal';
 import { cn } from '../../../lib/utils';
+import { getSportColor, getSurfaceLabel } from '../../../lib/courts/sportsConfig';
 import {
-  formatCourtSportBadge,
-  getSportColor,
-  getSurfaceLabel,
-} from '../../../lib/courts/sportsConfig';
-import {
-  deriveIsScheduleOpenNow,
   getCourtDefaultPriceDisplay,
+  resolveCourtSport,
 } from '../utils/profileDerivations';
-import { OpenClosedSegmented } from './OpenClosedSegmented';
 
 export interface ProfileCourtsCardProps {
   courts: Court[];
-  hours: DayScheduleSaaS[];
-  timeZone: string;
   isStaff: boolean;
   onEditHours: () => void;
   onCreateCourt: () => void;
   onEditCourt: (court: Court) => void;
 }
 
-const StadiumCourtIcon: React.FC<{ className?: string }> = ({ className }) => (
+/**
+ * Ícono lineal cenital de cancha deportiva (rectángulo con línea media,
+ * círculo central y áreas), coherente con la iconografía Lucide de Jogo.
+ */
+const SportsCourtIcon: React.FC<{ className?: string }> = ({ className }) => (
   <svg
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
-    strokeWidth="1.8"
+    strokeWidth="1.75"
     strokeLinecap="round"
     strokeLinejoin="round"
     className={className}
     aria-hidden="true"
   >
-    <ellipse cx="12" cy="9" rx="8.5" ry="3.5" />
-    <path d="M3.5 9v5.5c0 1.93 3.8 3.5 8.5 3.5s8.5-1.57 8.5-3.5V9" />
-    <path d="M8 12.2v4.8" />
-    <path d="M12 12.5v5.5" />
-    <path d="M16 12.2v4.8" />
+    <rect x="2.5" y="5.5" width="19" height="13" rx="2" />
+    <line x1="12" y1="5.5" x2="12" y2="18.5" />
+    <circle cx="12" cy="12" r="2.2" />
+    <path d="M2.5 9.25h2.75v5.5H2.5" />
+    <path d="M21.5 9.25h-2.75v5.5h2.75" />
   </svg>
 );
 
 export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
   courts,
-  hours,
-  timeZone,
   isStaff,
   onEditHours,
   onCreateCourt,
@@ -80,13 +74,8 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
     };
   }, [courtMenuOpen]);
 
-  const isScheduleOpenNow = useMemo(
-    () => deriveIsScheduleOpenNow({ hours, timeZone }),
-    [hours, timeZone]
-  );
-
   return (
-    <section className="bg-white dark:bg-slate-900 rounded-[24px] p-5 sm:p-6 shadow-xs relative">
+    <section className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none p-5 sm:p-6 relative">
       <div className="flex items-center justify-between">
         <h3 className="text-[17px] font-bold text-[#535353] dark:text-slate-100 leading-tight">
           Canchas
@@ -107,7 +96,7 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
 
             {courtMenuOpen && (
               <div
-                className="absolute right-0 top-9 z-30 bg-white dark:bg-slate-900 border border-gray-100 dark:border-slate-700 rounded-xl shadow-lg py-1 w-40"
+                className="absolute right-0 top-9 z-30 bg-[#FFFFFF] dark:bg-slate-900 border border-black/[0.08] dark:border-slate-700 rounded-[6px] shadow-none py-1 w-40"
                 onClick={() => setCourtMenuOpen(false)}
               >
                 <button
@@ -126,18 +115,12 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
         )}
       </div>
 
-      <div className="space-y-2.5 mt-4">
+      <div className="space-y-2 mt-4">
         {courts.map((court, cIdx) => {
           const { price, durationLabel } = getCourtDefaultPriceDisplay(court);
-          const sportBadgeText = formatCourtSportBadge(court);
+          const sportDef = resolveCourtSport(court);
           const surfaceLabel = getSurfaceLabel(court.surface);
           const isInactive = court.status === 'inactiva';
-          const isCourtOpenNow = !isInactive && isScheduleOpenNow;
-          const statusTitle = isInactive
-            ? 'Cancha inactiva'
-            : isScheduleOpenNow
-              ? 'Abierto según horario del complejo'
-              : 'Cerrado según horario del complejo';
           const stableKey = court.id
             ? `profile-court-pill-${court.id}`
             : `profile-court-pill-idx-${cIdx}`;
@@ -147,18 +130,18 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
               key={stableKey}
               onClick={!isStaff ? () => onEditCourt(court) : undefined}
               className={cn(
-                'rounded-2xl bg-[#F9F9F9] dark:bg-slate-800/70 px-3.5 py-2.5 flex items-start justify-between gap-3 transition-colors duration-150',
+                'rounded-[6px] bg-[#F9F9F9] dark:bg-slate-800/70 border-0 shadow-none px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors duration-150',
                 !isStaff
                   ? 'hover:bg-[#F2F2F2] dark:hover:bg-slate-800 cursor-pointer'
                   : 'cursor-default'
               )}
             >
-              {/* Izquierda: ícono + nombre + superficie + estado derivado Abierto | Cerrado */}
-              <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                <StadiumCourtIcon className="w-[18px] h-[18px] text-[#535353] dark:text-slate-300 shrink-0 mt-0.5" />
+              {/* Izquierda: ícono de cancha deportiva + nombre en negrita + superficie */}
+              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                <SportsCourtIcon className="w-[18px] h-[18px] text-[#535353] dark:text-slate-300 shrink-0" />
                 <div className="flex flex-col min-w-0 text-left gap-0.5">
                   <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="text-[12px] font-normal text-[#535353] dark:text-slate-100 truncate">
+                    <span className="text-[12px] font-bold text-[#535353] dark:text-slate-100 truncate">
                       {court.name}
                     </span>
                     {isInactive && (
@@ -170,19 +153,10 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
                   <span className="text-[10px] font-normal text-[#999494] dark:text-slate-400">
                     {surfaceLabel}
                   </span>
-                  <div className="mt-1">
-                    <OpenClosedSegmented
-                      isOpen={isCourtOpenNow}
-                      readOnly
-                      compact
-                      ariaLabel={`Estado de ${court.name}`}
-                      title={statusTitle}
-                    />
-                  </div>
                 </div>
               </div>
 
-              {/* Derecha: precio y duración predeterminados + badge de deporte */}
+              {/* Derecha: precio y duración predeterminados + badge de deporte real */}
               <div className="flex flex-col items-end shrink-0 gap-1">
                 <span className="text-[12px] text-[#535353] dark:text-slate-100 tabular-nums whitespace-nowrap">
                   <span className="font-bold">${price.toLocaleString('es-AR')}</span>
@@ -190,12 +164,14 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
                     {durationLabel === 'h' ? 'h' : ` ${durationLabel}`}
                   </span>
                 </span>
-                <span
-                  style={{ backgroundColor: getSportColor(court.sport || court.type) }}
-                  className="px-2.5 py-0.5 rounded-full text-white text-[10px] font-normal text-center whitespace-nowrap"
-                >
-                  {sportBadgeText}
-                </span>
+                {sportDef && (
+                  <span
+                    style={{ backgroundColor: getSportColor(sportDef.value) }}
+                    className="px-2.5 py-0.5 rounded-full text-white text-[10px] font-normal text-center whitespace-nowrap"
+                  >
+                    {sportDef.label}
+                  </span>
+                )}
               </div>
             </div>
           );

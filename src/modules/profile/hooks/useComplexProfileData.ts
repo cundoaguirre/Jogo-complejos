@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Court } from '../../../types';
 import { sanitizeComplexDocForRole } from '../../../lib/complexPrivacy';
 import { getCachedVenueProfile, subscribeToVenueProfile } from '../../../lib/firestoreSync';
+import { areValidCoordinates, type GeoCoordinates } from '../../../lib/geolocationProvider';
 import {
   DEFAULT_WEEKLY_HOURS,
   resolveComplexTimeZone,
@@ -20,6 +21,16 @@ function normalizeServicesMap(raw: unknown): Record<string, any> {
   return {};
 }
 
+function normalizeCoordinates(raw: unknown): GeoCoordinates | null {
+  if (raw && typeof raw === 'object' && areValidCoordinates(raw as GeoCoordinates)) {
+    return {
+      lat: Number((raw as GeoCoordinates).lat),
+      lng: Number((raw as GeoCoordinates).lng),
+    };
+  }
+  return null;
+}
+
 function mapSourceToProfileState(
   source: Record<string, any> | null | undefined,
   fallbackTimeZone?: string
@@ -28,10 +39,19 @@ function mapSourceToProfileState(
   return {
     name: source?.name || source?.company || '',
     company: source?.company || source?.name || '',
+    country: typeof source?.country === 'string' ? source.country : '',
+    countryCode: typeof source?.countryCode === 'string' ? source.countryCode : '',
+    province: typeof source?.province === 'string' ? source.province : '',
+    locality:
+      typeof source?.locality === 'string' && source.locality.trim()
+        ? source.locality
+        : typeof source?.city === 'string'
+          ? source.city
+          : '',
     address: source?.address || '',
+    coordinates: normalizeCoordinates(source?.coordinates),
+    locationSource: typeof source?.locationSource === 'string' ? source.locationSource : undefined,
     phone: source?.phone || '',
-    email: source?.email || '',
-    instagram: source?.instagram || '',
     description: source?.description || source?.notes || '',
     alias: source?.alias || '',
     hours:
@@ -70,6 +90,8 @@ export function useComplexProfileData({
 
   const fallbackTimeZoneRef = useRef<string | undefined>(activeComplex?.timeZone);
   fallbackTimeZoneRef.current = activeComplex?.timeZone;
+  const activeComplexRef = useRef(activeComplex);
+  activeComplexRef.current = activeComplex;
 
   const [profile, setProfile] = useState<ComplexProfileState>(() => {
     const cached = targetId ? getCachedVenueProfile(targetId) : null;
@@ -90,6 +112,18 @@ export function useComplexProfileData({
   const hasExternalCourtsRef = useRef(externalCourts !== undefined);
   hasExternalCourtsRef.current = externalCourts !== undefined;
 
+  // Resincronizar estado base al cambiar de complejo activo para no arrastrar datos previos
+  useEffect(() => {
+    if (!targetId) return;
+    const cached = getCachedVenueProfile(targetId);
+    const rawInitial = cached ?? activeComplexRef.current ?? null;
+    if (rawInitial) {
+      const role: ComplexProfileRole = isOwner ? 'owner' : isStaff ? 'staff' : 'manager';
+      const sanitized = sanitizeComplexDocForRole(rawInitial, role);
+      setProfile(mapSourceToProfileState(sanitized, fallbackTimeZoneRef.current));
+    }
+  }, [targetId, isOwner, isStaff]);
+
   useEffect(() => {
     if (!targetId) return;
 
@@ -100,15 +134,27 @@ export function useComplexProfileData({
       const vData = sanitizeComplexDocForRole(rawVenueData, role);
       if (!vData) return;
 
+      const resolvedLocality =
+        typeof vData.locality === 'string' && vData.locality.trim()
+          ? vData.locality
+          : typeof vData.city === 'string'
+            ? vData.city
+            : '';
+
       setProfile((prev) => ({
         ...prev,
         name: vData.name ?? '',
         company: vData.company ?? vData.name ?? '',
+        country: typeof vData.country === 'string' ? vData.country : '',
+        countryCode: typeof vData.countryCode === 'string' ? vData.countryCode : '',
+        province: typeof vData.province === 'string' ? vData.province : '',
+        locality: resolvedLocality,
         address: vData.address ?? '',
+        coordinates: normalizeCoordinates(vData.coordinates),
+        locationSource:
+          typeof vData.locationSource === 'string' ? vData.locationSource : undefined,
         phone: vData.phone ?? '',
-        email: vData.email ?? '',
         alias: vData.alias ?? '',
-        instagram: vData.instagram ?? '',
         description: vData.description ?? '',
         hours:
           Array.isArray(vData.hours) && vData.hours.length > 0

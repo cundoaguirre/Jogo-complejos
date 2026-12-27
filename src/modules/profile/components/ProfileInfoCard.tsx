@@ -2,7 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Landmark, MapPin, Phone, Store } from 'lucide-react';
 import type { Court } from '../../../types';
 import type { ComplexProfileState } from '../types/profile.types';
-import { extractUniqueComplexSports } from '../utils/profileDerivations';
+import {
+  extractUniqueComplexSports,
+  formatComplexLocationLine,
+} from '../utils/profileDerivations';
 
 export interface ProfileInfoCardProps {
   profile: ComplexProfileState;
@@ -29,6 +32,16 @@ export const ProfileInfoCard: React.FC<ProfileInfoCardProps> = ({
   }, []);
 
   const uniqueSports = useMemo(() => extractUniqueComplexSports(courts), [courts]);
+  const locationDisplay = useMemo(
+    () =>
+      formatComplexLocationLine({
+        address: profile.address,
+        locality: profile.locality,
+        province: profile.province,
+        country: profile.country,
+      }),
+    [profile.address, profile.locality, profile.province, profile.country]
+  );
 
   const handleCopyAlias = () => {
     if (!profile.alias) return;
@@ -43,7 +56,7 @@ export const ProfileInfoCard: React.FC<ProfileInfoCardProps> = ({
   };
 
   return (
-    <section className="bg-white dark:bg-slate-900 rounded-[24px] p-5 sm:p-6 shadow-xs">
+    <section className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none p-5 sm:p-6">
       {/* Fotografía circular + Nombre + Deportes */}
       <div className="flex items-center gap-4">
         <div
@@ -74,9 +87,20 @@ export const ProfileInfoCard: React.FC<ProfileInfoCardProps> = ({
 
       {/* Información de contacto */}
       <div className="space-y-2.5 mt-4">
-        <div className="flex items-center gap-2.5 text-[13px] text-[#999494] dark:text-slate-400 min-w-0">
-          <MapPin size={15} strokeWidth={1.85} className="shrink-0 text-[#999494] dark:text-slate-400" />
-          <span className="truncate">{profile.address || 'Sin dirección'}</span>
+        <div className="flex items-start gap-2.5 text-[13px] text-[#999494] dark:text-slate-400 min-w-0">
+          <MapPin
+            size={15}
+            strokeWidth={1.85}
+            className="shrink-0 mt-0.5 text-[#999494] dark:text-slate-400"
+          />
+          <div className="min-w-0 leading-snug">
+            <span className="block break-words">{locationDisplay.primary}</span>
+            {locationDisplay.secondary && (
+              <span className="block text-[11px] text-[#999494]/90 dark:text-slate-400/90 mt-0.5 break-words">
+                {locationDisplay.secondary}
+              </span>
+            )}
+          </div>
         </div>
 
         <button
@@ -103,7 +127,7 @@ export const ProfileInfoCard: React.FC<ProfileInfoCardProps> = ({
         <button
           type="button"
           onClick={onEditInfo}
-          className="w-full mt-5 py-2.5 px-4 rounded-xl bg-[#999494]/35 hover:bg-[#999494]/45 dark:bg-slate-700 dark:hover:bg-slate-600 text-[#535353] dark:text-slate-100 text-[17px] font-bold cursor-pointer active:scale-[0.985] transition-[background-color,transform] duration-150 ease-out motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#019F3A]/40"
+          className="w-full mt-5 py-2.5 px-4 rounded-[6px] border-0 shadow-none bg-[#999494]/35 hover:bg-[#999494]/45 dark:bg-slate-700 dark:hover:bg-slate-600 text-[#535353] dark:text-slate-100 text-[17px] font-bold cursor-pointer active:scale-[0.985] transition-[background-color,transform] duration-150 ease-out motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#019F3A]/40"
         >
           Editar perfil
         </button>

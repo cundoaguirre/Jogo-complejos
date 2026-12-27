@@ -17,6 +17,7 @@ import type {
   SaveProfileResult,
 } from '../types/profile.types';
 import { PROFILE_DESCRIPTION_MAX_LENGTH } from '../utils/profileDerivations';
+import { areValidCoordinates } from '../../../lib/geolocationProvider';
 
 function extractSaveErrorMessage(error: unknown, fallbackMessage: string): string {
   const rawCode = String((error as any)?.code || '').toLowerCase();
@@ -105,29 +106,55 @@ export function useComplexProfileMutations({
 
       const resolvedPhoneCountry =
         normalizePhoneCountryCode(meta.phoneCountry) ??
+        normalizePhoneCountryCode(draft.countryCode) ??
         resolveInitialPhoneCountry({
           existingPhone: cleanPhone,
-          complexContext,
+          complexContext: {
+            ...complexContext,
+            countryCode: draft.countryCode || complexContext?.countryCode,
+            country: draft.country || complexContext?.country,
+          },
         });
       const persistedPhone =
         cleanPhone && phoneEdited
           ? toE164Phone(cleanPhone, resolvedPhoneCountry) || cleanPhone
           : cleanPhone;
 
+      const cleanCountry = String(draft.country || '').trim();
+      const cleanCountryCode = String(draft.countryCode || '').trim().toUpperCase();
+      const cleanProvince = String(draft.province || '').trim();
+      const cleanLocality = String(draft.locality || '').trim();
+      const cleanAddress = String(draft.address || '').trim();
+
+      const infoPayload: Record<string, any> = {
+        name: String(draft.name || '').trim(),
+        company: String(draft.name || '').trim(),
+        address: cleanAddress,
+        alias: String(draft.alias || '').trim(),
+        phone: persistedPhone,
+        description: descriptionText,
+        country: cleanCountry,
+        countryCode: cleanCountryCode,
+        province: cleanProvince,
+        locality: cleanLocality,
+        city: cleanLocality,
+      };
+
+      if (draft.coordinates && areValidCoordinates(draft.coordinates)) {
+        infoPayload.coordinates = {
+          lat: draft.coordinates.lat,
+          lng: draft.coordinates.lng,
+        };
+      }
+      if (draft.locationSource) {
+        infoPayload.locationSource = draft.locationSource;
+      }
+
       setIsSaving(true);
       try {
         await saveVenueProfileInFirestore(
           targetId,
-          {
-            name: draft.name || '',
-            company: draft.name || '',
-            address: draft.address || '',
-            alias: draft.alias || '',
-            phone: persistedPhone,
-            instagram: draft.instagram || '',
-            email: draft.email || '',
-            description: descriptionText,
-          },
+          infoPayload,
           {
             scope: 'info',
             isOwner,
@@ -200,15 +227,15 @@ export function useComplexProfileMutations({
   );
 
   /**
-   * Actualiza parcialmente una clave existente del mapa `services` usando
-   * el contrato actual de saveVenueProfileInFirestore (scope: 'info' con
-   * solo la propiedad `services`, sin sobrescribir otros campos).
+   * Actualiza parcialmente el mapa `services` preservando todas las claves existentes
+   * (incluidas históricas fuera de catálogo) mediante scope: 'info' con solo `services`.
    */
   const toggleService = useCallback(
     async (
       currentServices: Record<string, any>,
-      serviceKey: string,
-      nextValue: boolean
+      targetKey: string,
+      nextValue: boolean,
+      busyId: string = targetKey
     ): Promise<SaveProfileResult> => {
       if (!targetId) {
         const message = 'No se encontró el complejo activo para actualizar las características.';
@@ -218,11 +245,11 @@ export function useComplexProfileMutations({
 
       const nextServices: Record<string, any> = {
         ...currentServices,
-        [serviceKey]: nextValue,
+        [targetKey]: nextValue,
       };
 
       setServicesSaveError(null);
-      setSavingServiceKey(serviceKey);
+      setSavingServiceKey(busyId);
       try {
         await saveVenueProfileInFirestore(
           targetId,

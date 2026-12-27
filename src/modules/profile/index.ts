@@ -1,6 +1,6 @@
 /**
  * Punto de entrada público del módulo de Perfil del Complejo.
- * Expone la vista principal, subcomponentes, hooks, helpers y contratos del módulo.
+ * Expone la vista principal, subcomponentes, hooks, catálogos, helpers y contratos del módulo.
  */
 export { ProfileView } from './components/ProfileView';
 export { ProfileInfoCard, type ProfileInfoCardProps } from './components/ProfileInfoCard';
@@ -20,12 +20,21 @@ export { useComplexProfileData } from './hooks/useComplexProfileData';
 export { useComplexProfileMutations } from './hooks/useComplexProfileMutations';
 export { useComplexCourtsActions } from './hooks/useComplexCourtsActions';
 export {
+  COMPLEX_SERVICES_CATALOG,
+  normalizeServiceKeyToken,
+  isServiceValueEnabled,
+  resolveServiceEntryState,
+  type ComplexServiceCatalogItem,
+} from './constants/complexServicesCatalog';
+export {
   PROFILE_TIMEZONE_OPTIONS,
   buildProfileTimezoneOptions,
 } from './constants/profileTimezones';
 export {
   PROFILE_DESCRIPTION_MAX_LENGTH,
+  resolveCourtSport,
   extractUniqueComplexSports,
+  formatComplexLocationLine,
   formatCourtDurationLabel,
   getCourtDefaultPriceDisplay,
   deriveIsScheduleOpenNow,
