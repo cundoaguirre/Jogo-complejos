@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Loader2 } from 'lucide-react';
 import type { CourtDeleteFlowState } from './useCourtFormController';
@@ -41,6 +41,9 @@ export const CourtConfirmDialogs: React.FC<CourtConfirmDialogsProps> = ({
   onConfirmDelete,
   onRetryDelete,
 }) => {
+  const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
+  const [cancelDeleteActive, setCancelDeleteActive] = useState(false);
+
   if (!showDiscardConfirm && deleteFlowState === 'idle') {
     return null;
   }
@@ -111,46 +114,70 @@ export const CourtConfirmDialogs: React.FC<CourtConfirmDialogsProps> = ({
             aria-modal="true"
             aria-labelledby="court-delete-confirm-title"
             data-court-dialog="delete-confirm"
-            className="fixed inset-0 z-[130] flex items-center justify-center bg-black/45 p-4"
+            className="fixed inset-0 z-[130] flex items-center justify-center bg-black/45 p-4 pointer-events-auto"
             onClick={(e) => {
               e.stopPropagation();
+              setConfirmDeleteActive(false);
+              setCancelDeleteActive(false);
               onCancelDelete();
             }}
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-[330px] bg-white dark:bg-slate-900 rounded-[24px] px-6 py-6 shadow-[0_14px_40px_rgba(0,0,0,0.18)] text-center font-['Source_Sans_3',system-ui,sans-serif]"
+              className="w-full max-w-[320px] bg-white dark:bg-slate-900 rounded-xl px-6 pt-6 pb-5 shadow-2xl text-left pointer-events-auto font-['Source_Sans_3',system-ui,sans-serif]"
             >
               <h4
                 id="court-delete-confirm-title"
-                style={{ color: '#535353' }}
-                className="m-0 text-[20px] font-bold leading-[1.25] dark:!text-slate-100"
+                className="m-0 text-[20px] font-bold leading-tight text-[#535353] dark:text-slate-100 text-left"
               >
                 ¿Estás seguro?
               </h4>
-              <p
-                style={{ color: '#999494' }}
-                className="mt-2 mb-0 text-[12px] font-normal leading-[1.4]"
-              >
+              <p className="mt-2.5 mb-0 text-[12px] font-normal leading-relaxed text-[#999494] dark:text-slate-400 text-left">
                 Eliminarás esta cancha de manera permanente y perderás toda su información.
               </p>
 
-              <div className="mt-6 flex items-center justify-center gap-8">
+              <div className="mt-6 flex items-center justify-end gap-2">
                 <button
                   type="button"
                   data-court-dialog-action="confirm-delete"
-                  onClick={onConfirmDelete}
-                  style={{ color: '#999494' }}
-                  className="bg-transparent border-0 p-1 text-[13px] font-bold cursor-pointer hover:opacity-80"
+                  data-pressed={confirmDeleteActive ? 'true' : 'false'}
+                  onPointerDown={() => setConfirmDeleteActive(true)}
+                  onPointerUp={() => setConfirmDeleteActive(false)}
+                  onPointerLeave={() => setConfirmDeleteActive(false)}
+                  onPointerCancel={() => setConfirmDeleteActive(false)}
+                  onTouchStart={() => setConfirmDeleteActive(true)}
+                  onTouchEnd={() => setConfirmDeleteActive(false)}
+                  onTouchCancel={() => setConfirmDeleteActive(false)}
+                  onBlur={() => setConfirmDeleteActive(false)}
+                  onClick={() => {
+                    setConfirmDeleteActive(false);
+                    onConfirmDelete();
+                  }}
+                  className={`px-3.5 py-2 rounded-[2px] border-0 outline-none text-[12px] font-semibold text-[#999494] dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap ${
+                    confirmDeleteActive ? 'bg-slate-200/70 dark:bg-slate-700/70' : 'bg-transparent'
+                  }`}
                 >
                   Eliminar cancha
                 </button>
                 <button
                   type="button"
                   data-court-dialog-action="cancel-delete-confirm"
-                  onClick={onCancelDelete}
-                  style={{ color: '#535353' }}
-                  className="bg-transparent border-0 p-1 text-[13px] font-bold cursor-pointer hover:opacity-80 dark:!text-slate-100"
+                  data-pressed={cancelDeleteActive ? 'true' : 'false'}
+                  onPointerDown={() => setCancelDeleteActive(true)}
+                  onPointerUp={() => setCancelDeleteActive(false)}
+                  onPointerLeave={() => setCancelDeleteActive(false)}
+                  onPointerCancel={() => setCancelDeleteActive(false)}
+                  onTouchStart={() => setCancelDeleteActive(true)}
+                  onTouchEnd={() => setCancelDeleteActive(false)}
+                  onTouchCancel={() => setCancelDeleteActive(false)}
+                  onBlur={() => setCancelDeleteActive(false)}
+                  onClick={() => {
+                    setCancelDeleteActive(false);
+                    onCancelDelete();
+                  }}
+                  className={`px-3.5 py-2 rounded-[2px] border-0 outline-none text-[12px] font-bold text-[#535353] dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap ${
+                    cancelDeleteActive ? 'bg-slate-200/70 dark:bg-slate-700/70' : 'bg-transparent'
+                  }`}
                 >
                   Cancelar
                 </button>

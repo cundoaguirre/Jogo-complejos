@@ -59,7 +59,8 @@ export const CourtEditModal: React.FC<CourtEditModalProps> = ({
   return (
     <div
       data-court-sheet-backdrop="true"
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-[1px]"
+      data-no-drawer-swipe="true"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 backdrop-blur-[1px] overscroll-contain touch-none"
       onClick={handleBackdropClick}
     >
       <div
@@ -68,6 +69,7 @@ export const CourtEditModal: React.FC<CourtEditModalProps> = ({
         aria-modal="true"
         aria-labelledby="court-sheet-title"
         data-court-sheet="true"
+        data-no-drawer-swipe="true"
         data-court-mode={c.isEditing ? 'edit' : 'create'}
         data-court-dirty={c.isDirty ? 'true' : 'false'}
         onClick={(e) => e.stopPropagation()}
@@ -75,19 +77,19 @@ export const CourtEditModal: React.FC<CourtEditModalProps> = ({
           transform: drag.dragOffsetY > 0 ? `translate3d(0, ${drag.dragOffsetY}px, 0)` : 'translate3d(0, 0, 0)',
           transition: drag.isDragging ? 'none' : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
         }}
-        className="w-full max-w-[480px] bg-white dark:bg-slate-900 rounded-t-[28px] shadow-[0_-10px_40px_rgba(0,0,0,0.16)] max-h-[92dvh] flex flex-col font-['Source_Sans_3',system-ui,sans-serif] touch-pan-y select-none sm:select-auto will-change-transform"
+        className="w-full max-w-[480px] bg-white dark:bg-slate-900 rounded-t-[28px] shadow-[0_-10px_40px_rgba(0,0,0,0.16)] max-h-[92dvh] flex flex-col font-['Source_Sans_3',system-ui,sans-serif] overscroll-contain select-none sm:select-auto will-change-transform"
         {...drag.sheetHandlers}
       >
         {/* Barra superior de arrastre */}
         <div
           data-court-drag-handle="true"
-          className="pt-3 pb-1 flex justify-center cursor-grab active:cursor-grabbing shrink-0"
+          className="pt-3 pb-1 flex justify-center cursor-grab active:cursor-grabbing shrink-0 touch-none"
         >
           <span className="w-16 h-[4px] rounded-full bg-[#B5B5B5] dark:bg-slate-600" />
         </div>
 
         {/* Encabezado */}
-        <div className="px-6 pt-2 pb-3 flex items-center justify-between gap-3 shrink-0">
+        <div className="px-6 pt-2 pb-3 flex items-center justify-between gap-3 shrink-0 touch-none">
           <h3
             id="court-sheet-title"
             style={{ color: '#535353' }}
@@ -108,7 +110,7 @@ export const CourtEditModal: React.FC<CourtEditModalProps> = ({
         </div>
 
         {/* Contenido scrollable */}
-        <div className="flex-1 overflow-y-auto px-6 pb-[calc(env(safe-area-inset-bottom)+24px)] space-y-5">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y px-6 pb-[calc(env(safe-area-inset-bottom)+24px)] space-y-5">
           {c.saveError && (
             <div
               role="alert"

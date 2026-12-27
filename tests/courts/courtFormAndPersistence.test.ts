@@ -357,20 +357,20 @@ test('3. UI Crear cancha: defaults, sin área de imagen, selectores, colores dep
     });
     assert.equal(container.querySelector('[data-court-dropdown-panel="true"]'), null);
 
-    // Íconos "i" muestran los textos exactos
+    // Íconos "i" muestran los textos exactos (renderizados por portal para evitar recorte/desbordamiento)
     await act(async () => {
       (container.querySelector('[data-court-info-trigger="pricing"]') as HTMLButtonElement).click();
     });
     assert.equal(
-      container.querySelector('[data-court-info-popover="pricing"]')?.textContent,
+      dom.window.document.querySelector('[data-court-info-popover="pricing"]')?.textContent,
       'Solo el precio de la duración seleccionada es obligatorio. Los demás son opcionales y se prorratean solos si los dejás vacíos.'
     );
     await act(async () => {
       (container.querySelector('[data-court-info-trigger="overlaps"]') as HTMLButtonElement).click();
     });
-    assert.equal(container.querySelector('[data-court-info-popover="pricing"]'), null);
+    assert.equal(dom.window.document.querySelector('[data-court-info-popover="pricing"]'), null);
     assert.equal(
-      container.querySelector('[data-court-info-popover="overlaps"]')?.textContent,
+      dom.window.document.querySelector('[data-court-info-popover="overlaps"]')?.textContent,
       'Seleccioná las canchas que comparten el mismo espacio físico. Si esta cancha tiene un turno confirmado, las seleccionadas quedarán bloqueadas automáticamente en ese horario.'
     );
 
@@ -634,4 +634,172 @@ test('6. Auditoría estática de modularidad: sin window.confirm, sin storage/im
   assert.equal(appSrc.includes('COURT_COLOR_PALETTE'), false);
   assert.equal(appSrc.includes('formatCourtSportBadge'), true);
   assert.equal(appSrc.includes('getSportColor'), true);
+});
+
+test('7. Correcciones QA: badges dentro del viewport, confirmación alineada con badge gris y arrastre no pasivo desde cualquier zona no interactiva', async () => {
+  const { dom, container, root, cleanup, CourtEditModal } = await setupDom();
+  let closeCalls = 0;
+
+  try {
+    // Simular viewport móvil angosto (320px)
+    Object.defineProperty(dom.window, 'innerWidth', { value: 320, configurable: true });
+    Object.defineProperty(dom.window, 'innerHeight', { value: 640, configurable: true });
+    Object.defineProperty(dom.window.document.documentElement, 'clientWidth', {
+      value: 320,
+      configurable: true,
+    });
+
+    await act(async () => {
+      root.render(
+        React.createElement(CourtEditModal, {
+          editingCourt: {
+            id: 'c7',
+            name: 'Cancha QA',
+            sport: 'Fútbol',
+            type: 'fútbol 5',
+            surface: 'sintético',
+            status: 'activa',
+            defaultDurationMinutes: 60,
+            pricesByDuration: { 60: 30000 },
+          },
+          courts: [{ id: 'c7', name: 'Cancha QA', sport: 'Fútbol' }],
+          onSave: async () => {},
+          onDelete: async () => {},
+          onClose: () => {
+            closeCalls += 1;
+          },
+        })
+      );
+    });
+
+    // 7.1 Posicionamiento de CourtInfoBadge: clamped dentro de [12, 308] y flip vertical si no entra arriba
+    const pricingTrigger = container.querySelector('[data-court-info-trigger="pricing"]') as HTMLButtonElement;
+    pricingTrigger.getBoundingClientRect = () =>
+      ({ top: 24, bottom: 40, left: 292, right: 308, width: 16, height: 16, x: 292, y: 24, toJSON: () => ({}) } as DOMRect);
+
+    await act(async () => {
+      pricingTrigger.click();
+    });
+    const popover = dom.window.document.querySelector('[data-court-info-popover="pricing"]') as HTMLElement;
+    assert.ok(popover);
+    assert.equal(popover.style.position, 'fixed');
+    const popLeft = parseFloat(popover.style.left);
+    const popMaxW = parseFloat(popover.style.maxWidth);
+    assert.ok(popLeft >= 12, `left debe respetar margen izquierdo (>=12), recibido ${popLeft}`);
+    assert.ok(popMaxW <= 320 - 24, `maxWidth debe caber en 320px, recibido ${popMaxW}`);
+    assert.ok(popLeft + popMaxW <= 320, `popover no debe desbordar a la derecha: ${popLeft} + ${popMaxW}`);
+    assert.equal(popover.getAttribute('data-popover-placement'), 'bottom');
+
+    // Cerrar tooltip
+    await act(async () => {
+      pricingTrigger.click();
+    });
+
+    // 7.2 Menú de tres puntos (#999494) y diálogo de confirmación (título/desc izq, botones der + badge gris transitorio)
+    await act(async () => {
+      (container.querySelector('[data-court-actions-trigger="true"]') as HTMLButtonElement).click();
+    });
+    const deleteMenuBtn = container.querySelector('[data-court-action="delete"]') as HTMLButtonElement;
+    assert.match(deleteMenuBtn.className, /text-\[#999494\]/);
+
+    await act(async () => {
+      deleteMenuBtn.click();
+    });
+    const confirmOverlay = dom.window.document.querySelector('[data-court-dialog="delete-confirm"]') as HTMLElement;
+    assert.ok(confirmOverlay);
+    const titleEl = confirmOverlay.querySelector('#court-delete-confirm-title') as HTMLElement;
+    const descEl = confirmOverlay.querySelector('p') as HTMLElement;
+    assert.match(titleEl.className, /text-left/);
+    assert.match(descEl.className, /text-left/);
+
+    const confirmBtn = confirmOverlay.querySelector('[data-court-dialog-action="confirm-delete"]') as HTMLButtonElement;
+    const cancelBtn = confirmOverlay.querySelector('[data-court-dialog-action="cancel-delete-confirm"]') as HTMLButtonElement;
+    const btnRow = confirmBtn.parentElement as HTMLElement;
+    assert.match(btnRow.className, /justify-end/);
+    assert.match(confirmBtn.className, /bg-transparent/);
+    assert.match(cancelBtn.className, /bg-transparent/);
+
+    // Presionar «Eliminar cancha»: aparece badge gris suave y desaparece al soltar
+    await act(async () => {
+      confirmBtn.dispatchEvent(new dom.window.Event('touchstart', { bubbles: true }));
+    });
+    assert.equal(confirmBtn.getAttribute('data-pressed'), 'true');
+    assert.match(confirmBtn.className, /bg-slate-200\/70/);
+    await act(async () => {
+      confirmBtn.dispatchEvent(new dom.window.Event('touchend', { bubbles: true }));
+    });
+    assert.equal(confirmBtn.getAttribute('data-pressed'), 'false');
+    assert.match(confirmBtn.className, /bg-transparent/);
+
+    // Presionar «Cancelar»: aparece badge gris suave y desaparece al soltar
+    await act(async () => {
+      cancelBtn.dispatchEvent(new dom.window.Event('touchstart', { bubbles: true }));
+    });
+    assert.equal(cancelBtn.getAttribute('data-pressed'), 'true');
+    assert.match(cancelBtn.className, /bg-slate-200\/70/);
+    await act(async () => {
+      cancelBtn.dispatchEvent(new dom.window.Event('touchend', { bubbles: true }));
+    });
+    assert.equal(cancelBtn.getAttribute('data-pressed'), 'false');
+
+    // Cerrar confirmación para probar gestos del sheet
+    await act(async () => {
+      cancelBtn.click();
+    });
+
+    // 7.3 Aislamiento contra gestos globales y pull-to-refresh
+    const backdrop = container.querySelector('[data-court-sheet-backdrop="true"]') as HTMLElement;
+    const sheet = container.querySelector('[data-court-sheet="true"]') as HTMLElement;
+    assert.equal(backdrop.getAttribute('data-no-drawer-swipe'), 'true');
+    assert.equal(sheet.getAttribute('data-no-drawer-swipe'), 'true');
+    assert.match(backdrop.className, /overscroll-contain/);
+    assert.match(sheet.className, /overscroll-contain/);
+
+    const makeTouchEvt = (type: string, clientY: number, cancelable = true) => {
+      const evt = new dom.window.Event(type, { bubbles: true, cancelable }) as any;
+      evt.touches = type === 'touchend' || type === 'touchcancel' ? [] : [{ clientX: 120, clientY }];
+      return evt;
+    };
+
+    // Inicio en <input> NO debe arrastrar el sheet
+    const nameInput = container.querySelector('#court-name-input') as HTMLInputElement;
+    const inputMoveEvt = makeTouchEvt('touchmove', 260, true);
+    await act(async () => {
+      nameInput.dispatchEvent(makeTouchEvt('touchstart', 120));
+      nameInput.dispatchEvent(inputMoveEvt);
+    });
+    assert.equal(inputMoveEvt.defaultPrevented, false);
+    assert.equal(sheet.style.transform, 'translate3d(0px, 0px, 0px)');
+    await act(async () => {
+      nameInput.dispatchEvent(makeTouchEvt('touchend', 260));
+    });
+    assert.equal(closeCalls, 0);
+
+    // Inicio en <label> estático (zona no interactiva): llama preventDefault() en touchmove y cierra con deslizamiento rápido
+    const nameLabel = container.querySelector('label[for="court-name-input"]') as HTMLElement;
+    assert.ok(nameLabel);
+    const labelMoveEvt = makeTouchEvt('touchmove', 200, true);
+    await act(async () => {
+      nameLabel.dispatchEvent(makeTouchEvt('touchstart', 120));
+      nameLabel.dispatchEvent(labelMoveEvt);
+    });
+    assert.equal(labelMoveEvt.defaultPrevented, true, 'touchmove nativo debe prevenir pull-to-refresh');
+    assert.notEqual(sheet.style.transform, 'translate3d(0px, 0px, 0px)');
+    await act(async () => {
+      nameLabel.dispatchEvent(makeTouchEvt('touchend', 200));
+    });
+    assert.equal(closeCalls, 1, 'deslizamiento rápido desde label no interactivo debe cerrar la tarjeta');
+
+    // Deslizamiento hacia arriba (scroll de contenido) NO llama preventDefault ni cierra
+    const scrollUpEvt = makeTouchEvt('touchmove', 90, true);
+    await act(async () => {
+      nameLabel.dispatchEvent(makeTouchEvt('touchstart', 160));
+      nameLabel.dispatchEvent(scrollUpEvt);
+      nameLabel.dispatchEvent(makeTouchEvt('touchend', 90));
+    });
+    assert.equal(scrollUpEvt.defaultPrevented, false);
+    assert.equal(closeCalls, 1);
+  } finally {
+    await cleanup();
+  }
 });

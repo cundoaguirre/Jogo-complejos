@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type React from 'react';
 
 interface UseSheetDragDismissOptions {
@@ -12,8 +12,15 @@ interface UseSheetDragDismissOptions {
   velocityThresholdPxPerMs?: number;
 }
 
+/**
+ * Controles interactivos cuya interacción propia nunca debe convertirse en gesto de cierre.
+ * Se excluyen deliberadamente las etiquetas estáticas (<label>, títulos, padding) para
+ * permitir cerrar arrastrando desde cualquier zona no interactiva del formulario.
+ */
 const INTERACTIVE_SELECTOR =
-  'input, textarea, select, button, a, label, [role="listbox"], [role="option"], [role="menu"], [data-court-no-drag="true"], [data-court-dropdown-panel="true"]';
+  'input, textarea, select, button, a, [role="checkbox"], [role="radio"], [role="listbox"], [role="option"], [role="menu"], [data-court-no-drag="true"], [data-court-dropdown-panel="true"], [data-court-actions-menu="true"]';
+
+const BODY_ENGAGE_PX = 6;
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
@@ -42,38 +49,50 @@ function getScrollableAncestor(
 
 /**
  * Gestiona el gesto real de arrastre hacia abajo para cerrar un bottom sheet
- * desde cualquier zona no interactiva de la superficie.
- * Responde en tiempo real al movimiento del dedo/puntero sin temporizadores artificiales.
+ * desde cualquier zona no interactiva de su superficie.
+ *
+ * Usa listeners nativos de `touchmove` con `{ passive: false }` para que
+ * `preventDefault()` impida de forma efectiva el pull-to-refresh global del
+ * navegador/PWA sin afectar otros formularios ni gestos globales de Jogo.
  */
 export function useSheetDragDismiss({
   disabled = false,
   onDismissRequest,
-  distanceThresholdPx = 110,
-  velocityThresholdPxPerMs = 0.55,
+  distanceThresholdPx = 100,
+  velocityThresholdPxPerMs = 0.45,
 }: UseSheetDragDismissOptions) {
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const [dragOffsetY, setDragOffsetY] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
 
+  const disabledRef = useRef(disabled);
+  const onDismissRef = useRef(onDismissRequest);
+  disabledRef.current = disabled;
+  onDismissRef.current = onDismissRequest;
+
   const gestureRef = useRef<{
     active: boolean;
     engaged: boolean;
-    startX: number;
-    startY: number;
+    originX: number;
+    originY: number;
     lastY: number;
-    startTime: number;
+    originTime: number;
+    prevY: number;
+    prevTime: number;
     lastTime: number;
-    fromHandle: boolean;
+    deadzonePx: number;
     scrollableEl: HTMLElement | null;
   }>({
     active: false,
     engaged: false,
-    startX: 0,
-    startY: 0,
+    originX: 0,
+    originY: 0,
     lastY: 0,
-    startTime: 0,
+    originTime: 0,
+    prevY: 0,
+    prevTime: 0,
     lastTime: 0,
-    fromHandle: false,
+    deadzonePx: 0,
     scrollableEl: null,
   });
 
@@ -85,73 +104,79 @@ export function useSheetDragDismiss({
     setDragOffsetY(0);
   }, []);
 
-  const beginGesture = useCallback(
-    (clientX: number, clientY: number, target: EventTarget | null) => {
-      if (disabled) return;
-      const fromHandle =
-        target instanceof Element && Boolean(target.closest('[data-court-drag-handle="true"]'));
-      if (!fromHandle && isInteractiveTarget(target)) {
-        return;
-      }
-      const scrollableEl = fromHandle
-        ? null
-        : getScrollableAncestor(target, sheetRef.current);
-      if (scrollableEl && scrollableEl.scrollTop > 0) {
-        return;
-      }
-      const now = Date.now();
-      gestureRef.current = {
-        active: true,
-        engaged: fromHandle,
-        startX: clientX,
-        startY: clientY,
-        lastY: clientY,
-        startTime: now,
-        lastTime: now,
-        fromHandle,
-        scrollableEl,
-      };
-      if (fromHandle) {
-        setIsDragging(true);
-      }
-    },
-    [disabled]
-  );
+  const beginGesture = useCallback((clientX: number, clientY: number, target: EventTarget | null) => {
+    if (disabledRef.current) return;
+    const fromHandle =
+      target instanceof Element && Boolean(target.closest('[data-court-drag-handle="true"]'));
+    if (!fromHandle && isInteractiveTarget(target)) {
+      return;
+    }
+    const scrollableEl = fromHandle ? null : getScrollableAncestor(target, sheetRef.current);
+    if (scrollableEl && scrollableEl.scrollTop > 0) {
+      return;
+    }
+    const now = Date.now();
+    gestureRef.current = {
+      active: true,
+      engaged: fromHandle,
+      originX: clientX,
+      originY: clientY,
+      lastY: clientY,
+      originTime: now,
+      prevY: clientY,
+      prevTime: now,
+      lastTime: now,
+      deadzonePx: fromHandle ? 0 : BODY_ENGAGE_PX,
+      scrollableEl,
+    };
+    if (fromHandle) {
+      setIsDragging(true);
+    }
+  }, []);
 
   const updateGesture = useCallback(
-    (clientX: number, clientY: number, preventDefault?: () => void) => {
+    (clientX: number, clientY: number, onPreventNative?: () => void) => {
       const g = gestureRef.current;
-      if (!g.active || disabled) return;
+      if (!g.active || disabledRef.current) return;
 
-      const deltaY = clientY - g.startY;
-      const deltaX = clientX - g.startX;
+      const deltaY = clientY - g.originY;
+      const deltaX = clientX - g.originX;
 
       if (!g.engaged) {
         if (g.scrollableEl && g.scrollableEl.scrollTop > 0) {
           g.active = false;
           return;
         }
-        // Solo enganchar el gesto cuando el desplazamiento es claramente vertical hacia abajo
+        // Si el usuario desplaza hacia arriba (scrollear contenido) o claramente horizontal, ceder el control
         if (deltaY < -6 || (Math.abs(deltaX) > 10 && Math.abs(deltaX) > Math.abs(deltaY))) {
           g.active = false;
           return;
         }
-        if (deltaY < 8) return;
+        // Bloquear de inmediato el pull-to-refresh nativo apenas hay intención descendente en scrollTop === 0
+        if (deltaY > 2 && Math.abs(deltaY) >= Math.abs(deltaX)) {
+          onPreventNative?.();
+        }
+        if (deltaY < g.deadzonePx) return;
         g.engaged = true;
-        g.startY = clientY;
-        g.startTime = Date.now();
         setIsDragging(true);
       }
 
-      const engagedDelta = Math.max(0, clientY - g.startY);
+      // Preservar originY y originTime para no perder la velocidad real de un deslizamiento rápido
+      const now = Date.now();
+      if (now - g.lastTime > 4) {
+        g.prevY = g.lastY;
+        g.prevTime = g.lastTime;
+      }
       g.lastY = clientY;
-      g.lastTime = Date.now();
+      g.lastTime = now;
+
+      const engagedDelta = Math.max(0, deltaY - g.deadzonePx);
       if (engagedDelta > 0) {
-        preventDefault?.();
+        onPreventNative?.();
       }
       setDragOffsetY(engagedDelta);
     },
-    [disabled]
+    []
   );
 
   const endGesture = useCallback(() => {
@@ -159,39 +184,72 @@ export function useSheetDragDismiss({
     if (!g.active) return;
 
     const wasEngaged = g.engaged;
-    const distance = Math.max(0, g.lastY - g.startY);
-    const elapsed = Math.max(1, g.lastTime - g.startTime);
-    const velocity = distance / elapsed;
+    const totalDistance = Math.max(0, g.lastY - g.originY - g.deadzonePx);
+    const totalElapsed = Math.max(1, g.lastTime - g.originTime);
+    const totalVelocity = totalDistance / totalElapsed;
+
+    const recentDistance = Math.max(0, g.lastY - g.prevY);
+    const recentElapsed = Math.max(1, g.lastTime - g.prevTime);
+    const recentVelocity = recentDistance / recentElapsed;
+    const peakVelocity = Math.max(totalVelocity, recentVelocity);
 
     resetGesture();
 
-    if (!wasEngaged || disabled) return;
+    if (!wasEngaged || disabledRef.current) return;
 
     const sheetHeight = sheetRef.current?.offsetHeight || 500;
-    const dynamicThreshold = Math.min(distanceThresholdPx, Math.max(72, sheetHeight * 0.22));
+    const dynamicThreshold = Math.min(distanceThresholdPx, Math.max(68, sheetHeight * 0.2));
     const shouldDismiss =
-      distance >= dynamicThreshold || (distance >= 36 && velocity >= velocityThresholdPxPerMs);
+      totalDistance >= dynamicThreshold ||
+      (totalDistance >= 32 && peakVelocity >= velocityThresholdPxPerMs);
 
     if (shouldDismiss) {
-      onDismissRequest();
+      onDismissRef.current();
     }
-  }, [disabled, distanceThresholdPx, onDismissRequest, resetGesture, velocityThresholdPxPerMs]);
+  }, [distanceThresholdPx, resetGesture, velocityThresholdPxPerMs]);
 
-  const sheetHandlers = {
-    onTouchStart: (e: React.TouchEvent<HTMLDivElement>) => {
+  // Listeners táctiles nativos (touchmove NO pasivo) para impedir pull-to-refresh global dentro del bottom sheet
+  useEffect(() => {
+    const el = sheetRef.current;
+    if (!el) return;
+
+    const handleTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
       const touch = e.touches[0];
       if (!touch) return;
       beginGesture(touch.clientX, touch.clientY, e.target);
-    },
-    onTouchMove: (e: React.TouchEvent<HTMLDivElement>) => {
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
       const touch = e.touches[0];
       if (!touch) return;
       updateGesture(touch.clientX, touch.clientY, () => {
-        if (e.cancelable) e.preventDefault();
+        if (e.cancelable) {
+          e.preventDefault();
+        }
+        e.stopPropagation();
       });
-    },
-    onTouchEnd: () => endGesture(),
-    onTouchCancel: () => resetGesture(),
+    };
+
+    const handleTouchEnd = () => endGesture();
+    const handleTouchCancel = () => resetGesture();
+
+    el.addEventListener('touchstart', handleTouchStart, { passive: true });
+    el.addEventListener('touchmove', handleTouchMove, { passive: false });
+    el.addEventListener('touchend', handleTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', handleTouchCancel, { passive: true });
+
+    return () => {
+      el.removeEventListener('touchstart', handleTouchStart);
+      el.removeEventListener('touchmove', handleTouchMove);
+      el.removeEventListener('touchend', handleTouchEnd);
+      el.removeEventListener('touchcancel', handleTouchCancel);
+    };
+  }, [beginGesture, updateGesture, endGesture, resetGesture]);
+
+  // Handlers de puntero solo para mouse/pen (evita doble disparo con eventos táctiles nativos)
+  const sheetHandlers = {
     onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.pointerType === 'touch') return;
       if (e.button !== 0) return;
