@@ -561,7 +561,7 @@ export const ProfileInfoEditModal: React.FC<ProfileInfoEditModalProps> = ({
                     setDraft({ ...draft, description: e.target.value });
                     if (saveError) onClearErrors();
                   }}
-                  className="w-full pl-9 pr-3.5 py-2.5 rounded-[10px] bg-[#F4F5F7] dark:bg-slate-800 border border-transparent text-[12px] font-normal text-[#535353] dark:text-slate-100 placeholder:text-[#A3A3A3] outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/15 transition-[border-color,box-shadow] disabled:opacity-60"
+                  className="w-full pl-9 pr-3.5 py-2.5 rounded-[10px] bg-[#fef7d8] dark:bg-amber-950/30 border border-amber-200/60 dark:border-amber-900/40 text-[12px] font-normal text-amber-700/60 dark:text-amber-300/70 placeholder:text-amber-900/40 dark:placeholder:text-amber-200/40 outline-none focus:ring-2 focus:ring-amber-400/60 transition-[border-color,box-shadow] disabled:opacity-60"
                   rows={3}
                   placeholder="Contale a los jugadores qué hace único a tu complejo o datos útiles antes de reservar..."
                 />

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Landmark, MapPin, Phone, Store } from 'lucide-react';
+import { Landmark, MapPin, MoreHorizontal, Phone, Store } from 'lucide-react';
 import type { Court } from '../../../types';
+import { cn } from '../../../lib/utils';
 import type { ComplexProfileState } from '../types/profile.types';
 import {
   extractUniqueComplexSports,
@@ -23,13 +24,45 @@ export const ProfileInfoCard: React.FC<ProfileInfoCardProps> = ({
   onEditInfo,
 }) => {
   const [aliasCopied, setAliasCopied] = useState(false);
+  const [infoMenuOpen, setInfoMenuOpen] = useState(false);
+  const [isEditInfoPressed, setIsEditInfoPressed] = useState(false);
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const menuContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!infoMenuOpen) {
+      setIsEditInfoPressed(false);
+      return;
+    }
+
+    const handleOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (menuContainerRef.current && target && !menuContainerRef.current.contains(target)) {
+        setInfoMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setInfoMenuOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [infoMenuOpen]);
 
   const uniqueSports = useMemo(() => extractUniqueComplexSports(courts), [courts]);
   const locationDisplay = useMemo(
@@ -56,26 +89,74 @@ export const ProfileInfoCard: React.FC<ProfileInfoCardProps> = ({
   };
 
   return (
-    <section className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none p-5 sm:p-6">
-      {/* Fotografía circular + Nombre + Deportes */}
-      <div className="flex items-center gap-4">
-        <div
-          aria-label="Foto de perfil del complejo"
-          className="w-16 h-16 sm:w-[72px] sm:h-[72px] rounded-full bg-[#F9F9F9] dark:bg-slate-800 flex items-center justify-center shrink-0 overflow-hidden"
-        >
-          <Store size={28} strokeWidth={1.75} className="text-[#999494] dark:text-slate-400" />
+    <section className="bg-[#FFFFFF] dark:bg-slate-900 rounded-[6px] border-0 outline-none shadow-none p-5 sm:p-6 relative">
+      {/* Fotografía circular + Nombre + Deportes + Menú de opciones */}
+      <div className="flex items-start gap-4">
+        <div className="flex items-center gap-4 min-w-0 flex-1">
+          <div
+            aria-label="Foto de perfil del complejo"
+            className="w-16 h-16 sm:w-[72px] sm:h-[72px] rounded-full bg-[#F9F9F9] dark:bg-slate-800 flex items-center justify-center shrink-0 overflow-hidden"
+          >
+            <Store size={28} strokeWidth={1.75} className="text-[#999494] dark:text-slate-400" />
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <h3 className="text-[20px] font-bold text-[#535353] dark:text-slate-100 leading-tight truncate">
+              {profile.name || fallbackName || 'Mi Complejo'}
+            </h3>
+            {uniqueSports.length > 0 && (
+              <p className="text-[12px] font-bold text-[#019F3A] mt-0.5 leading-snug">
+                {uniqueSports.join(', ')}
+              </p>
+            )}
+          </div>
         </div>
 
-        <div className="min-w-0 flex-1">
-          <h3 className="text-[20px] font-bold text-[#535353] dark:text-slate-100 leading-tight truncate">
-            {profile.name || fallbackName || 'Mi Complejo'}
-          </h3>
-          {uniqueSports.length > 0 && (
-            <p className="text-[12px] font-bold text-[#019F3A] mt-0.5 leading-snug">
-              {uniqueSports.join(', ')}
-            </p>
-          )}
-        </div>
+        {!isStaff && (
+          <div ref={menuContainerRef} className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setInfoMenuOpen((prev) => !prev)}
+              className="p-1.5 -mr-1.5 -mt-1 rounded-full text-[#999494] hover:text-[#535353] dark:hover:text-slate-200 hover:bg-[#F9F9F9] dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              title="Opciones del perfil"
+              aria-label="Opciones del perfil"
+              aria-haspopup="menu"
+              aria-expanded={infoMenuOpen}
+            >
+              <MoreHorizontal size={22} />
+            </button>
+
+            {infoMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-[calc(100%+4px)] z-30 min-w-[144px] bg-white dark:bg-slate-900 border-0 rounded-[12px] shadow-[0_8px_28px_rgba(0,0,0,0.14)] py-1.5 px-1.5"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-profile-action="edit-info"
+                  onPointerDown={() => setIsEditInfoPressed(true)}
+                  onPointerUp={() => setIsEditInfoPressed(false)}
+                  onPointerLeave={() => setIsEditInfoPressed(false)}
+                  onPointerCancel={() => setIsEditInfoPressed(false)}
+                  onClick={() => {
+                    setIsEditInfoPressed(false);
+                    setInfoMenuOpen(false);
+                    onEditInfo();
+                  }}
+                  className={cn(
+                    'w-full px-3 py-2 rounded-lg text-left text-[11px] font-bold text-[#535353] hover:text-[#535353] focus:text-[#535353] active:text-[#535353] dark:text-slate-200 dark:hover:text-slate-200 dark:focus:text-slate-200 dark:active:text-slate-200 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:bg-[#F4F5F7] dark:focus-visible:bg-slate-800',
+                    isEditInfoPressed
+                      ? 'bg-[#F4F5F7] dark:bg-slate-800'
+                      : 'bg-transparent hover:bg-[#F4F5F7] active:bg-[#F4F5F7] dark:hover:bg-slate-800 dark:active:bg-slate-800'
+                  )}
+                >
+                  Editar perfil
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Descripción */}
@@ -121,17 +202,6 @@ export const ProfileInfoCard: React.FC<ProfileInfoCardProps> = ({
           <span className="truncate tabular-nums">{profile.phone || 'Sin teléfono'}</span>
         </div>
       </div>
-
-      {/* Botón Editar perfil (oculto para Staff) */}
-      {!isStaff && (
-        <button
-          type="button"
-          onClick={onEditInfo}
-          className="w-fit mt-5 px-4 py-2 min-h-[34px] rounded-[6px] border-0 shadow-none bg-[#019F3A] hover:bg-[#018A33] text-white text-[12px] font-bold leading-none cursor-pointer active:scale-[0.985] transition-[background-color,transform] duration-150 ease-out motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#019F3A]/40"
-        >
-          Editar perfil
-        </button>
-      )}
     </section>
   );
 };

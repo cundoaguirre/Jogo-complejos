@@ -12,6 +12,8 @@ interface UseSheetDragDismissOptions {
   velocityThresholdPxPerMs?: number;
   /** Permite iniciar el toque con scrollTop > 0 y continuar al arrastre de cierre al llegar al tope. */
   handoffFromScroll?: boolean;
+  /** Permite re-vincular listeners nativos en sheets que permanecen montados cuando están cerrados. */
+  isOpen?: boolean;
 }
 
 /**
@@ -63,6 +65,7 @@ export function useSheetDragDismiss({
   distanceThresholdPx = 100,
   velocityThresholdPxPerMs = 0.45,
   handoffFromScroll = false,
+  isOpen = true,
 }: UseSheetDragDismissOptions) {
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const [dragOffsetY, setDragOffsetY] = useState(0);
@@ -241,6 +244,10 @@ export function useSheetDragDismiss({
 
   // Listeners táctiles nativos (touchmove NO pasivo) para impedir pull-to-refresh global dentro del bottom sheet
   useEffect(() => {
+    if (!isOpen) {
+      resetGesture();
+      return;
+    }
     const el = sheetRef.current;
     if (!el) return;
 
@@ -277,7 +284,7 @@ export function useSheetDragDismiss({
       el.removeEventListener('touchend', handleTouchEnd);
       el.removeEventListener('touchcancel', handleTouchCancel);
     };
-  }, [beginGesture, updateGesture, endGesture, resetGesture]);
+  }, [isOpen, beginGesture, updateGesture, endGesture, resetGesture]);
 
   // Handlers de puntero solo para mouse/pen (evita doble disparo con eventos táctiles nativos)
   const sheetHandlers = {

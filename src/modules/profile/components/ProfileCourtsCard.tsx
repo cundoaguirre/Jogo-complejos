@@ -119,10 +119,10 @@ export const ProfileCourtsCard: React.FC<ProfileCourtsCardProps> = ({
                     onEditHours();
                   }}
                   className={cn(
-                    'w-full px-3 py-2 rounded-lg text-left text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap',
+                    'w-full px-3 py-2 rounded-lg text-left text-[11px] font-bold text-[#535353] hover:text-[#535353] focus:text-[#535353] active:text-[#535353] dark:text-slate-200 dark:hover:text-slate-200 dark:focus:text-slate-200 dark:active:text-slate-200 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:bg-[#F4F5F7] dark:focus-visible:bg-slate-800',
                     isHoursPressed
-                      ? 'bg-[#F4F5F7] text-[#019F3A] dark:bg-slate-800 dark:text-[#019F3A]'
-                      : 'bg-transparent text-[#535353] dark:text-slate-200 hover:bg-[#F4F5F7] hover:text-[#019F3A] active:bg-[#F4F5F7] active:text-[#019F3A] dark:hover:bg-slate-800 dark:hover:text-[#019F3A] dark:active:bg-slate-800 dark:active:text-[#019F3A]'
+                      ? 'bg-[#F4F5F7] dark:bg-slate-800'
+                      : 'bg-transparent hover:bg-[#F4F5F7] active:bg-[#F4F5F7] dark:hover:bg-slate-800 dark:active:bg-slate-800'
                   )}
                 >
                   Editar horario

@@ -285,7 +285,7 @@ test('3. Restricciones por rol, ubicación real, deporte explícito (no Fut 5), 
     );
     assert.ok(court1NameEl?.className.includes('font-bold'), 'El nombre de la cancha debe estar en negrita');
 
-    // Owner/Manager ve controles de edición
+    // Owner/Manager ve menú de tres puntos en Perfil (sin botón visible "Editar perfil") y controles de Canchas
     await act(async () => {
       root.render(
         React.createElement(
@@ -312,9 +312,11 @@ test('3. Restricciones por rol, ubicación real, deporte explícito (no Fut 5), 
       );
     });
 
-    assert.ok(
-      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Editar perfil')
+    assert.equal(
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Editar perfil'),
+      undefined
     );
+    assert.notEqual(container.querySelector('button[title="Opciones del perfil"]'), null);
     assert.notEqual(container.querySelector('button[title="Opciones de canchas"]'), null);
     assert.equal(container.textContent?.includes('+ nueva cancha'), true);
     assert.equal(container.textContent?.includes('Editar gastos'), true);
@@ -417,13 +419,18 @@ test('4. ProfileInfoEditModal: orden exacto de campos, foto simple, indicador Fi
     assert.ok(locationWrapper?.className.includes('[&_label]:!font-normal'));
     assert.ok(locationWrapper?.className.includes('[&_button[data-geo-select]]:!h-[42px]'));
 
-    // Placeholder orientado al jugador e indicador FileText ámbar
+    // Placeholder orientado al jugador e indicador ámbar (ícono + texto) igual que BookingStepOneForm
     const descTextarea = container.querySelector('#venue-info-description') as HTMLTextAreaElement;
     assert.ok(
       descTextarea.placeholder.includes('Contale a los jugadores'),
       'La descripción debe tener placeholder orientado a jugadores'
     );
     assert.equal(descTextarea.placeholder.includes('sus instalaciones'), false);
+    assert.equal(descTextarea.className.includes('bg-[#fef7d8]'), true);
+    assert.equal(descTextarea.className.includes('border-amber-200/60'), true);
+    assert.equal(descTextarea.className.includes('text-amber-700/60'), true);
+    assert.equal(descTextarea.className.includes('text-[#535353]'), false);
+    assert.equal(descTextarea.className.includes('placeholder:text-amber-900/40'), true);
     const fileTextIcon = descTextarea.parentElement?.querySelector('svg');
     assert.ok(fileTextIcon?.getAttribute('class')?.includes('text-amber-700/60'));
 
@@ -720,9 +727,10 @@ test('7. Catálogo de 11 características, alias históricos sin duplicados, tog
   }
 });
 
-test('8. Tarjetas de canchas (alineación de ícono y menú sin borde con estado pressed) y botón Editar perfil compacto verde', async () => {
+test('8. Menús de tres puntos de Perfil y Canchas (#535353 en todos los estados), sin botón visible Editar perfil y alineación de ícono', async () => {
   const { dom, container, root, cleanup } = await setupDom();
   let editHoursCalled = 0;
+  let editInfoCalled = 0;
 
   try {
     await act(async () => {
@@ -734,7 +742,9 @@ test('8. Tarjetas de canchas (alineación de ícono y menú sin borde con estado
             profile: sampleProfile,
             courts: sampleCourts,
             isStaff: false,
-            onEditInfo: () => {},
+            onEditInfo: () => {
+              editInfoCalled += 1;
+            },
           }),
           React.createElement(ProfileCourtsCard, {
             courts: sampleCourts,
@@ -749,16 +759,41 @@ test('8. Tarjetas de canchas (alineación de ícono y menú sin borde con estado
       );
     });
 
-    // Botón Editar perfil compacto y verde Jogo
-    const editBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Editar perfil'
-    )!;
-    assert.ok(editBtn);
-    assert.equal(editBtn.className.includes('w-fit'), true);
-    assert.equal(editBtn.className.includes('text-[12px]'), true);
-    assert.equal(editBtn.className.includes('font-bold'), true);
-    assert.equal(editBtn.className.includes('bg-[#019F3A]'), true);
-    assert.equal(editBtn.className.includes('w-full'), false);
+    // No existe botón visible Editar perfil
+    assert.equal(
+      Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === 'Editar perfil'
+      ),
+      undefined
+    );
+
+    // Menú de tres puntos en Perfil abre Editar perfil y conserva #535353 en todos los estados
+    const profileTrigger = container.querySelector('button[title="Opciones del perfil"]') as HTMLButtonElement;
+    assert.ok(profileTrigger);
+    await act(async () => {
+      profileTrigger.click();
+    });
+    const profileMenu = container.querySelector('[role="menu"]') as HTMLElement;
+    assert.ok(profileMenu);
+    const editInfoItem = profileMenu.querySelector('[data-profile-action="edit-info"]') as HTMLButtonElement;
+    assert.equal(editInfoItem.textContent?.trim(), 'Editar perfil');
+    assert.equal(editInfoItem.className.includes('text-[#535353]'), true);
+    assert.equal(editInfoItem.className.includes('hover:text-[#535353]'), true);
+    assert.equal(editInfoItem.className.includes('focus:text-[#535353]'), true);
+    assert.equal(editInfoItem.className.includes('active:text-[#535353]'), true);
+    assert.equal(editInfoItem.className.includes('#019F3A'), false);
+
+    await act(async () => {
+      editInfoItem.dispatchEvent(new dom.window.Event('pointerdown', { bubbles: true }));
+    });
+    assert.equal(editInfoItem.className.includes('bg-[#F4F5F7]'), true);
+    assert.equal(editInfoItem.className.includes('#019F3A'), false);
+    await act(async () => {
+      editInfoItem.dispatchEvent(new dom.window.Event('pointerup', { bubbles: true }));
+      editInfoItem.click();
+    });
+    assert.equal(editInfoCalled, 1);
+    assert.equal(container.querySelector('[role="menu"]'), null);
 
     // Ícono de cancha en la misma fila horizontal que el nombre en negrita y superficie alineada debajo
     const courtNameSpan = Array.from(container.querySelectorAll('span')).find(
@@ -770,7 +805,7 @@ test('8. Tarjetas de canchas (alineación de ícono y menú sin borde con estado
     const surfaceSpan = nameRow?.parentElement?.querySelector('span.pl-\\[24px\\]');
     assert.equal(surfaceSpan?.textContent?.trim(), 'Sintético');
 
-    // Menú Editar horario sin borde, sombra sutil y estado pressed real
+    // Menú Editar horario sin borde, sombra sutil, estado pressed y #535353 en todos los estados
     const trigger = container.querySelector('button[title="Opciones de canchas"]') as HTMLButtonElement;
     await act(async () => {
       trigger.click();
@@ -784,12 +819,17 @@ test('8. Tarjetas de canchas (alineación de ícono y menú sin borde con estado
 
     const hoursItem = menu.querySelector('[data-profile-action="edit-hours"]') as HTMLButtonElement;
     assert.equal(hoursItem.className.includes('bg-transparent'), true);
+    assert.equal(hoursItem.className.includes('text-[#535353]'), true);
+    assert.equal(hoursItem.className.includes('hover:text-[#535353]'), true);
+    assert.equal(hoursItem.className.includes('focus:text-[#535353]'), true);
+    assert.equal(hoursItem.className.includes('active:text-[#535353]'), true);
+    assert.equal(hoursItem.className.includes('#019F3A'), false);
 
     await act(async () => {
       hoursItem.dispatchEvent(new dom.window.Event('pointerdown', { bubbles: true }));
     });
     assert.equal(hoursItem.className.includes('bg-[#F4F5F7]'), true);
-    assert.equal(hoursItem.className.includes('text-[#019F3A]'), true);
+    assert.equal(hoursItem.className.includes('#019F3A'), false);
 
     await act(async () => {
       hoursItem.dispatchEvent(new dom.window.Event('pointerup', { bubbles: true }));
@@ -812,6 +852,19 @@ test('8. Tarjetas de canchas (alineación de ícono y menú sin borde con estado
     });
     assert.equal(editHoursCalled, 1);
     assert.equal(container.querySelector('[role="menu"]'), null);
+
+    // Staff no ve ninguno de los menús de opciones
+    await act(async () => {
+      root.render(
+        React.createElement(ProfileInfoCard, {
+          profile: sampleProfile,
+          courts: sampleCourts,
+          isStaff: true,
+          onEditInfo: () => {},
+        })
+      );
+    });
+    assert.equal(container.querySelector('button[title="Opciones del perfil"]'), null);
   } finally {
     await cleanup();
   }
@@ -1060,4 +1113,91 @@ test('10. Contrato de persistencia saveVenueProfileWithAdapter: mapeo exacto y p
   assert.equal(venueStore.hours, DEFAULT_WEEKLY_HOURS);
   assert.equal(privateOwnerWrites.length, 1);
   assert.equal(privateOwnerWrites[0].legacyPhoneReviewStatus, 'confirmed_commercial');
+});
+
+test('11. MostradorBottomSheet (Editar mostrador / Editar gastos): useSheetDragDismiss con isOpen/handoff, AnimatePresence de cierre, sin X y protección contra recarga', async () => {
+  const mostradorSrc = fs.readFileSync(
+    path.join(ROOT_DIR, 'src/components/MostradorBottomSheet.tsx'),
+    'utf8'
+  );
+
+  // Reutiliza useSheetDragDismiss con isOpen, handoffFromScroll y bloqueo por sub-modales
+  assert.match(mostradorSrc, /import \{ useSheetDragDismiss \} from '\.\/courts\/useSheetDragDismiss';/);
+  assert.match(mostradorSrc, /isOpen,\s*disabled: hasOpenSubModal,\s*onDismissRequest: onClose,\s*handoffFromScroll: true,/);
+  // AnimatePresence envuelve el render condicional para animar el cierre
+  assert.match(mostradorSrc, /<AnimatePresence>\s*\{isOpen && \(/);
+  // Protección contra pull-to-refresh / recarga y drawer swipe global
+  assert.match(mostradorSrc, /data-mostrador-sheet="true"/);
+  assert.match(mostradorSrc, /data-no-drawer-swipe="true"/);
+  assert.match(mostradorSrc, /data-court-drag-handle="true"/);
+  assert.match(mostradorSrc, /overflow-y-auto overscroll-contain touch-pan-y/);
+  // Botones X de esquina superior derecha eliminados en ambos modos
+  assert.doesNotMatch(mostradorSrc, /title="Cerrar Gastos"/);
+  assert.doesNotMatch(mostradorSrc, /title="Cerrar Mostrador"/);
+
+  // Verifica que isOpen: false -> true re-vincula los listeners nativos correctamente
+  const { dom, container, root, cleanup } = await setupDom();
+  let dismissCount = 0;
+
+  const MountWhileClosedHarness: React.FC<{ open: boolean }> = ({ open }) => {
+    const drag = useSheetDragDismiss({
+      isOpen: open,
+      handoffFromScroll: true,
+      distanceThresholdPx: 80,
+      onDismissRequest: () => {
+        dismissCount += 1;
+      },
+    });
+    if (!open) return null;
+    return React.createElement(
+      'div',
+      { ref: drag.sheetRef, 'data-testid': 'sheet', 'data-offset': String(drag.dragOffsetY) },
+      React.createElement('div', { 'data-testid': 'scroller', style: { overflowY: 'auto' } })
+    );
+  };
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(MountWhileClosedHarness, { open: false }));
+    });
+    await act(async () => {
+      root.render(React.createElement(MountWhileClosedHarness, { open: true }));
+    });
+
+    const sheet = container.querySelector('[data-testid="sheet"]') as HTMLElement;
+    const scroller = container.querySelector('[data-testid="scroller"]') as HTMLElement;
+    Object.defineProperty(scroller, 'scrollHeight', { value: 900, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 400, configurable: true });
+    Object.defineProperty(scroller, 'scrollTop', { value: 0, configurable: true });
+    Object.defineProperty(sheet, 'offsetHeight', { value: 500, configurable: true });
+
+    const makeTouch = (type: string, clientY: number) => {
+      const ev = new dom.window.Event(type, { bubbles: true, cancelable: true }) as any;
+      const touch = { clientX: 100, clientY, identifier: 1 };
+      ev.touches = type === 'touchend' ? [] : [touch];
+      ev.changedTouches = [touch];
+      Object.defineProperty(ev, 'target', { value: scroller, enumerable: true });
+      return ev as TouchEvent;
+    };
+
+    const moveEvent = makeTouch('touchmove', 240);
+    let prevented = false;
+    moveEvent.preventDefault = () => {
+      prevented = true;
+    };
+
+    await act(async () => {
+      sheet.dispatchEvent(makeTouch('touchstart', 100));
+      sheet.dispatchEvent(moveEvent);
+    });
+    assert.equal(prevented, true, 'touchmove descendente debe prevenir el pull-to-refresh nativo');
+    assert.ok(Number(sheet.getAttribute('data-offset')) > 80);
+
+    await act(async () => {
+      sheet.dispatchEvent(makeTouch('touchend', 240));
+    });
+    assert.equal(dismissCount, 1);
+  } finally {
+    await cleanup();
+  }
 });
