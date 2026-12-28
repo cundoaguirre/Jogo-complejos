@@ -70,6 +70,7 @@ export interface UseFinanceDataParams {
   isOwnerOverride?: boolean;
   skipVenueProfileSubscription?: boolean;
   nowMsOverride?: number;
+  searchDebounceMs?: number;
 }
 
 export function buildPendingSettleTargetFromOperation(
@@ -216,6 +217,7 @@ export function useFinanceData({
   isOwnerOverride,
   skipVenueProfileSubscription = false,
   nowMsOverride,
+  searchDebounceMs = 250,
 }: UseFinanceDataParams) {
   const { isOwner: firebaseIsOwner } = useFirebase();
   const isOwner = typeof isOwnerOverride === 'boolean' ? isOwnerOverride : firebaseIsOwner;
@@ -258,6 +260,9 @@ export function useFinanceData({
   const [searchQuery, setSearchQueryState] = useState<string>(
     () => getFinanceNavState(targetId).searchQuery
   );
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState<string>(
+    () => getFinanceNavState(targetId).searchQuery
+  );
   const prevTargetIdRef = useRef<string>(targetId);
 
   useEffect(() => {
@@ -268,8 +273,22 @@ export function useFinanceData({
       setMovementFilterState(saved.movementFilter);
       setOperationFilterState(saved.operationFilter);
       setSearchQueryState(saved.searchQuery);
+      setDebouncedSearchQuery(saved.searchQuery);
     }
   }, [targetId]);
+
+  useEffect(() => {
+    if (searchQuery === debouncedSearchQuery) return;
+    const delay = Math.max(0, searchDebounceMs);
+    if (delay === 0) {
+      setDebouncedSearchQuery(searchQuery);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [searchQuery, debouncedSearchQuery, searchDebounceMs]);
 
   const setActiveSection = useCallback(
     (next: FinanceSectionTab) => {
@@ -317,9 +336,9 @@ export function useFinanceData({
 
   const { current: currentRange, previous: previousRange } = periodRange;
 
-  const trimmedSearch = searchQuery.trim().toLowerCase();
-  const movementFilterKey = `${isOwner ? 'owner' : 'staff'}::${movementFilter}::${trimmedSearch}`;
-  const operationFilterKey = `${isOwner ? 'owner' : 'staff'}::${operationFilter}::${trimmedSearch}`;
+  const debouncedTrimmedSearch = debouncedSearchQuery.trim().toLowerCase();
+  const movementFilterKey = `${isOwner ? 'owner' : 'staff'}::${movementFilter}::${debouncedTrimmedSearch}`;
+  const operationFilterKey = `${isOwner ? 'owner' : 'staff'}::${operationFilter}::${debouncedTrimmedSearch}`;
 
   // Refs estables para evaluar predicados de filtro durante stepping de paginación en Firestore
   const usersRef = useRef(users);
@@ -327,7 +346,7 @@ export function useFinanceData({
   const bookingsLookupRef = useRef<any[]>([]);
 
   const movementPredicate = useMemo(() => {
-    if (movementFilter === 'all' && !trimmedSearch) {
+    if (movementFilter === 'all' && !debouncedTrimmedSearch) {
       return undefined;
     }
     return (rawDoc: FinanceRawRecord): boolean => {
@@ -352,15 +371,15 @@ export function useFinanceData({
       };
       return matchesFinanceMovementFilter(formatted, {
         movementFilter,
-        searchQuery,
+        searchQuery: debouncedSearchQuery,
         isOwner,
         currentRange,
       });
     };
-  }, [targetId, targetIds, complexTimeZone, movementFilter, searchQuery, trimmedSearch, isOwner, currentRange]);
+  }, [targetId, targetIds, complexTimeZone, movementFilter, debouncedSearchQuery, debouncedTrimmedSearch, isOwner, currentRange]);
 
   const operationPredicate = useMemo(() => {
-    if (operationFilter === 'all' && !trimmedSearch) {
+    if (operationFilter === 'all' && !debouncedTrimmedSearch) {
       return undefined;
     }
     return (rawDoc: FinanceRawRecord): boolean => {
@@ -379,12 +398,12 @@ export function useFinanceData({
       if (unified.length === 0) return false;
       return matchesFinanceOperationFilter(unified[0], {
         operationFilter,
-        searchQuery,
+        searchQuery: debouncedSearchQuery,
         isOwner,
         currentRange,
       });
     };
-  }, [targetId, targetIds, complexTimeZone, operationFilter, searchQuery, trimmedSearch, isOwner, currentRange]);
+  }, [targetId, targetIds, complexTimeZone, operationFilter, debouncedSearchQuery, debouncedTrimmedSearch, isOwner, currentRange]);
 
   const timelineBeforeMs = currentRange.end.getTime() + 1;
   const timelineAfterMs = !isOwner ? currentRange.start.getTime() : undefined;
@@ -438,6 +457,8 @@ export function useFinanceData({
     operationFilterKey,
     movementPredicate,
     operationPredicate,
+    activeTimelineSection: activeSection,
+    usePendingOperationsForTimeline: operationFilter === 'pending',
   });
 
   const effectiveCourts = useMemo(() => {

@@ -26,7 +26,10 @@ export const FINANCE_QUERY_NAMESPACES = {
 
 const writeGuardEpochByComplex = new Map<string, number>();
 let financeCacheEpochFloor = 0;
-const invalidationListeners = new Map<string, Set<() => void>>();
+const invalidationListeners = new Map<
+  string,
+  Set<(event?: InvalidateFinanceCacheOptions) => void>
+>();
 
 function buildWindowKey(complexId: string, startMs: number, endMs: number): string {
   return `${complexId}::${startMs}::${endMs}`;
@@ -79,7 +82,7 @@ function bumpFinanceCacheEpoch(complexId?: string, bumpEntityEpochs = true): voi
 
 export function subscribeToFinanceCacheInvalidation(
   complexId: string,
-  callback: () => void
+  callback: (event?: InvalidateFinanceCacheOptions) => void
 ): () => void {
   const cleanComplexId = assertValidFinanceComplexId(complexId, 'cache_lookup');
   let listeners = invalidationListeners.get(cleanComplexId);
@@ -98,12 +101,15 @@ export function subscribeToFinanceCacheInvalidation(
   };
 }
 
-function notifyFinanceInvalidation(complexId?: string): void {
+function notifyFinanceInvalidation(
+  complexId?: string,
+  event?: InvalidateFinanceCacheOptions
+): void {
   if (!complexId) {
     for (const listeners of invalidationListeners.values()) {
       for (const cb of Array.from(listeners)) {
         try {
-          cb();
+          cb(event);
         } catch {}
       }
     }
@@ -113,7 +119,7 @@ function notifyFinanceInvalidation(complexId?: string): void {
   if (!listeners) return;
   for (const cb of Array.from(listeners)) {
     try {
-      cb();
+      cb(event);
     } catch {}
   }
 }
@@ -1115,7 +1121,7 @@ export function invalidateFinanceCache(
     });
   }
 
-  notifyFinanceInvalidation(cleanComplexId);
+  notifyFinanceInvalidation(cleanComplexId, options);
   return removed;
 }
 

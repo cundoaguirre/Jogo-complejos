@@ -87,4 +87,10 @@ export {
   type FinanceChartPeriod,
   type FinanceChartPoint
 } from './domain/incomeChart';
+export {
+  FINANCE_AMOUNTS_HIDDEN_STORAGE_KEY,
+  loadFinanceAmountsHidden,
+  saveFinanceAmountsHidden,
+  type FinancePreferenceStorage
+} from './domain/visibilityPreference';
 export type * from './types/finance.types';

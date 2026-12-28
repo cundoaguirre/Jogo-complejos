@@ -23,6 +23,7 @@ import {
   DEFAULT_PLAYED_SYNC_PAGE_SIZE,
   DEFAULT_WEEKLY_BILLING_FAST_LIMIT,
   DEFAULT_WEEKLY_BILLING_PAGE_SIZE,
+  PLAYED_SYNC_ELIGIBLE_STATUSES,
   resolveClosedWeeklyPeriodsContext,
   syncPlayedBookingsFromFirestore,
   type ClosedWeeklyPeriodsContext,
@@ -479,10 +480,23 @@ export function usePlayedBookingsSync({
       ) {
         return;
       }
-      if (event?.range) {
+      if (event?.mutationKind === 'updated_status') {
+        const normalizedNextStatus = String(event.nextStatus || '').toLowerCase().trim();
+        if (
+          normalizedNextStatus &&
+          !(PLAYED_SYNC_ELIGIBLE_STATUSES as readonly string[]).includes(normalizedNextStatus)
+        ) {
+          return;
+        }
+      }
+      const affectedRanges = [
+        ...(Array.isArray(event?.ranges) ? event.ranges : []),
+        ...(event?.range ? [event.range] : []),
+      ];
+      if (affectedRanges.length > 0) {
         const schedule = normalizeComplexSchedule(complexDocRef.current);
         const tomorrowYmd = addDaysToYmd(getTodayYmdInTimeZone(schedule.timeZone), 1);
-        if (event.range.startDate > tomorrowYmd) {
+        if (affectedRanges.every((r) => Boolean(r?.startDate) && r.startDate > tomorrowYmd)) {
           return;
         }
       }

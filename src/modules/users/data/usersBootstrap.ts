@@ -13,6 +13,8 @@ import { db, handleFirestoreError, OperationType } from '../../../lib/firebase';
 import {
   instrumentedGetDoc,
   instrumentedGetDocs,
+  isSessionGenerationCurrent,
+  sharedEntityStore,
   sharedInFlightCoordinator,
 } from '../../../shared/data';
 import { DEFAULT_COMPLEX_TIMEZONE, type TemporalContext } from '../../../shared/temporal';
@@ -25,6 +27,7 @@ import {
 import {
   USERS_PROJECTION_VERSION,
   USERS_STATS_BUCKETS_COLLECTION,
+  type ComplexUserStatsBucketDoc,
   type UsersProjectionWriteAdapter,
 } from '../types/users.types';
 import {
@@ -34,6 +37,8 @@ import {
 } from './usersBackfill';
 import { createFirestoreUsersProjectionWriteAdapter } from './usersProjectionSync';
 import {
+  getUsersCacheEpoch,
+  getUsersCurrentSessionGen,
   invalidateUsersModuleCache,
   registerUsersBootstrapResetHandler,
 } from './usersSharedCache';
@@ -248,9 +253,59 @@ async function isProjectionIntegrityIntact(
   complexId: string,
   adapter: UsersBootstrapAdapter
 ): Promise<boolean> {
+  const startGen = getUsersCurrentSessionGen();
+  const startCacheEpoch = getUsersCacheEpoch(complexId);
+  const startEntityEpoch = sharedEntityStore.getCollectionEpoch(
+    complexId,
+    USERS_STATS_BUCKETS_COLLECTION
+  );
+  const readStartedAtMs = Date.now();
   const totalBucketId = buildStatsBucketDocId(complexId, 'total', USERS_TOTAL_PERIOD_KEY);
   const totalSnap = await adapter.writeAdapter.getDoc(USERS_STATS_BUCKETS_COLLECTION, totalBucketId);
-  return totalSnap.exists && Boolean(totalSnap.data);
+  if (!totalSnap.exists || !totalSnap.data) {
+    return false;
+  }
+
+  const raw = totalSnap.data as Record<string, any>;
+  const rawComplexId = String(raw.complexId || '').trim();
+  const rawGrain = raw.grain;
+  const rawPeriodKey = String(raw.periodKey || '').trim();
+  const hasPayload = Object.keys(raw).length > 0;
+  const canHydrate =
+    hasPayload &&
+    isSessionGenerationCurrent(startGen) &&
+    getUsersCacheEpoch(complexId) === startCacheEpoch &&
+    sharedEntityStore.getCollectionEpoch(complexId, USERS_STATS_BUCKETS_COLLECTION) ===
+      startEntityEpoch &&
+    (!rawComplexId || rawComplexId === complexId) &&
+    (!rawGrain || rawGrain === 'total') &&
+    (!rawPeriodKey || rawPeriodKey === USERS_TOTAL_PERIOD_KEY);
+
+  if (canHydrate) {
+    const bucketDoc: ComplexUserStatsBucketDoc = {
+      id: String(totalSnap.id || totalBucketId),
+      complexId: rawComplexId,
+      grain: 'total',
+      periodKey: rawPeriodKey || USERS_TOTAL_PERIOD_KEY,
+      newUsersCount: Number(raw.newUsersCount || 0),
+      activePlayersCount: Number(raw.activePlayersCount || 0),
+      organizersCount: Number(raw.organizersCount || 0),
+      updatedAtMs: Number(raw.updatedAtMs || 0),
+    };
+    sharedEntityStore.upsertEntity({
+      complexId,
+      collection: USERS_STATS_BUCKETS_COLLECTION,
+      documentId: totalBucketId,
+      data: bucketDoc,
+      provenance: 'point_lookup',
+      fidelity: 'raw',
+      representation: 'bucket_summary',
+      updatedAtMs: readStartedAtMs,
+      expectedEpoch: startEntityEpoch,
+    });
+  }
+
+  return true;
 }
 
 async function runCheckpointedBackfill(params: {
@@ -401,11 +456,14 @@ export async function ensureComplexUsersProjectionReady(params: {
         return { mode: 'firestore', backfilled: false };
       }
 
+      const startGen = getUsersCurrentSessionGen();
       const marker = await adapter.readMarker(cleanComplexId);
       if (isMarkerCompleteForCurrentVersion(marker)) {
         const intact = await isProjectionIntegrityIntact(cleanComplexId, adapter);
         if (intact) {
-          verifiedBootstrapComplexIds.add(cleanComplexId);
+          if (isSessionGenerationCurrent(startGen)) {
+            verifiedBootstrapComplexIds.add(cleanComplexId);
+          }
           return { mode: 'firestore', backfilled: false };
         }
       }
@@ -418,7 +476,9 @@ export async function ensureComplexUsersProjectionReady(params: {
         skipInvalidation: true,
       });
 
-      verifiedBootstrapComplexIds.add(cleanComplexId);
+      if (isSessionGenerationCurrent(startGen)) {
+        verifiedBootstrapComplexIds.add(cleanComplexId);
+      }
       return { mode: 'firestore', backfilled: true, result };
     },
   });

@@ -1459,8 +1459,8 @@ test('Regresión Crítica Caso B: >400 reservas elegibles para syncPlayedBooking
   // 4) Error explícito en página 2+ de paginación: cero escrituras parciales
   resetStage5State();
   const failEnv = createStage5MockEnvironment(seed);
-  // Llamadas 1..3 son Tier 1 (3 estados), llamada 4 es primera página Tier 2, llamada 5 es página 2 Tier 2
-  failEnv.setQueryErrorOnCall(5, Object.assign(new Error('Pagination page 2 unavailable'), { code: 'unavailable' }));
+  // Llamada 1 es stream 'date' (status in [...]), llamada 2 es página 1 stream 'startAt', llamada 3 es página 2 stream 'startAt'
+  failEnv.setQueryErrorOnCall(3, Object.assign(new Error('Pagination page 2 unavailable'), { code: 'unavailable' }));
   await assert.rejects(
     () =>
       syncPlayedBookingsFromFirestore({
@@ -1500,6 +1500,7 @@ test('Regresión Crítica Caso B: >400 reservas elegibles para syncPlayedBooking
   });
   assert.equal(smallPageRes.metrics.usedOverflowPagination, true);
   assert.equal(smallPageRes.candidates.length, 220, 'No debe truncar a 100 páginas cuando pageSize=2');
-  assert.ok(smallPageRes.metrics.pagesFetched >= 113);
+  // 1 página vacía del stream 'date' + 110 páginas del stream 'startAt' (220 docs / pageSize=2)
+  assert.equal(smallPageRes.metrics.pagesFetched, 111);
 });
 

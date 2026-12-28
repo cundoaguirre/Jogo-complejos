@@ -19,6 +19,7 @@ import {
   type FinanceQueryAdapter,
   type FinanceQueryError,
   type FinanceRawRecord,
+  type InvalidateFinanceCacheOptions,
 } from '../../../lib/financeQueries';
 import type { FinancialMovementDocument, OperationDocument } from '../../../types';
 import type { FinanceCoverageContext } from '../types/finance.types';
@@ -55,6 +56,8 @@ export interface UseFinanceQueriesParams {
   operationFilterKey?: string;
   movementPredicate?: (record: FinanceRawRecord) => boolean;
   operationPredicate?: (record: FinanceRawRecord) => boolean;
+  activeTimelineSection?: 'movements' | 'operations';
+  usePendingOperationsForTimeline?: boolean;
 }
 
 export interface UseFinanceQueriesResult {
@@ -288,6 +291,7 @@ function filterAndSortInWindowTimeline<T extends Record<string, any>>(params: {
 
 const DEFAULT_PAGE_SIZE = DEFAULT_FINANCE_TIMELINE_PAGE_SIZE;
 const MAX_BATCH_HYDRATIONS = 15;
+const FINANCE_INVALIDATION_PADDING_MS = 24 * 60 * 60 * 1000;
 
 export function useFinanceQueries({
   complexId,
@@ -306,9 +310,17 @@ export function useFinanceQueries({
   operationFilterKey = '',
   movementPredicate,
   operationPredicate,
+  activeTimelineSection,
+  usePendingOperationsForTimeline = false,
 }: UseFinanceQueriesParams): UseFinanceQueriesResult {
   const targetId = String(complexId || '').trim();
   const effectiveTimelineBeforeMs = timelineBeforeMs ?? windowEndMs + 1;
+  const isMovementsTimelineActive =
+    enableTimelinePagination &&
+    (!activeTimelineSection || activeTimelineSection === 'movements');
+  const isOperationsTimelineActive =
+    enableTimelinePagination &&
+    (!activeTimelineSection || activeTimelineSection === 'operations');
 
   const [state, setState] = useState<FinanceQueriesLoadedState>(() =>
     createEmptyLoadedState(targetId)
@@ -323,10 +335,10 @@ export function useFinanceQueries({
 
   // Estado independiente de Timeline (Movimientos vs Operaciones) en bloques reales de 10
   const [timelineMovState, setTimelineMovState] = useState<TimelineSliceState<FinancialMovementDocument>>(
-    () => createEmptyTimelineSlice(targetId, Boolean(targetId && enableTimelinePagination))
+    () => createEmptyTimelineSlice(targetId, Boolean(targetId && isMovementsTimelineActive))
   );
   const [timelineOpState, setTimelineOpState] = useState<TimelineSliceState<OperationDocument>>(
-    () => createEmptyTimelineSlice(targetId, Boolean(targetId && enableTimelinePagination))
+    () => createEmptyTimelineSlice(targetId, Boolean(targetId && isOperationsTimelineActive))
   );
   const [movReloadNonce, setMovReloadNonce] = useState<{ count: number; force: boolean }>({
     count: 0,
@@ -380,6 +392,15 @@ export function useFinanceQueries({
     };
   }, []);
 
+  // Refs estables de rango y alcance de recarga forzada para invalidación selectiva real (P1)
+  const activeRangeRef = useRef<{ windowStartMs: number; windowEndMs: number }>({
+    windowStartMs,
+    windowEndMs,
+  });
+  activeRangeRef.current = { windowStartMs, windowEndMs };
+  const pendingWindowForceRef = useRef<boolean>(false);
+  const pendingDebtsForceRef = useRef<boolean>(false);
+
   // Deduplicación de hidrataciones puntuales ya ejecutadas por compleja
   const hydratedMovOpIdsRef = useRef<Set<string>>(new Set());
   const hydratedOpIdsRef = useRef<Set<string>>(new Set());
@@ -387,6 +408,10 @@ export function useFinanceQueries({
   const hydratedTxIdsRef = useRef<Set<string>>(new Set());
 
   const refresh = useCallback((force = false) => {
+    if (force) {
+      pendingWindowForceRef.current = true;
+      pendingDebtsForceRef.current = true;
+    }
     setReloadNonce((prev) => ({ count: prev.count + 1, force }));
     setMovReloadNonce((prev) => ({ count: prev.count + 1, force }));
     setOpReloadNonce((prev) => ({ count: prev.count + 1, force }));
@@ -394,6 +419,8 @@ export function useFinanceQueries({
 
   const retry = useCallback(() => {
     setError(null);
+    pendingWindowForceRef.current = true;
+    pendingDebtsForceRef.current = true;
     setReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
     setMovReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
     setOpReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
@@ -411,13 +438,110 @@ export function useFinanceQueries({
   // Escuchar invalidaciones de caché tras mutaciones financieras o de reservas
   useEffect(() => {
     if (!targetId) return;
-    const unsubFinance = subscribeToFinanceCacheInvalidation(targetId, () => {
-      hydratedMovOpIdsRef.current.clear();
-      hydratedOpIdsRef.current.clear();
-      hydratedBookingIdsRef.current.clear();
-      hydratedTxIdsRef.current.clear();
-      refresh(true);
-    });
+    const unsubFinance = subscribeToFinanceCacheInvalidation(
+      targetId,
+      (event?: InvalidateFinanceCacheOptions) => {
+        const hasAnyScope = Boolean(
+          event &&
+            ((event.collections && event.collections.length > 0) ||
+              event.operationIds !== undefined ||
+              event.bookingIds !== undefined ||
+              event.timeWindowMs !== undefined ||
+              event.affectsPending !== undefined ||
+              event.userIds !== undefined)
+        );
+
+        // Evento sin metadata suficiente: conservar recarga completa segura
+        if (!hasAnyScope || !event) {
+          hydratedMovOpIdsRef.current.clear();
+          hydratedOpIdsRef.current.clear();
+          hydratedBookingIdsRef.current.clear();
+          hydratedTxIdsRef.current.clear();
+          refresh(true);
+          return;
+        }
+
+        const targetCollections =
+          event.collections && event.collections.length > 0
+            ? new Set(event.collections)
+            : null;
+        const affectsOperations = !targetCollections || targetCollections.has('operations');
+        const affectsMovements = !targetCollections || targetCollections.has('financial_movements');
+        const affectsTransactions = !targetCollections || targetCollections.has('transactions');
+        const bookingIds =
+          event.bookingIds && event.bookingIds.length > 0
+            ? event.bookingIds.map((id) => String(id).trim()).filter(Boolean)
+            : [];
+        const opIds =
+          event.operationIds && event.operationIds.length > 0
+            ? event.operationIds.map((id) => String(id).trim()).filter(Boolean)
+            : [];
+        const hasBookingIds = bookingIds.length > 0;
+        const hasOperationIds = opIds.length > 0;
+
+        const { windowStartMs: curStart, windowEndMs: curEnd } = activeRangeRef.current;
+        const eventWin = event.timeWindowMs;
+        const hasValidEventWin = Boolean(
+          eventWin &&
+            typeof eventWin.startMs === 'number' &&
+            Number.isFinite(eventWin.startMs) &&
+            typeof eventWin.endMs === 'number' &&
+            Number.isFinite(eventWin.endMs)
+        );
+        const overlapsActiveWindow = !hasValidEventWin
+          ? true
+          : eventWin!.endMs >= curStart - FINANCE_INVALIDATION_PADDING_MS &&
+            eventWin!.startMs <= curEnd + FINANCE_INVALIDATION_PADDING_MS;
+
+        // Limpiar únicamente los refs de hidratación afectados por el evento
+        const linkedOpIds = new Set<string>(opIds);
+        bookingIds.forEach((bId) => linkedOpIds.add(`${bId}-booking`));
+
+        if (affectsMovements || affectsOperations || hasBookingIds) {
+          if (hasOperationIds || hasBookingIds) {
+            linkedOpIds.forEach((id) => hydratedMovOpIdsRef.current.delete(id));
+          } else {
+            hydratedMovOpIdsRef.current.clear();
+          }
+        }
+        if (affectsOperations || hasBookingIds) {
+          if (hasOperationIds || hasBookingIds) {
+            linkedOpIds.forEach((id) => hydratedOpIdsRef.current.delete(id));
+          } else {
+            hydratedOpIdsRef.current.clear();
+          }
+        }
+        if (hasBookingIds) {
+          bookingIds.forEach((id) => hydratedBookingIdsRef.current.delete(id));
+        } else if (!targetCollections && !hasValidEventWin) {
+          hydratedBookingIdsRef.current.clear();
+        }
+        if (affectsTransactions) {
+          hydratedTxIdsRef.current.clear();
+        }
+
+        const shouldReloadWindow =
+          (affectsOperations || affectsMovements || affectsTransactions || hasBookingIds) &&
+          overlapsActiveWindow;
+        const shouldReloadPending =
+          event.affectsPending !== false &&
+          (affectsOperations || affectsTransactions || hasBookingIds);
+        const shouldReloadMovTimeline = affectsMovements && overlapsActiveWindow;
+        const shouldReloadOpTimeline = (affectsOperations || hasBookingIds) && overlapsActiveWindow;
+
+        if (shouldReloadWindow || shouldReloadPending) {
+          if (shouldReloadWindow) pendingWindowForceRef.current = true;
+          if (shouldReloadPending) pendingDebtsForceRef.current = true;
+          setReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
+        }
+        if (shouldReloadMovTimeline) {
+          setMovReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
+        }
+        if (shouldReloadOpTimeline) {
+          setOpReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
+        }
+      }
+    );
     const unsubBookings = subscribeToBookingsCacheInvalidation(targetId, (event) => {
       if (event?.affectsFinance === false) {
         if (event.bookingIds && event.bookingIds.length > 0) {
@@ -555,7 +679,13 @@ export function useFinanceQueries({
     const controller = new AbortController();
     const isExplicitReload = reloadNonce.count !== lastHandledReloadCountRef.current;
     lastHandledReloadCountRef.current = reloadNonce.count;
-    const forceRefresh = isExplicitReload && reloadNonce.force;
+    const forceWindow = isExplicitReload && reloadNonce.force && pendingWindowForceRef.current;
+    const forcePending = isExplicitReload && reloadNonce.force && pendingDebtsForceRef.current;
+    const forceRefresh = forceWindow;
+    if (isExplicitReload) {
+      pendingWindowForceRef.current = false;
+      pendingDebtsForceRef.current = false;
+    }
 
     const windowShareKey = `${targetId}::${windowStartMs}::${windowEndMs}::${timeZone}`;
     let resolveWindowShare!: (value: SharedFinanceWindowPayload | null) => void;
@@ -586,7 +716,7 @@ export function useFinanceQueries({
             timeZone,
             includeBookings: true,
             includeLegacyTransactions: true,
-            forceRefresh,
+            forceRefresh: forceWindow,
             freshnessTtlMs,
             signal: controller.signal,
             adapter,
@@ -595,7 +725,7 @@ export function useFinanceQueries({
           fetchFinancePendingDebts(targetId, {
             includeLegacyBookings: true,
             includeLegacyTransactions: true,
-            forceRefresh,
+            forceRefresh: forcePending,
             freshnessTtlMs,
             signal: controller.signal,
             adapter,
@@ -877,7 +1007,7 @@ export function useFinanceQueries({
 
   // Timeline independiente 1: Movimientos paginados de a 10 registros (reutiliza ventana cuando aplica)
   useEffect(() => {
-    if (!enableTimelinePagination) return;
+    if (!isMovementsTimelineActive) return;
     const reqId = ++movTimelineReqIdRef.current;
 
     if (!targetId) {
@@ -1153,7 +1283,7 @@ export function useFinanceQueries({
       controller.abort();
     };
   }, [
-    enableTimelinePagination,
+    isMovementsTimelineActive,
     targetId,
     windowStartMs,
     windowEndMs,
@@ -1167,9 +1297,14 @@ export function useFinanceQueries({
     adapter,
   ]);
 
-  // Timeline independiente 2: Operaciones paginadas de a 10 registros (reutiliza ventana cuando aplica)
+  const pendingOpsForEffect = usePendingOperationsForTimeline ? state.pendingOperations : null;
+  const pendingLoadingForEffect = usePendingOperationsForTimeline ? loading : false;
+  const pendingErrorForEffect = usePendingOperationsForTimeline ? error : null;
+  const pendingScopeForEffect = usePendingOperationsForTimeline ? state.scopedComplexId : '';
+
+  // Timeline independiente 2: Operaciones paginadas de a 10 registros (reutiliza ventana y pendingOperations)
   useEffect(() => {
-    if (!enableTimelinePagination) return;
+    if (!isOperationsTimelineActive) return;
     const reqId = ++opTimelineReqIdRef.current;
 
     if (!targetId) {
@@ -1187,6 +1322,51 @@ export function useFinanceQueries({
     const isExplicitReload = opReloadNonce.count !== lastHandledOpReloadRef.current;
     lastHandledOpReloadRef.current = opReloadNonce.count;
     const forceRefresh = isExplicitReload && opReloadNonce.force;
+
+    // P3: Resolver filtro 'pending' desde state.pendingOperations ya cargado por fetchFinancePendingDebts
+    if (usePendingOperationsForTimeline) {
+      if (pendingScopeForEffect !== targetId || pendingLoadingForEffect) {
+        setTimelineOpState((prev) => ({
+          ...prev,
+          scopedComplexId: targetId,
+          loading: true,
+          loadingMore: false,
+          error: null,
+        }));
+        return;
+      }
+      if (!pendingErrorForEffect && pendingOpsForEffect) {
+        const matchingPending = filterAndSortInWindowTimeline<OperationDocument>({
+          records: pendingOpsForEffect,
+          target: 'operations',
+          windowStartMs: Number.NEGATIVE_INFINITY,
+          beforeMs: effectiveTimelineBeforeMs,
+          afterMs: timelineAfterMs,
+          timeZone,
+          predicate: opPredicateRef.current,
+        });
+        const firstItems = matchingPending.slice(0, pageSize);
+        const tail = matchingPending.slice(pageSize);
+        timelineOpCursorRef.current = null;
+        timelineOpCursorStateRef.current = {
+          bufferedTail: tail,
+          nextBeforeMs: null,
+          firestoreCursor: null,
+          firestoreExhausted: true,
+          viaWindow: false,
+          loadedPagesCount: 1,
+        };
+        setTimelineOpState({
+          scopedComplexId: targetId,
+          items: firstItems,
+          hasMore: tail.length > 0,
+          loading: false,
+          loadingMore: false,
+          error: null,
+        });
+        return;
+      }
+    }
 
     if (!forceRefresh) {
       const cached = getCachedFinanceHistoryQuery({
@@ -1445,7 +1625,12 @@ export function useFinanceQueries({
       controller.abort();
     };
   }, [
-    enableTimelinePagination,
+    isOperationsTimelineActive,
+    usePendingOperationsForTimeline,
+    pendingOpsForEffect,
+    pendingLoadingForEffect,
+    pendingErrorForEffect,
+    pendingScopeForEffect,
     targetId,
     windowStartMs,
     windowEndMs,

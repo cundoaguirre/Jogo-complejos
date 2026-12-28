@@ -252,21 +252,66 @@ import {
   syncClientProjectionAndStats,
   syncPlayedBookingsProjectionBatch,
 } from '../modules/users/data/usersProjectionSync';
-import { markComplexUsersNeedsReconcile } from '../modules/users/data/usersBootstrap';
+import {
+  isUsersPermissionDeniedError,
+  markComplexUsersNeedsReconcile,
+} from '../modules/users/data/usersBootstrap';
 
-async function runUsersProjectionSyncWithIntegrityFlag(
+const TRANSIENT_USERS_PROJECTION_SYNC_ERROR_CODES = new Set([
+  'unavailable',
+  'deadline-exceeded',
+  'aborted',
+  'resource-exhausted',
+  'internal',
+]);
+
+export function isTransientUsersProjectionSyncError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (isUsersPermissionDeniedError(error)) return false;
+  if (String((error as any)?.name || '') === 'AbortError') return false;
+
+  const rawCode = String((error as any)?.code || '').trim().toLowerCase();
+  const normalizedCode = rawCode.startsWith('firestore/')
+    ? rawCode.slice('firestore/'.length)
+    : rawCode;
+
+  return TRANSIENT_USERS_PROJECTION_SYNC_ERROR_CODES.has(normalizedCode);
+}
+
+export async function runUsersProjectionSyncWithIntegrityFlag(
   complexId: string | undefined,
   reason: string,
-  task: () => Promise<void>
+  task: () => Promise<void>,
+  options?: {
+    allowTransientRetry?: boolean;
+    markNeedsReconcile?: typeof markComplexUsersNeedsReconcile;
+  }
 ): Promise<void> {
-  try {
-    await task();
-  } catch (err) {
-    const cleanComplexId = String(complexId || '').trim();
-    if (cleanComplexId) {
-      await markComplexUsersNeedsReconcile({ complexId: cleanComplexId, reason }).catch(() => {});
+  const allowTransientRetry = Boolean(options?.allowTransientRetry);
+  const markFn = options?.markNeedsReconcile ?? markComplexUsersNeedsReconcile;
+  let attempts = 0;
+
+  while (true) {
+    try {
+      await task();
+      return;
+    } catch (err) {
+      attempts += 1;
+      const canRetry =
+        allowTransientRetry &&
+        attempts === 1 &&
+        isTransientUsersProjectionSyncError(err);
+
+      if (canRetry) {
+        continue;
+      }
+
+      const cleanComplexId = String(complexId || '').trim();
+      if (cleanComplexId) {
+        await markFn({ complexId: cleanComplexId, reason }).catch(() => {});
+      }
+      throw err;
     }
-    throw err;
   }
 }
 
@@ -1478,7 +1523,8 @@ function getFirestoreSyncBookingMutationAdapter(): BookingMutationAdapter {
             beforeBooking,
             afterBooking,
             adapter: createFirestoreUsersProjectionWriteAdapter(),
-          })
+          }),
+        { allowTransientRetry: true }
       );
     },
     onClientProjectionSync: async ({ complexId, client, previousClient }) => {
@@ -1491,7 +1537,8 @@ function getFirestoreSyncBookingMutationAdapter(): BookingMutationAdapter {
             client,
             previousClient,
             adapter: createFirestoreUsersProjectionWriteAdapter(),
-          })
+          }),
+        { allowTransientRetry: true }
       );
     },
   };
@@ -1509,7 +1556,9 @@ export async function syncPlayedBookingsProjectionForComplex(
         complexId,
         bookings,
         adapter: createFirestoreUsersProjectionWriteAdapter(),
-      })
+      }),
+    // Lote secuencial sin cursor por reserva: reintentar repetiría escrituras e invalidaciones en ítems ya confirmados.
+    { allowTransientRetry: false }
   );
 }
 
@@ -1935,7 +1984,8 @@ function getFirestoreSyncClientMutationAdapter(): ClientMutationAdapter {
             client,
             previousClient,
             adapter: createFirestoreUsersProjectionWriteAdapter(),
-          })
+          }),
+        { allowTransientRetry: true }
       );
     },
   };
@@ -2050,7 +2100,8 @@ export async function deleteClientInFirestore(clientId: string | number, complex
             client,
             previousClient,
             adapter: createFirestoreUsersProjectionWriteAdapter(),
-          })
+          }),
+        { allowTransientRetry: true }
       );
     },
   });
@@ -2522,7 +2573,8 @@ function getFirestoreSyncFinanceMutationAdapter(): FinanceMutationAdapter {
             beforeBooking,
             afterBooking,
             adapter: createFirestoreUsersProjectionWriteAdapter(),
-          })
+          }),
+        { allowTransientRetry: true }
       );
     },
     syncUserMetricsWithBookings: async ({ userId, userPhone, complexId, preloadedUserData }) => {

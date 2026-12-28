@@ -76,6 +76,8 @@ import {
   ReportsModal,
   FinanceChartModal,
   buildPlayerCommercialOperations,
+  loadFinanceAmountsHidden,
+  saveFinanceAmountsHidden,
   type FinancePeriod
 } from './modules/finance';
 import {
@@ -3743,7 +3745,9 @@ export default function App() {
   const [courts, setCourts] = useState<Court[]>([]);
   const [dayBookingsCount, setDayBookingsCount] = useState<number>(0);
   const [financePeriod, setFinancePeriod] = useState<FinancePeriod>('today');
-  const [isFinanceAmountsHidden, setIsFinanceAmountsHidden] = useState(false);
+  const [isFinanceAmountsHidden, setIsFinanceAmountsHidden] = useState<boolean>(() =>
+    loadFinanceAmountsHidden()
+  );
 
   // Enforce today-only view in Finance tab when active role is not owner
   useEffect(() => {
@@ -4864,7 +4868,11 @@ export default function App() {
             ) : activeTab === 'finance' ? (
               <button
                 type="button"
-                onClick={() => setIsFinanceAmountsHidden(prev => !prev)}
+                onClick={() => {
+                  const next = !isFinanceAmountsHidden;
+                  setIsFinanceAmountsHidden(next);
+                  saveFinanceAmountsHidden(next);
+                }}
                 aria-label={isFinanceAmountsHidden ? 'Mostrar montos financieros' : 'Ocultar montos financieros'}
                 aria-pressed={isFinanceAmountsHidden}
                 title={isFinanceAmountsHidden ? 'Mostrar montos' : 'Ocultar montos'}

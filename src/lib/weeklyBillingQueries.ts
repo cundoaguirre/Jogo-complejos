@@ -743,8 +743,8 @@ export async function calculateWeeklyObligationsFromFirestore(
 
 /**
  * Consulta acotada de candidatos elegibles para `syncPlayedBookings`:
- * Para cada estado activo elegible (`'confirmado'`, `'confirmed'`, `'activa'`), ejecuta
- * dos flujos paginados estrictamente acotados al horizonte `<= upperDateBound` (o `startAt <= upperEndTs`
+ * Ejecuta dos flujos paginados consolidados mediante `status in ('confirmado', 'confirmed', 'activa')`
+ * estrictamente acotados al horizonte `<= upperDateBound` (o `startAt <= upperEndTs`
  * para documentos legacy sin `date`), sin leer reservas `'jugado'` ni `'cancelado'` ni futuras,
  * y sin degradar nunca a escaneo completo por ID de documento.
  */
@@ -782,7 +782,6 @@ export async function fetchCandidateBookingsForPlayedSync(
     const rawById = new Map<string, BookingRawRecord>();
 
     const paginateStatusStream = async (
-      statusValue: string,
       field: 'date' | 'startAt',
       upperValue: unknown
     ) => {
@@ -792,7 +791,7 @@ export async function fetchCandidateBookingsForPlayedSync(
         throwIfAborted(params?.signal);
         const constraints = [
           adapter.where('complexId', '==', cleanComplexId),
-          adapter.where('status', '==', statusValue),
+          adapter.where('status', 'in', [...PLAYED_SYNC_ELIGIBLE_STATUSES]),
           adapter.where(field, '<=', upperValue),
           adapter.orderBy(field, 'desc'),
           ...(cursor ? [adapter.startAfter(cursor)] : []),
@@ -826,7 +825,7 @@ export async function fetchCandidateBookingsForPlayedSync(
           const nextCursor = pageSnaps[pageSnaps.length - 1] as BookingPageCursor;
           if (cursor && String(nextCursor.id) === String(cursor.id)) {
             throw new BookingQueryError(
-              `El cursor de paginación (${statusValue}/${field}) no avanzó al sincronizar reservas jugadas.`,
+              `El cursor de paginación (${field}) no avanzó al sincronizar reservas jugadas.`,
               {
                 code: 'failed-precondition',
                 operation: 'sync_played_bookings',
@@ -851,10 +850,8 @@ export async function fetchCandidateBookingsForPlayedSync(
       }
     };
 
-    for (const statusValue of PLAYED_SYNC_ELIGIBLE_STATUSES) {
-      await paginateStatusStream(statusValue, 'date', upperDateBound);
-      await paginateStatusStream(statusValue, 'startAt', upperEndTs);
-    }
+    await paginateStatusStream('date', upperDateBound);
+    await paginateStatusStream('startAt', upperEndTs);
 
     const candidates: Match[] = [];
     for (const raw of rawById.values()) {
