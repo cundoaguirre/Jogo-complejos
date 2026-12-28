@@ -1627,12 +1627,14 @@ test('12. Escenario 8: Validación visual de KPIs, selector de período, fila ú
   );
   assert.doesNotMatch(kpiCardsSrc, /\btext-black\b/);
 
-  // F: Ícono de menú de Usuarios con exactamente dos líneas horizontales (superior más larga) y color #535353
-  const iconsSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/users/components/UsersIcons.tsx'), 'utf8');
-  const menuIconMatch = iconsSrc.match(/export const UsersMenuIcon[\s\S]*?<\/svg>/);
-  assert.ok(menuIconMatch, 'UsersMenuIcon debe existir en UsersIcons.tsx');
+  // F: Ícono compartido de menú con exactamente dos líneas horizontales (superior más larga) y sin duplicación
+  const sharedMenuIconSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/components/shared/MenuIcon.tsx'), 'utf8');
+  const usersIconsSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/users/components/UsersIcons.tsx'), 'utf8');
+  assert.doesNotMatch(usersIconsSrc, /UsersMenuIcon/, 'No debe duplicarse UsersMenuIcon en UsersIcons.tsx');
+  const menuIconMatch = sharedMenuIconSrc.match(/export const MenuIcon[\s\S]*?<\/svg>/);
+  assert.ok(menuIconMatch, 'MenuIcon debe existir en src/components/shared/MenuIcon.tsx');
   const lineMatches = Array.from(menuIconMatch[0].matchAll(/<line\b([^>]*)\/>/g));
-  assert.equal(lineMatches.length, 2, 'UsersMenuIcon debe tener exactamente dos líneas');
+  assert.equal(lineMatches.length, 2, 'MenuIcon debe tener exactamente dos líneas');
   const getLineCoords = (attrs: string) => ({
     x1: Number(attrs.match(/x1="([^"]+)"/)?.[1]),
     x2: Number(attrs.match(/x2="([^"]+)"/)?.[1]),
@@ -1649,16 +1651,16 @@ test('12. Escenario 8: Validación visual de KPIs, selector de período, fila ú
     'La primera línea debe ser visiblemente más larga que la segunda'
   );
 
-  // G: App.tsx usa UsersMenuIcon en #535353 únicamente para Usuarios y mantiene el comportamiento del menú
+  // G: App.tsx usa el MenuIcon compartido en #535353 en toda la aplicación sin ícono hamburguesa anterior
   const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /import \{ MenuIcon \} from '\.\/components\/shared\/MenuIcon';/);
   assert.match(
     appSrc,
-    /activeTab === 'users'\s*\?\s*"text-\[#535353\] dark:text-slate-100/
+    /className="lg:hidden p-1 -ml-1 cursor-pointer transition-colors shrink-0 text-\[#535353\] dark:text-slate-100 hover:text-\[#535353\]\/80"/
   );
-  assert.match(
-    appSrc,
-    /activeTab === 'users' \? \(\s*<UsersMenuIcon size=\{24\} \/>\s*\) : \(\s*<Menu\b/
-  );
+  assert.match(appSrc, /<MenuIcon size=\{24\} \/>/);
+  assert.doesNotMatch(appSrc, /<Menu\b/, 'No debe quedar el ícono hamburguesa de tres líneas en App.tsx');
+  assert.doesNotMatch(appSrc, /UsersMenuIcon/, 'App.tsx no debe importar UsersMenuIcon');
   assert.match(appSrc, /onClick=\{\(\) => setSidebarOpen\(true\)\}/);
 });
 

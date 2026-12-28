@@ -20,4 +20,4 @@ export { UsersBoardFilters, type UsersBoardFiltersProps } from './components/Use
 export { UsersDirectoryTable, type UsersDirectoryTableProps } from './components/UsersDirectoryTable';
 export { UserDirectoryRow, type UserDirectoryRowProps } from './components/UserDirectoryRow';
 export { UsersFab, type UsersFabProps } from './components/UsersFab';
-export { UsersDropdownArrow, UsersSolidPersonIcon, UsersMenuIcon } from './components/UsersIcons';
+export { UsersDropdownArrow, UsersSolidPersonIcon } from './components/UsersIcons';

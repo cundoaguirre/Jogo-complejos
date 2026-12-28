@@ -2,7 +2,7 @@ import React, { Component, Suspense, lazy, useState, useEffect, useRef, useCallb
 import { motion, AnimatePresence, useMotionValue, useTransform, useSpring } from 'motion/react';
 import { 
   LayoutDashboard, Users, Calendar, TrendingUp, TrendingDown, DollarSign, CalendarCheck, Percent, Clock, 
-  Search, Bell, Menu, X, Phone, MapPin, Star, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, List, Plus, Sparkles,
+  Search, Bell, X, Phone, MapPin, Star, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, List, Plus, Sparkles,
   ArrowLeft, ArrowRight, Wallet, ArrowUpRight, ArrowDownRight, ArrowDownLeft, Store, Instagram, Check, ShieldCheck, 
   Car, Utensils, Wifi, Coffee, Shirt, Camera, Edit3, Trash2, ShoppingBag, ShoppingBasket, Flame, Moon, Sun, Eye, EyeOff, User as UserIcon, UserCheck, UserPlus, BarChart2, MoreVertical, FileText, Download,
   MessageSquare, MessageCircle, Send, Bug, Lightbulb, Headphones, MousePointer, Activity, Target, Trophy, Wrench, Package, Zap, LogOut, LogIn, AlertCircle, AlertTriangle,
@@ -83,11 +83,11 @@ import {
   CreateMatchModal,
 } from './modules/agenda';
 import {
-  UsersMenuIcon,
   UsersModuleView,
   registerComplexClientWithValidation,
   validateUniquePhoneForClient,
 } from './modules/users';
+import { MenuIcon } from './components/shared/MenuIcon';
 import { ProfileView } from './modules/profile';
 import {
   fetchBookingById,
@@ -4785,21 +4785,10 @@ export default function App() {
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
-              className={cn(
-                "lg:hidden p-1 -ml-1 cursor-pointer transition-colors shrink-0",
-                activeTab === 'users'
-                  ? "text-[#535353] dark:text-slate-100 hover:text-[#535353]/80"
-                  : (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'profile')
-                  ? "text-[#111827] dark:text-slate-100 hover:text-black"
-                  : "text-white hover:text-white/80"
-              )}
+              className="lg:hidden p-1 -ml-1 cursor-pointer transition-colors shrink-0 text-[#535353] dark:text-slate-100 hover:text-[#535353]/80"
               aria-label="Abrir menú lateral"
             >
-              {activeTab === 'users' ? (
-                <UsersMenuIcon size={24} />
-              ) : (
-                <Menu size={(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'profile') ? 24 : 32} strokeWidth={2.5} />
-              )}
+              <MenuIcon size={24} />
             </button>
             {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile' || APP_BRANDING.isStaging) && (
               APP_BRANDING.isStaging ? (
