@@ -210,14 +210,10 @@ export const SidebarUserFooter: React.FC<SidebarUserFooterProps> = ({
             Apariencia
           </span>
           <span className="w-5 h-5 flex items-center justify-center shrink-0 text-[#535353] dark:text-slate-200">
-            <ChevronRight
+            <ChevronLeft
               size={13}
               strokeWidth={2.5}
               fill="none"
-              className={cn(
-                'transition-transform duration-200 ease-out',
-                openPopover === 'appearance' ? 'rotate-180' : 'rotate-0'
-              )}
             />
           </span>
         </button>

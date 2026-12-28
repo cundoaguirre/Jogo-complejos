@@ -1,5 +1,6 @@
 export {
   BookingQueryError,
+  type AgendaRecentWindowPrefetchResult,
   type AgendaSectionCursor,
   type AgendaSectionKey,
   type BookingBatchWriteAdapter,

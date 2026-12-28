@@ -102,18 +102,26 @@ test('A1: scheduleUtils.ts is dependency-free, breaks import cycle with firestor
 
 test('A2: ExposureStatsModal has no menu entry points, active state, action handler, or JSX render in App.tsx while preserving real analytics', () => {
   const appSrc = readRepoFile('src/App.tsx');
+  const sidebarConfigSrc = readRepoFile('src/components/sidebar/SidebarConfig.ts');
 
   // No entry points or residual state/render paths for ExposureStatsModal
   assert.doesNotMatch(appSrc, /action:\s*['"]exposure['"]/);
+  assert.doesNotMatch(sidebarConfigSrc, /id:\s*['"]exposure['"]/);
   assert.doesNotMatch(appSrc, /showExposureStats/);
   assert.doesNotMatch(appSrc, /setShowExposureStats/);
   assert.doesNotMatch(appSrc, /<ExposureStatsModal\b/);
 
-  // Real analytics actions remain intact
-  assert.match(appSrc, /action:\s*['"]demand['"]/);
-  assert.match(appSrc, /action:\s*['"]retention['"]/);
-  assert.match(appSrc, /action:\s*['"]chart['"]/);
-  assert.match(appSrc, /action:\s*['"]reports['"]/);
+  // Real analytics entries remain declared in SidebarConfig.ts
+  assert.match(sidebarConfigSrc, /id:\s*['"]demand['"]/);
+  assert.match(sidebarConfigSrc, /id:\s*['"]retention['"]/);
+  assert.match(sidebarConfigSrc, /id:\s*['"]chart['"]/);
+  assert.match(sidebarConfigSrc, /id:\s*['"]reports['"]/);
+
+  // Real analytics handlers and modal renders remain wired in App.tsx
+  assert.match(appSrc, /if\s*\(\s*action\s*===\s*['"]demand['"]\s*&&\s*canViewOwnerAnalytics\s*\)\s*setShowDemandStats\(true\)/);
+  assert.match(appSrc, /if\s*\(\s*action\s*===\s*['"]retention['"]\s*&&\s*canViewOwnerAnalytics\s*\)\s*setShowRetentionStats\(true\)/);
+  assert.match(appSrc, /if\s*\(\s*action\s*===\s*['"]chart['"]\s*&&\s*canViewOwnerAnalytics\s*\)\s*setShowFinanceChart\(true\)/);
+  assert.match(appSrc, /if\s*\(\s*action\s*===\s*['"]reports['"]\s*&&\s*canViewOwnerAnalytics\s*\)\s*setShowReportsModal\(true\)/);
   assert.match(appSrc, /<DemandHeatmapModal\b/);
   assert.match(appSrc, /<RetentionStats\b/);
   assert.match(appSrc, /<FinanceChartModal\b/);

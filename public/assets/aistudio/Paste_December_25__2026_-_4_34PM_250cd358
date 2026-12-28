@@ -1,0 +1,1268 @@
+rules_version = '2';
+service cloud.firestore {
+match /databases/{database}/documents {
+// Default deny safety net for unspecified paths
+match /{document=**} {
+allow read, write: if false;
+}
+
+// ------------------------------------------------------------------------  
+// Helper Functions for Multi-Tenant Authorization (Canonical: complejos + complexId)  
+// ------------------------------------------------------------------------  
+function isSignedIn() {  
+  return request.auth != null;  
+}  
+
+function isVerifiedEmailUser() {  
+  return isSignedIn() && request.auth.token.email_verified == true;  
+}  
+
+function isSuperAdmin() {  
+  return isSignedIn() && (  
+    exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||  
+    (request.auth.token.email_verified == true &&  
+     request.auth.token.email in ['aguirrecundo@gmail.com', 'cundooaguirre@gmail.com', 'thekillerpro.fa@gmail.com'])  
+  );  
+}  
+
+// Check if the authenticated user has active, verified membership in complexId  
+function isCollaboratorOf(complexId) {  
+  let colabPath = /databases/$(database)/documents/collaborators/$(request.auth.uid);  
+  return isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      complexId is string &&  
+      complexId.size() > 0 &&  
+      isActiveComplexMember(complexId) &&  
+      exists(colabPath) &&  
+      'complexIds' in get(colabPath).data &&  
+      get(colabPath).data.complexIds is list &&  
+      complexId in get(colabPath).data.complexIds  
+    )  
+  );  
+}  
+
+function isDocCommerciallyActive(docData) {  
+  return !('clientStatus' in docData) ||  
+    docData.clientStatus == 'active' ||  
+    (  
+      docData.clientStatus == 'trial' &&  
+      (  
+        !('trialEndsAt' in docData) ||  
+        docData.trialEndsAt == null ||  
+        (docData.trialEndsAt is timestamp && request.time < docData.trialEndsAt)  
+      ) &&  
+      (  
+        !('trialEndDate' in docData) ||  
+        docData.trialEndDate == null ||  
+        (docData.trialEndDate is timestamp && request.time < docData.trialEndDate)  
+      )  
+    );  
+}  
+
+// Check if canonical complex in /complejos/{complexId} is commercially active  
+function isComplexCommerciallyActive(complexId) {  
+  let complexPath = /databases/$(database)/documents/complejos/$(complexId);  
+  return exists(complexPath) && isDocCommerciallyActive(get(complexPath).data);  
+}  
+
+function isComplexOwnerRole(complexId) {  
+  let compPath = /databases/$(database)/documents/complejos/$(complexId);  
+  let memPath = /databases/$(database)/documents/complejos/$(complexId)/members/$(request.auth.uid);  
+  return complexId is string &&  
+    complexId.size() > 0 &&  
+    (  
+      (exists(compPath) && 'ownerUid' in get(compPath).data && get(compPath).data.ownerUid == request.auth.uid) ||  
+      (exists(memPath) && 'role' in get(memPath).data && get(memPath).data.role == 'owner')  
+    );  
+}  
+
+// Role-based helpers backed by complejos/{complexId}/members/{uid}  
+function isComplexOwner(complexId) {  
+  return isSignedIn() && (isSuperAdmin() || isComplexOwnerRole(complexId));  
+}  
+
+function isComplexManagerOrOwner(complexId) {  
+  let memPath = /databases/$(database)/documents/complejos/$(complexId)/members/$(request.auth.uid);  
+  return isComplexOwner(complexId) || (  
+    isSignedIn() &&  
+    complexId is string &&  
+    complexId.size() > 0 &&  
+    exists(memPath) &&  
+    'role' in get(memPath).data &&  
+    get(memPath).data.role == 'manager'  
+  );  
+}  
+
+function isActiveComplexMember(complexId) {  
+  let compPath = /databases/$(database)/documents/complejos/$(complexId);  
+  let memPath = /databases/$(database)/documents/complejos/$(complexId)/members/$(request.auth.uid);  
+  return isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      complexId is string &&  
+      complexId.size() > 0 &&  
+      (  
+        (exists(compPath) && 'ownerUid' in get(compPath).data && get(compPath).data.ownerUid == request.auth.uid) ||  
+        exists(memPath)  
+      )  
+    )  
+  );  
+}  
+
+// Enforce both active complex membership AND valid commercial status for operational data  
+function hasComplexAccess(complexId) {  
+  return isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      complexId is string &&  
+      complexId.size() > 0 &&  
+      isActiveComplexMember(complexId) &&  
+      isComplexCommerciallyActive(complexId)  
+    )  
+  );  
+}  
+
+// Resolves canonical complexId from document data  
+function getDocComplexId(data) {  
+  return ('complexId' in data && data.complexId is string && data.complexId.size() > 0)  
+    ? data.complexId  
+    : null;  
+}  
+
+function canAccessDocComplex(data) {  
+  let cId = getDocComplexId(data);  
+  return cId != null && hasComplexAccess(cId);  
+}  
+
+function isJogoBillingDoc(data) {  
+  return ('paymentTrack' in data && data.paymentTrack in ['subscription', 'commission']) ||  
+         ('operationType' in data && data.operationType == 'jogo_billing');  
+}  
+
+// Resolves canonical complexId for users/clients collection  
+function getUserDocComplexId(data) {  
+  return ('complexId' in data && data.complexId is string && data.complexId.size() > 0)  
+    ? data.complexId  
+    : null;  
+}  
+
+function canAccessUserDoc(data) {  
+  let cId = getUserDocComplexId(data);  
+  return cId != null && hasComplexAccess(cId);  
+}  
+
+function hasImmutableUserOrigin(newData, oldData) {  
+  let oldCId = getUserDocComplexId(oldData);  
+  let newCId = getUserDocComplexId(newData);  
+  return oldCId != null && newCId == oldCId;  
+}  
+
+// ------------------------------------------------------------------------  
+// Collaborator Profile Helpers (Claim Verification & Self-Update Control)  
+// ------------------------------------------------------------------------  
+function isInviteNotExpired(invData) {  
+  return !('expiresAt' in invData) ||  
+    invData.expiresAt == null ||  
+    (invData.expiresAt is timestamp && request.time < invData.expiresAt);  
+}  
+
+function getInviteExpectedRole(invData) {  
+  return ('role' in invData && invData.role is string && invData.role.size() > 0)  
+    ? invData.role  
+    : 'owner';  
+}  
+
+function isTargetComplexUnownedOrOwnedBy(complexId, userId) {  
+  let compPath = /databases/$(database)/documents/complejos/$(complexId);  
+  return !exists(compPath) ||  
+    !('ownerUid' in get(compPath).data) ||  
+    get(compPath).data.ownerUid == null ||  
+    get(compPath).data.ownerUid == '' ||  
+    get(compPath).data.ownerUid == userId;  
+}  
+
+function isLegitimateCollaboratorClaimCreateData(userId) {  
+  let token = request.resource.data.claimedInvitationToken;  
+  let invitePath = /databases/$(database)/documents/saasInvitations/$(token);  
+  let invData = get(invitePath).data;  
+  let afterInvData = getAfter(invitePath).data;  
+  let targetCid = invData.complexId;  
+  let expectedRole = getInviteExpectedRole(invData);  
+  return exists(invitePath) &&  
+    invData.status == 'pending' &&  
+    isInviteNotExpired(invData) &&  
+    afterInvData.status == 'claimed' &&  
+    afterInvData.claimedByUid == request.auth.uid &&  
+    request.resource.data.uid == request.auth.uid &&  
+    targetCid is string &&  
+    targetCid.size() > 0 &&  
+    (expectedRole != 'owner' || isTargetComplexUnownedOrOwnedBy(targetCid, userId)) &&  
+    request.resource.data.complexIds == [targetCid] &&  
+    request.resource.data.activeComplexId == targetCid &&  
+    request.resource.data.memberships is list &&  
+    request.resource.data.memberships.size() == 1 &&  
+    request.resource.data.memberships[0] is map &&  
+    request.resource.data.memberships[0].complexId == targetCid &&  
+    request.resource.data.memberships[0].role == expectedRole;  
+}  
+
+function isLegitimateCollaboratorClaimCreate(userId) {  
+  return isVerifiedEmailUser() &&  
+    request.auth.uid == userId &&  
+    'claimedInvitationToken' in request.resource.data &&  
+    request.resource.data.claimedInvitationToken is string &&  
+    request.resource.data.claimedInvitationToken.size() > 0 &&  
+    isLegitimateCollaboratorClaimCreateData(userId);  
+}  
+
+function isCollaboratorSelfUpdate(userId) {  
+  return isSignedIn() &&  
+    request.auth.uid == userId &&  
+    request.resource.data.uid == resource.data.uid &&  
+    !request.resource.data.diff(resource.data).affectedKeys().hasAny([  
+      'claimedInvitationToken',  
+      'claimedMemberInviteToken',  
+      'claimedMemberComplexId',  
+      'selfServiceOnboardingConsumed',  
+      'selfServiceComplexId',  
+      'selfServiceOperationId'  
+    ]) &&  
+    isCollaboratorSelfUpdateMembershipsValid();  
+}  
+
+function isCollaboratorSelfUpdateMembershipsValid() {  
+  let oldIds = ('complexIds' in resource.data && resource.data.complexIds is list) ? resource.data.complexIds : [];  
+  let newIds = ('complexIds' in request.resource.data && request.resource.data.complexIds is list) ? request.resource.data.complexIds : [];  
+  let oldMem = ('memberships' in resource.data && resource.data.memberships is list) ? resource.data.memberships : [];  
+  let newMem = ('memberships' in request.resource.data && request.resource.data.memberships is list) ? request.resource.data.memberships : [];  
+  return oldIds.hasAll(newIds) &&  
+    oldMem.hasAll(newMem) &&  
+    (  
+      !('activeComplexId' in request.resource.data) ||  
+      request.resource.data.activeComplexId == '' ||  
+      request.resource.data.activeComplexId in newIds  
+    );  
+}  
+
+function isLegitimateCollaboratorClaimUpdateData(userId) {  
+  let token = request.resource.data.claimedInvitationToken;  
+  let invitePath = /databases/$(database)/documents/saasInvitations/$(token);  
+  let invData = get(invitePath).data;  
+  let afterInvData = getAfter(invitePath).data;  
+  let targetCid = invData.complexId;  
+  let expectedRole = getInviteExpectedRole(invData);  
+  let existingIds = ('complexIds' in resource.data && resource.data.complexIds is list) ? resource.data.complexIds : [];  
+  let newIds = request.resource.data.complexIds;  
+  let oldMem = ('memberships' in resource.data && resource.data.memberships is list) ? resource.data.memberships : [];  
+  let newMem = request.resource.data.memberships;  
+  return request.resource.data.uid == resource.data.uid &&  
+    request.resource.data.diff(resource.data).affectedKeys().hasOnly([  
+      'uid',  
+      'email',  
+      'name',  
+      'firstName',  
+      'lastName',  
+      'phone',  
+      'memberships',  
+      'complexIds',  
+      'activeComplexId',  
+      'claimedInvitationToken',  
+      'updatedAt'  
+    ]) &&  
+    (  
+      !('email' in resource.data) ||  
+      resource.data.email == null ||  
+      resource.data.email == '' ||  
+      !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])  
+    ) &&  
+    exists(invitePath) &&  
+    invData.status == 'pending' &&  
+    isInviteNotExpired(invData) &&  
+    afterInvData.status == 'claimed' &&  
+    afterInvData.claimedByUid == request.auth.uid &&  
+    targetCid is string &&  
+    targetCid.size() > 0 &&  
+    (expectedRole != 'owner' || isTargetComplexUnownedOrOwnedBy(targetCid, userId)) &&  
+    newIds is list &&  
+    targetCid in newIds &&  
+    newIds.hasAll(existingIds) &&  
+    newIds.hasOnly(existingIds.concat([targetCid])) &&  
+    request.resource.data.activeComplexId == targetCid &&  
+    newMem is list &&  
+    (  
+      newMem == oldMem ||  
+      (  
+        newMem.size() == oldMem.size() + 1 &&  
+        newMem == oldMem.concat([newMem[oldMem.size()]]) &&  
+        newMem[oldMem.size()] is map &&  
+        newMem[oldMem.size()].complexId == targetCid &&  
+        newMem[oldMem.size()].role == expectedRole  
+      )  
+    );  
+}  
+
+function isLegitimateCollaboratorClaimUpdate(userId) {  
+  return isVerifiedEmailUser() &&  
+    request.auth.uid == userId &&  
+    'claimedInvitationToken' in request.resource.data &&  
+    request.resource.data.claimedInvitationToken is string &&  
+    request.resource.data.claimedInvitationToken.size() > 0 &&  
+    isLegitimateCollaboratorClaimUpdateData(userId);  
+}  
+
+function isMemberInviteComplexAuthorizedData(compData, userId, targetCid, inviteToken) {  
+  let memPath = /databases/$(database)/documents/complejos/$(targetCid)/members/$(userId);  
+  let afterMemData = getAfter(memPath).data;  
+  return isDocCommerciallyActive(compData) &&  
+    'memberInviteEnabled' in compData &&  
+    compData.memberInviteEnabled == true &&  
+    'memberInviteToken' in compData &&  
+    compData.memberInviteToken is string &&  
+    compData.memberInviteToken.size() > 0 &&  
+    compData.memberInviteToken == inviteToken &&  
+    (  
+      ('ownerUid' in compData && compData.ownerUid == userId) ||  
+      exists(memPath) ||  
+      (  
+        existsAfter(memPath) &&  
+        afterMemData.keys().hasAll(['uid', 'role', 'inviteToken']) &&  
+        afterMemData.uid == userId &&  
+        afterMemData.inviteToken == inviteToken &&  
+        afterMemData.role == 'staff'  
+      )  
+    );  
+}  
+
+function resolveMemberInviteRole(compData, userId, targetCid) {  
+  let memPath = /databases/$(database)/documents/complejos/$(targetCid)/members/$(userId);  
+  let hasMem = exists(memPath);  
+  let memData = get(memPath).data;  
+  return (  
+    ('ownerUid' in compData && compData.ownerUid == userId) ||  
+    (hasMem && 'role' in memData && memData.role == 'owner')  
+  ) ? 'owner' : (  
+    (hasMem && 'role' in memData && memData.role in ['manager', 'staff'])  
+      ? memData.role  
+      : 'staff'  
+  );  
+}  
+
+function isLegitimateMemberInviteClaimCreateData(userId) {  
+  let targetCid = request.resource.data.claimedMemberComplexId;  
+  let inviteToken = request.resource.data.claimedMemberInviteToken;  
+  let compPath = /databases/$(database)/documents/complejos/$(targetCid);  
+  let compData = get(compPath).data;  
+  let expectedRole = resolveMemberInviteRole(compData, userId, targetCid);  
+  return request.resource.data.uid == request.auth.uid &&  
+    targetCid is string &&  
+    targetCid.size() > 0 &&  
+    inviteToken is string &&  
+    inviteToken.size() > 0 &&  
+    exists(compPath) &&  
+    isMemberInviteComplexAuthorizedData(compData, userId, targetCid, inviteToken) &&  
+    request.resource.data.complexIds == [targetCid] &&  
+    request.resource.data.activeComplexId == targetCid &&  
+    request.resource.data.memberships is list &&  
+    request.resource.data.memberships.size() == 1 &&  
+    request.resource.data.memberships[0] is map &&  
+    request.resource.data.memberships[0].complexId == targetCid &&  
+    request.resource.data.memberships[0].role == expectedRole &&  
+    (!('firstName' in request.resource.data) || (request.resource.data.firstName is string && request.resource.data.firstName.size() <= 120)) &&  
+    (!('lastName' in request.resource.data) || (request.resource.data.lastName is string && request.resource.data.lastName.size() <= 120)) &&  
+    (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40)) &&  
+    (  
+      !('email' in request.auth.token) ||  
+      !(request.auth.token.email is string) ||  
+      !('email' in request.resource.data) ||  
+      request.resource.data.email == null ||  
+      request.resource.data.email == '' ||  
+      (request.resource.data.email is string && request.resource.data.email.lower() == request.auth.token.email.lower())  
+    );  
+}  
+
+function isLegitimateMemberInviteClaimCreate(userId) {  
+  return isVerifiedEmailUser() &&  
+    request.auth.uid == userId &&  
+    'claimedMemberInviteToken' in request.resource.data &&  
+    'claimedMemberComplexId' in request.resource.data &&  
+    isLegitimateMemberInviteClaimCreateData(userId);  
+}  
+
+function isLegitimateMemberInviteClaimUpdateData(userId) {  
+  let targetCid = request.resource.data.claimedMemberComplexId;  
+  let inviteToken = request.resource.data.claimedMemberInviteToken;  
+  let compPath = /databases/$(database)/documents/complejos/$(targetCid);  
+  let compData = get(compPath).data;  
+  let expectedRole = resolveMemberInviteRole(compData, userId, targetCid);  
+  let existingIds = ('complexIds' in resource.data && resource.data.complexIds is list) ? resource.data.complexIds : [];  
+  let newIds = request.resource.data.complexIds;  
+  let oldMem = ('memberships' in resource.data && resource.data.memberships is list) ? resource.data.memberships : [];  
+  let newMem = request.resource.data.memberships;  
+  return request.resource.data.diff(resource.data).affectedKeys().hasOnly([  
+      'uid',  
+      'email',  
+      'name',  
+      'firstName',  
+      'lastName',  
+      'phone',  
+      'memberships',  
+      'complexIds',  
+      'activeComplexId',  
+      'claimedMemberInviteToken',  
+      'claimedMemberComplexId',  
+      'updatedAt'  
+    ]) &&  
+    (  
+      (!('uid' in resource.data) || resource.data.uid == null || resource.data.uid == '')  
+        ? request.resource.data.uid == request.auth.uid  
+        : request.resource.data.uid == resource.data.uid  
+    ) &&  
+    targetCid is string &&  
+    targetCid.size() > 0 &&  
+    inviteToken is string &&  
+    inviteToken.size() > 0 &&  
+    exists(compPath) &&  
+    isMemberInviteComplexAuthorizedData(compData, userId, targetCid, inviteToken) &&  
+    newIds is list &&  
+    targetCid in newIds &&  
+    newIds.hasAll(existingIds) &&  
+    newIds.hasOnly(existingIds.concat([targetCid])) &&  
+    request.resource.data.activeComplexId == targetCid &&  
+    newMem is list &&  
+    (  
+      newMem == oldMem ||  
+      (  
+        newMem.size() == oldMem.size() + 1 &&  
+        newMem == oldMem.concat([newMem[oldMem.size()]]) &&  
+        newMem[oldMem.size()] is map &&  
+        newMem[oldMem.size()].complexId == targetCid &&  
+        newMem[oldMem.size()].role == expectedRole  
+      )  
+    ) &&  
+    (!('firstName' in request.resource.data) || (request.resource.data.firstName is string && request.resource.data.firstName.size() <= 120)) &&  
+    (!('lastName' in request.resource.data) || (request.resource.data.lastName is string && request.resource.data.lastName.size() <= 120)) &&  
+    (!('phone' in request.resource.data) || (request.resource.data.phone is string && request.resource.data.phone.size() <= 40)) &&  
+    (  
+      !('email' in resource.data) ||  
+      resource.data.email == null ||  
+      resource.data.email == '' ||  
+      !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])  
+    );  
+}  
+
+function isLegitimateMemberInviteClaimUpdate(userId) {  
+  return isVerifiedEmailUser() &&  
+    request.auth.uid == userId &&  
+    'claimedMemberInviteToken' in request.resource.data &&  
+    'claimedMemberComplexId' in request.resource.data &&  
+    isLegitimateMemberInviteClaimUpdateData(userId);  
+}  
+
+// ------------------------------------------------------------------------  
+// Self-Service Autonomous Complex Onboarding (7-Day Trial, Single-Use)  
+// ------------------------------------------------------------------------  
+function isValidSelfServiceComplexCreate(complexId) {  
+  let memAfter = /databases/$(database)/documents/complejos/$(complexId)/members/$(request.auth.uid);  
+  let colabAfter = /databases/$(database)/documents/collaborators/$(request.auth.uid);  
+  return isSignedIn() &&  
+    request.auth.token.email_verified == true &&  
+    complexId is string &&  
+    complexId.size() > 0 &&  
+    complexId.size() <= 128 &&  
+    request.resource.data.id == complexId &&  
+    request.resource.data.ownerUid == request.auth.uid &&  
+    'ownerEmail' in request.resource.data &&  
+    request.resource.data.ownerEmail is string &&  
+    'email' in request.auth.token &&  
+    request.auth.token.email is string &&  
+    request.resource.data.ownerEmail.lower() == request.auth.token.email.lower() &&  
+    'name' in request.resource.data &&  
+    request.resource.data.name is string &&  
+    request.resource.data.name.size() >= 2 &&  
+    'address' in request.resource.data &&  
+    request.resource.data.address is string &&  
+    request.resource.data.address.size() >= 3 &&  
+    'timeZone' in request.resource.data &&  
+    request.resource.data.timeZone is string &&  
+    request.resource.data.timeZone.size() > 0 &&  
+    'ownerPhone' in request.resource.data &&  
+    request.resource.data.ownerPhone is string &&  
+    request.resource.data.ownerPhone.size() >= 7 &&  
+    request.resource.data.isActivated == true &&  
+    (!('activatedAt' in request.resource.data) || request.resource.data.activatedAt == null) &&  
+    request.resource.data.clientStatus == 'trial' &&  
+    request.resource.data.onboardingSource == 'self_service' &&  
+    request.resource.data.trialStartedAt == request.time &&  
+    'trialEndsAt' in request.resource.data &&  
+    request.resource.data.trialEndsAt is timestamp &&  
+    request.resource.data.trialEndsAt >= request.time + duration.value(7, 'd') - duration.value(15, 'm') &&  
+    request.resource.data.trialEndsAt <= request.time + duration.value(7, 'd') + duration.value(15, 'm') &&  
+    existsAfter(memAfter) &&  
+    getAfter(memAfter).data.role == 'owner' &&  
+    existsAfter(colabAfter) &&  
+    getAfter(colabAfter).data.selfServiceOnboardingConsumed == true &&  
+    getAfter(colabAfter).data.selfServiceComplexId == complexId;  
+}  
+
+function isLegitimateSelfServiceOnboardingCollaboratorCreateData(userId) {  
+  let targetCid = request.resource.data.selfServiceComplexId;  
+  let compAfter = /databases/$(database)/documents/complejos/$(targetCid);  
+  let compAfterData = getAfter(compAfter).data;  
+  return request.resource.data.uid == userId &&  
+    targetCid is string &&  
+    targetCid.size() > 0 &&  
+    existsAfter(compAfter) &&  
+    compAfterData.ownerUid == userId &&  
+    compAfterData.onboardingSource == 'self_service' &&  
+    request.resource.data.activeComplexId == targetCid &&  
+    request.resource.data.complexIds == [targetCid] &&  
+    request.resource.data.memberships is list &&  
+    request.resource.data.memberships.size() == 1 &&  
+    request.resource.data.memberships[0] is map &&  
+    request.resource.data.memberships[0].complexId == targetCid &&  
+    request.resource.data.memberships[0].role == 'owner';  
+}  
+
+function isLegitimateSelfServiceOnboardingCollaboratorCreate(userId) {  
+  return isSignedIn() &&  
+    request.auth.token.email_verified == true &&  
+    request.auth.uid == userId &&  
+    'selfServiceOnboardingConsumed' in request.resource.data &&  
+    request.resource.data.selfServiceOnboardingConsumed == true &&  
+    'selfServiceComplexId' in request.resource.data &&  
+    isLegitimateSelfServiceOnboardingCollaboratorCreateData(userId);  
+}  
+
+function isLegitimateSelfServiceOnboardingCollaboratorUpdateData(userId) {  
+  let targetCid = request.resource.data.selfServiceComplexId;  
+  let compAfter = /databases/$(database)/documents/complejos/$(targetCid);  
+  let compAfterData = getAfter(compAfter).data;  
+  let existingIds = ('complexIds' in resource.data && resource.data.complexIds is list) ? resource.data.complexIds : [];  
+  let newIds = request.resource.data.complexIds;  
+  let oldMem = ('memberships' in resource.data && resource.data.memberships is list) ? resource.data.memberships : [];  
+  let newMem = request.resource.data.memberships;  
+  return request.resource.data.uid == resource.data.uid &&  
+    (!('selfServiceOnboardingConsumed' in resource.data) || resource.data.selfServiceOnboardingConsumed != true) &&  
+    targetCid is string &&  
+    targetCid.size() > 0 &&  
+    existsAfter(compAfter) &&  
+    compAfterData.ownerUid == userId &&  
+    compAfterData.onboardingSource == 'self_service' &&  
+    request.resource.data.activeComplexId == targetCid &&  
+    newIds is list &&  
+    targetCid in newIds &&  
+    newIds.hasAll(existingIds) &&  
+    newIds.hasOnly(existingIds.concat([targetCid])) &&  
+    newMem is list &&  
+    newMem.size() == oldMem.size() + 1 &&  
+    newMem == oldMem.concat([newMem[oldMem.size()]]) &&  
+    newMem[oldMem.size()] is map &&  
+    newMem[oldMem.size()].complexId == targetCid &&  
+    newMem[oldMem.size()].role == 'owner' &&  
+    request.resource.data.diff(resource.data).affectedKeys().hasOnly([  
+      'uid',  
+      'email',  
+      'name',  
+      'memberships',  
+      'complexIds',  
+      'activeComplexId',  
+      'selfServiceOnboardingConsumed',  
+      'selfServiceComplexId',  
+      'selfServiceOperationId',  
+      'updatedAt'  
+    ]);  
+}  
+
+function isLegitimateSelfServiceOnboardingCollaboratorUpdate(userId) {  
+  return isSignedIn() &&  
+    request.auth.token.email_verified == true &&  
+    request.auth.uid == userId &&  
+    'selfServiceOnboardingConsumed' in request.resource.data &&  
+    request.resource.data.selfServiceOnboardingConsumed == true &&  
+    'selfServiceComplexId' in request.resource.data &&  
+    isLegitimateSelfServiceOnboardingCollaboratorUpdateData(userId);  
+}  
+
+// ------------------------------------------------------------------------  
+// Complex Update Helpers (Operational vs Claim Updates)  
+// ------------------------------------------------------------------------  
+function isCollaboratorOperationalUpdate(complexId) {  
+  let touchesInvite = request.resource.data.diff(resource.data).affectedKeys().hasAny([  
+    'memberInviteEnabled',  
+    'memberInviteToken'  
+  ]);  
+  let touchesOnlyDeletedPlayerKeys = request.resource.data.diff(resource.data).affectedKeys().hasOnly([  
+    'deletedPlayerKeys',  
+    'updatedAt'  
+  ]) && (!('deletedPlayerKeys' in request.resource.data) || request.resource.data.deletedPlayerKeys is list);  
+  return hasComplexAccess(complexId) &&  
+    (  
+      touchesOnlyDeletedPlayerKeys ||  
+      (isActiveComplexMember(complexId) && (touchesInvite ? isComplexOwner(complexId) : isComplexManagerOrOwner(complexId)))  
+    ) &&  
+    !request.resource.data.diff(resource.data).affectedKeys().hasAny([  
+      'clientStatus',  
+      'trialStartedAt',  
+      'trialEndsAt',  
+      'trialStartDate',  
+      'trialEndDate',  
+      'ownerUid',  
+      'ownerEmail',  
+      'id'  
+    ]);  
+}  
+
+function isLegitimateComplexClaimUpdate(complexId) {  
+  let token = request.resource.data.claimedInvitationToken;  
+  let invitePath = /databases/$(database)/documents/saasInvitations/$(token);  
+  let invData = get(invitePath).data;  
+  let ownerUnchanged = (  
+    (!('ownerUid' in request.resource.data) && !('ownerUid' in resource.data)) ||  
+    (  
+      'ownerUid' in resource.data &&  
+      'ownerUid' in request.resource.data &&  
+      request.resource.data.ownerUid == resource.data.ownerUid &&  
+      (!('ownerEmail' in resource.data) ? !('ownerEmail' in request.resource.data) : ('ownerEmail' in request.resource.data && request.resource.data.ownerEmail == resource.data.ownerEmail))  
+    )  
+  );  
+  let ownerInitialClaim = (  
+    (!('ownerUid' in resource.data) || resource.data.ownerUid == null || resource.data.ownerUid == '') &&  
+    (!('role' in invData) || invData.role == 'owner') &&  
+    'ownerUid' in request.resource.data &&  
+    request.resource.data.ownerUid == request.auth.uid  
+  );  
+  return isVerifiedEmailUser() &&  
+    'claimedInvitationToken' in request.resource.data &&  
+    request.resource.data.claimedInvitationToken is string &&  
+    request.resource.data.claimedInvitationToken.size() > 0 &&  
+    exists(invitePath) &&  
+    invData.complexId == complexId &&  
+    invData.status == 'pending' &&  
+    isInviteNotExpired(invData) &&  
+    getAfter(invitePath).data.status == 'claimed' &&  
+    getAfter(invitePath).data.claimedByUid == request.auth.uid &&  
+    request.resource.data.diff(resource.data).affectedKeys().hasOnly([  
+      'updatedAt',  
+      'claimedInvitationToken',  
+      'isActivated',  
+      'ownerUid',  
+      'ownerEmail',  
+      'clientStatus',  
+      'trialStartedAt',  
+      'trialEndsAt'  
+    ]) &&  
+    (  
+      !('isActivated' in request.resource.data) ||  
+      request.resource.data.isActivated == true ||  
+      ('isActivated' in resource.data && request.resource.data.isActivated == resource.data.isActivated)  
+    ) &&  
+    (ownerUnchanged || ownerInitialClaim) &&  
+    (  
+      (!('clientStatus' in request.resource.data) && !('clientStatus' in resource.data)) ||  
+      ('clientStatus' in resource.data && request.resource.data.clientStatus == resource.data.clientStatus) ||  
+      (  
+        (!('clientStatus' in resource.data) || resource.data.clientStatus == 'inactive' || resource.data.clientStatus == null) &&  
+        request.resource.data.clientStatus == 'trial' &&  
+        !('trialStartedAt' in resource.data) &&  
+        !('trialEndsAt' in resource.data) &&  
+        !('trialStartDate' in resource.data) &&  
+        !('trialEndDate' in resource.data) &&  
+        'trialStartedAt' in request.resource.data &&  
+        'trialEndsAt' in request.resource.data &&  
+        request.resource.data.trialEndsAt is timestamp &&  
+        request.resource.data.trialEndsAt > request.time  
+      )  
+    ) &&  
+    (  
+      !request.resource.data.diff(resource.data).affectedKeys().hasAny(['clientStatus']) ||  
+      (request.resource.data.clientStatus != 'active' && request.resource.data.clientStatus != 'paused')  
+    );  
+}  
+
+function isSelfServiceOwnerMemberCreate(complexId) {  
+  let compAfter = /databases/$(database)/documents/complejos/$(complexId);  
+  let compAfterData = getAfter(compAfter).data;  
+  return existsAfter(compAfter) &&  
+    'ownerUid' in compAfterData &&  
+    compAfterData.ownerUid == request.auth.uid;  
+}  
+
+function isValidMemberInviteMemberDocCreate(complexId, inviteToken) {  
+  let compPath = /databases/$(database)/documents/complejos/$(complexId);  
+  let compData = get(compPath).data;  
+  return isVerifiedEmailUser() &&  
+    exists(compPath) &&  
+    isDocCommerciallyActive(compData) &&  
+    'memberInviteEnabled' in compData &&  
+    compData.memberInviteEnabled == true &&  
+    'memberInviteToken' in compData &&  
+    compData.memberInviteToken is string &&  
+    compData.memberInviteToken.size() > 0 &&  
+    compData.memberInviteToken == inviteToken;  
+}  
+
+function isValidSaasInviteMemberDocCreate(complexId, inviteToken) {  
+  let invPath = /databases/$(database)/documents/saasInvitations/$(inviteToken);  
+  let invData = get(invPath).data;  
+  let afterInvData = getAfter(invPath).data;  
+  let expectedRole = getInviteExpectedRole(invData);  
+  return isVerifiedEmailUser() &&  
+    exists(invPath) &&  
+    invData.complexId == complexId &&  
+    invData.status == 'pending' &&  
+    isInviteNotExpired(invData) &&  
+    afterInvData.status == 'claimed' &&  
+    afterInvData.claimedByUid == request.auth.uid &&  
+    (  
+      (expectedRole == 'owner' && isTargetComplexUnownedOrOwnedBy(complexId, request.auth.uid) && request.resource.data.role == 'owner') ||  
+      (expectedRole != 'owner' && request.resource.data.role in ['manager', 'staff'])  
+    );  
+}  
+
+// Test connection doc  
+match /test/connection {  
+  allow read: if true;  
+}  
+
+// ------------------------------------------------------------------------  
+// Admins Collection & Subcollections (ERP Management)  
+// ------------------------------------------------------------------------  
+match /admins/{adminId} {  
+  allow read: if isSignedIn() && (request.auth.uid == adminId || isSuperAdmin());  
+  allow write: if isSuperAdmin();  
+
+  match /{document=**} {  
+    allow read, write: if isSuperAdmin();  
+  }  
+}  
+
+// ------------------------------------------------------------------------  
+// Collaborators Collection (User Profiles & Memberships)  
+// ------------------------------------------------------------------------  
+match /collaborators/{userId} {  
+  allow read: if isSignedIn() && (request.auth.uid == userId || isSuperAdmin());  
+  allow create: if isSuperAdmin() || isLegitimateSelfServiceOnboardingCollaboratorCreate(userId) || isLegitimateCollaboratorClaimCreate(userId) || isLegitimateMemberInviteClaimCreate(userId);  
+  allow update: if isSuperAdmin() || isCollaboratorSelfUpdate(userId) || isLegitimateSelfServiceOnboardingCollaboratorUpdate(userId) || isLegitimateCollaboratorClaimUpdate(userId) || isLegitimateMemberInviteClaimUpdate(userId);  
+  allow delete: if isSuperAdmin();  
+}  
+
+// ------------------------------------------------------------------------  
+// SaaS Invitations Collection (One-Time Invite Links)  
+// ------------------------------------------------------------------------  
+match /saasInvitations/{token} {  
+  allow get: if true;  
+  allow list: if isSuperAdmin() || request.query.limit == 1;  
+  allow create: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      'complexId' in request.resource.data &&  
+      request.resource.data.complexId is string &&  
+      request.resource.data.complexId.size() > 0 &&  
+      isComplexOwner(request.resource.data.complexId) &&  
+      request.resource.data.status == 'pending' &&  
+      request.resource.data.token == token  
+    )  
+  );  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      isVerifiedEmailUser() &&  
+      resource.data.status == 'pending' &&  
+      isInviteNotExpired(resource.data) &&  
+      request.resource.data.status == 'claimed' &&  
+      request.resource.data.claimedByUid == request.auth.uid &&  
+      request.resource.data.claimedAt == request.time &&  
+      (!('claimedByEmail' in request.resource.data) || request.resource.data.claimedByEmail is string) &&  
+      request.resource.data.diff(resource.data).affectedKeys().hasOnly([  
+        'status',  
+        'claimedByUid',  
+        'claimedByEmail',  
+        'claimedAt'  
+      ]) &&  
+      request.resource.data.complexId == resource.data.complexId &&  
+      request.resource.data.token == resource.data.token &&  
+      (!('role' in resource.data) ? !('role' in request.resource.data) : ('role' in request.resource.data && request.resource.data.role == resource.data.role)) &&  
+      (!('createdAt' in resource.data) ? !('createdAt' in request.resource.data) : ('createdAt' in request.resource.data && request.resource.data.createdAt == resource.data.createdAt)) &&  
+      (!('expiresAt' in resource.data) ? !('expiresAt' in request.resource.data) : ('expiresAt' in request.resource.data && request.resource.data.expiresAt == resource.data.expiresAt))  
+    )  
+  );  
+  allow delete: if isSuperAdmin();  
+}  
+
+// ------------------------------------------------------------------------  
+// Complejos Canonical Collection (Sole Source of Truth for Venues)  
+// ------------------------------------------------------------------------  
+match /complejos/{complexId} {  
+  allow get: if true;  
+  allow list: if isSignedIn();  
+  allow create: if isSuperAdmin() || isValidSelfServiceComplexCreate(complexId);  
+  allow delete: if isSuperAdmin();  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    isCollaboratorOperationalUpdate(complexId) ||  
+    isLegitimateComplexClaimUpdate(complexId)  
+  );  
+
+  match /members/{memberUid} {  
+    allow get: if isSignedIn() && (request.auth.uid == memberUid || hasComplexAccess(complexId) || isSuperAdmin());  
+    allow list: if isSignedIn() && (hasComplexAccess(complexId) || isSuperAdmin());  
+    allow create: if isSignedIn() && (  
+      isSuperAdmin() ||  
+      isComplexOwnerRole(complexId) ||  
+      (  
+        request.auth.uid == memberUid &&  
+        request.resource.data.uid == request.auth.uid &&  
+        request.resource.data.role == 'owner' &&  
+        isSelfServiceOwnerMemberCreate(complexId)  
+      ) ||  
+      (  
+        isVerifiedEmailUser() &&  
+        request.auth.uid == memberUid &&  
+        request.resource.data.uid == request.auth.uid &&  
+        request.resource.data.role == 'staff' &&  
+        'inviteToken' in request.resource.data &&  
+        request.resource.data.inviteToken is string &&  
+        request.resource.data.inviteToken.size() > 0 &&  
+        request.resource.data.keys().hasAll(['uid', 'role', 'inviteToken']) &&  
+        request.resource.data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'inviteToken', 'joinedAt']) &&  
+        isValidMemberInviteMemberDocCreate(complexId, request.resource.data.inviteToken)  
+      ) ||  
+      (  
+        isVerifiedEmailUser() &&  
+        request.auth.uid == memberUid &&  
+        request.resource.data.uid == request.auth.uid &&  
+        'inviteToken' in request.resource.data &&  
+        request.resource.data.inviteToken is string &&  
+        request.resource.data.inviteToken.size() > 0 &&  
+        request.resource.data.keys().hasAll(['uid', 'role', 'inviteToken']) &&  
+        request.resource.data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'inviteToken', 'joinedAt']) &&  
+        isValidSaasInviteMemberDocCreate(complexId, request.resource.data.inviteToken)  
+      )  
+    );  
+    allow update: if isSignedIn() && (  
+      isSuperAdmin() ||  
+      isComplexOwnerRole(complexId) ||  
+      (  
+        request.auth.uid == memberUid &&  
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'updatedAt']) &&  
+        request.resource.data.displayName is string &&  
+        request.resource.data.displayName.size() >= 1 &&  
+        request.resource.data.displayName.size() <= 160 &&  
+        request.resource.data.updatedAt == request.time  
+      )  
+    );  
+    allow delete: if isSignedIn() && (isSuperAdmin() || isComplexOwnerRole(complexId));  
+  }  
+
+  match /payment_obligations/{obligationId} {  
+    allow read: if isSignedIn() && (isSuperAdmin() || hasComplexAccess(complexId));  
+    allow write: if isSuperAdmin();  
+
+    match /transactions/{txId} {  
+      allow read: if isSignedIn() && (isSuperAdmin() || hasComplexAccess(complexId));  
+      allow write: if isSuperAdmin();  
+    }  
+  }  
+
+  match /payments/{paymentId} {  
+    allow read, write: if isSuperAdmin();  
+  }  
+}  
+
+// ------------------------------------------------------------------------  
+// Bookings Collection (Real-Time Agenda Isolated per Complex)  
+// ------------------------------------------------------------------------  
+match /bookings/{bookingId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (getDocComplexId(resource.data) != null && isComplexManagerOrOwner(getDocComplexId(resource.data)))  
+  );  
+}  
+
+// Matches / Turnos aliases  
+match /matches/{matchId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (getDocComplexId(resource.data) != null && isComplexManagerOrOwner(getDocComplexId(resource.data)))  
+  );  
+}  
+
+match /turnos/{turnoId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (getDocComplexId(resource.data) != null && isComplexManagerOrOwner(getDocComplexId(resource.data)))  
+  );  
+}  
+
+// ------------------------------------------------------------------------  
+// Users / Clientes Collection (Clients Isolated per Canonical complexId)  
+// ------------------------------------------------------------------------  
+match /users/{userId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessUserDoc(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessUserDoc(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessUserDoc(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessUserDoc(resource.data) &&  
+      canAccessUserDoc(request.resource.data) &&  
+      hasImmutableUserOrigin(request.resource.data, resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (canAccessUserDoc(resource.data) || isSuperAdmin());  
+}  
+
+// ------------------------------------------------------------------------  
+// Users Module Projections & KPI Buckets (Isolated per Canonical complexId)  
+// ------------------------------------------------------------------------  
+match /complex_user_directory/{docId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+}  
+
+match /complex_user_stats_buckets/{docId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+}  
+
+match /complex_user_stats_members/{docId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+}  
+
+// ------------------------------------------------------------------------  
+// Products Collection (Catalog & Inventory Isolated per Complex)  
+// ------------------------------------------------------------------------  
+match /products/{productId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+}  
+
+// ------------------------------------------------------------------------  
+// Product Categories Collection (Isolated per Complex)  
+// ------------------------------------------------------------------------  
+match /categories/{categoryId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+}  
+
+// ------------------------------------------------------------------------  
+// Inventory Movements Collection (Audit History per Complex)  
+// ------------------------------------------------------------------------  
+match /inventory_movements/{movementId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSuperAdmin();  
+  allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+}  
+
+// ------------------------------------------------------------------------  
+// Batches Collection (PEPS Batches per Complex)  
+// ------------------------------------------------------------------------  
+match /batches/{batchId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+}  
+
+// ------------------------------------------------------------------------  
+// Complex Counters Collection (Sequential numbering per Complex)  
+// ------------------------------------------------------------------------  
+match /complex_counters/{complexId} {  
+  allow get: if isSignedIn() && (  
+    resource == null ||  
+    isSuperAdmin() ||  
+    hasComplexAccess(complexId)  
+  );  
+  allow list: if isSuperAdmin();  
+  allow create: if isSignedIn() && (isSuperAdmin() || hasComplexAccess(complexId));  
+  allow update: if isSignedIn() && (isSuperAdmin() || hasComplexAccess(complexId));  
+  allow delete: if isSuperAdmin();  
+}  
+
+// ------------------------------------------------------------------------  
+// Idempotency Keys Collection (Prevent duplicate transactions)  
+// ------------------------------------------------------------------------  
+match /idempotency_keys/{key} {  
+  allow get: if isSignedIn() && (  
+    resource == null ||  
+    isSuperAdmin() ||  
+    canAccessDocComplex(resource.data)  
+  );  
+  allow list: if isSuperAdmin();  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+}  
+
+// ------------------------------------------------------------------------  
+// Operations Collection (Unified Financial Engine: POS Sales, Bookings)  
+// ------------------------------------------------------------------------  
+match /operations/{operationId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin()) && (!isJogoBillingDoc(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data) &&  
+      !isJogoBillingDoc(resource.data) &&  
+      !isJogoBillingDoc(request.resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      getDocComplexId(resource.data) != null &&  
+      isComplexManagerOrOwner(getDocComplexId(resource.data)) &&  
+      !isJogoBillingDoc(resource.data)  
+    )  
+  );  
+}  
+
+// ------------------------------------------------------------------------  
+// Financial Movements Collection (Cash Flow & Income Movements)  
+// ------------------------------------------------------------------------  
+match /financial_movements/{movementId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin()) && (!isJogoBillingDoc(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data) &&  
+      !isJogoBillingDoc(resource.data) &&  
+      !isJogoBillingDoc(request.resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      getDocComplexId(resource.data) != null &&  
+      isComplexManagerOrOwner(getDocComplexId(resource.data)) &&  
+      !isJogoBillingDoc(resource.data)  
+    )  
+  );  
+}  
+
+// ------------------------------------------------------------------------  
+// Transactions Collection (Legacy POS Sales & Expenses Isolated per Complex)  
+// ------------------------------------------------------------------------  
+match /transactions/{transactionId} {  
+  allow get: if isSignedIn() && (resource == null || canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow list: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (getDocComplexId(resource.data) != null && isComplexManagerOrOwner(getDocComplexId(resource.data)))  
+  );  
+}  
+
+// ------------------------------------------------------------------------  
+// Booking Locks Collection (Atomic Mutual Exclusion per Court & Date)  
+// ------------------------------------------------------------------------  
+match /booking_locks/{lockId} {  
+  allow get: if isSignedIn() && (  
+    resource == null ||  
+    isSuperAdmin() ||  
+    canAccessDocComplex(resource.data)  
+  );  
+  allow list: if isSuperAdmin();  
+  allow create: if isSignedIn() && (canAccessDocComplex(request.resource.data) || isSuperAdmin());  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    (  
+      canAccessDocComplex(resource.data) &&  
+      canAccessDocComplex(request.resource.data) &&  
+      getDocComplexId(request.resource.data) == getDocComplexId(resource.data)  
+    )  
+  );  
+  allow delete: if isSignedIn() && (canAccessDocComplex(resource.data) || isSuperAdmin());  
+}  
+
+// ------------------------------------------------------------------------  
+// Support Tickets Collection (Isolated per Complex)  
+// ------------------------------------------------------------------------  
+match /support_tickets/{ticketId} {  
+  allow read: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    canAccessDocComplex(resource.data) ||  
+    (resource.data.createdByUid == request.auth.uid) ||  
+    (resource.data.admin_email == request.auth.token.email)  
+  );  
+  allow create: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    canAccessDocComplex(request.resource.data) ||  
+    !('complexId' in request.resource.data) ||  
+    request.resource.data.complexId == null ||  
+    request.resource.data.complexId == ''  
+  );  
+  allow update: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    canAccessDocComplex(resource.data) ||  
+    (resource.data.createdByUid == request.auth.uid)  
+  );  
+  allow delete: if isSuperAdmin();  
+}  
+
+// ------------------------------------------------------------------------  
+// Settings Collection (Global Configuration from ERP)  
+// ------------------------------------------------------------------------  
+match /settings/{docId} {  
+  allow read: if isSignedIn();  
+  allow write: if isSuperAdmin();  
+}  
+
+// ------------------------------------------------------------------------  
+// Payment Obligations Collection (Top-Level alias from ERP)  
+// ------------------------------------------------------------------------  
+match /payment_obligations/{obligationId} {  
+  allow read: if isSignedIn() && (  
+    isSuperAdmin() ||  
+    canAccessDocComplex(resource.data)  
+  );  
+  allow write: if isSuperAdmin();  
+}  
+
+// ------------------------------------------------------------------------  
+// ERP-Only Collections (Restricted Strictly to Super Admin)  
+// ------------------------------------------------------------------------  
+match /crm_users/{crmUserId} {  
+  allow read, write: if isSuperAdmin();  
+}  
+
+match /activities/{activityId} {  
+  allow read, write: if isSuperAdmin();  
+}  
+
+match /business_payments/{paymentId} {  
+  allow read, write: if isSuperAdmin();  
+}  
+
+match /jogo_crm/{clientId} {  
+  allow read, write: if isSuperAdmin();  
+}  
+
+match /funnel_analytics/{docId} {  
+  allow read, write: if isSuperAdmin();  
+}  
+
+match /payment_transactions/{txId} {  
+  allow read, write: if isSuperAdmin();  
+}
+
+}
+}

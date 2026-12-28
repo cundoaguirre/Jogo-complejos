@@ -22,6 +22,7 @@ interface EmailPasswordRegisterSectionProps {
   variant?: 'default' | 'onboardingStep3';
   copyContext?: 'onboarding' | 'invite';
   inlineExistingLoginOnGoToLogin?: boolean;
+  initialSubMode?: 'register' | 'existing_login' | 'forgot_password';
   onSubModeChange?: (subMode: 'register' | 'existing_login' | 'forgot_password') => void;
   onSyncDeclaredEmail?: (email: string) => void;
   onEditOwnerData: () => void;
@@ -55,6 +56,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
   variant = 'default',
   copyContext = 'onboarding',
   inlineExistingLoginOnGoToLogin = false,
+  initialSubMode = 'register',
   onSubModeChange,
   onEditOwnerData,
   onBeforeCreateAccount,
@@ -67,7 +69,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
   registerFn = registerWithEmailAndPassword,
   authDepsOverride,
 }) => {
-  const [subMode, setSubMode] = useState<SectionSubMode>('register');
+  const [subMode, setSubMode] = useState<SectionSubMode>(initialSubMode);
   const [email, setEmail] = useState(declaredEmail);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -163,6 +165,7 @@ export const EmailPasswordRegisterSection: React.FC<EmailPasswordRegisterSection
       <div className="w-full rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-4 sm:p-5 text-left">
         <PasswordResetForm
           initialEmail={email}
+          authDepsOverride={authDepsOverride}
           onBackToLogin={(resetEmail) => {
             setEmail(resetEmail);
             setSubMode('existing_login');

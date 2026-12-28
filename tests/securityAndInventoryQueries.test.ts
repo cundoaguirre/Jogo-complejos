@@ -495,8 +495,8 @@ test('CLIENTE INVITACIONES Y CONSULTAS DE INVENTARIO (EJECUCIÓN CONTRA MOCK FIR
 
     assert.match(
       mostradorSrc,
-      /if\s*\((?:!isOpen\s*\|\|\s*)?!targetId\s*\|\|\s*!selectedProduct\?\.id\)\s*\{\s*setProductMovements\(\[\]\);\s*return;\s*\}/,
-      'MostradorBottomSheet debe requerir targetId y selectedProduct?.id (y opcionalmente isOpen)'
+      /if\s*\(!isOpen\s*\|\|\s*!targetId\s*\|\|\s*!selectedProduct\?\.id\s*\|\|\s*!isHistoryExpanded\)\s*\{\s*setProductMovements\(\[\]\);\s*return;\s*\}/,
+      'MostradorBottomSheet debe requerir isOpen, targetId, selectedProduct?.id e isHistoryExpanded'
     );
 
     assert.match(
@@ -507,8 +507,8 @@ test('CLIENTE INVITACIONES Y CONSULTAS DE INVENTARIO (EJECUCIÓN CONTRA MOCK FIR
 
     assert.match(
       mostradorSrc,
-      /\},\s*\[(?:isOpen,\s*)?targetId,\s*selectedProduct\?\.id\]\);/,
-      'El efecto de movimientos debe depender de [targetId, selectedProduct?.id] (y opcionalmente isOpen)'
+      /\},\s*\[isOpen,\s*targetId,\s*selectedProduct\?\.id,\s*isHistoryExpanded\]\);/,
+      'El efecto de movimientos debe depender de [isOpen, targetId, selectedProduct?.id, isHistoryExpanded]'
     );
   });
 });
