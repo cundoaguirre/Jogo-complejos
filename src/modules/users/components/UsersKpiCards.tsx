@@ -37,7 +37,7 @@ export const UsersKpiCards: React.FC<UsersKpiCardsProps> = ({
             </div>
 
             <div className="mt-3.5 sm:mt-4 min-w-0">
-              <div className="text-[17px] sm:text-[18px] md:text-xl font-bold text-black dark:text-white leading-none tabular-nums tracking-[-0.02em] truncate">
+              <div className="text-[17px] sm:text-[18px] md:text-xl font-bold text-[#535353] dark:text-white leading-none tabular-nums tracking-[-0.02em] truncate">
                 {formatCountDisplay(card.value)}
               </div>
 

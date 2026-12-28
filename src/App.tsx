@@ -83,6 +83,7 @@ import {
   CreateMatchModal,
 } from './modules/agenda';
 import {
+  UsersMenuIcon,
   UsersModuleView,
   registerComplexClientWithValidation,
   validateUniquePhoneForClient,
@@ -4786,13 +4787,19 @@ export default function App() {
               onClick={() => setSidebarOpen(true)}
               className={cn(
                 "lg:hidden p-1 -ml-1 cursor-pointer transition-colors shrink-0",
-                (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile')
+                activeTab === 'users'
+                  ? "text-[#535353] dark:text-slate-100 hover:text-[#535353]/80"
+                  : (activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'profile')
                   ? "text-[#111827] dark:text-slate-100 hover:text-black"
                   : "text-white hover:text-white/80"
               )}
               aria-label="Abrir menú lateral"
             >
-              <Menu size={(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile') ? 24 : 32} strokeWidth={2.5} />
+              {activeTab === 'users' ? (
+                <UsersMenuIcon size={24} />
+              ) : (
+                <Menu size={(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'profile') ? 24 : 32} strokeWidth={2.5} />
+              )}
             </button>
             {(activeTab === 'finance' || activeTab === 'schedule' || activeTab === 'users' || activeTab === 'profile' || APP_BRANDING.isStaging) && (
               APP_BRANDING.isStaging ? (

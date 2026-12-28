@@ -1619,6 +1619,47 @@ test('12. Escenario 8: Validación visual de KPIs, selector de período, fila ú
   assert.match(filtersSrc, /label:\s*'21 a 50'/);
   assert.match(filtersSrc, /label:\s*'\+50'/);
   assert.match(filtersSrc, /label="Jugados"/);
+
+  // E: Valores numéricos de los 3 indicadores en #535353 (sin alterar títulos ni Dark Mode)
+  assert.match(
+    kpiCardsSrc,
+    /font-bold text-\[#535353\] dark:text-white leading-none tabular-nums tracking-\[-0\.02em\] truncate/
+  );
+  assert.doesNotMatch(kpiCardsSrc, /\btext-black\b/);
+
+  // F: Ícono de menú de Usuarios con exactamente dos líneas horizontales (superior más larga) y color #535353
+  const iconsSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/modules/users/components/UsersIcons.tsx'), 'utf8');
+  const menuIconMatch = iconsSrc.match(/export const UsersMenuIcon[\s\S]*?<\/svg>/);
+  assert.ok(menuIconMatch, 'UsersMenuIcon debe existir en UsersIcons.tsx');
+  const lineMatches = Array.from(menuIconMatch[0].matchAll(/<line\b([^>]*)\/>/g));
+  assert.equal(lineMatches.length, 2, 'UsersMenuIcon debe tener exactamente dos líneas');
+  const getLineCoords = (attrs: string) => ({
+    x1: Number(attrs.match(/x1="([^"]+)"/)?.[1]),
+    x2: Number(attrs.match(/x2="([^"]+)"/)?.[1]),
+    y1: Number(attrs.match(/y1="([^"]+)"/)?.[1]),
+    y2: Number(attrs.match(/y2="([^"]+)"/)?.[1]),
+  });
+  const topLine = getLineCoords(lineMatches[0][1]);
+  const bottomLine = getLineCoords(lineMatches[1][1]);
+  assert.equal(topLine.y1, topLine.y2, 'La primera línea debe ser horizontal');
+  assert.equal(bottomLine.y1, bottomLine.y2, 'La segunda línea debe ser horizontal');
+  assert.ok(bottomLine.y1 > topLine.y1, 'La segunda línea debe estar debajo de la primera');
+  assert.ok(
+    topLine.x2 - topLine.x1 > bottomLine.x2 - bottomLine.x1,
+    'La primera línea debe ser visiblemente más larga que la segunda'
+  );
+
+  // G: App.tsx usa UsersMenuIcon en #535353 únicamente para Usuarios y mantiene el comportamiento del menú
+  const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/App.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /activeTab === 'users'\s*\?\s*"text-\[#535353\] dark:text-slate-100/
+  );
+  assert.match(
+    appSrc,
+    /activeTab === 'users' \? \(\s*<UsersMenuIcon size=\{24\} \/>\s*\) : \(\s*<Menu\b/
+  );
+  assert.match(appSrc, /onClick=\{\(\) => setSidebarOpen\(true\)\}/);
 });
 
 test('13. Bootstrap concurrency, desacoplamiento de epoch, complejo 0 usuarios y self-healing por needsReconcile o total__all faltante', async () => {
