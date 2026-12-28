@@ -1797,7 +1797,6 @@ test('10. Defecto #2: Recuperación real de Paso 1 tras email-mismatch con initi
       })
     );
   });
-
   assert.ok(container.querySelector('[data-invite-state="email-mismatch"]'));
   await act(async () => {
     (container.querySelector('[data-invite-action="edit-profile"]') as HTMLButtonElement).click();
