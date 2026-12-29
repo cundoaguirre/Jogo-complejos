@@ -376,7 +376,13 @@ export function useInviteOnboardingController(params: UseInviteOnboardingParams)
     };
   }, [authDepsOverride, token]);
 
-  const effectiveUser = registeredPendingUser || user;
+  const effectiveUser =
+    user &&
+    (!registeredPendingUser ||
+      user.uid !== registeredPendingUser.uid ||
+      (user.emailVerified === true && registeredPendingUser.emailVerified !== true))
+      ? user
+      : registeredPendingUser || user;
 
   // Resolución explícita de identidad (bloquea al propietario y a sesiones con otro correo)
   const identityStatus = useMemo(
@@ -847,6 +853,49 @@ export function useInviteOnboardingController(params: UseInviteOnboardingParams)
       ? effectiveUser
       : null;
 
+  const canRetryClaim = Boolean(
+    claimError &&
+      !claimSuccess &&
+      !pendingSuccessResult &&
+      !isClaiming &&
+      !isSigningIn &&
+      !isStagingAwaitingAuth &&
+      !loadingValidation &&
+      validation?.valid &&
+      effectiveUser &&
+      effectiveUser.emailVerified === true &&
+      identityStatus === 'matched_verified' &&
+      (!isMemberInviteToken || step === 'auth')
+  );
+
+  const handleRetryClaim = useCallback(() => {
+    if (!effectiveUser || effectiveUser.emailVerified !== true) return;
+    if (identityStatus !== 'matched_verified') return;
+    if (isStagingAwaitingAuth || loadingValidation || !validation?.valid) return;
+    if (isMemberInviteToken && step !== 'auth') return;
+    if (claimSuccess || pendingSuccessResult || isClaiming || isSigningIn) return;
+    if (claimInFlightRef.current) return;
+    const sessionKey = `${effectiveUser.uid}::${token}`;
+    if (claimedForSessionKeyRef.current === sessionKey) return;
+
+    setClaimError(null);
+    void executeClaim(effectiveUser);
+  }, [
+    claimSuccess,
+    effectiveUser,
+    executeClaim,
+    identityStatus,
+    isClaiming,
+    isMemberInviteToken,
+    isSigningIn,
+    isStagingAwaitingAuth,
+    loadingValidation,
+    pendingSuccessResult,
+    step,
+    token,
+    validation?.valid,
+  ]);
+
   return {
     step,
     isMemberInviteToken,
@@ -865,6 +914,7 @@ export function useInviteOnboardingController(params: UseInviteOnboardingParams)
     claimError,
     claimSuccess,
     isClaiming,
+    canRetryClaim,
     pendingSuccessResult,
     accessResolutionTimeout,
     isSigningIn,
@@ -891,6 +941,7 @@ export function useInviteOnboardingController(params: UseInviteOnboardingParams)
     handleBackHome,
     handleHeaderBack,
     handleRetryAccess,
+    handleRetryClaim,
     setClaimError,
     setExistingAccountEmail,
     setAuthSubmissionState,
