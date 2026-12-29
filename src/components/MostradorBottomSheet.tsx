@@ -277,6 +277,17 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 
   // Product movements history
   const [productMovements, setProductMovements] = useState<InventoryMovement[]>([]);
+  const movementsSubscriptionGenRef = useRef(0);
+
+  // Historial de movimientos acordeón con persistencia
+  const [isHistoryExpanded, setIsHistoryExpanded] = useState<boolean>(() => {
+    try {
+      const val = localStorage.getItem('jogo_product_history_expanded');
+      return val !== null ? val === 'true' : true;
+    } catch {
+      return true;
+    }
+  });
 
   // Real-time subscriptions (shared consolidated channels)
   useEffect(() => {
@@ -331,19 +342,39 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
     setIsProductModalOpen(false);
   }, [targetId]);
 
-  // Subscribe to movements of currently viewed product within active complex while open
+  // Subscribe to movements of currently viewed product within active complex while open and history is expanded
   useEffect(() => {
-    if (!isOpen || !targetId || !selectedProduct?.id) {
+    const subscriptionId = ++movementsSubscriptionGenRef.current;
+
+    if (!isOpen || !targetId || !selectedProduct?.id || !isHistoryExpanded) {
       setProductMovements([]);
       return;
     }
 
+    setProductMovements([]);
+
+    const subscribedProductId = String(selectedProduct.id);
+    let isEffectActive = true;
+
     const unsubMovs = subscribeToProductMovements(targetId, selectedProduct.id, (movs) => {
+      if (
+        !isEffectActive ||
+        subscriptionId !== movementsSubscriptionGenRef.current ||
+        selectedProductIdRef.current !== subscribedProductId
+      ) {
+        return;
+      }
       setProductMovements(movs);
     });
 
-    return () => unsubMovs();
-  }, [isOpen, targetId, selectedProduct?.id]);
+    return () => {
+      isEffectActive = false;
+      if (subscriptionId === movementsSubscriptionGenRef.current) {
+        movementsSubscriptionGenRef.current += 1;
+      }
+      unsubMovs();
+    };
+  }, [isOpen, targetId, selectedProduct?.id, isHistoryExpanded]);
 
   // Reset tab and category context when opened
   useEffect(() => {
@@ -858,16 +889,6 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
     setIsRenameCategoryModalOpen(false);
     showToast('Categoría actualizada');
   };
-
-  // Historial de movimientos acordeón con persistencia
-  const [isHistoryExpanded, setIsHistoryExpanded] = useState<boolean>(() => {
-    try {
-      const val = localStorage.getItem('jogo_product_history_expanded');
-      return val !== null ? val === 'true' : true;
-    } catch {
-      return true;
-    }
-  });
 
   const handleToggleHistory = () => {
     setIsHistoryExpanded(prev => {
