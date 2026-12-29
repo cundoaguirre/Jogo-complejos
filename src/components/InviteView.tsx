@@ -186,6 +186,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
                 c.handleSignedInExistingUser(verifiedUser);
               }}
               onLogoutPendingVerification={() => c.handleSwitchAccount({ clearProfile: false })}
+              onRetryClaim={c.canRetryClaim ? c.handleRetryClaim : undefined}
             />
           )}
         </main>
