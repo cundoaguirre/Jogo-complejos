@@ -70,6 +70,7 @@ interface FinalizeRegistrationStepProps {
   onCheckVerification: () => Promise<FirebaseUser | null>;
   onVerifiedUser: (user: FirebaseUser) => void;
   onLogoutPendingVerification: () => Promise<void>;
+  onRetryClaim?: () => void;
 }
 
 export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> = ({
@@ -103,6 +104,7 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
   onCheckVerification,
   onVerifiedUser,
   onLogoutPendingVerification,
+  onRetryClaim,
 }) => {
   const [authSubMode, setAuthSubMode] = useState<'register' | 'existing_login' | 'forgot_password'>('register');
   const [legalModal, setLegalModal] = useState<'terms' | 'privacy' | null>(null);
@@ -140,19 +142,33 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
       {displayedError && (
         <div
           role="alert"
-          className="mt-4 p-3 rounded-[10px] bg-red-50 border border-red-200 text-[12px] text-red-700 font-medium text-left space-y-1.5"
+          className="mt-4 p-3 rounded-[10px] bg-red-50 border border-red-200 text-[12px] text-red-700 font-medium text-left space-y-2"
         >
           <div className="flex items-start gap-2">
             <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
             <span>{displayedError}</span>
           </div>
-          <button
-            type="button"
-            onClick={onEditOwnerData}
-            className="text-[12px] font-bold text-red-700 underline cursor-pointer"
-          >
-            Editar mis datos
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            {onRetryClaim && (
+              <button
+                type="button"
+                data-invite-action="retry-claim"
+                disabled={isSubmitting}
+                onClick={onRetryClaim}
+                style={{ backgroundColor: '#019F3A' }}
+                className="px-3 h-[34px] rounded-[7px] bg-[#019F3A] hover:bg-[#018A33] text-white text-[12px] font-bold cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
+              >
+                Reintentar vinculación
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onEditOwnerData}
+              className="text-[12px] font-bold text-red-700 underline cursor-pointer"
+            >
+              Editar mis datos
+            </button>
+          </div>
         </div>
       )}
 
@@ -236,6 +252,7 @@ export const FinalizeRegistrationStep: React.FC<FinalizeRegistrationStepProps> =
               variant="onboardingStep3"
               copyContext={copyContext}
               inlineExistingLoginOnGoToLogin={inlineExistingLoginOnGoToLogin}
+              initialSubMode={authSubMode}
               declaredEmail={declaredEmail}
               ownerName={ownerName}
               disabled={isGoogleDisabled}
