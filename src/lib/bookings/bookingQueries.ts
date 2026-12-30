@@ -60,6 +60,7 @@ import {
   type FetchBookingsPageParams,
   type FetchBookingsPageResult,
   type PrefetchAgendaRecentWindowParams,
+  type PrefetchAgendaRecentWindowResult,
   type SubscribeToBookingsInDateRangeCallback,
   type SubscribeToBookingsInDateRangeOptions,
 } from './bookingQueryTypes';
@@ -1192,12 +1193,7 @@ export function getCachedAgendaSectionQuery(params: {
  */
 export async function prefetchAgendaRecentWindow(
   params: PrefetchAgendaRecentWindowParams
-): Promise<{
-  covered: boolean;
-  rawDocs: BookingRawRecord[];
-  fromCache: boolean;
-  docsRead: number;
-}> {
+): Promise<PrefetchAgendaRecentWindowResult> {
   const cleanComplexId = assertValidComplexId(params?.complexId, 'fetch_range');
   const todayYmd = String(params?.todayYmd || '').trim();
   if (!isValidYmd(todayYmd)) {
@@ -1614,18 +1610,22 @@ export async function fetchAgendaSectionPage(
           return true;
         };
 
-        // Paso 1 para secciones activas: intentar reutilizar ventana reciente [hoy-1, hoy+1] si ya está cubierta
+        // Paso 1 para secciones activas: reutilizar la ventana reciente [hoy-1, hoy+1]
+        // si ya fue precargada; si no, realizar la precarga habitual.
         if (!validCursor && !exhausted) {
           if (section === 'en_juego') {
-            const recentWin = await prefetchAgendaRecentWindow({
-              complexId: cleanComplexId,
-              todayYmd,
-              schedule,
-              forceRefresh: params?.forceRefresh,
-              freshnessTtlMs: params?.freshnessTtlMs,
-              signal: ctx.signal,
-              adapter,
-            });
+            const recentWin =
+              params?.prefetchedRecentWindow ??
+              (await prefetchAgendaRecentWindow({
+                complexId: cleanComplexId,
+                todayYmd,
+                schedule,
+                forceRefresh: params?.forceRefresh,
+                freshnessTtlMs: params?.freshnessTtlMs,
+                signal: ctx.signal,
+                adapter,
+              }));
+
             totalRawDocCount += recentWin.docsRead;
             if (recentWin.covered) {
               const matchedRecent: BookingRawRecord[] = [];
