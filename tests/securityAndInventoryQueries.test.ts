@@ -411,24 +411,30 @@ test('CLIENTE INVITACIONES Y CONSULTAS DE INVENTARIO (EJECUCIÓN CONTRA MOCK FIR
     const firestoreMocks = {
       collection: (_db: any, name: string) => ({ name }),
       doc: (_db: any, ...segs: string[]) => ({ path: segs.join('/'), id: segs[segs.length - 1] }),
-      where: (field: string, op: string, value: any) => ({ field, op, value }),
-      query: (col: { name: string }, ...wheres: any[]) => {
-        const q = { collection: col.name, wheres };
+      where: (field: string, op: string, value: any) => ({ kind: 'where', field, op, value }),
+      query: (col: { name: string }, ...constraints: any[]) => {
+        const wheres = constraints
+          .filter((c) => c && c.kind === 'where')
+          .map(({ field, op, value }) => ({ field, op, value }));
+        const extras = constraints.filter((c) => c && c.kind !== 'where');
+        const q = { collection: col.name, wheres, extras };
         capturedQueries.push(q);
         return q;
       },
-      onSnapshot: (q: { collection: string; wheres: Array<{ field: string; op: string; value: any }> }, onNext: (snap: any) => void) => {
+      onSnapshot: (q: { collection: string; wheres: Array<{ field: string; op: string; value: any }>; extras?: any[] }, onNext: (snap: any) => void) => {
         const matching = mockInventoryDocs.filter((d) => {
           const data = d.data();
           return q.wheres.every((w) => w.op === '==' && (data as any)[w.field] === w.value);
         });
         onNext({
+          docs: matching,
           forEach: (cb: (d: any) => void) => matching.forEach(cb),
         });
         return () => {};
       },
-      orderBy: () => ({}),
-      limit: () => ({}),
+      orderBy: (field: string, dir: string) => ({ kind: 'orderBy', field, dir }),
+      limit: (n: number) => ({ kind: 'limit', value: n }),
+      startAfter: (cursor: any) => ({ kind: 'startAfter', cursor }),
       getDoc: async () => ({ exists: () => false, data: () => undefined }),
       getDocs: async () => ({ empty: true, docs: [] }),
       setDoc: async () => {},
@@ -495,13 +501,13 @@ test('CLIENTE INVITACIONES Y CONSULTAS DE INVENTARIO (EJECUCIÓN CONTRA MOCK FIR
 
     assert.match(
       mostradorSrc,
-      /if\s*\(!isOpen\s*\|\|\s*!targetId\s*\|\|\s*!selectedProduct\?\.id\s*\|\|\s*!isHistoryExpanded\)\s*\{\s*setProductMovements\(\[\]\);\s*return;\s*\}/,
+      /if\s*\(!isOpen\s*\|\|\s*!targetId\s*\|\|\s*!selectedProduct\?\.id\s*\|\|\s*!isHistoryExpanded\)\s*\{[\s\S]*?setProductMovements\(\[\]\);[\s\S]*?return;\s*\}/,
       'MostradorBottomSheet debe requerir isOpen, targetId, selectedProduct?.id e isHistoryExpanded'
     );
 
     assert.match(
       mostradorSrc,
-      /subscribeToProductMovements\(targetId,\s*selectedProduct\.id,/,
+      /subscribeToProductMovements\(\s*targetId,\s*selectedProduct\.id,/,
       'MostradorBottomSheet debe pasar targetId a subscribeToProductMovements'
     );
 

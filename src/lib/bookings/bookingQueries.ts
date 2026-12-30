@@ -1243,7 +1243,7 @@ export async function prefetchAgendaRecentWindow(
     scope: adapter,
     key: dedupeKey,
     signal: params?.signal,
-    forceNew: Boolean(params?.forceRefresh),
+    forceNew: false,
     abortMessage: 'Precarga de ventana reciente de Agenda cancelada.',
     task: async (ctx) => {
       if (!params?.forceRefresh) {
@@ -1586,37 +1586,7 @@ export async function fetchAgendaSectionPage(
           }
         };
 
-        const scopedPrefetch =
-          params?.prefetchedRecentWindow &&
-          params.prefetchedRecentWindow.complexId === cleanComplexId &&
-          params.prefetchedRecentWindow.todayYmd === todayYmd &&
-          Array.isArray(params.prefetchedRecentWindow.rawDocs)
-            ? params.prefetchedRecentWindow
-            : undefined;
-
-        const collectMatchingRecentRecords = (rawDocs: BookingRawRecord[]): BookingRawRecord[] => {
-          const matchedRecent: BookingRawRecord[] = [];
-          for (const raw of rawDocs) {
-            if (!raw || typeof raw !== 'object') continue;
-            if (String(raw.complexId ?? '').trim() !== cleanComplexId) continue;
-            const canonicalDate = extractCanonicalBookingDate(raw);
-            if (!canonicalDate) continue;
-            const id = String(raw.id ?? '').trim();
-            if (!id || seenIds.has(id)) continue;
-            const { section: classified } = classifyRawBookingToAgendaSection(raw, schedule, nowMs);
-            if (classified !== section) continue;
-            seenIds.add(id);
-            matchedRecent.push(raw);
-          }
-          return matchedRecent;
-        };
-
         const consumeRecentWindowFromCache = (): boolean => {
-          if (scopedPrefetch) {
-            if (!scopedPrefetch.covered) return false;
-            pushMatchedBatchSorted(collectMatchingRecentRecords(scopedPrefetch.rawDocs));
-            return true;
-          }
           if (params?.forceRefresh) return false;
           const cachedRecent = getCachedRawBookingsCoveringRange(
             cleanComplexId,
@@ -1629,29 +1599,49 @@ export async function fetchAgendaSectionPage(
           );
           if (!cachedRecent.coverage.isComplete) return false;
 
-          pushMatchedBatchSorted(collectMatchingRecentRecords(cachedRecent.rawRecords));
+          const matchedRecent: BookingRawRecord[] = [];
+          for (const raw of cachedRecent.rawRecords) {
+            if (!raw || typeof raw !== 'object') continue;
+            if (String(raw.complexId ?? '').trim() !== cleanComplexId) continue;
+            const id = String(raw.id ?? '').trim();
+            if (!id || seenIds.has(id)) continue;
+            const { section: classified } = classifyRawBookingToAgendaSection(raw, schedule, nowMs);
+            if (classified !== section) continue;
+            seenIds.add(id);
+            matchedRecent.push(raw);
+          }
+          pushMatchedBatchSorted(matchedRecent);
           return true;
         };
 
         // Paso 1 para secciones activas: intentar reutilizar ventana reciente [hoy-1, hoy+1] si ya está cubierta
         if (!validCursor && !exhausted) {
           if (section === 'en_juego') {
-            const recentWin = scopedPrefetch
-              ? scopedPrefetch
-              : await prefetchAgendaRecentWindow({
-                  complexId: cleanComplexId,
-                  todayYmd,
-                  schedule,
-                  forceRefresh: params?.forceRefresh,
-                  freshnessTtlMs: params?.freshnessTtlMs,
-                  signal: ctx.signal,
-                  adapter,
-                });
-            if (!scopedPrefetch) {
-              totalRawDocCount += recentWin.docsRead;
-            }
+            const recentWin = await prefetchAgendaRecentWindow({
+              complexId: cleanComplexId,
+              todayYmd,
+              schedule,
+              forceRefresh: params?.forceRefresh,
+              freshnessTtlMs: params?.freshnessTtlMs,
+              signal: ctx.signal,
+              adapter,
+            });
+            totalRawDocCount += recentWin.docsRead;
             if (recentWin.covered) {
-              pushMatchedBatchSorted(collectMatchingRecentRecords(recentWin.rawDocs));
+              const matchedRecent: BookingRawRecord[] = [];
+              for (const raw of recentWin.rawDocs) {
+                const id = String(raw?.id ?? '').trim();
+                if (!id || seenIds.has(id)) continue;
+                const { section: classified } = classifyRawBookingToAgendaSection(
+                  raw,
+                  schedule,
+                  nowMs
+                );
+                if (classified !== 'en_juego') continue;
+                seenIds.add(id);
+                matchedRecent.push(raw);
+              }
+              pushMatchedBatchSorted(matchedRecent);
               exhausted = true;
             }
           } else if (section === 'proximos') {

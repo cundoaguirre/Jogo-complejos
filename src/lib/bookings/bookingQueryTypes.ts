@@ -227,15 +227,6 @@ export interface PrefetchAgendaRecentWindowParams {
   adapter?: BookingQueryAdapter;
 }
 
-export interface AgendaRecentWindowPrefetchResult {
-  complexId: string;
-  todayYmd: string;
-  covered: boolean;
-  rawDocs: BookingRawRecord[];
-  fromCache: boolean;
-  docsRead: number;
-}
-
 export interface FetchAgendaSectionPageParams {
   complexId: string;
   section: AgendaSectionKey;
@@ -249,7 +240,6 @@ export interface FetchAgendaSectionPageParams {
   useCache?: boolean;
   forceRefresh?: boolean;
   freshnessTtlMs?: number;
-  prefetchedRecentWindow?: AgendaRecentWindowPrefetchResult;
   signal?: AbortSignal;
   adapter?: BookingQueryAdapter;
 }

@@ -46,6 +46,9 @@ import {
   saveProductInFirestore, 
   deleteProductInFirestore,
   subscribeToProductMovements,
+  fetchProductMovementsPage,
+  mergeProductMovements,
+  collectEvictedLiveTail,
   adjustProductStockInFirestore,
   subscribeToExpenseCategories,
   saveExpenseCategoryInFirestore,
@@ -275,9 +278,19 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
   const [adjustReason, setAdjustReason] = useState<string>('');
   const [isSavingStock, setIsSavingStock] = useState(false);
 
-  // Product movements history
+  // Product movements history (live recent window + on-demand older pages)
   const [productMovements, setProductMovements] = useState<InventoryMovement[]>([]);
+  const [hasMoreMovements, setHasMoreMovements] = useState<boolean>(false);
+  const [isLoadingMoreMovements, setIsLoadingMoreMovements] = useState<boolean>(false);
+  const [movementsLoadMoreError, setMovementsLoadMoreError] = useState<string | null>(null);
   const movementsSubscriptionGenRef = useRef(0);
+  const liveMovementsRef = useRef<InventoryMovement[]>([]);
+  const olderMovementsRef = useRef<InventoryMovement[]>([]);
+  const movementsCursorRef = useRef<any | null>(null);
+  const isLoadingMoreMovementsRef = useRef(false);
+  const productDetailScrollRef = useRef<HTMLDivElement | null>(null);
+  const movementsSentinelRef = useRef<HTMLDivElement | null>(null);
+  const handleLoadMoreMovementsRef = useRef<() => Promise<void>>(async () => {});
 
   // Historial de movimientos acordeón con persistencia
   const [isHistoryExpanded, setIsHistoryExpanded] = useState<boolean>(() => {
@@ -348,24 +361,82 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
 
     if (!isOpen || !targetId || !selectedProduct?.id || !isHistoryExpanded) {
       setProductMovements([]);
+      liveMovementsRef.current = [];
+      olderMovementsRef.current = [];
+      movementsCursorRef.current = null;
+      isLoadingMoreMovementsRef.current = false;
+      setHasMoreMovements(false);
+      setIsLoadingMoreMovements(false);
+      setMovementsLoadMoreError(null);
       return;
     }
 
     setProductMovements([]);
+    liveMovementsRef.current = [];
+    olderMovementsRef.current = [];
+    movementsCursorRef.current = null;
+    isLoadingMoreMovementsRef.current = false;
+    setHasMoreMovements(false);
+    setIsLoadingMoreMovements(false);
+    setMovementsLoadMoreError(null);
 
     const subscribedProductId = String(selectedProduct.id);
     let isEffectActive = true;
 
-    const unsubMovs = subscribeToProductMovements(targetId, selectedProduct.id, (movs) => {
-      if (
-        !isEffectActive ||
-        subscriptionId !== movementsSubscriptionGenRef.current ||
-        selectedProductIdRef.current !== subscribedProductId
-      ) {
-        return;
+    const unsubMovs = subscribeToProductMovements(
+      targetId,
+      selectedProduct.id,
+      (movs) => {
+        if (
+          !isEffectActive ||
+          subscriptionId !== movementsSubscriptionGenRef.current ||
+          selectedProductIdRef.current !== subscribedProductId
+        ) {
+          return;
+        }
+        if (olderMovementsRef.current.length > 0 || isLoadingMoreMovementsRef.current) {
+          const evictedTail = collectEvictedLiveTail({
+            complexId: targetId,
+            previousLive: liveMovementsRef.current,
+            nextLive: movs,
+          });
+          if (evictedTail.length > 0) {
+            olderMovementsRef.current = mergeProductMovements({
+              complexId: targetId,
+              productId: subscribedProductId,
+              liveMovements: evictedTail,
+              olderMovements: olderMovementsRef.current,
+            });
+          }
+        }
+        liveMovementsRef.current = movs;
+        setProductMovements(
+          mergeProductMovements({
+            complexId: targetId,
+            productId: subscribedProductId,
+            liveMovements: movs,
+            olderMovements: olderMovementsRef.current,
+          })
+        );
+      },
+      {
+        onMeta: (meta) => {
+          if (
+            !isEffectActive ||
+            subscriptionId !== movementsSubscriptionGenRef.current ||
+            selectedProductIdRef.current !== subscribedProductId
+          ) {
+            return;
+          }
+          // Solo el listener inicial define cursor/hasMore si aún no se cargaron páginas anteriores
+          // ni hay una solicitud paginada en vuelo, evitando sobrescribir el cursor.
+          if (olderMovementsRef.current.length === 0 && !isLoadingMoreMovementsRef.current) {
+            movementsCursorRef.current = meta.lastCursor;
+            setHasMoreMovements(meta.hasMore);
+          }
+        },
       }
-      setProductMovements(movs);
-    });
+    );
 
     return () => {
       isEffectActive = false;
@@ -375,6 +446,118 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
       unsubMovs();
     };
   }, [isOpen, targetId, selectedProduct?.id, isHistoryExpanded]);
+
+  const handleLoadMoreMovements = async () => {
+    if (
+      !isOpen ||
+      !targetId ||
+      !selectedProduct?.id ||
+      !isHistoryExpanded ||
+      isLoadingMoreMovementsRef.current ||
+      isLoadingMoreMovements ||
+      !hasMoreMovements ||
+      !movementsCursorRef.current
+    ) {
+      return;
+    }
+
+    const requestGen = movementsSubscriptionGenRef.current;
+    const requestComplexId = targetId;
+    const requestProductId = String(selectedProduct.id);
+    const requestCursor = movementsCursorRef.current;
+
+    isLoadingMoreMovementsRef.current = true;
+    setIsLoadingMoreMovements(true);
+    setMovementsLoadMoreError(null);
+
+    try {
+      const page = await fetchProductMovementsPage({
+        complexId: requestComplexId,
+        productId: requestProductId,
+        cursor: requestCursor,
+      });
+
+      if (
+        requestGen !== movementsSubscriptionGenRef.current ||
+        selectedProductIdRef.current !== requestProductId ||
+        requestComplexId !== targetId
+      ) {
+        return;
+      }
+
+      const mergedOlder = mergeProductMovements({
+        complexId: requestComplexId,
+        productId: requestProductId,
+        liveMovements: page.movements,
+        olderMovements: olderMovementsRef.current,
+      });
+      olderMovementsRef.current = mergedOlder;
+      movementsCursorRef.current = page.lastCursor ?? movementsCursorRef.current;
+      setHasMoreMovements(page.hasMore);
+      setProductMovements(
+        mergeProductMovements({
+          complexId: requestComplexId,
+          productId: requestProductId,
+          liveMovements: liveMovementsRef.current,
+          olderMovements: mergedOlder,
+        })
+      );
+    } catch (err) {
+      if (requestGen !== movementsSubscriptionGenRef.current) return;
+      console.warn('[Inventory] Error cargando movimientos anteriores:', err);
+      setMovementsLoadMoreError('No se pudieron cargar movimientos anteriores.');
+    } finally {
+      if (requestGen === movementsSubscriptionGenRef.current) {
+        isLoadingMoreMovementsRef.current = false;
+        setIsLoadingMoreMovements(false);
+      }
+    }
+  };
+  handleLoadMoreMovementsRef.current = handleLoadMoreMovements;
+
+  // Scroll infinito para cargar páginas anteriores al acercarse al final del historial
+  useEffect(() => {
+    if (
+      !isOpen ||
+      !targetId ||
+      !selectedProduct?.id ||
+      !isHistoryExpanded ||
+      !hasMoreMovements ||
+      movementsLoadMoreError ||
+      isLoadingMoreMovements ||
+      typeof IntersectionObserver === 'undefined'
+    ) {
+      return;
+    }
+
+    const sentinelEl = movementsSentinelRef.current;
+    if (!sentinelEl) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void handleLoadMoreMovementsRef.current();
+        }
+      },
+      {
+        root: productDetailScrollRef.current,
+        rootMargin: '0px 0px 240px 0px',
+        threshold: 0,
+      }
+    );
+
+    observer.observe(sentinelEl);
+    return () => observer.disconnect();
+  }, [
+    isOpen,
+    targetId,
+    selectedProduct?.id,
+    isHistoryExpanded,
+    hasMoreMovements,
+    movementsLoadMoreError,
+    isLoadingMoreMovements,
+    productMovements.length,
+  ]);
 
   // Reset tab and category context when opened
   useEffect(() => {
@@ -2434,7 +2617,7 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                 </div>
 
                 {/* Body: Desplazable internamente */}
-                <div className="p-5 overflow-y-auto space-y-5 pb-20">
+                <div ref={productDetailScrollRef} className="p-5 overflow-y-auto space-y-5 pb-20">
                   {/* Dos tarjetas superiores centradas: unidades (stock) y Precio de venta */}
                   <div className="grid grid-cols-2 gap-3">
                     <div
@@ -2666,6 +2849,32 @@ export const MostradorBottomSheet: React.FC<MostradorBottomSheetProps> = ({
                                 </div>
                               );
                             })}
+                            {movementsLoadMoreError && (
+                              <div className="pt-2.5 flex items-center justify-center gap-2 text-[11px] text-rose-500">
+                                <span>{movementsLoadMoreError}</span>
+                                <button
+                                  type="button"
+                                  onClick={handleLoadMoreMovements}
+                                  disabled={isLoadingMoreMovements}
+                                  className="underline font-semibold hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer disabled:opacity-50"
+                                >
+                                  Reintentar
+                                </button>
+                              </div>
+                            )}
+                            {isLoadingMoreMovements && (
+                              <div className="pt-3 flex items-center justify-center gap-1.5 text-[11px] text-slate-400 dark:text-slate-500">
+                                <RefreshCw size={12} className="animate-spin" />
+                                <span>Cargando movimientos anteriores...</span>
+                              </div>
+                            )}
+                            {hasMoreMovements && !movementsLoadMoreError && (
+                              <div
+                                ref={movementsSentinelRef}
+                                aria-hidden="true"
+                                className="h-4 w-full"
+                              />
+                            )}
                           </div>
                         )}
                       </div>

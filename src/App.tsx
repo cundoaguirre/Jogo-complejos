@@ -22,6 +22,8 @@ import { AccessDeniedView } from './components/AccessDeniedView';
 import { InviteView } from './components/InviteView';
 import { WelcomeCelebrationModal } from './components/WelcomeCelebrationModal';
 import { OnboardingWelcomeExperience } from './components/onboarding/OnboardingWelcomeExperience';
+import { DailyEntryOverlay } from './components/entry/DailyEntryOverlay';
+import { useDailyEntryController } from './components/entry/useDailyEntryController';
 import { isOnboardingDashboardReady } from './lib/memberInviteIdentity';
 import { BillingNoticeModal } from './components/BillingNoticeModal';
 import { PayBalanceModal } from './components/PayBalanceModal';
@@ -3402,6 +3404,7 @@ export default function App() {
   const { 
     user, 
     loading,
+    isGoogleAuthPending,
     isAdmin, 
     environmentAccessStatus,
     isEnvironmentAdmin,
@@ -3665,6 +3668,24 @@ export default function App() {
       hasPendingOnboardingSubmission,
     ]
   );
+
+  const isAuthActionView =
+    authActionRoute.kind === 'reset_password' ||
+    authActionRoute.kind === 'invalid_reset_request' ||
+    authActionRoute.kind === 'verify_email';
+
+  const dailyEntryBypass =
+    isAuthActionView ||
+    Boolean(inviteToken) ||
+    Boolean(user && onboardingWelcome) ||
+    Boolean(isOnboardingRoute) ||
+    (!loading && postAuthEntryDestination === 'onboarding');
+
+  const dailyEntry = useDailyEntryController({
+    isAuthenticated: Boolean(user),
+    isLoadingData: loading,
+    bypass: dailyEntryBypass,
+  });
 
   useEffect(() => {
     if (!user) return;
@@ -4383,37 +4404,45 @@ export default function App() {
     }
   };
 
-  // 0. Enlaces de acción de Firebase Auth (recuperación de contraseña / verificación de correo)
-  if (
-    authActionRoute.kind === 'reset_password' ||
-    authActionRoute.kind === 'invalid_reset_request'
-  ) {
-    return (
-      <PasswordResetConfirmView
-        oobCode={authActionRoute.oobCode}
-        initialInvalid={authActionRoute.kind === 'invalid_reset_request'}
-        onGoToLogin={handleExitPasswordResetToLogin}
-      />
-    );
-  }
+  const renderMainView = () => {
+    // 0. Enlaces de acción de Firebase Auth (recuperación de contraseña / verificación de correo)
+    if (
+      authActionRoute.kind === 'reset_password' ||
+      authActionRoute.kind === 'invalid_reset_request'
+    ) {
+      return (
+        <PasswordResetConfirmView
+          oobCode={authActionRoute.oobCode}
+          initialInvalid={authActionRoute.kind === 'invalid_reset_request'}
+          onGoToLogin={handleExitPasswordResetToLogin}
+        />
+      );
+    }
 
-  if (authActionRoute.kind === 'verify_email') {
-    return (
-      <EmailVerificationActionView
-        oobCode={authActionRoute.oobCode}
-        onContinue={handleContinueAfterEmailVerification}
-      />
-    );
-  }
+    if (authActionRoute.kind === 'verify_email') {
+      return (
+        <EmailVerificationActionView
+          oobCode={authActionRoute.oobCode}
+          onContinue={handleContinueAfterEmailVerification}
+        />
+      );
+    }
 
-  // 1. Pantalla de carga mientras se verifica el estado de autenticación de Firebase
-  if (loading && !(isOnboardingRoute && !user)) {
-    return (
-      <div className="fixed inset-0 z-[100] w-full h-[100dvh] bg-[#129D44] flex items-center justify-center select-none">
-        <div className="w-8 h-8 border-3 border-white/25 border-t-white rounded-full animate-spin" />
-      </div>
-    );
-  }
+    // 1. Experiencia de entrada diaria / carga mientras se verifica la sesión y los datos reales
+    if (dailyEntry.isBlockingAuthBootstrap) {
+      return null;
+    }
+
+    if (loading && !(isOnboardingRoute && !user)) {
+      if (dailyEntryBypass) {
+        return (
+          <div className="fixed inset-0 z-[100] w-full h-[100dvh] bg-[#129D44] flex items-center justify-center select-none">
+            <div className="w-8 h-8 border-3 border-white/25 border-t-white rounded-full animate-spin" />
+          </div>
+        );
+      }
+      return null;
+    }
 
   const effectivePendingInviteToken = inviteToken || getPendingInviteToken();
   const effectivePendingInviteDraft = effectivePendingInviteToken
@@ -4588,7 +4617,7 @@ export default function App() {
           user={user}
           environment={FIREBASE_ENVIRONMENT}
           environmentAccessStatus={environmentAccessStatus}
-          authLoading={loading}
+          authLoading={loading || isGoogleAuthPending}
           authError={authError}
           authErrorCode={authErrorCode}
           lastGoogleSignInIsNewUser={lastGoogleSignInIsNewUser}
@@ -5367,5 +5396,24 @@ export default function App() {
       <BottomNav active={activeTab} onNavigate={handleNavigate} isBlocked={isSidebarOpen} />
     </div>
   </POSCartProvider>
+  );
+  };
+
+  return (
+    <>
+      {renderMainView()}
+      <DailyEntryOverlay
+        active={dailyEntry.active}
+        bypass={dailyEntry.bypass}
+        skipWelcomeSequence={dailyEntry.skipWelcomeSequence}
+        showLoadingImage={dailyEntry.showLoadingImage}
+        holdBeforeDecision={dailyEntry.holdBeforeDecision}
+        isDashboardReady={dailyEntry.isDashboardReady}
+        mode={dailyEntry.mode}
+        onLogoSequenceComplete={dailyEntry.onLogoSequenceComplete}
+        onSequenceComplete={dailyEntry.onSequenceComplete}
+        onPhaseChange={dailyEntry.onTransitionPhaseChange}
+      />
+    </>
   );
 }

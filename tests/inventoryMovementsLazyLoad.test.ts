@@ -114,12 +114,33 @@ function createMostradorMovementsEffectHarness(
 
   const movementsSubscriptionGenRef = { current: 0 };
   const selectedProductIdRef: { current: string | null } = { current: null };
+  const liveMovementsRef: { current: any[] } = { current: [] };
+  const olderMovementsRef: { current: any[] } = { current: [] };
+  const movementsCursorRef: { current: any | null } = { current: null };
+  const isLoadingMoreMovementsRef: { current: boolean } = { current: false };
   let productMovements: any[] = [];
   let prevDeps: any[] | null = null;
   let cleanup: (() => void) | void;
 
   const setProductMovements = (next: any[]) => {
     productMovements = next;
+  };
+  const setHasMoreMovements = (_next: boolean) => {};
+  const setIsLoadingMoreMovements = (_next: boolean) => {};
+  const setMovementsLoadMoreError = (_next: string | null) => {};
+  const mergeProductMovements = ({
+    liveMovements,
+    olderMovements,
+  }: {
+    complexId: string;
+    productId: string;
+    liveMovements: any[];
+    olderMovements: any[];
+  }) => {
+    const byId = new Map<string, any>();
+    for (const m of olderMovements) byId.set(String(m.id), m);
+    for (const m of liveMovements) byId.set(String(m.id), m);
+    return Array.from(byId.values());
   };
 
   const runEffect = vm.runInThisContext(
@@ -129,7 +150,16 @@ function createMostradorMovementsEffectHarness(
         useEffect,
         movementsSubscriptionGenRef,
         selectedProductIdRef,
+        liveMovementsRef,
+        olderMovementsRef,
+        movementsCursorRef,
+        isLoadingMoreMovementsRef,
         setProductMovements,
+        setHasMoreMovements,
+        setIsLoadingMoreMovements,
+        setMovementsLoadMoreError,
+        mergeProductMovements,
+        collectEvictedLiveTail,
         subscribeToProductMovements,
       } = depsHooks;
       ${transpiled.outputText}
@@ -162,7 +192,16 @@ function createMostradorMovementsEffectHarness(
       useEffect,
       movementsSubscriptionGenRef,
       selectedProductIdRef,
+      liveMovementsRef,
+      olderMovementsRef,
+      movementsCursorRef,
+      isLoadingMoreMovementsRef,
       setProductMovements,
+      setHasMoreMovements,
+      setIsLoadingMoreMovements,
+      setMovementsLoadMoreError,
+      mergeProductMovements,
+      collectEvictedLiveTail: () => [],
       subscribeToProductMovements,
     });
   };
@@ -424,7 +463,7 @@ test('Intervención 4A — Carga diferida de inventory_movements', async (t) => 
     assert.deepEqual(harness.getMovements(), []);
   });
 
-  await t.test('8. Query y orden temporal de subscribeToProductMovements permanecen idénticos (sin limit/orderBy/startAfter)', () => {
+  await t.test('8. Query de subscribeToProductMovements aplica orderBy(createdAt desc) + limit(20) y conserva orden temporal descendente', () => {
     const docs = [
       { id: 'm_old', data: () => ({ complexId: 'comp_1', productId: 'prod_1', quantity: 2, type: 'restock', createdAt: '2026-10-01T09:00:00Z' }) },
       { id: 'm_new', data: () => ({ complexId: 'comp_1', productId: 'prod_1', quantity: -1, type: 'sale', createdAt: '2026-10-03T15:30:00Z' }) },
@@ -439,7 +478,7 @@ test('Intervención 4A — Carga diferida de inventory_movements', async (t) => 
           const data = d.data();
           return q.wheres.every((w: any) => w.op === '==' && (data as any)[w.field] === w.value);
         });
-        onNext({ forEach: (cb: any) => filtered.forEach(cb) });
+        onNext({ docs: filtered, forEach: (cb: any) => filtered.forEach(cb) });
         return () => {};
       }
     );
@@ -456,7 +495,10 @@ test('Intervención 4A — Carga diferida de inventory_movements', async (t) => 
       { field: 'complexId', op: '==', value: 'comp_1' },
       { field: 'productId', op: '==', value: 'prod_1' },
     ]);
-    assert.deepEqual(capturedQueries[0].extras, []);
+    assert.deepEqual(capturedQueries[0].extras, [
+      { kind: 'orderBy', args: ['createdAt', 'desc'] },
+      { kind: 'limit', args: [20] },
+    ]);
     assert.deepEqual(
       received.map((m) => m.id),
       ['m_new', 'm_mid', 'm_old']

@@ -96,11 +96,12 @@ export function useWeeklyBilling({
   );
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<BookingQueryError | null>(null);
-  const [reloadNonce, setReloadNonce] = useState<number>(0);
+  const [reloadNonce, setReloadNonce] = useState<{ count: number; force: boolean }>({
+    count: 0,
+    force: false,
+  });
 
   const requestIdRef = useRef<number>(0);
-  const requestedForceSeqRef = useRef<number>(0);
-  const completedForceSeqRef = useRef<number>(0);
   const prevComplexIdRef = useRef<string>(targetId);
   const maxClosedEndDateRef = useRef<string | null>(null);
   const usersRef = useRef<User[] | undefined>(users);
@@ -119,16 +120,12 @@ export function useWeeklyBilling({
   maxClosedEndDateRef.current = periodContext.maxEndDate;
 
   const refresh = useCallback((force = false) => {
-    if (force) {
-      requestedForceSeqRef.current += 1;
-    }
-    setReloadNonce((prev) => prev + 1);
+    setReloadNonce((prev) => ({ count: prev.count + 1, force }));
   }, []);
 
   const retry = useCallback(() => {
     setError(null);
-    requestedForceSeqRef.current += 1;
-    setReloadNonce((prev) => prev + 1);
+    setReloadNonce((prev) => ({ count: prev.count + 1, force: true }));
   }, []);
 
   // Reaccionar únicamente a invalidaciones relevantes para turnos de Jogo en períodos cerrados
@@ -160,15 +157,10 @@ export function useWeeklyBilling({
 
     if (prevComplexIdRef.current !== targetId) {
       prevComplexIdRef.current = targetId;
-      // No filtrar una actualización forzada pendiente de otro complejo al cambiar de sede.
-      completedForceSeqRef.current = requestedForceSeqRef.current;
       setState(createEmptyWeeklyBillingState(targetId));
     }
 
-    const targetForceSeq = requestedForceSeqRef.current;
-
     if (!targetId || !complexDoc || !periodContext.hasClosedPeriods) {
-      completedForceSeqRef.current = targetForceSeq;
       setState({
         scopedComplexId: targetId,
         obligations: [],
@@ -187,9 +179,7 @@ export function useWeeklyBilling({
     }
 
     const controller = new AbortController();
-    // Solo se consume el forceRefresh cuando una ejecución no abortada termina con éxito,
-    // evitando perder invalidaciones si un snapshot concurrente aborta la consulta en curso.
-    const forceRefresh = targetForceSeq > completedForceSeqRef.current;
+    const forceRefresh = reloadNonce.force;
     setIsLoading(true);
     setError(null);
 
@@ -211,10 +201,6 @@ export function useWeeklyBilling({
 
         if (controller.signal.aborted || requestIdRef.current !== requestId) {
           return;
-        }
-
-        if (targetForceSeq > completedForceSeqRef.current) {
-          completedForceSeqRef.current = targetForceSeq;
         }
 
         setState({
