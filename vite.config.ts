@@ -27,12 +27,13 @@ const STAGING_ASSETS_DIR = path.resolve(CONFIG_ROOT_DIR, 'staging-assets');
 const STAGING_ICON_FILES = [
   'jogo-staging-192.png',
   'jogo-staging-512.png',
+  'jogo-staging-splash-512-v1.png',
   'jogo-staging-maskable-512.png',
   'jogo-staging-apple-touch-icon.png',
 ] as const;
 
 const STAGING_THEME_COLOR = '#FFFFFF';
-const STAGING_BACKGROUND_COLOR = '#FFFFFF';
+const STAGING_BACKGROUND_COLOR = '#000000';
 const STAGING_APP_TITLE = 'Jogo Test';
 const STAGING_APP_SHORT_NAME = 'Jogo Test';
 const STAGING_APP_DESCRIPTION =
@@ -56,7 +57,7 @@ const STAGING_MANIFEST = {
       purpose: 'any',
     },
     {
-      src: '/jogo-staging-512.png',
+      src: '/jogo-staging-splash-512-v1.png',
       sizes: '512x512',
       type: 'image/png',
       purpose: 'any',
@@ -457,14 +458,22 @@ function createFirebaseEnvironmentIsolationPlugin(
       const emittedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
         name?: string;
         short_name?: string;
+        background_color?: string;
         theme_color?: string;
-        icons?: Array<{src: string}>;
+        icons?: Array<{src: string; sizes?: string; purpose?: string}>;
       };
       if (
         emittedManifest.name !== STAGING_APP_TITLE ||
         emittedManifest.short_name !== STAGING_APP_SHORT_NAME ||
+        emittedManifest.background_color !== STAGING_BACKGROUND_COLOR ||
         emittedManifest.theme_color !== STAGING_THEME_COLOR ||
         !Array.isArray(emittedManifest.icons) ||
+        !emittedManifest.icons.some(
+          (icon) =>
+            icon.src === '/jogo-staging-splash-512-v1.png' &&
+            icon.sizes === '512x512' &&
+            icon.purpose === 'any'
+        ) ||
         emittedManifest.icons.some((icon) => !fs.existsSync(path.join(outDirAbsolute, icon.src.replace(/^\//, ''))))
       ) {
         throw new Error(
@@ -483,6 +492,8 @@ function createFirebaseEnvironmentIsolationPlugin(
 
 export default defineConfig(({mode, command}) => {
   const effectiveEnvMode = command === 'serve' && mode !== 'production' ? 'staging' : mode;
+  const env = loadEnv(effectiveEnvMode, CONFIG_ROOT_DIR, '');
+  const hydratedStagingDefines: Record<string, string> = {};
   if (effectiveEnvMode === 'staging') {
     const stagingEnvPath = path.resolve(CONFIG_ROOT_DIR, '.env.staging');
     if (fs.existsSync(stagingEnvPath)) {
@@ -495,14 +506,14 @@ export default defineConfig(({mode, command}) => {
         const key = line.slice(0, eqIdx).trim();
         const val = line.slice(eqIdx + 1).trim();
         if (!key.startsWith('VITE_') || !val || placeholderRe.test(val)) continue;
-        const existing = (process.env[key] || '').trim();
+        const existing = (env[key] || '').trim();
         if (!existing || placeholderRe.test(existing)) {
-          process.env[key] = val;
+          env[key] = val;
+          hydratedStagingDefines[`import.meta.env.${key}`] = JSON.stringify(val);
         }
       }
     }
   }
-  const env = loadEnv(effectiveEnvMode, CONFIG_ROOT_DIR, '');
   const prodConfigPath = path.resolve(CONFIG_ROOT_DIR, 'firebase-applet-config.json');
   const productionConfig = fs.existsSync(prodConfigPath)
     ? (JSON.parse(fs.readFileSync(prodConfigPath, 'utf8')) as ProductionAppletConfig)
@@ -549,6 +560,7 @@ export default defineConfig(({mode, command}) => {
     define: {
       'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
       __JOGO_FIREBASE_BUILD_ENV__: JSON.stringify(resolvedFirebase.environment),
+      ...hydratedStagingDefines,
     },
     resolve: {
       alias: {
