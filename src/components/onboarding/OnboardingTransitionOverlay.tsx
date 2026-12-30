@@ -1,9 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  decodeImageSafe,
+  INTRO_BACKGROUND_IMAGE_SRC,
   ONBOARDING_LOGO_GREEN_FALLBACK_SRC,
   ONBOARDING_LOGO_GREEN_SRC,
+  prefersReducedMotion,
+  preloadAndDecodeImage,
   shouldFinishTransition,
   STAGING_ENTRY_LOGO_SRC,
+  STAGING_ENTRY_TIMINGS_MS,
   TRANSITION_TIMINGS_MS,
   type TransitionImageStatus,
   type TransitionPhase,
@@ -28,33 +33,37 @@ export interface OnboardingTransitionOverlayProps {
   /**
    * Define desde qué instante se cuenta `minLoadingPresentationMs`:
    * - `'reveal_start'` (default, onboarding original): al iniciar `white_to_image`.
-   * - `'fully_visible'` (entrada diaria): una vez cargada la imagen y completada la apertura de la cortina (`loading_visible`).
+   * - `'fully_visible'` (entrada diaria / Staging): una vez cargada la imagen y completado el fade-in (`loading_visible`).
    */
   minLoadingCountFrom?: 'reveal_start' | 'fully_visible';
   /**
-   * Indica si al finalizar el intervalo blanco posterior al logo corresponde mostrar la imagen de carga.
+   * Indica si al finalizar el intervalo posterior al logo corresponde mostrar la imagen de carga.
    * Por defecto `true` (comportamiento original del onboarding).
    */
   showLoadingImage?: boolean;
   /**
-   * Si es `true`, omite la secuencia de cortina blanca + logo verde y pasa directo a la preparación/revelación
-   * de la imagen de carga reutilizando la misma capa visual, precarga, timeout y salida de 300 ms.
+   * Si es `true`, omite la secuencia del logo inicial y pasa directo a la pausa negra + preparación/revelación
+   * de la imagen de carga reutilizando la misma capa visual, precarga, timeout y salida.
    * Por defecto `false`.
    */
   skipWelcomeSequence?: boolean;
   /**
-   * Si es `true`, la cortina blanca comienza opaca (para entradas en frío sin diapositiva previa debajo),
-   * ejecutando igualmente los tiempos exactos originales antes y durante el logo verde.
+   * Si es `true`, la cortina comienza opaca (para entradas en frío sin diapositiva previa debajo).
    * Por defecto `false`.
    */
   startWithOpaqueCurtain?: boolean;
   /**
-   * Si es `true` mientras se espera resolución inicial de sesión en el intervalo blanco posterior al logo,
-   * mantiene la cortina blanca limpia sin salir ni revelar la imagen hasta que se defina el destino.
+   * Si es `true` junto con `skipWelcomeSequence` en tema negro (Recorrido C),
+   * realiza primero el fade-in de la cortina negra (0 -> 1) antes de la pausa negra.
+   */
+  initialCurtainFadeIn?: boolean;
+  /**
+   * Si es `true` mientras se espera resolución inicial de sesión en el intervalo posterior al logo,
+   * mantiene la cortina limpia sin salir ni revelar la imagen hasta que se defina el destino.
    */
   holdBeforeDecision?: boolean;
   /**
-   * Se invoca una única vez al finalizar la secuencia del logo verde (antes de revelar la imagen o salir).
+   * Se invoca una única vez al finalizar la secuencia del logo inicial (antes de revelar la imagen o salir).
    */
   onLogoSequenceComplete?: () => void;
   /**
@@ -63,12 +72,24 @@ export interface OnboardingTransitionOverlayProps {
    */
   preloadImage?: boolean;
   /**
+   * Cuando es `true` en tema negro (Recorrido A), precarga y decodifica la imagen de fondo
+   * de `IntroPresentationView` antes de iniciar el fade-in de 300 ms hacia el onboarding.
+   */
+  preloadIntroImage?: boolean;
+  /** Overrides opcionales de temporización (usados por Staging frío vs. recarga). */
+  logoHoldMs?: number;
+  logoFadeOutMs?: number;
+  blackPauseMs?: number;
+  screenFadeInMs?: number;
+  exitFadeMs?: number;
+  logoPrepFallbackTimeoutMs?: number;
+  /**
    * Clase Tailwind de z-index del wrapper raíz cuando está activo.
    * Por defecto `z-[125]` (onboarding original).
    */
   zIndexClassName?: string;
   /**
-   * Contenido opcional de recuperación sobre la pantalla blanca (p. ej. botón Reintentar ante timeout de auth).
+   * Contenido opcional de recuperación sobre la pantalla de espera (p. ej. botón Reintentar ante timeout de auth).
    */
   whiteScreenFallback?: React.ReactNode;
   /** Tema visual de la cortina y del logo central. Default 'white' (Producción intacta). */
@@ -78,18 +99,15 @@ export interface OnboardingTransitionOverlayProps {
 }
 
 /**
- * Orquesta la transición final del onboarding en el orden exacto:
- * 1. Pantalla del regalo -> blanco (0,3 s fade)
- * 2. Pantalla blanca pura (0,2 s)
- * 3. Blanco -> logo verde de Jogo (0,3 s fade)
- * 4. Logo visible sobre blanco (0,6 s)
- * 5. Logo -> blanco (0,3 s fade)
- * 6. Segunda pantalla blanca pura (0,2 s, o hasta que la imagen esté precargada)
- * 7. Blanco -> imagen estática + degradados + logo blanco + «Cargando...» (0,3 s fade)
- * 8. Presentación mínima de 6 s sincronizada con la preparación real del dashboard;
- *    al cumplirse ambas condiciones, cierra mediante una disolución suave (0,3 s).
- *
- * Precarga la imagen desde el montaje (mientras el usuario lee las diapositivas de bienvenida).
+ * Orquesta las secuencias de transición de Jogo:
+ * - En Producción (`theme="white"`): conserva exactamente las 8 etapas originales.
+ * - En Staging (`theme="black"`):
+ *   - Recorridos A/D (apertura en frío): logo persistente sincronizado con `decode()` ->
+ *     `logoHold` (3000 ms o 600 ms en recarga) -> `logoFadeOut` (300 ms) ->
+ *     pausa negra (250 ms o 200 ms en recarga) -> precarga/reveal unificado (300 ms).
+ *   - Recorridos B/C (login / alta sin repetir logo): pausa negra (250 ms) ->
+ *     fade-in unificado de la composición completa de carga (300 ms) ->
+ *     permanencia mínima (5000 ms) tras completar el fade-in -> fade-out completo (300 ms).
  */
 export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayProps> = ({
   active,
@@ -101,21 +119,53 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
   showLoadingImage = true,
   skipWelcomeSequence = false,
   startWithOpaqueCurtain = false,
+  initialCurtainFadeIn = false,
   holdBeforeDecision = false,
   onLogoSequenceComplete,
   preloadImage = true,
+  preloadIntroImage = false,
+  logoHoldMs,
+  logoFadeOutMs,
+  blackPauseMs,
+  screenFadeInMs,
+  exitFadeMs,
+  logoPrepFallbackTimeoutMs,
   zIndexClassName = 'z-[125]',
   whiteScreenFallback,
   theme = 'white',
   centerLogoSrc,
 }) => {
   const isBlackTheme = theme === 'black';
+  const reducedMotion = prefersReducedMotion();
   const curtainColor = isBlackTheme ? '#000000' : '#FFFFFF';
   const effectiveCenterLogoSrc =
     centerLogoSrc ?? (isBlackTheme ? STAGING_ENTRY_LOGO_SRC : ONBOARDING_LOGO_GREEN_SRC);
+
+  const effLogoHoldMs =
+    logoHoldMs ?? (isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.logoHold : TRANSITION_TIMINGS_MS.logoHold);
+  const effLogoFadeOutMs =
+    logoFadeOutMs ??
+    (isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.logoFadeOut : TRANSITION_TIMINGS_MS.logoToWhite);
+  const effBlackPauseMs =
+    blackPauseMs ??
+    (isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.blackPause : TRANSITION_TIMINGS_MS.whiteBeforeImage);
+  const effScreenFadeInMs =
+    screenFadeInMs ??
+    (isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.screenFadeIn : TRANSITION_TIMINGS_MS.whiteToImage);
+  const effExitFadeMs =
+    exitFadeMs ??
+    (isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.screenFadeOut : TRANSITION_TIMINGS_MS.exitFade);
+  const effLogoPrepFallbackMs =
+    logoPrepFallbackTimeoutMs ?? STAGING_ENTRY_TIMINGS_MS.logoPrepFallbackTimeout;
+
+  const cssLogoFadeOutMs = reducedMotion ? 0 : effLogoFadeOutMs;
+  const cssScreenFadeInMs = reducedMotion ? 0 : effScreenFadeInMs;
+  const cssExitFadeMs = reducedMotion ? 0 : effExitFadeMs;
+
   const instantLogoOnMount =
     active && isBlackTheme && startWithOpaqueCurtain && !skipWelcomeSequence;
-  const instantCurtainOnMount = active && isBlackTheme && skipWelcomeSequence;
+  const instantCurtainOnMount =
+    active && isBlackTheme && skipWelcomeSequence && !initialCurtainFadeIn;
 
   const [phase, setPhase] = useState<TransitionPhase>(() => {
     if (instantLogoOnMount) return 'logo_hold';
@@ -123,6 +173,10 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     return 'idle';
   });
   const [imageStatus, setImageStatus] = useState<TransitionImageStatus>('loading');
+  const [introImageStatus, setIntroImageStatus] = useState<TransitionImageStatus>(() =>
+    isBlackTheme && preloadIntroImage ? 'loading' : 'ready'
+  );
+  const [centerLogoReady, setCenterLogoReady] = useState<boolean>(() => !instantLogoOnMount);
   const [curtainOpaque, setCurtainOpaque] = useState(() => instantLogoOnMount || instantCurtainOnMount);
   const [curtainDurationMs, setCurtainDurationMs] = useState<number>(() =>
     instantLogoOnMount || instantCurtainOnMount ? 0 : TRANSITION_TIMINGS_MS.giftToWhite
@@ -132,21 +186,33 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     instantLogoOnMount ? 0 : TRANSITION_TIMINGS_MS.whiteToLogo
   );
   const [logoFailed, setLogoFailed] = useState(false);
+  const [compositionOpacity, setCompositionOpacity] = useState<number>(0);
+  const [compositionFadeMs, setCompositionFadeMs] = useState<number>(0);
   const [minLoadingElapsed, setMinLoadingElapsed] = useState(false);
   const [minTimerArmed, setMinTimerArmed] = useState(false);
-  const [whiteBeforeImageElapsed, setWhiteBeforeImageElapsed] = useState(() => instantCurtainOnMount);
+  const [whiteBeforeImageElapsed, setWhiteBeforeImageElapsed] = useState(
+    () => !isBlackTheme && skipWelcomeSequence
+  );
   const [hasLeftWhiteBeforeImage, setHasLeftWhiteBeforeImage] = useState(false);
   const [overlayExiting, setOverlayExiting] = useState(false);
   const [skippedToExit, setSkippedToExit] = useState(false);
   const [imageRevealRequested, setImageRevealRequested] = useState(false);
 
   const imageRef = useRef<HTMLImageElement | null>(null);
+  const centerLogoRef = useRef<HTMLImageElement | null>(null);
+  const rootWrapperRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const logoSequenceDoneRef = useRef(false);
+  const logoFadeDoneRef = useRef(false);
+  const revealFadeDoneRef = useRef(false);
+  const exitDoneRef = useRef(false);
   const exitStartedRef = useRef(false);
   const completedRef = useRef(false);
   const imageRevealStartedRef = useRef(false);
   const imageStatusRef = useRef<TransitionImageStatus>('loading');
+  const finishLogoFadeRef = useRef<(() => void) | null>(null);
+  const finishRevealFadeRef = useRef<(() => void) | null>(null);
+  const finishExitFadeRef = useRef<(() => void) | null>(null);
   const onCompleteRef = useRef(onComplete);
   const onPhaseChangeRef = useRef(onPhaseChange);
   const onLogoSequenceCompleteRef = useRef(onLogoSequenceComplete);
@@ -170,9 +236,17 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
 
   const handleImageLoad = useCallback(() => {
     if (!mountedRef.current) return;
+    if (isBlackTheme && imageRef.current) {
+      void decodeImageSafe(imageRef.current).then(() => {
+        if (!mountedRef.current) return;
+        imageStatusRef.current = 'ready';
+        setImageStatus('ready');
+      });
+      return;
+    }
     imageStatusRef.current = 'ready';
     setImageStatus('ready');
-  }, []);
+  }, [isBlackTheme]);
 
   const handleImageError = useCallback(() => {
     if (!mountedRef.current) return;
@@ -183,18 +257,35 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     }
   }, [holdBeforeDecision, showLoadingImage]);
 
+  const handleCenterLogoLoad = useCallback(() => {
+    if (!mountedRef.current || !isBlackTheme) return;
+    void decodeImageSafe(centerLogoRef.current).then(() => {
+      if (!mountedRef.current) return;
+      setCenterLogoReady(true);
+    });
+  }, [isBlackTheme]);
+
   // Reiniciar estado interno cuando una instancia persistente vuelve a inactiva (`active: false`)
   useEffect(() => {
     if (active) return;
     logoSequenceDoneRef.current = false;
+    logoFadeDoneRef.current = false;
+    revealFadeDoneRef.current = false;
+    exitDoneRef.current = false;
     exitStartedRef.current = false;
     completedRef.current = false;
     imageRevealStartedRef.current = false;
+    finishLogoFadeRef.current = null;
+    finishRevealFadeRef.current = null;
+    finishExitFadeRef.current = null;
     setPhase('idle');
+    setCenterLogoReady(!isBlackTheme);
     setCurtainOpaque(false);
     setCurtainDurationMs(isBlackTheme ? 0 : TRANSITION_TIMINGS_MS.giftToWhite);
     setLogoVisible(false);
     setLogoDurationMs(isBlackTheme ? 0 : TRANSITION_TIMINGS_MS.whiteToLogo);
+    setCompositionOpacity(0);
+    setCompositionFadeMs(0);
     setMinLoadingElapsed(false);
     setMinTimerArmed(false);
     setWhiteBeforeImageElapsed(false);
@@ -217,6 +308,65 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     }
   }, [active, handleImageError, handleImageLoad, preloadImage]);
 
+  // Detectar logo central ya cacheado + fallback para evitar bloqueos si load/error no llega
+  useEffect(() => {
+    if (!active || !isBlackTheme || !startWithOpaqueCurtain || skipWelcomeSequence || centerLogoReady) {
+      return;
+    }
+    const img = centerLogoRef.current;
+    if (img && img.complete) {
+      if (img.naturalWidth > 0) {
+        handleCenterLogoLoad();
+      } else {
+        setLogoFailed(true);
+        setCenterLogoReady(true);
+      }
+      return;
+    }
+    const fallbackId = window.setTimeout(() => {
+      if (mountedRef.current) {
+        setCenterLogoReady(true);
+      }
+    }, effLogoPrepFallbackMs);
+    return () => {
+      window.clearTimeout(fallbackId);
+    };
+  }, [
+    active,
+    centerLogoReady,
+    effLogoPrepFallbackMs,
+    handleCenterLogoLoad,
+    isBlackTheme,
+    skipWelcomeSequence,
+    startWithOpaqueCurtain,
+  ]);
+
+  // Precarga y decodificación de la imagen de introducción (Recorrido A) solo cuando no se requiere imagen de carga
+  useEffect(() => {
+    if (!active || !isBlackTheme || !preloadIntroImage) {
+      setIntroImageStatus('ready');
+      return;
+    }
+    let cancelled = false;
+    setIntroImageStatus('loading');
+    const timeoutId = window.setTimeout(() => {
+      if (!cancelled && mountedRef.current) {
+        setIntroImageStatus('failed');
+      }
+    }, STAGING_ENTRY_TIMINGS_MS.imagePrepTimeout);
+
+    void preloadAndDecodeImage(INTRO_BACKGROUND_IMAGE_SRC).then((status) => {
+      if (cancelled || !mountedRef.current) return;
+      window.clearTimeout(timeoutId);
+      setIntroImageStatus(status);
+    });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+    };
+  }, [active, isBlackTheme, preloadIntroImage]);
+
   // Rastrear montaje real del componente
   useEffect(() => {
     mountedRef.current = true;
@@ -225,26 +375,9 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     };
   }, []);
 
-  // Secuencia determinista de las etapas 1 a 6 (gestiona su propia limpieza para sobrevivir a React StrictMode)
+  // Secuencia determinista de entrada (logo -> pausa negra -> preparación de destino)
   useEffect(() => {
     if (!active || completedRef.current || exitStartedRef.current) return;
-
-    if (skipWelcomeSequence) {
-      if (imageRevealStartedRef.current) return;
-      logoSequenceDoneRef.current = true;
-      setLogoVisible(false);
-      if (isBlackTheme) {
-        setCurtainDurationMs(0);
-      }
-      setCurtainOpaque(true);
-      setWhiteBeforeImageElapsed(true);
-      setPhaseSafe('white_before_image');
-      return;
-    }
-
-    if (logoSequenceDoneRef.current) {
-      return;
-    }
 
     let cancelled = false;
     const timers: number[] = [];
@@ -256,6 +389,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
         fn();
       }, ms);
       timers.push(id);
+      return id;
     };
 
     const scheduleFrame = (fn: () => void) => {
@@ -270,54 +404,138 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
       scheduleTimeout(fn, 0);
     };
 
-    let elapsed = 0;
+    // Caso 1: Skip de logo (Recorridos B y C en Staging; login/recuperación mismo día en Producción)
+    if (skipWelcomeSequence) {
+      if (imageRevealStartedRef.current) return;
+      logoSequenceDoneRef.current = true;
+      setLogoVisible(false);
 
+      if (!isBlackTheme) {
+        setCurtainOpaque(true);
+        setWhiteBeforeImageElapsed(true);
+        setPhaseSafe('white_before_image');
+        return;
+      }
+
+      if (initialCurtainFadeIn) {
+        // Recorrido C desde Welcome: fade-in cortina negra (300 ms) -> pausa negra (250 ms)
+        setPhaseSafe('gift_to_white');
+        setCurtainDurationMs(cssScreenFadeInMs);
+        setCurtainOpaque(false);
+        scheduleFrame(() => {
+          setCurtainOpaque(true);
+        });
+        scheduleTimeout(() => {
+          setPhaseSafe('white_before_image');
+          scheduleTimeout(() => {
+            setWhiteBeforeImageElapsed(true);
+          }, effBlackPauseMs);
+        }, effScreenFadeInMs);
+      } else {
+        // Recorrido B (login posterior): cortina negra opaca + pausa negra (250 ms)
+        setCurtainDurationMs(0);
+        setCurtainOpaque(true);
+        setPhaseSafe('white_before_image');
+        scheduleTimeout(() => {
+          setWhiteBeforeImageElapsed(true);
+        }, effBlackPauseMs);
+      }
+
+      return () => {
+        cancelled = true;
+        for (const id of timers) window.clearTimeout(id);
+        for (const id of rafs) {
+          if (typeof window.cancelAnimationFrame === 'function') {
+            window.cancelAnimationFrame(id);
+          }
+        }
+      };
+    }
+
+    if (logoSequenceDoneRef.current) {
+      return;
+    }
+
+    // Caso 2: Continuidad directa desde el splash nativo negro (Recorridos A, D y E en Staging)
     if (isBlackTheme && startWithOpaqueCurtain) {
-      // Continuidad directa desde el splash nativo negro: fondo negro opaco y logo ya visible sin fade-in ni movimiento.
       setCurtainDurationMs(0);
       setCurtainOpaque(true);
       setLogoDurationMs(0);
       setLogoVisible(true);
       setPhaseSafe('logo_hold');
-      elapsed = TRANSITION_TIMINGS_MS.logoHold;
-    } else {
-      // Etapa 1: Pantalla previa -> cortina (0,3 s fade; o ya opaca en entradas en frío sin diapositiva debajo)
-      setPhaseSafe('gift_to_white');
-      setCurtainDurationMs(TRANSITION_TIMINGS_MS.giftToWhite);
-      setLogoVisible(false);
-      if (startWithOpaqueCurtain) {
-        setCurtainOpaque(true);
-      } else {
-        setCurtainOpaque(false);
-        scheduleFrame(() => {
-          setCurtainOpaque(true);
-        });
+
+      // Esperar decodificación del logo antes de iniciar el conteo de exposición (3000 ms / 600 ms reload)
+      if (!centerLogoReady) {
+        return;
       }
 
-      elapsed = TRANSITION_TIMINGS_MS.giftToWhite;
+      const startBlackPause = () => {
+        if (cancelled || !mountedRef.current || logoFadeDoneRef.current) return;
+        logoFadeDoneRef.current = true;
+        finishLogoFadeRef.current = null;
+        notifyLogoSequenceComplete();
+        setPhaseSafe('white_before_image');
+        scheduleTimeout(() => {
+          setWhiteBeforeImageElapsed(true);
+        }, effBlackPauseMs);
+      };
 
-      // Etapa 2: Pausa de cortina pura (0,2 s)
-      scheduleTimeout(() => {
-        setPhaseSafe('white_before_logo');
-      }, elapsed);
-      elapsed += TRANSITION_TIMINGS_MS.whiteBeforeLogo;
+      scheduleFrame(() => {
+        scheduleTimeout(() => {
+          finishLogoFadeRef.current = startBlackPause;
+          setPhaseSafe('logo_to_white');
+          setLogoDurationMs(cssLogoFadeOutMs);
+          setLogoVisible(false);
+          scheduleTimeout(startBlackPause, effLogoFadeOutMs);
+        }, effLogoHoldMs);
+      });
 
-      // Etapa 3: Cortina -> logo de Jogo (0,3 s fade)
-      scheduleTimeout(() => {
-        setPhaseSafe('white_to_logo');
-        setLogoDurationMs(TRANSITION_TIMINGS_MS.whiteToLogo);
-        setLogoVisible(true);
-      }, elapsed);
-      elapsed += TRANSITION_TIMINGS_MS.whiteToLogo;
-
-      // Etapa 4: Logo visible sobre cortina (0,6 s)
-      scheduleTimeout(() => {
-        setPhaseSafe('logo_hold');
-      }, elapsed);
-      elapsed += TRANSITION_TIMINGS_MS.logoHold;
+      return () => {
+        cancelled = true;
+        finishLogoFadeRef.current = null;
+        for (const id of timers) window.clearTimeout(id);
+        for (const id of rafs) {
+          if (typeof window.cancelAnimationFrame === 'function') {
+            window.cancelAnimationFrame(id);
+          }
+        }
+      };
     }
 
-    // Etapa 5: Logo -> cortina pura (0,3 s fade)
+    // Caso 3: Secuencia clásica de Producción (`theme="white"`) o Welcome sin skip
+    let elapsed = 0;
+
+    setPhaseSafe('gift_to_white');
+    setCurtainDurationMs(TRANSITION_TIMINGS_MS.giftToWhite);
+    setLogoVisible(false);
+    if (startWithOpaqueCurtain) {
+      setCurtainOpaque(true);
+    } else {
+      setCurtainOpaque(false);
+      scheduleFrame(() => {
+        setCurtainOpaque(true);
+      });
+    }
+
+    elapsed = TRANSITION_TIMINGS_MS.giftToWhite;
+
+    scheduleTimeout(() => {
+      setPhaseSafe('white_before_logo');
+    }, elapsed);
+    elapsed += TRANSITION_TIMINGS_MS.whiteBeforeLogo;
+
+    scheduleTimeout(() => {
+      setPhaseSafe('white_to_logo');
+      setLogoDurationMs(TRANSITION_TIMINGS_MS.whiteToLogo);
+      setLogoVisible(true);
+    }, elapsed);
+    elapsed += TRANSITION_TIMINGS_MS.whiteToLogo;
+
+    scheduleTimeout(() => {
+      setPhaseSafe('logo_hold');
+    }, elapsed);
+    elapsed += TRANSITION_TIMINGS_MS.logoHold;
+
     scheduleTimeout(() => {
       setPhaseSafe('logo_to_white');
       setLogoDurationMs(TRANSITION_TIMINGS_MS.logoToWhite);
@@ -325,7 +543,6 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     }, elapsed);
     elapsed += TRANSITION_TIMINGS_MS.logoToWhite;
 
-    // Etapa 6: Segunda pausa de cortina pura (0,2 s mínimo antes de la imagen o destino de auth)
     scheduleTimeout(() => {
       notifyLogoSequenceComplete();
       setPhaseSafe('white_before_image');
@@ -337,9 +554,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
 
     return () => {
       cancelled = true;
-      for (const id of timers) {
-        window.clearTimeout(id);
-      }
+      for (const id of timers) window.clearTimeout(id);
       for (const id of rafs) {
         if (typeof window.cancelAnimationFrame === 'function') {
           window.cancelAnimationFrame(id);
@@ -348,6 +563,14 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     };
   }, [
     active,
+    centerLogoReady,
+    cssLogoFadeOutMs,
+    cssScreenFadeInMs,
+    effBlackPauseMs,
+    effLogoFadeOutMs,
+    effLogoHoldMs,
+    effScreenFadeInMs,
+    initialCurtainFadeIn,
     isBlackTheme,
     notifyLogoSequenceComplete,
     setPhaseSafe,
@@ -355,7 +578,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     startWithOpaqueCurtain,
   ]);
 
-  // Resguardo de preparación de imagen (4 s) durante la etapa 6 cuando se espera mostrar la imagen
+  // Resguardo de preparación de imagen (4 s) durante la pausa previa cuando se espera mostrar la imagen
   useEffect(() => {
     if (
       !active ||
@@ -385,7 +608,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     };
   }, [active, holdBeforeDecision, imageStatus, phase, showLoadingImage, whiteBeforeImageElapsed]);
 
-  // Decisión al salir del intervalo blanco posterior al logo (etapa 6 -> etapa 7 o salida directa a login)
+  // Decisión al salir de la pausa previa (hacia imagen de carga o hacia intro/login)
   useEffect(() => {
     if (
       !active ||
@@ -403,6 +626,10 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     }
 
     if (!showLoadingImage) {
+      // En Staging (Recorrido A), esperar a que la imagen de intro esté precargada/decodificada antes del fade-in
+      if (isBlackTheme && preloadIntroImage && introImageStatus === 'loading') {
+        return;
+      }
       setSkippedToExit(true);
       setHasLeftWhiteBeforeImage(true);
       return;
@@ -418,7 +645,15 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
       setHasLeftWhiteBeforeImage(true);
       setImageRevealRequested(true);
       setPhaseSafe('white_to_image');
-      setCurtainDurationMs(TRANSITION_TIMINGS_MS.whiteToImage);
+      if (isBlackTheme) {
+        // Composición completa de carga (imagen + degradados + logo + «Cargando...» + puntos) hace fade-in unificado
+        setCurtainDurationMs(0);
+        setCurtainOpaque(false);
+        setCompositionFadeMs(0);
+        setCompositionOpacity(0);
+      } else {
+        setCurtainDurationMs(TRANSITION_TIMINGS_MS.whiteToImage);
+      }
       if (minLoadingCountFrom === 'reveal_start') {
         setMinTimerArmed(true);
       }
@@ -427,14 +662,17 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     active,
     holdBeforeDecision,
     imageStatus,
+    introImageStatus,
+    isBlackTheme,
     minLoadingCountFrom,
     phase,
+    preloadIntroImage,
     setPhaseSafe,
     showLoadingImage,
     whiteBeforeImageElapsed,
   ]);
 
-  // Etapa 7: disolución de la cortina blanca sobre la imagen ya cargada (0,3 s) y paso a `loading_visible`
+  // Etapa de revelación (fade-in unificado 300 ms en Staging, o disolución de cortina en Producción)
   useEffect(() => {
     if (!active || !imageRevealRequested) {
       return;
@@ -444,30 +682,41 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     let rafId: number | null = null;
     let timerId: number | null = null;
 
-    if (typeof window.requestAnimationFrame === 'function') {
-      rafId = window.requestAnimationFrame(() => {
-        if (cancelled || !mountedRef.current) return;
-        setCurtainOpaque(false);
-      });
-    } else {
-      timerId = window.setTimeout(() => {
-        if (cancelled || !mountedRef.current) return;
-        setCurtainOpaque(false);
-      }, 0);
-    }
-
-    const visibleTimerId = window.setTimeout(() => {
-      if (cancelled || !mountedRef.current) return;
+    const completeReveal = () => {
+      if (cancelled || !mountedRef.current || revealFadeDoneRef.current) return;
+      revealFadeDoneRef.current = true;
+      finishRevealFadeRef.current = null;
       if (!exitStartedRef.current && !completedRef.current) {
         setPhaseSafe('loading_visible');
       }
       if (minLoadingCountFrom === 'fully_visible') {
         setMinTimerArmed(true);
       }
-    }, TRANSITION_TIMINGS_MS.whiteToImage);
+    };
+
+    finishRevealFadeRef.current = completeReveal;
+
+    const startReveal = () => {
+      if (cancelled || !mountedRef.current) return;
+      if (isBlackTheme) {
+        setCompositionFadeMs(cssScreenFadeInMs);
+        setCompositionOpacity(1);
+      } else {
+        setCurtainOpaque(false);
+      }
+    };
+
+    if (typeof window.requestAnimationFrame === 'function') {
+      rafId = window.requestAnimationFrame(startReveal);
+    } else {
+      timerId = window.setTimeout(startReveal, 0);
+    }
+
+    const visibleTimerId = window.setTimeout(completeReveal, effScreenFadeInMs);
 
     return () => {
       cancelled = true;
+      finishRevealFadeRef.current = null;
       if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(rafId);
       }
@@ -476,9 +725,17 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
       }
       window.clearTimeout(visibleTimerId);
     };
-  }, [active, imageRevealRequested, minLoadingCountFrom, setPhaseSafe]);
+  }, [
+    active,
+    cssScreenFadeInMs,
+    effScreenFadeInMs,
+    imageRevealRequested,
+    isBlackTheme,
+    minLoadingCountFrom,
+    setPhaseSafe,
+  ]);
 
-  // Temporizador dedicado de permanencia mínima de la imagen (6 s en onboarding, 1,5 s en entrada diaria)
+  // Temporizador dedicado de permanencia mínima de la imagen (6 s en Staging/onboarding, 1,5 s en reload/Producción diaria)
   useEffect(() => {
     if (!active || !minTimerArmed || minLoadingElapsed) {
       return;
@@ -496,14 +753,14 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     };
   }, [active, minLoadingElapsed, minLoadingPresentationMs, minTimerArmed]);
 
-  // Finalización sincronizada: al cumplir permanencia mínima y estar listo el dashboard,
-  // si la imagen falló y el dashboard ya está listo, o si no correspondía mostrar imagen (p. ej. login).
+  // Finalización sincronizada
   useEffect(() => {
     if (!active || exitStartedRef.current || completedRef.current) return;
 
+    const introReady = !isBlackTheme || !preloadIntroImage || introImageStatus !== 'loading';
     const readyToExit =
-      (skippedToExit && isDashboardReady) ||
-      (whiteBeforeImageElapsed && !holdBeforeDecision && !showLoadingImage && isDashboardReady) ||
+      (skippedToExit && isDashboardReady && introReady) ||
+      (whiteBeforeImageElapsed && !holdBeforeDecision && !showLoadingImage && isDashboardReady && introReady) ||
       shouldFinishTransition({
         isDashboardReady,
         minLoadingElapsed,
@@ -521,33 +778,57 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     hasLeftWhiteBeforeImage,
     holdBeforeDecision,
     imageStatus,
+    introImageStatus,
+    isBlackTheme,
     isDashboardReady,
     minLoadingElapsed,
+    preloadIntroImage,
     setPhaseSafe,
     showLoadingImage,
     skippedToExit,
     whiteBeforeImageElapsed,
   ]);
 
-  // Temporizador dedicado al cierre suave de salida (0,3 s), idempotente bajo React StrictMode
+  // Temporizador + transitionend para el fade-out completo (300 ms)
   useEffect(() => {
     if (!active || !overlayExiting || completedRef.current) {
       return;
     }
 
     let cancelled = false;
-    const id = window.setTimeout(() => {
-      if (cancelled || !mountedRef.current || completedRef.current) return;
+    const finishExit = () => {
+      if (cancelled || !mountedRef.current || exitDoneRef.current || completedRef.current) return;
+      exitDoneRef.current = true;
       completedRef.current = true;
+      finishExitFadeRef.current = null;
       setPhaseSafe('done');
       onCompleteRef.current();
-    }, TRANSITION_TIMINGS_MS.exitFade);
+    };
+
+    finishExitFadeRef.current = finishExit;
+    const id = window.setTimeout(finishExit, effExitFadeMs);
 
     return () => {
       cancelled = true;
+      finishExitFadeRef.current = null;
       window.clearTimeout(id);
     };
-  }, [active, overlayExiting, setPhaseSafe]);
+  }, [active, effExitFadeMs, overlayExiting, setPhaseSafe]);
+
+  const handleLogoTransitionEnd = useCallback((e: React.TransitionEvent<HTMLElement>) => {
+    if (e.target !== e.currentTarget || e.propertyName !== 'opacity') return;
+    finishLogoFadeRef.current?.();
+  }, []);
+
+  const handleCompositionTransitionEnd = useCallback((e: React.TransitionEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget || e.propertyName !== 'opacity') return;
+    finishRevealFadeRef.current?.();
+  }, []);
+
+  const handleRootTransitionEnd = useCallback((e: React.TransitionEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget || e.propertyName !== 'opacity') return;
+    finishExitFadeRef.current?.();
+  }, []);
 
   const imageFailed = imageStatus === 'failed';
 
@@ -568,18 +849,18 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
 
   return (
     <div
+      ref={rootWrapperRef}
+      onTransitionEnd={handleRootTransitionEnd}
       className={
         active && phase !== 'idle'
-          ? `fixed inset-0 ${zIndexClassName} will-change-[opacity]`
+          ? `fixed ${isBlackTheme ? '-inset-[2px]' : 'inset-0'} ${zIndexClassName} will-change-[opacity]`
           : undefined
       }
       style={
         active && phase !== 'idle'
           ? {
               opacity: overlayExiting ? 0 : 1,
-              transition: overlayExiting
-                ? `opacity ${TRANSITION_TIMINGS_MS.exitFade}ms ease-in-out`
-                : undefined,
+              transition: overlayExiting ? `opacity ${cssExitFadeMs}ms ease-in-out` : undefined,
             }
           : undefined
       }
@@ -591,6 +872,10 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
           isVisible={showImageLayer}
           showChrome={showImageLayer}
           backgroundColor={curtainColor}
+          unifiedFade={isBlackTheme}
+          compositionOpacity={isBlackTheme ? compositionOpacity : undefined}
+          fadeDurationMs={isBlackTheme ? compositionFadeMs : 0}
+          onCompositionTransitionEnd={isBlackTheme ? handleCompositionTransitionEnd : undefined}
           onImageLoad={handleImageLoad}
           onImageError={handleImageError}
         />
@@ -601,9 +886,9 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
           data-onboarding-transition="true"
           data-transition-phase={phase}
           data-transition-theme={theme}
-          className="fixed inset-0 z-[130] pointer-events-auto select-none font-['Source_Sans_3',system-ui,sans-serif]"
+          className={`fixed ${isBlackTheme ? '-inset-[2px]' : 'inset-0'} z-[130] pointer-events-auto select-none font-['Source_Sans_3',system-ui,sans-serif]`}
         >
-          {/* Cortina pura (#000000 en Staging, #FFFFFF en Producción) que controla las disoluciones */}
+          {/* Cortina pura (#000000 en Staging, #FFFFFF en Producción) */}
           <div
             data-transition-curtain={isBlackTheme ? 'black' : 'white'}
             className={`absolute inset-0 will-change-[opacity] ${isBlackTheme ? 'bg-black' : 'bg-white'}`}
@@ -622,6 +907,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
               {logoFailed ? (
                 <span
                   data-transition-center-logo={isBlackTheme ? 'staging-black' : 'green'}
+                  onTransitionEnd={isBlackTheme ? handleLogoTransitionEnd : undefined}
                   className="text-[40px] font-bold tracking-tight leading-none will-change-[opacity]"
                   style={{
                     color: isBlackTheme ? '#FFFFFF' : '#019f3a',
@@ -634,10 +920,14 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
                 </span>
               ) : (
                 <img
+                  ref={centerLogoRef}
                   src={effectiveCenterLogoSrc}
+                  onLoad={isBlackTheme ? handleCenterLogoLoad : undefined}
+                  onTransitionEnd={isBlackTheme ? handleLogoTransitionEnd : undefined}
                   onError={(e) => {
                     if (isBlackTheme) {
                       setLogoFailed(true);
+                      setCenterLogoReady(true);
                       return;
                     }
                     const target = e.currentTarget;
@@ -675,7 +965,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
             </div>
           )}
 
-          {/* Contenido opcional de recuperación sobre la pantalla blanca (p. ej. timeout de auth bootstrap) */}
+          {/* Contenido opcional de recuperación sobre la pantalla de espera (p. ej. timeout de auth bootstrap) */}
           {whiteScreenFallback && curtainOpaque && (
             <div className="absolute inset-0 z-20 flex flex-col items-center justify-center px-6 text-center">
               {whiteScreenFallback}

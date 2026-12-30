@@ -3,7 +3,11 @@ import {
   DAILY_MIN_LOADING_VISIBLE_MS,
   type DailyEntryOverlayMode,
 } from '../../lib/dailyEntry';
-import type { TransitionPhase } from '../../lib/onboardingTransition';
+import {
+  STAGING_ENTRY_TIMINGS_MS,
+  STAGING_RELOAD_TIMINGS_MS,
+  type TransitionPhase,
+} from '../../lib/onboardingTransition';
 import { OnboardingTransitionOverlay } from '../onboarding/OnboardingTransitionOverlay';
 
 export const AUTH_BOOTSTRAP_TIMEOUT_MS = 12000;
@@ -34,6 +38,8 @@ export interface DailyEntryOverlayProps {
   bootstrapTimeoutMs?: number;
   /** Tema visual ('black' en Staging, 'white' en Producción). */
   theme?: 'white' | 'black';
+  /** Cuando es true en Staging, conserva la secuencia compacta de recarga (~2–3 s). */
+  isReloadFlow?: boolean;
 }
 
 /**
@@ -64,8 +70,10 @@ export const DailyEntryOverlay: React.FC<DailyEntryOverlayProps> = ({
   onRetryBootstrap,
   bootstrapTimeoutMs = AUTH_BOOTSTRAP_TIMEOUT_MS,
   theme = 'white',
+  isReloadFlow = false,
 }) => {
   const isBlackTheme = theme === 'black';
+  const stagingTimings = isReloadFlow ? STAGING_RELOAD_TIMINGS_MS : STAGING_ENTRY_TIMINGS_MS;
   const [bootstrapTimedOut, setBootstrapTimedOut] = useState(false);
 
   // Recuperación controlada si la verificación inicial de Firebase demora demasiado esperando decisión de auth
@@ -140,13 +148,24 @@ export const DailyEntryOverlay: React.FC<DailyEntryOverlayProps> = ({
         onComplete={onSequenceComplete}
         onPhaseChange={onPhaseChange}
         onLogoSequenceComplete={onLogoSequenceComplete}
-        minLoadingPresentationMs={DAILY_MIN_LOADING_VISIBLE_MS}
+        minLoadingPresentationMs={
+          isBlackTheme ? stagingTimings.minLoadingVisible : DAILY_MIN_LOADING_VISIBLE_MS
+        }
         minLoadingCountFrom="fully_visible"
         showLoadingImage={showLoadingImage}
         skipWelcomeSequence={skipWelcomeSequence}
         startWithOpaqueCurtain={!skipWelcomeSequence}
         holdBeforeDecision={holdBeforeDecision}
         preloadImage={true}
+        preloadIntroImage={isBlackTheme && !showLoadingImage}
+        logoHoldMs={isBlackTheme ? stagingTimings.logoHold : undefined}
+        logoFadeOutMs={isBlackTheme ? stagingTimings.logoFadeOut : undefined}
+        blackPauseMs={isBlackTheme ? stagingTimings.blackPause : undefined}
+        screenFadeInMs={isBlackTheme ? stagingTimings.screenFadeIn : undefined}
+        exitFadeMs={isBlackTheme ? stagingTimings.screenFadeOut : undefined}
+        logoPrepFallbackTimeoutMs={
+          isBlackTheme ? stagingTimings.logoPrepFallbackTimeout : undefined
+        }
         zIndexClassName="z-[140]"
         whiteScreenFallback={retryUi}
         theme={theme}

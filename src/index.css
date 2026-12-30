@@ -21,6 +21,13 @@
   body {
     @apply bg-slate-50 text-slate-900 transition-colors duration-200 dark:bg-slate-950 dark:text-slate-200;
   }
+
+  html[data-jogo-env="staging"],
+  html[data-jogo-env="staging"] body {
+    background-color: #000000;
+    margin: 0;
+    min-height: 100%;
+  }
 }
 
 @layer utilities {

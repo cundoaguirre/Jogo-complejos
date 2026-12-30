@@ -15,6 +15,8 @@ export interface UseDailyEntryControllerParams {
   bypass: boolean;
   /** Cuando es true (Staging), presenta el logo inicial en cada apertura en frío sin depender de la fecha diaria ni de si hay sesión; los logins posteriores en la misma sesión van directo a la imagen de carga. */
   coldStartEveryOpen?: boolean;
+  /** Cuando es true (recarga del navegador en Staging), preserva el comportamiento compacto previo (~2–3 s) sin imponer 3 s de logo ni 6 s de carga. */
+  isReload?: boolean;
   storage?: DailyEntryStorageLike | null;
   getNow?: () => Date;
 }
@@ -36,6 +38,8 @@ export interface DailyEntryControllerState {
   mode: DailyEntryOverlayMode;
   /** True mientras no deba renderizarse el login subyacente antes de confirmar la sesión inicial. */
   isBlockingAuthBootstrap: boolean;
+  /** True cuando la carga actual proviene de una recarga del navegador. */
+  isReloadFlow: boolean;
   /** Callback cuando la secuencia del logo verde termina (persiste la marca diaria sin depender de cuenta/complejo). */
   onLogoSequenceComplete: () => void;
   /** Callback cuando la secuencia completa (incluido exitFade de 300 ms) concluye. */
@@ -86,6 +90,7 @@ export function useDailyEntryController({
   isLoadingData,
   bypass,
   coldStartEveryOpen = false,
+  isReload = false,
   storage,
   getNow,
 }: UseDailyEntryControllerParams): DailyEntryControllerState {
@@ -193,6 +198,7 @@ export function useDailyEntryController({
     isDashboardReady: !isLoadingData,
     mode,
     isBlockingAuthBootstrap: !bypass && isLoadingData && !isAuthenticated,
+    isReloadFlow: isReload,
     onLogoSequenceComplete,
     onSequenceComplete,
     onTransitionPhaseChange,

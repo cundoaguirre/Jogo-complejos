@@ -24,6 +24,7 @@ import { WelcomeCelebrationModal } from './components/WelcomeCelebrationModal';
 import { OnboardingWelcomeExperience } from './components/onboarding/OnboardingWelcomeExperience';
 import { DailyEntryOverlay } from './components/entry/DailyEntryOverlay';
 import { useDailyEntryController } from './components/entry/useDailyEntryController';
+import { isBrowserReloadNavigation } from './lib/onboardingTransition';
 import { isOnboardingDashboardReady } from './lib/memberInviteIdentity';
 import { BillingNoticeModal } from './components/BillingNoticeModal';
 import { PayBalanceModal } from './components/PayBalanceModal';
@@ -3681,11 +3682,17 @@ export default function App() {
     Boolean(isOnboardingRoute) ||
     (!loading && postAuthEntryDestination === 'onboarding');
 
+  const isStagingReload = useMemo(
+    () => APP_BRANDING.isStaging && isBrowserReloadNavigation(),
+    []
+  );
+
   const dailyEntry = useDailyEntryController({
     isAuthenticated: Boolean(user),
     isLoadingData: loading,
     bypass: dailyEntryBypass,
     coldStartEveryOpen: APP_BRANDING.isStaging,
+    isReload: isStagingReload,
   });
 
   useEffect(() => {
@@ -4467,6 +4474,7 @@ export default function App() {
     return (
       <AccessDeniedView
         isDarkMode={isDarkMode}
+        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
         hasPendingOnboardingDraft={hasPendingOnboardingAuthSubmission()}
         pendingInviteToken={effectivePendingInviteToken}
         preferPendingInvite={preferPendingInvite}
@@ -4508,6 +4516,7 @@ export default function App() {
       <InviteView
         token={inviteToken}
         isDarkMode={isDarkMode}
+        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
         onNavigateHome={() => {
           clearInviteDraft();
           window.history.pushState({}, '', '/');
@@ -4591,6 +4600,7 @@ export default function App() {
         timeZone={resolvedTimeZone}
         isDashboardReady={isDashboardReady}
         showGiftSlide={!isMemberWelcome}
+        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
         welcomeBodyLines={
           isMemberWelcome
             ? [
@@ -4635,6 +4645,7 @@ export default function App() {
           collaboratorData={collaboratorData}
           expiredTrialComplex={expiredTrialComplex ? { id: expiredTrialComplex.complexId } : null}
           hasExistingAccess={Boolean(hasAccess && activeComplexId)}
+          theme={APP_BRANDING.isStaging ? 'black' : 'white'}
           onAuthenticateWithGoogle={() => signInWithGoogle('onboarding')}
           onRefreshAuthUser={refreshCurrentUser}
           onLogout={logout}
@@ -4699,6 +4710,7 @@ export default function App() {
         initialEntryMode={landingReturnState.mode}
         initialEmail={landingReturnState.email}
         isDarkMode={isDarkMode}
+        theme="white"
         onToggleDarkMode={toggleDarkMode}
       />
     );
@@ -4709,6 +4721,7 @@ export default function App() {
     return (
       <AccessDeniedView
         isDarkMode={isDarkMode}
+        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
         hasPendingOnboardingDraft={hasPendingOnboardingAuthSubmission()}
         pendingInviteToken={effectivePendingInviteToken}
         preferPendingInvite={preferPendingInvite}
@@ -5421,6 +5434,7 @@ export default function App() {
         holdBeforeDecision={dailyEntry.holdBeforeDecision}
         isDashboardReady={dailyEntry.isDashboardReady}
         mode={dailyEntry.mode}
+        isReloadFlow={dailyEntry.isReloadFlow}
         theme={APP_BRANDING.isStaging ? 'black' : 'white'}
         onLogoSequenceComplete={dailyEntry.onLogoSequenceComplete}
         onSequenceComplete={dailyEntry.onSequenceComplete}

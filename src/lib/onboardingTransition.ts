@@ -12,6 +12,121 @@ export const ONBOARDING_LOGO_GREEN_FALLBACK_SRC = '/Logo-jogo-blanco.jpg';
 export const ONBOARDING_LOGO_WHITE_SRC = '/assets/jogo-logo-white.png';
 export const ONBOARDING_LOGO_WHITE_FALLBACK_SRC = '/logo-white.png';
 export const STAGING_ENTRY_LOGO_SRC = '/assets/aistudio/1798604196591_5fde1a77.jpg';
+export const INTRO_BACKGROUND_IMAGE_SRC =
+  '/assets/aistudio/e94f9191adb49f03cefcb043b9c5aa3a_0b8084e3.jpg';
+
+/**
+ * Tiempos aprobados exclusivamente para el sistema unificado negro de Staging.
+ * No alteran TRANSITION_TIMINGS_MS ni los contratos de Producción.
+ */
+export const STAGING_ENTRY_TIMINGS_MS = {
+  logoHold: 3000,
+  logoFadeOut: 300,
+  blackPause: 250,
+  screenFadeIn: 300,
+  screenFadeOut: 300,
+  minLoadingVisible: 5000,
+  imagePrepTimeout: 4000,
+  logoPrepFallbackTimeout: 1500,
+} as const;
+
+/**
+ * Conserva el comportamiento compacto observado al reiniciar/recargar la app en Staging (~2–3 s)
+ * sin imponerle la secuencia completa de apertura en frío (3 s logo + 5 s carga).
+ */
+export const STAGING_RELOAD_TIMINGS_MS = {
+  logoHold: 600,
+  logoFadeOut: 300,
+  blackPause: 200,
+  screenFadeIn: 300,
+  screenFadeOut: 300,
+  minLoadingVisible: 1500,
+  imagePrepTimeout: 4000,
+  logoPrepFallbackTimeout: 1000,
+} as const;
+
+export interface EntryTimingsConfig {
+  logoHold: number;
+  logoFadeOut: number;
+  blackPause: number;
+  screenFadeIn: number;
+  screenFadeOut: number;
+  minLoadingVisible: number;
+  imagePrepTimeout: number;
+  logoPrepFallbackTimeout: number;
+}
+
+/** Detecta si la carga actual del documento proviene de una recarga/reinicio del navegador. */
+export function isBrowserReloadNavigation(): boolean {
+  if (typeof window === 'undefined' || typeof performance === 'undefined') return false;
+  try {
+    if (typeof performance.getEntriesByType === 'function') {
+      const entries = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
+      if (entries.length > 0 && entries[0]?.type) {
+        return entries[0].type === 'reload';
+      }
+    }
+    const legacyNav = (performance as { navigation?: { type?: number } }).navigation;
+    return legacyNav?.type === 1;
+  } catch {
+    return false;
+  }
+}
+
+/** Detecta preferencia del sistema operativo por movimiento reducido. */
+export function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Espera de forma segura la decodificación de un HTMLImageElement cuando el entorno soporta `decode()`.
+ * Nunca rechaza ni bloquea indefinidamente.
+ */
+export async function decodeImageSafe(img: HTMLImageElement | null): Promise<boolean> {
+  if (!img) return false;
+  if (typeof img.decode !== 'function') {
+    return true;
+  }
+  try {
+    await img.decode();
+    return true;
+  } catch {
+    return img.naturalWidth > 0;
+  }
+}
+
+/** Precarga y decodifica una imagen en segundo plano para evitar apariciones repentinas. */
+export function preloadAndDecodeImage(src: string): Promise<'ready' | 'failed'> {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') {
+    return Promise.resolve('ready');
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    let settled = false;
+    const finish = (status: 'ready' | 'failed') => {
+      if (settled) return;
+      settled = true;
+      resolve(status);
+    };
+    img.onload = () => {
+      void decodeImageSafe(img).then(() => finish('ready'));
+    };
+    img.onerror = () => finish('failed');
+    img.src = src;
+    if (img.complete) {
+      if (img.naturalWidth > 0) {
+        void decodeImageSafe(img).then(() => finish('ready'));
+      } else {
+        finish('failed');
+      }
+    }
+  });
+}
 
 export const TRANSITION_TIMINGS_SECONDS = {
   giftToWhite: 0.3,

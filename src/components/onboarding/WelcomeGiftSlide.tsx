@@ -10,6 +10,7 @@ interface WelcomeGiftSlideProps {
   timeZone?: string | null;
   isActive: boolean;
   onContinue: () => void;
+  theme?: 'white' | 'black';
 }
 
 export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
@@ -17,7 +18,9 @@ export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
   timeZone,
   isActive,
   onContinue,
+  theme = 'white',
 }) => {
+  const isBlackTheme = theme === 'black';
   const [illustrationFailed, setIllustrationFailed] = useState(false);
   const formattedEndDate = formatTrialEndDateLabel(trialEndsAtMs, timeZone);
 
@@ -26,8 +29,10 @@ export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
       aria-label="Regalo de bienvenida 2 de 2"
       aria-hidden={!isActive}
       data-welcome-slide="1"
-      className="w-1/2 shrink-0 h-full flex flex-col justify-between bg-white px-[9.2%] pt-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] pb-[calc(env(safe-area-inset-bottom)+74px)]"
-      style={{ backgroundColor: '#FFFFFF' }}
+      className={`w-1/2 shrink-0 h-full flex flex-col justify-between ${
+        isBlackTheme ? 'bg-black' : 'bg-white'
+      } px-[9.2%] pt-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] pb-[calc(env(safe-area-inset-bottom)+74px)]`}
+      style={{ backgroundColor: isBlackTheme ? '#000000' : '#FFFFFF' }}
     >
       {/* Espacio reservado para el logo verde estático ubicado fuera de la pista deslizable */}
       <div className="shrink-0 h-[45px] sm:h-[48px]" aria-hidden="true" />
@@ -59,7 +64,7 @@ export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
         <h2
           data-welcome-title="gift"
           className="m-0 text-[20px] font-bold leading-[1.25] text-center"
-          style={{ color: '#545454' }}
+          style={{ color: isBlackTheme ? '#FFFFFF' : '#545454' }}
         >
           Un <span style={{ color: '#019f3a' }}>regalito</span> para comenzar
         </h2>
@@ -73,7 +78,7 @@ export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
 
         <p
           className="mt-[clamp(10px,1.8dvh,14px)] mb-0 text-[12px] font-normal leading-[1.4] text-center"
-          style={{ color: '#999494' }}
+          style={{ color: isBlackTheme ? 'rgba(255,255,255,0.72)' : '#999494' }}
         >
           Disfrutá de todas las funcionalidades Premium de Jogo
           <br />
@@ -95,7 +100,7 @@ export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
         <p
           data-welcome-trial-end="true"
           className="mt-[clamp(8px,1.4dvh,12px)] mb-0 text-[9.5px] font-normal leading-[1.4] text-center"
-          style={{ color: '#999494' }}
+          style={{ color: isBlackTheme ? 'rgba(255,255,255,0.62)' : '#999494' }}
         >
           Tu periodo de prueba ya comenzó.
           {formattedEndDate && (

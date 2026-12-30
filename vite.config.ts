@@ -82,7 +82,16 @@ function transformStagingHtml(html: string): string {
   ].join('\n');
 
   const transformed = html
+    .replace(/<html(\s+[^>]*)?>/i, (match) =>
+      match.includes('data-jogo-env=')
+        ? match
+        : match.replace('<html', '<html data-jogo-env="staging"')
+    )
     .replace(/<title>[\s\S]*?<\/title>/i, `<title>${STAGING_APP_TITLE}</title>`)
+    .replace(
+      /<meta\s+name="viewport"\s+content="[^"]*"\s*\/?>/i,
+      '<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />'
+    )
     .replace(
       /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
       `<meta name="description" content="${STAGING_APP_DESCRIPTION}" />`
@@ -112,7 +121,7 @@ function transformStagingHtml(html: string): string {
         '    <meta name="apple-mobile-web-app-status-bar-style" content="black" />',
         `    <meta name="apple-mobile-web-app-title" content="${STAGING_APP_SHORT_NAME}" />`,
         `    <link rel="preload" as="image" href="${STAGING_ENTRY_LOGO_SRC}" fetchpriority="high" />`,
-        '    <style>@layer base{html,body{background-color:#000000;margin:0;}}</style>',
+        '    <style>@layer base{html[data-jogo-env="staging"],html[data-jogo-env="staging"] body{background-color:#000000;margin:0;min-height:100%;}}</style>',
       ].join('\n')
     )
     .replace(/<div\s+id="root"><\/div>/i, preReactSplashHtml);

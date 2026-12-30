@@ -22,6 +22,7 @@ export type { InviteFirebaseOverride, InviteSuccessMeta };
 
 interface InviteViewProps extends UseInviteOnboardingParams {
   isDarkMode?: boolean;
+  theme?: 'white' | 'black';
 }
 
 /**
@@ -40,6 +41,7 @@ export const InviteView: React.FC<InviteViewProps> = ({
   validateFnOverride,
   claimFnOverride,
   onUpdateProfileOverride,
+  theme = 'white',
 }) => {
   const c = useInviteOnboardingController({
     token,
@@ -79,15 +81,23 @@ export const InviteView: React.FC<InviteViewProps> = ({
   );
 
   const showProgressChrome = !c.loadingValidation && !c.isInvalidToken && !isClaimingOrSuccess;
+  const isBlackTheme = theme === 'black';
 
   return (
     <div
       translate="no"
       data-invite-onboarding="true"
-      className="notranslate min-h-[100dvh] w-full bg-white text-[#545454] flex flex-col font-['Source_Sans_3',system-ui,sans-serif] overflow-x-hidden"
-      style={{ backgroundColor: '#FFFFFF' }}
+      data-invite-theme={theme}
+      className={`notranslate min-h-[100dvh] w-full text-[#545454] flex flex-col font-['Source_Sans_3',system-ui,sans-serif] overflow-x-hidden ${
+        isBlackTheme ? 'bg-black sm:py-6 sm:px-4' : 'bg-white'
+      }`}
+      style={{ backgroundColor: isBlackTheme ? '#000000' : '#FFFFFF' }}
     >
-      <div className="w-full max-w-[430px] mx-auto flex-1 flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)]">
+      <div
+        className={`w-full max-w-[430px] mx-auto flex-1 flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)] ${
+          isBlackTheme ? 'bg-white sm:rounded-3xl sm:shadow-2xl' : ''
+        }`}
+      >
         <OnboardingHeader
           currentStep={c.isMemberInviteToken ? currentStepNumber : 1}
           totalSteps={totalSteps}

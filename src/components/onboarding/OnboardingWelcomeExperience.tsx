@@ -3,6 +3,7 @@ import { WelcomeIntroSlide } from './WelcomeIntroSlide';
 import { WelcomeGiftSlide } from './WelcomeGiftSlide';
 import { OnboardingTransitionOverlay } from './OnboardingTransitionOverlay';
 import { ONBOARDING_WELCOME_ASSETS } from '../../lib/onboardingWelcome';
+import { STAGING_ENTRY_TIMINGS_MS } from '../../lib/onboardingTransition';
 import { APP_BRANDING } from '../../lib/appBranding';
 
 export interface OnboardingWelcomeExperienceProps {
@@ -16,6 +17,7 @@ export interface OnboardingWelcomeExperienceProps {
   showGiftSlide?: boolean;
   welcomeAriaLabel?: string;
   welcomeBodyLines?: string[];
+  theme?: 'white' | 'black';
 }
 
 const SWIPE_LOCK_PX = 8;
@@ -51,7 +53,10 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
   showGiftSlide = true,
   welcomeAriaLabel,
   welcomeBodyLines,
+  theme,
 }) => {
+  const effectiveTheme = theme ?? (APP_BRANDING.isStaging ? 'black' : 'white');
+  const isBlackTheme = effectiveTheme === 'black';
   const slideCount = showGiftSlide ? 2 : 1;
   const resolvedInitialSlide: 0 | 1 = showGiftSlide ? initialSlide : 0;
   const [activeSlide, setActiveSlide] = useState<0 | 1>(resolvedInitialSlide);
@@ -230,8 +235,11 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
     <div
       translate="no"
       data-onboarding-welcome="true"
-      className="notranslate fixed inset-0 z-[110] w-full h-[100dvh] bg-white overflow-hidden select-none font-['Source_Sans_3',system-ui,sans-serif]"
-      style={{ backgroundColor: '#FFFFFF' }}
+      data-welcome-theme={effectiveTheme}
+      className={`notranslate fixed inset-0 z-[110] w-full h-[100dvh] overflow-hidden select-none font-['Source_Sans_3',system-ui,sans-serif] ${
+        isBlackTheme ? 'bg-black' : 'bg-white'
+      }`}
+      style={{ backgroundColor: isBlackTheme ? '#000000' : '#FFFFFF' }}
     >
       <div
         ref={stageRef}
@@ -240,10 +248,12 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerRelease}
         onPointerCancel={handlePointerRelease}
-        className="relative w-full max-w-[430px] mx-auto h-full bg-white overflow-hidden touch-pan-y"
-        style={{ backgroundColor: '#FFFFFF', touchAction: 'pan-y' }}
+        className={`relative w-full max-w-[430px] mx-auto h-full overflow-hidden touch-pan-y ${
+          isBlackTheme ? 'bg-black' : 'bg-white'
+        }`}
+        style={{ backgroundColor: isBlackTheme ? '#000000' : '#FFFFFF', touchAction: 'pan-y' }}
       >
-        {/* Logo verde oficial de Jogo estático durante todo el desplazamiento */}
+        {/* Logo oficial de Jogo estático durante todo el desplazamiento */}
         <div
           data-welcome-logo="static"
           className="pointer-events-none select-none absolute inset-x-0 top-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] z-20 flex justify-center"
@@ -251,15 +261,23 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
           {logoFailed ? (
             <span
               className="text-[28px] font-bold tracking-tight leading-none select-none"
-              style={{ color: '#019f3a' }}
+              style={{ color: isBlackTheme ? '#FFFFFF' : '#019f3a' }}
             >
               Jogo
             </span>
           ) : (
             <img
-              src={ONBOARDING_WELCOME_ASSETS.jogoLogoGreenSrc}
+              src={isBlackTheme ? '/assets/jogo-logo-white.png' : ONBOARDING_WELCOME_ASSETS.jogoLogoGreenSrc}
               onError={(e) => {
                 const target = e.currentTarget;
+                if (isBlackTheme) {
+                  if (!target.src.includes('logo-white.png')) {
+                    target.src = '/logo-white.png';
+                  } else {
+                    setLogoFailed(true);
+                  }
+                  return;
+                }
                 if (!target.src.includes('Logo-jogo-blanco.jpg')) {
                   target.src = ONBOARDING_WELCOME_ASSETS.jogoLogoGreenFallbackSrc;
                 } else {
@@ -288,6 +306,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
             singleSlide={!showGiftSlide}
             ariaLabel={welcomeAriaLabel ?? (showGiftSlide ? 'Bienvenida 1 de 2' : 'Bienvenida 1 de 1')}
             bodyLines={welcomeBodyLines}
+            theme={effectiveTheme}
           />
           {showGiftSlide && (
             <WelcomeGiftSlide
@@ -295,6 +314,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
               timeZone={timeZone}
               isActive={activeSlide === 1}
               onContinue={handleContinue}
+              theme={effectiveTheme}
             />
           )}
         </div>
@@ -342,12 +362,21 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
         </div>
       </div>
 
-      {/* Transición final modular: precarga el video desde el montaje y se ejecuta una sola vez */}
+      {/* Transición final modular: en Staging (Recorrido C) no repite logo inicial y ejecuta 250ms negro -> 300ms fade-in -> 5000ms mín -> 300ms fade-out */}
       <OnboardingTransitionOverlay
         active={isTransitionActive}
         isDashboardReady={isDashboardReady}
         onComplete={onContinue}
-        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
+        theme={effectiveTheme}
+        skipWelcomeSequence={isBlackTheme}
+        initialCurtainFadeIn={isBlackTheme}
+        blackPauseMs={isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.blackPause : undefined}
+        screenFadeInMs={isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.screenFadeIn : undefined}
+        minLoadingPresentationMs={
+          isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.minLoadingVisible : undefined
+        }
+        minLoadingCountFrom={isBlackTheme ? 'fully_visible' : 'reveal_start'}
+        exitFadeMs={isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.screenFadeOut : undefined}
       />
     </div>
   );

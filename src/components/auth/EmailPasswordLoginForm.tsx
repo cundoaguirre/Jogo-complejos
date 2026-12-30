@@ -15,6 +15,7 @@ interface EmailPasswordLoginFormProps {
   submitLabel?: string;
   backLabel?: string;
   variant?: 'default' | 'loginScreen';
+  theme?: 'white' | 'black';
   authDepsOverride?: Partial<AuthServiceDependencies>;
 }
 
@@ -29,8 +30,10 @@ export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
   submitLabel = 'Iniciar sesión',
   backLabel = 'Volver a las opciones de ingreso',
   variant = 'default',
+  theme = 'white',
   authDepsOverride,
 }) => {
+  const isBlackTheme = theme === 'black';
   const [email, setEmail] = useState(initialEmail);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -97,7 +100,9 @@ export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
         <div>
           <label
             htmlFor="auth-login-email"
-            className="block text-[14px] font-bold leading-[1.25] text-[#535353] mb-[7px]"
+            className={`block text-[14px] font-bold leading-[1.25] mb-[7px] ${
+              isBlackTheme ? 'text-white' : 'text-[#535353]'
+            }`}
           >
             Correo electrónico*
           </label>
@@ -114,18 +119,28 @@ export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
             }}
             placeholder="Escribe tu correo"
             disabled={isSubmitting}
-            style={{ backgroundColor: '#F4F5F7', color: '#535353' }}
-            className="w-full h-[50px] px-4 rounded-[8px] border border-transparent bg-[#F4F5F7] text-[14px] font-normal text-[#535353] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20 disabled:opacity-60 transition-[border-color,box-shadow]"
+            style={
+              isBlackTheme
+                ? { backgroundColor: '#141414', color: '#FFFFFF' }
+                : { backgroundColor: '#F4F5F7', color: '#535353' }
+            }
+            className={`w-full h-[50px] px-4 rounded-[8px] border text-[14px] font-normal placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20 disabled:opacity-60 transition-[border-color,box-shadow] ${
+              isBlackTheme
+                ? 'border-[#2E2E2E] bg-[#141414] text-white'
+                : 'border-transparent bg-[#F4F5F7] text-[#535353]'
+            }`}
           />
           {fieldErrors.email && (
-            <p className="text-[12px] text-red-600 mt-1 font-medium">{fieldErrors.email}</p>
+            <p className="text-[12px] text-red-500 mt-1 font-medium">{fieldErrors.email}</p>
           )}
         </div>
 
         <div className="mt-[18px]">
           <label
             htmlFor="auth-login-password"
-            className="block text-[14px] font-bold leading-[1.25] text-[#535353] mb-[7px]"
+            className={`block text-[14px] font-bold leading-[1.25] mb-[7px] ${
+              isBlackTheme ? 'text-white' : 'text-[#535353]'
+            }`}
           >
             Contraseña*
           </label>
@@ -142,14 +157,26 @@ export const EmailPasswordLoginForm: React.FC<EmailPasswordLoginFormProps> = ({
               }}
               placeholder="Ingresa tu contraseña"
               disabled={isSubmitting}
-              style={{ backgroundColor: '#F4F5F7', color: '#535353' }}
-              className="w-full h-[50px] pl-4 pr-12 rounded-[8px] border border-transparent bg-[#F4F5F7] text-[14px] font-normal text-[#535353] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20 disabled:opacity-60 transition-[border-color,box-shadow]"
+              style={
+                isBlackTheme
+                  ? { backgroundColor: '#141414', color: '#FFFFFF' }
+                  : { backgroundColor: '#F4F5F7', color: '#535353' }
+              }
+              className={`w-full h-[50px] pl-4 pr-12 rounded-[8px] border text-[14px] font-normal placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#019F3A] focus:ring-2 focus:ring-[#019F3A]/20 disabled:opacity-60 transition-[border-color,box-shadow] ${
+                isBlackTheme
+                  ? 'border-[#2E2E2E] bg-[#141414] text-white'
+                  : 'border-transparent bg-[#F4F5F7] text-[#535353]'
+              }`}
             />
             <button
               type="button"
               aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
               onClick={() => setShowPassword((prev) => !prev)}
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full flex items-center justify-center text-[#8C8C8C] hover:text-[#535353] cursor-pointer"
+              className={`absolute right-1.5 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full flex items-center justify-center cursor-pointer ${
+                isBlackTheme
+                  ? 'text-[#9CA3AF] hover:text-white'
+                  : 'text-[#8C8C8C] hover:text-[#535353]'
+              }`}
             >
               {showPassword ? (
                 <Eye className="w-[19px] h-[19px]" strokeWidth={1.65} />
