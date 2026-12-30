@@ -150,9 +150,9 @@ const candidateIds = Array.from(idSet).sort();
 const candidatePhones = Array.from(phoneSet).slice(0, 8).sort();
 const candidateNames: string[] = [];
 const scopeKey = [
-ids:${candidateIds.join(',')},
-phones:${candidatePhones.join(',')},
-normPhones:${Array.from(normPhoneSet).sort().join(',')},
+  `ids:${candidateIds.join(',')}`,
+  `phones:${candidatePhones.join(',')}`,
+  `normPhones:${Array.from(normPhoneSet).sort().join(',')}`,
 ].join('|');
 
 return { candidateIds, candidatePhones, candidateNames, scopeKey };
