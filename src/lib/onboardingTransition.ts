@@ -11,6 +11,7 @@ export const ONBOARDING_LOGO_GREEN_SRC = '/assets/aistudio/Photoroom-20260208_16
 export const ONBOARDING_LOGO_GREEN_FALLBACK_SRC = '/Logo-jogo-blanco.jpg';
 export const ONBOARDING_LOGO_WHITE_SRC = '/assets/jogo-logo-white.png';
 export const ONBOARDING_LOGO_WHITE_FALLBACK_SRC = '/logo-white.png';
+export const STAGING_ENTRY_LOGO_SRC = '/assets/aistudio/1798604196591_5fde1a77.jpg';
 
 export const TRANSITION_TIMINGS_SECONDS = {
   giftToWhite: 0.3,

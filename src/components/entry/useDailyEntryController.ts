@@ -13,6 +13,8 @@ export interface UseDailyEntryControllerParams {
   isLoadingData: boolean;
   /** True cuando la ruta/flujo actual no debe mostrar la bienvenida diaria ni la pantalla de carga (p. ej. /onboarding, /auth/action, /invite). */
   bypass: boolean;
+  /** Cuando es true (Staging), presenta el logo inicial en cada apertura en frío sin depender de la fecha diaria ni de si hay sesión; los logins posteriores en la misma sesión van directo a la imagen de carga. */
+  coldStartEveryOpen?: boolean;
   storage?: DailyEntryStorageLike | null;
   getNow?: () => Date;
 }
@@ -83,31 +85,34 @@ export function useDailyEntryController({
   isAuthenticated,
   isLoadingData,
   bypass,
+  coldStartEveryOpen = false,
   storage,
   getNow,
 }: UseDailyEntryControllerParams): DailyEntryControllerState {
-  const [welcomePending, setWelcomePending] = useState<boolean>(() =>
-    bypass
-      ? false
-      : shouldShowDailyWelcome({
-          storage,
-          now: getNow ? getNow() : new Date(),
-        })
-  );
+  const [welcomePending, setWelcomePending] = useState<boolean>(() => {
+    if (bypass) return false;
+    if (coldStartEveryOpen) return true;
+    return shouldShowDailyWelcome({
+      storage,
+      now: getNow ? getNow() : new Date(),
+    });
+  });
 
   const [runState, setRunState] = useState<ActiveRunState>(() => {
     if (bypass) {
       return { active: false, skipWelcomeSequence: true };
     }
-    const showWelcome = shouldShowDailyWelcome({
-      storage,
-      now: getNow ? getNow() : new Date(),
-    });
+    const showWelcome = coldStartEveryOpen
+      ? true
+      : shouldShowDailyWelcome({
+          storage,
+          now: getNow ? getNow() : new Date(),
+        });
     if (showWelcome) {
       return { active: true, skipWelcomeSequence: false };
     }
     const hasHint = hasPersistedSessionHint(storage);
-    if (isAuthenticated || (isLoadingData && hasHint) || isLoadingData) {
+    if (isAuthenticated || (isLoadingData && hasHint)) {
       return { active: true, skipWelcomeSequence: true };
     }
     return { active: false, skipWelcomeSequence: true };
@@ -149,12 +154,14 @@ export function useDailyEntryController({
   }, [bypass, isAuthenticated, isLoadingData, runState.active, sessionHint, welcomePending]);
 
   const onLogoSequenceComplete = useCallback(() => {
-    markDailyWelcomeSeen({
-      storage,
-      now: getNow ? getNow() : new Date(),
-    });
+    if (!coldStartEveryOpen) {
+      markDailyWelcomeSeen({
+        storage,
+        now: getNow ? getNow() : new Date(),
+      });
+    }
     setWelcomePending(false);
-  }, [getNow, storage]);
+  }, [coldStartEveryOpen, getNow, storage]);
 
   const onSequenceComplete = useCallback(() => {
     setTransitionPhase('idle');

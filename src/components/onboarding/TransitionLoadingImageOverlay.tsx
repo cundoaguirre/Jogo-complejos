@@ -10,6 +10,7 @@ interface TransitionLoadingImageOverlayProps {
   imageRef?: React.RefObject<HTMLImageElement | null>;
   isVisible: boolean;
   showChrome: boolean;
+  backgroundColor?: string;
   onImageLoad: () => void;
   onImageError: () => void;
 }
@@ -25,6 +26,7 @@ export const TransitionLoadingImageOverlay: React.FC<TransitionLoadingImageOverl
   imageRef,
   isVisible,
   showChrome,
+  backgroundColor = '#FFFFFF',
   onImageLoad,
   onImageError,
 }) => {
@@ -34,12 +36,12 @@ export const TransitionLoadingImageOverlay: React.FC<TransitionLoadingImageOverl
     <div
       data-transition-image-layer="true"
       aria-hidden={!isVisible}
-      className={`fixed inset-0 overflow-hidden bg-white ${
+      className={`fixed inset-0 overflow-hidden ${
         isVisible ? 'pointer-events-auto z-[120]' : 'pointer-events-none z-[-1]'
       }`}
       style={{
         opacity: isVisible ? 1 : 0,
-        backgroundColor: '#FFFFFF',
+        backgroundColor,
       }}
     >
       {/* Imagen de fondo original precargada y completamente estática */}

@@ -3,6 +3,7 @@ import { WelcomeIntroSlide } from './WelcomeIntroSlide';
 import { WelcomeGiftSlide } from './WelcomeGiftSlide';
 import { OnboardingTransitionOverlay } from './OnboardingTransitionOverlay';
 import { ONBOARDING_WELCOME_ASSETS } from '../../lib/onboardingWelcome';
+import { APP_BRANDING } from '../../lib/appBranding';
 
 export interface OnboardingWelcomeExperienceProps {
   ownerName?: string | null;
@@ -346,6 +347,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
         active={isTransitionActive}
         isDashboardReady={isDashboardReady}
         onComplete={onContinue}
+        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
       />
     </div>
   );

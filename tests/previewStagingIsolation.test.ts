@@ -359,7 +359,7 @@ test('server.ts (Express + SQLite + Vite mode="staging" + HMR) sirve exclusivame
     assert.equal(manifest.name, 'Jogo Test');
     assert.equal(manifest.short_name, 'Jogo Test');
     assert.equal(manifest.background_color, '#000000');
-    assert.equal(manifest.theme_color, '#FFFFFF');
+    assert.equal(manifest.theme_color, '#000000');
     assert.equal(
       manifest.icons?.some(
         (i) => i.src === '/jogo-staging-splash-512-v1.png' && i.sizes === '512x512' && i.purpose === 'any'
@@ -460,7 +460,7 @@ test('npm run build:staging emite artefactos aislados para jogo-complejos-stagin
       icons?: Array<{ src: string; sizes?: string; purpose?: string }>;
     };
     assert.equal(emittedManifest.background_color, '#000000');
-    assert.equal(emittedManifest.theme_color, '#FFFFFF');
+    assert.equal(emittedManifest.theme_color, '#000000');
     assert.equal(
       emittedManifest.icons?.some(
         (i) => i.src === '/jogo-staging-splash-512-v1.png' && i.sizes === '512x512' && i.purpose === 'any'
@@ -476,6 +476,9 @@ test('npm run build:staging emite artefactos aislados para jogo-complejos-stagin
 
     const html = fs.readFileSync(path.join(distStagingDir, 'index.html'), 'utf8');
     assert.equal(html.includes('<title>Jogo Test</title>'), true);
+    assert.equal(html.includes('content="#000000"'), true);
+    assert.equal(html.includes('/assets/aistudio/1798604196591_5fde1a77.jpg'), true);
+    assert.equal(html.includes('data-staging-pre-react-splash="true"'), true);
     assert.equal(html.includes(PRODUCTION_FIREBASE_PROJECT_ID), false);
 
     const sw = fs.readFileSync(path.join(distStagingDir, 'firebase-messaging-sw.js'), 'utf8');

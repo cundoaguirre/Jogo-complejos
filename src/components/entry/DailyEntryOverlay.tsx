@@ -32,6 +32,8 @@ export interface DailyEntryOverlayProps {
   onRetryBootstrap?: () => void;
   /** Timeout configurable para pruebas automatizadas. */
   bootstrapTimeoutMs?: number;
+  /** Tema visual ('black' en Staging, 'white' en Producción). */
+  theme?: 'white' | 'black';
 }
 
 /**
@@ -61,7 +63,9 @@ export const DailyEntryOverlay: React.FC<DailyEntryOverlayProps> = ({
   onPhaseChange,
   onRetryBootstrap,
   bootstrapTimeoutMs = AUTH_BOOTSTRAP_TIMEOUT_MS,
+  theme = 'white',
 }) => {
+  const isBlackTheme = theme === 'black';
   const [bootstrapTimedOut, setBootstrapTimedOut] = useState(false);
 
   // Recuperación controlada si la verificación inicial de Firebase demora demasiado esperando decisión de auth
@@ -100,10 +104,16 @@ export const DailyEntryOverlay: React.FC<DailyEntryOverlayProps> = ({
 
   const retryUi = bootstrapTimedOut ? (
     <div data-daily-entry-bootstrap-timeout="true" className="max-w-xs space-y-4">
-      <p className="m-0 text-[15px] font-bold text-[#535353]">
+      <p
+        className={`m-0 text-[15px] font-bold ${isBlackTheme ? 'text-white' : 'text-[#535353]'}`}
+      >
         Está tardando más de lo esperado
       </p>
-      <p className="m-0 text-[13px] font-normal text-[#999494] leading-snug">
+      <p
+        className={`m-0 text-[13px] font-normal leading-snug ${
+          isBlackTheme ? 'text-white/75' : 'text-[#999494]'
+        }`}
+      >
         No pudimos verificar tu sesión en este momento. Revisá tu conexión e intentá nuevamente.
       </p>
       <button
@@ -139,6 +149,7 @@ export const DailyEntryOverlay: React.FC<DailyEntryOverlayProps> = ({
         preloadImage={true}
         zIndexClassName="z-[140]"
         whiteScreenFallback={retryUi}
+        theme={theme}
       />
     </div>
   );

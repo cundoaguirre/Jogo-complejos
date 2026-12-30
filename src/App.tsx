@@ -3685,6 +3685,7 @@ export default function App() {
     isAuthenticated: Boolean(user),
     isLoadingData: loading,
     bypass: dailyEntryBypass,
+    coldStartEveryOpen: APP_BRANDING.isStaging,
   });
 
   useEffect(() => {
@@ -4436,7 +4437,12 @@ export default function App() {
     if (loading && !(isOnboardingRoute && !user)) {
       if (dailyEntryBypass) {
         return (
-          <div className="fixed inset-0 z-[100] w-full h-[100dvh] bg-[#129D44] flex items-center justify-center select-none">
+          <div
+            className={`fixed inset-0 z-[100] w-full h-[100dvh] flex items-center justify-center select-none ${
+              APP_BRANDING.isStaging ? 'bg-black' : 'bg-[#129D44]'
+            }`}
+            style={APP_BRANDING.isStaging ? { backgroundColor: '#000000' } : undefined}
+          >
             <div className="w-8 h-8 border-3 border-white/25 border-t-white rounded-full animate-spin" />
           </div>
         );
@@ -4608,7 +4614,12 @@ export default function App() {
     return (
       <Suspense
         fallback={
-          <div className="fixed inset-0 z-[100] w-full h-[100dvh] bg-[#129D44] flex items-center justify-center select-none">
+          <div
+            className={`fixed inset-0 z-[100] w-full h-[100dvh] flex items-center justify-center select-none ${
+              APP_BRANDING.isStaging ? 'bg-black' : 'bg-[#129D44]'
+            }`}
+            style={APP_BRANDING.isStaging ? { backgroundColor: '#000000' } : undefined}
+          >
             <div className="w-8 h-8 border-3 border-white/25 border-t-white rounded-full animate-spin" />
           </div>
         }
@@ -5410,6 +5421,7 @@ export default function App() {
         holdBeforeDecision={dailyEntry.holdBeforeDecision}
         isDashboardReady={dailyEntry.isDashboardReady}
         mode={dailyEntry.mode}
+        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
         onLogoSequenceComplete={dailyEntry.onLogoSequenceComplete}
         onSequenceComplete={dailyEntry.onSequenceComplete}
         onPhaseChange={dailyEntry.onTransitionPhaseChange}

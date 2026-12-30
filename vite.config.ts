@@ -32,8 +32,9 @@ const STAGING_ICON_FILES = [
   'jogo-staging-apple-touch-icon.png',
 ] as const;
 
-const STAGING_THEME_COLOR = '#FFFFFF';
+const STAGING_THEME_COLOR = '#000000';
 const STAGING_BACKGROUND_COLOR = '#000000';
+const STAGING_ENTRY_LOGO_SRC = '/assets/aistudio/1798604196591_5fde1a77.jpg';
 const STAGING_APP_TITLE = 'Jogo Test';
 const STAGING_APP_SHORT_NAME = 'Jogo Test';
 const STAGING_APP_DESCRIPTION =
@@ -72,6 +73,14 @@ const STAGING_MANIFEST = {
 };
 
 function transformStagingHtml(html: string): string {
+  const preReactSplashHtml = [
+    '<div id="root">',
+    '      <div data-staging-pre-react-splash="true" style="position:fixed;inset:0;z-index:9999;background-color:#000000;display:flex;align-items:center;justify-content:center;margin:0;padding:0;pointer-events:none;">',
+    `        <img src="${STAGING_ENTRY_LOGO_SRC}" alt="Jogo" width="192" height="192" decoding="sync" fetchpriority="high" draggable="false" style="width:192px;height:192px;max-width:60vw;max-height:60vw;object-fit:contain;display:block;user-select:none;" />`,
+    '      </div>',
+    '    </div>',
+  ].join('\n');
+
   const transformed = html
     .replace(/<title>[\s\S]*?<\/title>/i, `<title>${STAGING_APP_TITLE}</title>`)
     .replace(
@@ -100,10 +109,13 @@ function transformStagingHtml(html: string): string {
         `<meta name="theme-color" content="${STAGING_THEME_COLOR}" />`,
         `    <meta name="application-name" content="${STAGING_APP_TITLE}" />`,
         '    <meta name="apple-mobile-web-app-capable" content="yes" />',
-        '    <meta name="apple-mobile-web-app-status-bar-style" content="default" />',
+        '    <meta name="apple-mobile-web-app-status-bar-style" content="black" />',
         `    <meta name="apple-mobile-web-app-title" content="${STAGING_APP_SHORT_NAME}" />`,
+        `    <link rel="preload" as="image" href="${STAGING_ENTRY_LOGO_SRC}" fetchpriority="high" />`,
+        '    <style>@layer base{html,body{background-color:#000000;margin:0;}}</style>',
       ].join('\n')
-    );
+    )
+    .replace(/<div\s+id="root"><\/div>/i, preReactSplashHtml);
 
   if (
     !transformed.includes(`<title>${STAGING_APP_TITLE}</title>`) ||
@@ -111,6 +123,8 @@ function transformStagingHtml(html: string): string {
     !transformed.includes('/jogo-staging-192.png') ||
     !transformed.includes('/jogo-staging-apple-touch-icon.png') ||
     !transformed.includes(`content="${STAGING_THEME_COLOR}"`) ||
+    !transformed.includes(STAGING_ENTRY_LOGO_SRC) ||
+    !transformed.includes('data-staging-pre-react-splash="true"') ||
     transformed.includes('/Logo-jogo-verde.jpg')
   ) {
     throw new Error(
