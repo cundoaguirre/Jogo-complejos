@@ -483,6 +483,25 @@ function createFirebaseEnvironmentIsolationPlugin(
 
 export default defineConfig(({mode, command}) => {
   const effectiveEnvMode = command === 'serve' && mode !== 'production' ? 'staging' : mode;
+  if (effectiveEnvMode === 'staging') {
+    const stagingEnvPath = path.resolve(CONFIG_ROOT_DIR, '.env.staging');
+    if (fs.existsSync(stagingEnvPath)) {
+      const placeholderRe = /^(?:<.*>|)$|reemplazar|replace[_-]?me|placeholder|^tu_|^your[-_]|^xxx+$|changeme/i;
+      for (const rawLine of fs.readFileSync(stagingEnvPath, 'utf8').split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eqIdx = line.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const key = line.slice(0, eqIdx).trim();
+        const val = line.slice(eqIdx + 1).trim();
+        if (!key.startsWith('VITE_') || !val || placeholderRe.test(val)) continue;
+        const existing = (process.env[key] || '').trim();
+        if (!existing || placeholderRe.test(existing)) {
+          process.env[key] = val;
+        }
+      }
+    }
+  }
   const env = loadEnv(effectiveEnvMode, CONFIG_ROOT_DIR, '');
   const prodConfigPath = path.resolve(CONFIG_ROOT_DIR, 'firebase-applet-config.json');
   const productionConfig = fs.existsSync(prodConfigPath)
