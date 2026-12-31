@@ -6,10 +6,14 @@ import {
   ONBOARDING_LOGO_GREEN_SRC,
   prefersReducedMotion,
   preloadAndDecodeImage,
+  PROD_ENTRY_LOGO_SRC,
+  PROD_ENTRY_TIMINGS_MS,
+  resolveEntryBackdropColor,
   shouldFinishTransition,
   STAGING_ENTRY_LOGO_SRC,
   STAGING_ENTRY_TIMINGS_MS,
   TRANSITION_TIMINGS_MS,
+  type EntryVisualTheme,
   type TransitionImageStatus,
   type TransitionPhase,
 } from '../../lib/onboardingTransition';
@@ -92,9 +96,9 @@ export interface OnboardingTransitionOverlayProps {
    * Contenido opcional de recuperación sobre la pantalla de espera (p. ej. botón Reintentar ante timeout de auth).
    */
   whiteScreenFallback?: React.ReactNode;
-  /** Tema visual de la cortina y del logo central. Default 'white' (Producción intacta). */
-  theme?: 'white' | 'black';
-  /** Recurso opcional para el logo central (en Staging 'black' usa 1798604196591_5fde1a77.jpg). */
+  /** Tema visual de la cortina y del logo central ('black' Staging, 'green' Producción, 'white' legacy). */
+  theme?: EntryVisualTheme;
+  /** Recurso opcional para el logo central. */
   centerLogoSrc?: string;
 }
 
@@ -136,36 +140,44 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
   centerLogoSrc,
 }) => {
   const isBlackTheme = theme === 'black';
+  const isGreenTheme = theme === 'green';
+  const isSystemTheme = isBlackTheme || isGreenTheme;
   const reducedMotion = prefersReducedMotion();
-  const curtainColor = isBlackTheme ? '#000000' : '#FFFFFF';
+  const curtainColor = resolveEntryBackdropColor({ theme });
   const effectiveCenterLogoSrc =
-    centerLogoSrc ?? (isBlackTheme ? STAGING_ENTRY_LOGO_SRC : ONBOARDING_LOGO_GREEN_SRC);
+    centerLogoSrc ??
+    (isBlackTheme
+      ? STAGING_ENTRY_LOGO_SRC
+      : isGreenTheme
+        ? PROD_ENTRY_LOGO_SRC
+        : ONBOARDING_LOGO_GREEN_SRC);
+  const systemTimings = isGreenTheme ? PROD_ENTRY_TIMINGS_MS : STAGING_ENTRY_TIMINGS_MS;
 
   const effLogoHoldMs =
-    logoHoldMs ?? (isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.logoHold : TRANSITION_TIMINGS_MS.logoHold);
+    logoHoldMs ?? (isSystemTheme ? systemTimings.logoHold : TRANSITION_TIMINGS_MS.logoHold);
   const effLogoFadeOutMs =
     logoFadeOutMs ??
-    (isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.logoFadeOut : TRANSITION_TIMINGS_MS.logoToWhite);
+    (isSystemTheme ? systemTimings.logoFadeOut : TRANSITION_TIMINGS_MS.logoToWhite);
   const effBlackPauseMs =
     blackPauseMs ??
-    (isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.blackPause : TRANSITION_TIMINGS_MS.whiteBeforeImage);
+    (isSystemTheme ? systemTimings.blackPause : TRANSITION_TIMINGS_MS.whiteBeforeImage);
   const effScreenFadeInMs =
     screenFadeInMs ??
-    (isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.screenFadeIn : TRANSITION_TIMINGS_MS.whiteToImage);
+    (isSystemTheme ? systemTimings.screenFadeIn : TRANSITION_TIMINGS_MS.whiteToImage);
   const effExitFadeMs =
     exitFadeMs ??
-    (isBlackTheme ? STAGING_ENTRY_TIMINGS_MS.screenFadeOut : TRANSITION_TIMINGS_MS.exitFade);
+    (isSystemTheme ? systemTimings.screenFadeOut : TRANSITION_TIMINGS_MS.exitFade);
   const effLogoPrepFallbackMs =
-    logoPrepFallbackTimeoutMs ?? STAGING_ENTRY_TIMINGS_MS.logoPrepFallbackTimeout;
+    logoPrepFallbackTimeoutMs ?? systemTimings.logoPrepFallbackTimeout;
 
   const cssLogoFadeOutMs = reducedMotion ? 0 : effLogoFadeOutMs;
   const cssScreenFadeInMs = reducedMotion ? 0 : effScreenFadeInMs;
   const cssExitFadeMs = reducedMotion ? 0 : effExitFadeMs;
 
   const instantLogoOnMount =
-    active && isBlackTheme && startWithOpaqueCurtain && !skipWelcomeSequence;
+    active && isSystemTheme && startWithOpaqueCurtain && !skipWelcomeSequence;
   const instantCurtainOnMount =
-    active && isBlackTheme && skipWelcomeSequence && !initialCurtainFadeIn;
+    active && isSystemTheme && skipWelcomeSequence && !initialCurtainFadeIn;
 
   const [phase, setPhase] = useState<TransitionPhase>(() => {
     if (instantLogoOnMount) return 'logo_hold';
@@ -174,7 +186,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
   });
   const [imageStatus, setImageStatus] = useState<TransitionImageStatus>('loading');
   const [introImageStatus, setIntroImageStatus] = useState<TransitionImageStatus>(() =>
-    isBlackTheme && preloadIntroImage ? 'loading' : 'ready'
+    isSystemTheme && preloadIntroImage ? 'loading' : 'ready'
   );
   const [centerLogoReady, setCenterLogoReady] = useState<boolean>(() => !instantLogoOnMount);
   const [curtainOpaque, setCurtainOpaque] = useState(() => instantLogoOnMount || instantCurtainOnMount);
@@ -191,7 +203,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
   const [minLoadingElapsed, setMinLoadingElapsed] = useState(false);
   const [minTimerArmed, setMinTimerArmed] = useState(false);
   const [whiteBeforeImageElapsed, setWhiteBeforeImageElapsed] = useState(
-    () => !isBlackTheme && skipWelcomeSequence
+    () => !isSystemTheme && skipWelcomeSequence
   );
   const [hasLeftWhiteBeforeImage, setHasLeftWhiteBeforeImage] = useState(false);
   const [overlayExiting, setOverlayExiting] = useState(false);
@@ -236,7 +248,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
 
   const handleImageLoad = useCallback(() => {
     if (!mountedRef.current) return;
-    if (isBlackTheme && imageRef.current) {
+    if (isSystemTheme && imageRef.current) {
       void decodeImageSafe(imageRef.current).then(() => {
         if (!mountedRef.current) return;
         imageStatusRef.current = 'ready';
@@ -246,7 +258,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     }
     imageStatusRef.current = 'ready';
     setImageStatus('ready');
-  }, [isBlackTheme]);
+  }, [isSystemTheme]);
 
   const handleImageError = useCallback(() => {
     if (!mountedRef.current) return;
@@ -258,12 +270,12 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
   }, [holdBeforeDecision, showLoadingImage]);
 
   const handleCenterLogoLoad = useCallback(() => {
-    if (!mountedRef.current || !isBlackTheme) return;
+    if (!mountedRef.current || !isSystemTheme) return;
     void decodeImageSafe(centerLogoRef.current).then(() => {
       if (!mountedRef.current) return;
       setCenterLogoReady(true);
     });
-  }, [isBlackTheme]);
+  }, [isSystemTheme]);
 
   // Reiniciar estado interno cuando una instancia persistente vuelve a inactiva (`active: false`)
   useEffect(() => {
@@ -279,11 +291,11 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     finishRevealFadeRef.current = null;
     finishExitFadeRef.current = null;
     setPhase('idle');
-    setCenterLogoReady(!isBlackTheme);
+    setCenterLogoReady(!isSystemTheme);
     setCurtainOpaque(false);
-    setCurtainDurationMs(isBlackTheme ? 0 : TRANSITION_TIMINGS_MS.giftToWhite);
+    setCurtainDurationMs(isSystemTheme ? 0 : TRANSITION_TIMINGS_MS.giftToWhite);
     setLogoVisible(false);
-    setLogoDurationMs(isBlackTheme ? 0 : TRANSITION_TIMINGS_MS.whiteToLogo);
+    setLogoDurationMs(isSystemTheme ? 0 : TRANSITION_TIMINGS_MS.whiteToLogo);
     setCompositionOpacity(0);
     setCompositionFadeMs(0);
     setMinLoadingElapsed(false);
@@ -293,7 +305,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     setOverlayExiting(false);
     setSkippedToExit(false);
     setImageRevealRequested(false);
-  }, [active, isBlackTheme]);
+  }, [active, isSystemTheme]);
 
   // Detectar imágenes ya cacheadas al montar o al habilitar precarga
   useEffect(() => {
@@ -310,7 +322,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
 
   // Detectar logo central ya cacheado + fallback para evitar bloqueos si load/error no llega
   useEffect(() => {
-    if (!active || !isBlackTheme || !startWithOpaqueCurtain || skipWelcomeSequence || centerLogoReady) {
+    if (!active || !isSystemTheme || !startWithOpaqueCurtain || skipWelcomeSequence || centerLogoReady) {
       return;
     }
     const img = centerLogoRef.current;
@@ -336,14 +348,14 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     centerLogoReady,
     effLogoPrepFallbackMs,
     handleCenterLogoLoad,
-    isBlackTheme,
+    isSystemTheme,
     skipWelcomeSequence,
     startWithOpaqueCurtain,
   ]);
 
   // Precarga y decodificación de la imagen de introducción (Recorrido A) solo cuando no se requiere imagen de carga
   useEffect(() => {
-    if (!active || !isBlackTheme || !preloadIntroImage) {
+    if (!active || !isSystemTheme || !preloadIntroImage) {
       setIntroImageStatus('ready');
       return;
     }
@@ -353,7 +365,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
       if (!cancelled && mountedRef.current) {
         setIntroImageStatus('failed');
       }
-    }, STAGING_ENTRY_TIMINGS_MS.imagePrepTimeout);
+    }, systemTimings.imagePrepTimeout);
 
     void preloadAndDecodeImage(INTRO_BACKGROUND_IMAGE_SRC).then((status) => {
       if (cancelled || !mountedRef.current) return;
@@ -365,7 +377,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
       cancelled = true;
       window.clearTimeout(timeoutId);
     };
-  }, [active, isBlackTheme, preloadIntroImage]);
+  }, [active, isSystemTheme, preloadIntroImage, systemTimings.imagePrepTimeout]);
 
   // Rastrear montaje real del componente
   useEffect(() => {
@@ -410,7 +422,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
       logoSequenceDoneRef.current = true;
       setLogoVisible(false);
 
-      if (!isBlackTheme) {
+      if (!isSystemTheme) {
         setCurtainOpaque(true);
         setWhiteBeforeImageElapsed(true);
         setPhaseSafe('white_before_image');
@@ -456,8 +468,8 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
       return;
     }
 
-    // Caso 2: Continuidad directa desde el splash nativo negro (Recorridos A, D y E en Staging)
-    if (isBlackTheme && startWithOpaqueCurtain) {
+    // Caso 2: Continuidad directa desde el splash nativo (Staging negro / Producción verde)
+    if (isSystemTheme && startWithOpaqueCurtain) {
       setCurtainDurationMs(0);
       setCurtainOpaque(true);
       setLogoDurationMs(0);
@@ -571,7 +583,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     effLogoHoldMs,
     effScreenFadeInMs,
     initialCurtainFadeIn,
-    isBlackTheme,
+    isSystemTheme,
     notifyLogoSequenceComplete,
     setPhaseSafe,
     skipWelcomeSequence,
@@ -626,8 +638,8 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     }
 
     if (!showLoadingImage) {
-      // En Staging (Recorrido A), esperar a que la imagen de intro esté precargada/decodificada antes del fade-in
-      if (isBlackTheme && preloadIntroImage && introImageStatus === 'loading') {
+      // En Staging/Producción (Recorrido A), esperar a que la imagen de intro esté precargada/decodificada antes del fade-in
+      if (isSystemTheme && preloadIntroImage && introImageStatus === 'loading') {
         return;
       }
       setSkippedToExit(true);
@@ -645,7 +657,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
       setHasLeftWhiteBeforeImage(true);
       setImageRevealRequested(true);
       setPhaseSafe('white_to_image');
-      if (isBlackTheme) {
+      if (isSystemTheme) {
         // Composición completa de carga (imagen + degradados + logo + «Cargando...» + puntos) hace fade-in unificado
         setCurtainDurationMs(0);
         setCurtainOpaque(false);
@@ -663,7 +675,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     holdBeforeDecision,
     imageStatus,
     introImageStatus,
-    isBlackTheme,
+    isSystemTheme,
     minLoadingCountFrom,
     phase,
     preloadIntroImage,
@@ -698,7 +710,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
 
     const startReveal = () => {
       if (cancelled || !mountedRef.current) return;
-      if (isBlackTheme) {
+      if (isSystemTheme) {
         setCompositionFadeMs(cssScreenFadeInMs);
         setCompositionOpacity(1);
       } else {
@@ -730,7 +742,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     cssScreenFadeInMs,
     effScreenFadeInMs,
     imageRevealRequested,
-    isBlackTheme,
+    isSystemTheme,
     minLoadingCountFrom,
     setPhaseSafe,
   ]);
@@ -757,7 +769,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
   useEffect(() => {
     if (!active || exitStartedRef.current || completedRef.current) return;
 
-    const introReady = !isBlackTheme || !preloadIntroImage || introImageStatus !== 'loading';
+    const introReady = !isSystemTheme || !preloadIntroImage || introImageStatus !== 'loading';
     const readyToExit =
       (skippedToExit && isDashboardReady && introReady) ||
       (whiteBeforeImageElapsed && !holdBeforeDecision && !showLoadingImage && isDashboardReady && introReady) ||
@@ -779,7 +791,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
     holdBeforeDecision,
     imageStatus,
     introImageStatus,
-    isBlackTheme,
+    isSystemTheme,
     isDashboardReady,
     minLoadingElapsed,
     preloadIntroImage,
@@ -853,7 +865,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
       onTransitionEnd={handleRootTransitionEnd}
       className={
         active && phase !== 'idle'
-          ? `fixed ${isBlackTheme ? '-inset-[2px]' : 'inset-0'} ${zIndexClassName} will-change-[opacity]`
+          ? `fixed ${isSystemTheme ? '-inset-[2px]' : 'inset-0'} ${zIndexClassName} will-change-[opacity]`
           : undefined
       }
       style={
@@ -872,10 +884,11 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
           isVisible={showImageLayer}
           showChrome={showImageLayer}
           backgroundColor={curtainColor}
-          unifiedFade={isBlackTheme}
-          compositionOpacity={isBlackTheme ? compositionOpacity : undefined}
-          fadeDurationMs={isBlackTheme ? compositionFadeMs : 0}
-          onCompositionTransitionEnd={isBlackTheme ? handleCompositionTransitionEnd : undefined}
+          theme={theme}
+          unifiedFade={isSystemTheme}
+          compositionOpacity={isSystemTheme ? compositionOpacity : undefined}
+          fadeDurationMs={isSystemTheme ? compositionFadeMs : 0}
+          onCompositionTransitionEnd={isSystemTheme ? handleCompositionTransitionEnd : undefined}
           onImageLoad={handleImageLoad}
           onImageError={handleImageError}
         />
@@ -886,12 +899,14 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
           data-onboarding-transition="true"
           data-transition-phase={phase}
           data-transition-theme={theme}
-          className={`fixed ${isBlackTheme ? '-inset-[2px]' : 'inset-0'} z-[130] pointer-events-auto select-none font-['Source_Sans_3',system-ui,sans-serif]`}
+          className={`fixed ${isSystemTheme ? '-inset-[2px]' : 'inset-0'} z-[130] pointer-events-auto select-none font-['Source_Sans_3',system-ui,sans-serif]`}
         >
-          {/* Cortina pura (#000000 en Staging, #FFFFFF en Producción) */}
+          {/* Cortina pura (#000000 en Staging, #019F38 en Producción, #FFFFFF legacy) */}
           <div
-            data-transition-curtain={isBlackTheme ? 'black' : 'white'}
-            className={`absolute inset-0 will-change-[opacity] ${isBlackTheme ? 'bg-black' : 'bg-white'}`}
+            data-transition-curtain={isBlackTheme ? 'black' : isGreenTheme ? 'green' : 'white'}
+            className={`absolute inset-0 will-change-[opacity] ${
+              isBlackTheme ? 'bg-black' : isGreenTheme ? 'bg-[#019F38]' : 'bg-white'
+            }`}
             style={{
               backgroundColor: curtainColor,
               opacity: curtainOpaque ? 1 : 0,
@@ -901,16 +916,18 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
             }}
           />
 
-          {/* Logo grande centrado (en Staging: 1798604196591_5fde1a77.jpg exacto sobre negro, sin zoom ni movimiento) */}
+          {/* Logo grande centrado (Staging: negro; Producción: verde institucional 1798672253604_c12a3399.jpg) */}
           {!skipWelcomeSequence && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
               {logoFailed ? (
                 <span
-                  data-transition-center-logo={isBlackTheme ? 'staging-black' : 'green'}
-                  onTransitionEnd={isBlackTheme ? handleLogoTransitionEnd : undefined}
+                  data-transition-center-logo={
+                    isBlackTheme ? 'staging-black' : isGreenTheme ? 'prod-green' : 'green'
+                  }
+                  onTransitionEnd={isSystemTheme ? handleLogoTransitionEnd : undefined}
                   className="text-[40px] font-bold tracking-tight leading-none will-change-[opacity]"
                   style={{
-                    color: isBlackTheme ? '#FFFFFF' : '#019f3a',
+                    color: isSystemTheme ? '#FFFFFF' : '#019f3a',
                     opacity: logoVisible ? 1 : 0,
                     transition:
                       logoDurationMs > 0 ? `opacity ${logoDurationMs}ms ease-in-out` : undefined,
@@ -922,10 +939,10 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
                 <img
                   ref={centerLogoRef}
                   src={effectiveCenterLogoSrc}
-                  onLoad={isBlackTheme ? handleCenterLogoLoad : undefined}
-                  onTransitionEnd={isBlackTheme ? handleLogoTransitionEnd : undefined}
+                  onLoad={isSystemTheme ? handleCenterLogoLoad : undefined}
+                  onTransitionEnd={isSystemTheme ? handleLogoTransitionEnd : undefined}
                   onError={(e) => {
-                    if (isBlackTheme) {
+                    if (isSystemTheme) {
                       setLogoFailed(true);
                       setCenterLogoReady(true);
                       return;
@@ -939,12 +956,14 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
                   }}
                   alt="Jogo"
                   loading="eager"
-                  decoding={isBlackTheme ? 'sync' : 'async'}
+                  decoding={isSystemTheme ? 'sync' : 'async'}
                   draggable={false}
                   referrerPolicy="no-referrer"
-                  data-transition-center-logo={isBlackTheme ? 'staging-black' : 'green'}
+                  data-transition-center-logo={
+                    isBlackTheme ? 'staging-black' : isGreenTheme ? 'prod-green' : 'green'
+                  }
                   className={
-                    isBlackTheme
+                    isSystemTheme
                       ? 'w-[192px] h-[192px] max-w-[60vw] max-h-[60vw] object-contain will-change-[opacity]'
                       : 'w-[clamp(146px,40vw,182px)] h-auto object-contain will-change-[opacity]'
                   }
@@ -961,7 +980,7 @@ export const OnboardingTransitionOverlay: React.FC<OnboardingTransitionOverlayPr
           {/* Si la imagen falla y el dashboard aún no terminó de cargar, mantener pantalla limpia con Cargando... */}
           {showFallbackLoadingOnWhite && (
             <div className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-center pb-[calc(env(safe-area-inset-bottom)+clamp(22px,3.8dvh,34px))]">
-              <LoadingEllipsisText tone={isBlackTheme ? 'light' : 'dark'} />
+              <LoadingEllipsisText tone={isSystemTheme ? 'light' : 'dark'} />
             </div>
           )}
 

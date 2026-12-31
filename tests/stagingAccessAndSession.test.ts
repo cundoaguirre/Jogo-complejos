@@ -278,7 +278,7 @@ test('7. Identidad visual y aislamiento respecto a Producción permanecen intact
   assert.equal(prodBranding.isStaging, false);
   assert.equal(prodBranding.appName, 'Jogo');
   assert.equal(prodBranding.shortName, 'Jogo');
-  assert.equal(prodBranding.squareLogoSrc, '/Logo-jogo-verde.jpg');
+  assert.equal(prodBranding.squareLogoSrc, '/assets/aistudio/1798672253604_c12a3399.jpg');
 
   // El logo de Staging debe renderizarse limpio sin etiquetas "Jogo Test" ni "Staging" adheridas
   const landingSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'components', 'LandingAuthView.tsx'), 'utf8');

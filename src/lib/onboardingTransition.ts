@@ -45,6 +45,55 @@ export const STAGING_RELOAD_TIMINGS_MS = {
   logoPrepFallbackTimeout: 1000,
 } as const;
 
+/**
+ * Identidad visual y tiempos independientes de Producción.
+ * Conservan los mismos valores que Staging sin mantener referencia compartida ni acoplamiento.
+ */
+export const PROD_ENTRY_LOGO_SRC = '/assets/aistudio/1798672253604_c12a3399.jpg';
+export const PROD_ENTRY_BG_COLOR = '#019F38';
+export const PROD_ENTRY_TIMINGS_MS = {
+  logoHold: 3000,
+  logoFadeOut: 300,
+  blackPause: 250,
+  screenFadeIn: 300,
+  screenFadeOut: 300,
+  minLoadingVisible: 5000,
+  imagePrepTimeout: 4000,
+  logoPrepFallbackTimeout: 1500,
+} as const;
+export const PROD_RELOAD_TIMINGS_MS = {
+  logoHold: 600,
+  logoFadeOut: 300,
+  blackPause: 200,
+  screenFadeIn: 300,
+  screenFadeOut: 300,
+  minLoadingVisible: 1500,
+  imagePrepTimeout: 4000,
+  logoPrepFallbackTimeout: 1000,
+} as const;
+
+export type EntryVisualTheme = 'white' | 'black' | 'green';
+
+/**
+ * Resuelve de forma centralizada y contextual el color de fondo de las capas de entrada y carga.
+ * Nunca cae por defecto al negro de Staging en Producción ni altera pantallas intencionalmente blancas.
+ */
+export function resolveEntryBackdropColor(options: {
+  backgroundColor?: string | null;
+  theme?: EntryVisualTheme;
+  environment?: 'staging' | 'production';
+}): string {
+  const explicit =
+    typeof options.backgroundColor === 'string' ? options.backgroundColor.trim() : '';
+  if (explicit.length > 0) return explicit;
+  if (options.theme === 'green') return PROD_ENTRY_BG_COLOR;
+  if (options.theme === 'black') return '#000000';
+  if (options.theme === 'white') return '#FFFFFF';
+  if (options.environment === 'staging') return '#000000';
+  if (options.environment === 'production') return PROD_ENTRY_BG_COLOR;
+  return '#FFFFFF';
+}
+
 export interface EntryTimingsConfig {
   logoHold: number;
   logoFadeOut: number;

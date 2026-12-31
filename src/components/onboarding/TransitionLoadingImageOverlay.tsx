@@ -3,7 +3,10 @@ import {
   ONBOARDING_LOADING_IMAGE_SRC,
   ONBOARDING_LOGO_WHITE_FALLBACK_SRC,
   ONBOARDING_LOGO_WHITE_SRC,
+  resolveEntryBackdropColor,
+  type EntryVisualTheme,
 } from '../../lib/onboardingTransition';
+import { APP_BRANDING } from '../../lib/appBranding';
 import { LoadingEllipsisText } from './LoadingEllipsisText';
 
 interface TransitionLoadingImageOverlayProps {
@@ -11,9 +14,13 @@ interface TransitionLoadingImageOverlayProps {
   isVisible: boolean;
   showChrome: boolean;
   backgroundColor?: string;
+  /** Tema visual contextual para resolver el fallback de fondo sin caer en colores de otro entorno. */
+  theme?: EntryVisualTheme;
+  /** Entorno explícito opcional para resolver el fallback cuando no se provee theme ni backgroundColor. */
+  environment?: 'staging' | 'production';
   /**
-   * Cuando es `true` (Staging), toda la composición (imagen, degradados, logo blanco,
-   * texto «Cargando...» y puntos) comparte una única transición de opacidad sobre el fondo negro.
+   * Cuando es `true`, toda la composición (imagen, degradados, logo blanco,
+   * texto «Cargando...» y puntos) comparte una única transición de opacidad sobre el fondo del tema.
    */
   unifiedFade?: boolean;
   compositionOpacity?: number;
@@ -34,7 +41,9 @@ export const TransitionLoadingImageOverlay: React.FC<TransitionLoadingImageOverl
   imageRef,
   isVisible,
   showChrome,
-  backgroundColor = '#FFFFFF',
+  backgroundColor,
+  theme,
+  environment,
   unifiedFade = false,
   compositionOpacity,
   fadeDurationMs = 0,
@@ -134,6 +143,14 @@ export const TransitionLoadingImageOverlay: React.FC<TransitionLoadingImageOverl
     </>
   );
 
+  const resolvedBgColor = resolveEntryBackdropColor({
+    backgroundColor,
+    theme,
+    environment:
+      environment ??
+      (unifiedFade ? (APP_BRANDING.isStaging ? 'staging' : 'production') : undefined),
+  });
+
   return (
     <div
       data-transition-image-layer="true"
@@ -143,7 +160,7 @@ export const TransitionLoadingImageOverlay: React.FC<TransitionLoadingImageOverl
       }`}
       style={{
         opacity: isVisible ? 1 : 0,
-        backgroundColor: unifiedFade ? '#000000' : backgroundColor,
+        backgroundColor: resolvedBgColor,
       }}
     >
       {unifiedFade ? (
@@ -152,7 +169,7 @@ export const TransitionLoadingImageOverlay: React.FC<TransitionLoadingImageOverl
           onTransitionEnd={onCompositionTransitionEnd}
           className="absolute inset-0 overflow-hidden will-change-[opacity]"
           style={{
-            backgroundColor: '#000000',
+            backgroundColor: resolvedBgColor,
             opacity: effectiveCompositionOpacity,
             transition: fadeDurationMs > 0 ? `opacity ${fadeDurationMs}ms ease-in-out` : undefined,
           }}

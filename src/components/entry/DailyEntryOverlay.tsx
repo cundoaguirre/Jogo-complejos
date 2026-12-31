@@ -4,6 +4,8 @@ import {
   type DailyEntryOverlayMode,
 } from '../../lib/dailyEntry';
 import {
+  PROD_ENTRY_TIMINGS_MS,
+  PROD_RELOAD_TIMINGS_MS,
   STAGING_ENTRY_TIMINGS_MS,
   STAGING_RELOAD_TIMINGS_MS,
   type TransitionPhase,
@@ -36,9 +38,9 @@ export interface DailyEntryOverlayProps {
   onRetryBootstrap?: () => void;
   /** Timeout configurable para pruebas automatizadas. */
   bootstrapTimeoutMs?: number;
-  /** Tema visual ('black' en Staging, 'white' en Producción). */
-  theme?: 'white' | 'black';
-  /** Cuando es true en Staging, conserva la secuencia compacta de recarga (~2–3 s). */
+  /** Tema visual ('black' en Staging, 'green' en Producción, 'white' legacy). */
+  theme?: 'white' | 'black' | 'green';
+  /** Cuando es true en Staging/Producción, conserva la secuencia compacta de recarga (~2–3 s). */
   isReloadFlow?: boolean;
 }
 
@@ -73,7 +75,15 @@ export const DailyEntryOverlay: React.FC<DailyEntryOverlayProps> = ({
   isReloadFlow = false,
 }) => {
   const isBlackTheme = theme === 'black';
-  const stagingTimings = isReloadFlow ? STAGING_RELOAD_TIMINGS_MS : STAGING_ENTRY_TIMINGS_MS;
+  const isGreenTheme = theme === 'green';
+  const isSystemTheme = isBlackTheme || isGreenTheme;
+  const systemTimings = isGreenTheme
+    ? isReloadFlow
+      ? PROD_RELOAD_TIMINGS_MS
+      : PROD_ENTRY_TIMINGS_MS
+    : isReloadFlow
+      ? STAGING_RELOAD_TIMINGS_MS
+      : STAGING_ENTRY_TIMINGS_MS;
   const [bootstrapTimedOut, setBootstrapTimedOut] = useState(false);
 
   // Recuperación controlada si la verificación inicial de Firebase demora demasiado esperando decisión de auth
@@ -113,13 +123,13 @@ export const DailyEntryOverlay: React.FC<DailyEntryOverlayProps> = ({
   const retryUi = bootstrapTimedOut ? (
     <div data-daily-entry-bootstrap-timeout="true" className="max-w-xs space-y-4">
       <p
-        className={`m-0 text-[15px] font-bold ${isBlackTheme ? 'text-white' : 'text-[#535353]'}`}
+        className={`m-0 text-[15px] font-bold ${isSystemTheme ? 'text-white' : 'text-[#535353]'}`}
       >
         Está tardando más de lo esperado
       </p>
       <p
         className={`m-0 text-[13px] font-normal leading-snug ${
-          isBlackTheme ? 'text-white/75' : 'text-[#999494]'
+          isSystemTheme ? 'text-white/85' : 'text-[#999494]'
         }`}
       >
         No pudimos verificar tu sesión en este momento. Revisá tu conexión e intentá nuevamente.
@@ -128,8 +138,12 @@ export const DailyEntryOverlay: React.FC<DailyEntryOverlayProps> = ({
         type="button"
         data-daily-entry-retry="true"
         onClick={handleRetry}
-        className="w-full h-[46px] rounded-[7px] bg-[#019F3A] hover:bg-[#018A33] text-white text-[15px] font-semibold cursor-pointer transition-colors"
-        style={{ backgroundColor: '#019F3A' }}
+        className={`w-full h-[46px] rounded-[7px] text-[15px] font-semibold cursor-pointer transition-colors ${
+          isGreenTheme
+            ? 'bg-white hover:bg-white/90 text-[#019F38]'
+            : 'bg-[#019F3A] hover:bg-[#018A33] text-white'
+        }`}
+        style={isGreenTheme ? { backgroundColor: '#FFFFFF', color: '#019F38' } : { backgroundColor: '#019F3A' }}
       >
         Reintentar
       </button>
@@ -149,7 +163,7 @@ export const DailyEntryOverlay: React.FC<DailyEntryOverlayProps> = ({
         onPhaseChange={onPhaseChange}
         onLogoSequenceComplete={onLogoSequenceComplete}
         minLoadingPresentationMs={
-          isBlackTheme ? stagingTimings.minLoadingVisible : DAILY_MIN_LOADING_VISIBLE_MS
+          isSystemTheme ? systemTimings.minLoadingVisible : DAILY_MIN_LOADING_VISIBLE_MS
         }
         minLoadingCountFrom="fully_visible"
         showLoadingImage={showLoadingImage}
@@ -157,14 +171,14 @@ export const DailyEntryOverlay: React.FC<DailyEntryOverlayProps> = ({
         startWithOpaqueCurtain={!skipWelcomeSequence}
         holdBeforeDecision={holdBeforeDecision}
         preloadImage={true}
-        preloadIntroImage={isBlackTheme && !showLoadingImage}
-        logoHoldMs={isBlackTheme ? stagingTimings.logoHold : undefined}
-        logoFadeOutMs={isBlackTheme ? stagingTimings.logoFadeOut : undefined}
-        blackPauseMs={isBlackTheme ? stagingTimings.blackPause : undefined}
-        screenFadeInMs={isBlackTheme ? stagingTimings.screenFadeIn : undefined}
-        exitFadeMs={isBlackTheme ? stagingTimings.screenFadeOut : undefined}
+        preloadIntroImage={isSystemTheme && !showLoadingImage}
+        logoHoldMs={isSystemTheme ? systemTimings.logoHold : undefined}
+        logoFadeOutMs={isSystemTheme ? systemTimings.logoFadeOut : undefined}
+        blackPauseMs={isSystemTheme ? systemTimings.blackPause : undefined}
+        screenFadeInMs={isSystemTheme ? systemTimings.screenFadeIn : undefined}
+        exitFadeMs={isSystemTheme ? systemTimings.screenFadeOut : undefined}
         logoPrepFallbackTimeoutMs={
-          isBlackTheme ? stagingTimings.logoPrepFallbackTimeout : undefined
+          isSystemTheme ? systemTimings.logoPrepFallbackTimeout : undefined
         }
         zIndexClassName="z-[140]"
         whiteScreenFallback={retryUi}

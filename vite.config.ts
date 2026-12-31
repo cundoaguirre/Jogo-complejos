@@ -144,6 +144,37 @@ function transformStagingHtml(html: string): string {
   return transformed;
 }
 
+const PROD_THEME_COLOR = '#019F38';
+const PROD_ENTRY_LOGO_SRC = '/assets/aistudio/1798672253604_c12a3399.jpg';
+
+function transformProductionHtml(html: string): string {
+  const preReactSplashHtml = [
+    '<div id="root">',
+    `      <div data-prod-pre-react-splash="true" style="position:fixed;inset:0;z-index:9999;background-color:${PROD_THEME_COLOR};display:flex;align-items:center;justify-content:center;margin:0;padding:0;pointer-events:none;">`,
+    `        <img src="${PROD_ENTRY_LOGO_SRC}" alt="Jogo" width="192" height="192" decoding="sync" fetchpriority="high" draggable="false" style="width:192px;height:192px;max-width:60vw;max-height:60vw;object-fit:contain;display:block;user-select:none;" />`,
+    '      </div>',
+    '    </div>',
+  ].join('\n');
+
+  return html
+    .replace(/<html(\s+[^>]*)?>/i, (match) =>
+      match.includes('data-jogo-env=')
+        ? match
+        : match.replace('<html', '<html data-jogo-env="production"')
+    )
+    .replace(
+      /<meta\s+name="theme-color"\s+content="[^"]*"\s*\/?>/i,
+      [
+        `<meta name="theme-color" content="${PROD_THEME_COLOR}" />`,
+        '    <meta name="apple-mobile-web-app-capable" content="yes" />',
+        '    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />',
+        `    <link rel="preload" as="image" href="${PROD_ENTRY_LOGO_SRC}" fetchpriority="high" />`,
+        `    <style>@layer base{html[data-jogo-env="production"],html[data-jogo-env="production"] body{background-color:${PROD_THEME_COLOR};margin:0;min-height:100%;}}</style>`,
+      ].join('\n')
+    )
+    .replace(/<div\s+id="root"><\/div>/i, preReactSplashHtml);
+}
+
 function collectCodeFiles(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
   const results: string[] = [];
@@ -243,7 +274,7 @@ function createFirebaseEnvironmentIsolationPlugin(
       return null;
     },
     transformIndexHtml(html) {
-      if (!isStaging) return html;
+      if (!isStaging) return transformProductionHtml(html);
       return transformStagingHtml(html);
     },
     configureServer(server) {
@@ -313,7 +344,7 @@ function createFirebaseEnvironmentIsolationPlugin(
 
         if (
           !emittedIndexHtml.includes('<title>Jogo -') ||
-          !emittedIndexHtml.includes('/Logo-jogo-verde.jpg') ||
+          !emittedIndexHtml.includes('/jogo-prod-192.png') ||
           emittedManifest.name !== 'Jogo' ||
           emittedManifest.short_name !== 'Jogo' ||
           !emittedSw.includes(PRODUCTION_FIREBASE_PROJECT_ID) ||

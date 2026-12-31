@@ -65,7 +65,7 @@ interface AccessDeniedViewProps {
   onCancelPendingInvite?: () => void;
   isStagingOverride?: boolean;
   firebaseOverride?: AccessDeniedFirebaseOverride;
-  theme?: 'white' | 'black';
+  theme?: 'white' | 'black' | 'green';
 }
 
 export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
@@ -93,6 +93,10 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
   theme = 'white',
 }) => {
   const isBlackTheme = theme === 'black';
+  const isGreenTheme = theme === 'green';
+  const isSystemTheme = isBlackTheme || isGreenTheme;
+  const outerBgClass = isBlackTheme ? 'bg-black' : isGreenTheme ? 'bg-[#019F38]' : 'bg-white';
+  const outerBgColor = isBlackTheme ? '#000000' : isGreenTheme ? '#019F38' : undefined;
   const firebaseCtx = useFirebase();
   const user = firebaseOverride && 'user' in firebaseOverride ? (firebaseOverride.user ?? null) : firebaseCtx.user;
   const logout = firebaseOverride?.logout ?? firebaseCtx.logout;
@@ -221,9 +225,9 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
       <div
         data-access-denied-theme={theme}
         className={`min-h-screen w-full flex flex-col justify-between selection:bg-[#129D44] selection:text-white ${
-          isBlackTheme ? 'bg-black text-white' : 'bg-white text-gray-900'
+          isSystemTheme ? `${outerBgClass} text-white` : 'bg-white text-gray-900'
         }`}
-        style={isBlackTheme ? { backgroundColor: '#000000' } : undefined}
+        style={isSystemTheme ? { backgroundColor: outerBgColor } : undefined}
       >
         <header className="w-full max-w-xl mx-auto px-6 pt-6 sm:pt-8 flex items-center justify-between">
           <button
@@ -243,8 +247,8 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
             }}
             aria-label={effectivePendingOnboardingDraft && onReturnToOnboarding ? 'Volver al registro' : 'Cerrar sesión'}
             className={`p-2 -ml-2 rounded-full transition-colors cursor-pointer ${
-              isBlackTheme
-                ? 'text-white/80 hover:text-white hover:bg-white/10'
+              isSystemTheme
+                ? 'text-white/85 hover:text-white hover:bg-white/15'
                 : 'text-gray-700 hover:text-gray-900 hover:bg-gray-100'
             }`}
           >
@@ -269,12 +273,12 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
 
         <main
           className={`w-full max-w-md mx-auto flex-1 flex flex-col items-center justify-center text-center ${
-            isBlackTheme ? 'px-4 py-6' : 'px-6 py-8'
+            isSystemTheme ? 'px-4 py-6' : 'px-6 py-8'
           }`}
         >
           <div
             className={`w-full flex flex-col items-center justify-center text-center ${
-              isBlackTheme
+              isSystemTheme
                 ? 'bg-white text-gray-900 rounded-3xl p-6 sm:p-8 shadow-2xl border border-white/10'
                 : ''
             }`}
@@ -721,9 +725,9 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
       <div
         data-access-denied-theme={theme}
         className={`min-h-screen w-full flex flex-col justify-between selection:bg-[#129D44] selection:text-white ${
-          isBlackTheme ? 'bg-black text-white' : 'bg-white text-gray-900'
+          isSystemTheme ? `${outerBgClass} text-white` : 'bg-white text-gray-900'
         }`}
-        style={isBlackTheme ? { backgroundColor: '#000000' } : undefined}
+        style={isSystemTheme ? { backgroundColor: outerBgColor } : undefined}
       >
         <header className="w-full max-w-xl mx-auto px-6 pt-6 sm:pt-8 flex items-center justify-start">
           <button
@@ -731,8 +735,8 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
             onClick={logout}
             aria-label="Volver al inicio"
             className={`p-2 -ml-2 rounded-full transition-colors cursor-pointer ${
-              isBlackTheme
-                ? 'text-white/80 hover:text-white hover:bg-white/10'
+              isSystemTheme
+                ? 'text-white/85 hover:text-white hover:bg-white/15'
                 : 'text-gray-700 hover:text-gray-900 hover:bg-gray-100'
             }`}
           >
@@ -742,12 +746,12 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
 
         <main
           className={`w-full max-w-md mx-auto flex-1 flex flex-col items-center justify-center text-center ${
-            isBlackTheme ? 'px-4 py-6' : 'px-6 py-6 sm:py-10'
+            isSystemTheme ? 'px-4 py-6' : 'px-6 py-6 sm:py-10'
           }`}
         >
           <div
             className={`w-full flex flex-col items-center justify-center text-center ${
-              isBlackTheme
+              isSystemTheme
                 ? 'bg-white text-gray-900 rounded-3xl p-6 sm:p-8 shadow-2xl border border-white/10'
                 : ''
             }`}
@@ -802,22 +806,32 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
           </div>
         </main>
 
-        <footer className="w-full max-w-md mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-6 text-xs text-gray-500 border-t border-gray-100">
+        <footer
+          className={`w-full max-w-md mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-6 text-xs border-t ${
+            isGreenTheme
+              ? 'text-white/90 border-white/20'
+              : 'text-gray-500 border-gray-100'
+          }`}
+        >
           <a
             href={trialWaUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#129D44] font-medium transition-colors cursor-pointer"
+            className={`inline-flex items-center gap-1.5 font-medium transition-colors cursor-pointer ${
+              isGreenTheme ? 'text-white hover:text-white/80' : 'text-gray-600 hover:text-[#129D44]'
+            }`}
           >
-            <MessageCircle className="w-4 h-4 text-[#129D44]" />
+            <MessageCircle className={`w-4 h-4 ${isGreenTheme ? 'text-white' : 'text-[#129D44]'}`} />
             <span>Contactar por WhatsApp</span>
           </a>
-          <span className="hidden sm:inline text-gray-300">•</span>
+          <span className={`hidden sm:inline ${isGreenTheme ? 'text-white/50' : 'text-gray-300'}`}>•</span>
           <a
             href={mailtoUrl}
-            className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#129D44] font-medium transition-colors cursor-pointer"
+            className={`inline-flex items-center gap-1.5 font-medium transition-colors cursor-pointer ${
+              isGreenTheme ? 'text-white hover:text-white/80' : 'text-gray-600 hover:text-[#129D44]'
+            }`}
           >
-            <Mail className="w-4 h-4 text-gray-400" />
+            <Mail className={`w-4 h-4 ${isGreenTheme ? 'text-white/80' : 'text-gray-400'}`} />
             <span>{officialEmail}</span>
           </a>
         </footer>
@@ -841,9 +855,9 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
       <div
         data-access-denied-theme={theme}
         className={`min-h-screen w-full flex flex-col justify-between selection:bg-[#129D44] selection:text-white ${
-          isBlackTheme ? 'bg-black text-white' : 'bg-white text-gray-900'
+          isSystemTheme ? `${outerBgClass} text-white` : 'bg-white text-gray-900'
         }`}
-        style={isBlackTheme ? { backgroundColor: '#000000' } : undefined}
+        style={isSystemTheme ? { backgroundColor: outerBgColor } : undefined}
       >
         <header className="w-full max-w-xl mx-auto px-6 pt-6 sm:pt-8 flex items-center justify-start">
           <button
@@ -858,8 +872,8 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
             }}
             aria-label={effectivePendingOnboardingDraft && onReturnToOnboarding ? 'Volver al registro' : 'Volver al inicio'}
             className={`p-2 -ml-2 rounded-full transition-colors cursor-pointer ${
-              isBlackTheme
-                ? 'text-white/80 hover:text-white hover:bg-white/10'
+              isSystemTheme
+                ? 'text-white/85 hover:text-white hover:bg-white/15'
                 : 'text-gray-700 hover:text-gray-900 hover:bg-gray-100'
             }`}
           >
@@ -869,12 +883,12 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
 
         <main
           className={`w-full max-w-md mx-auto flex-1 flex flex-col items-center justify-center text-center ${
-            isBlackTheme ? 'px-4 py-6' : 'px-6 py-6 sm:py-10'
+            isSystemTheme ? 'px-4 py-6' : 'px-6 py-6 sm:py-10'
           }`}
         >
           <div
             className={`w-full flex flex-col items-center justify-center text-center ${
-              isBlackTheme
+              isSystemTheme
                 ? 'bg-white text-gray-900 rounded-3xl p-6 sm:p-8 shadow-2xl border border-white/10'
                 : ''
             }`}
@@ -962,22 +976,32 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
           </div>
         </main>
 
-        <footer className="w-full max-w-md mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-6 text-xs text-gray-500 border-t border-gray-100">
+        <footer
+          className={`w-full max-w-md mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-6 text-xs border-t ${
+            isGreenTheme
+              ? 'text-white/90 border-white/20'
+              : 'text-gray-500 border-gray-100'
+          }`}
+        >
           <a
             href={waContactUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#129D44] font-medium transition-colors cursor-pointer"
+            className={`inline-flex items-center gap-1.5 font-medium transition-colors cursor-pointer ${
+              isGreenTheme ? 'text-white hover:text-white/80' : 'text-gray-600 hover:text-[#129D44]'
+            }`}
           >
-            <MessageCircle className="w-4 h-4 text-[#129D44]" />
+            <MessageCircle className={`w-4 h-4 ${isGreenTheme ? 'text-white' : 'text-[#129D44]'}`} />
             <span>Contactar por WhatsApp</span>
           </a>
-          <span className="hidden sm:inline text-gray-300">•</span>
+          <span className={`hidden sm:inline ${isGreenTheme ? 'text-white/50' : 'text-gray-300'}`}>•</span>
           <a
             href={mailtoUrl}
-            className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#129D44] font-medium transition-colors cursor-pointer"
+            className={`inline-flex items-center gap-1.5 font-medium transition-colors cursor-pointer ${
+              isGreenTheme ? 'text-white hover:text-white/80' : 'text-gray-600 hover:text-[#129D44]'
+            }`}
           >
-            <Mail className="w-4 h-4 text-gray-400" />
+            <Mail className={`w-4 h-4 ${isGreenTheme ? 'text-white/80' : 'text-gray-400'}`} />
             <span>{officialEmail}</span>
           </a>
         </footer>
@@ -990,9 +1014,9 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
     <div
       data-access-denied-theme={theme}
       className={`min-h-screen w-full flex flex-col justify-between selection:bg-[#129D44] selection:text-white ${
-        isBlackTheme ? 'bg-black text-white' : 'bg-white text-gray-900'
+        isSystemTheme ? `${outerBgClass} text-white` : 'bg-white text-gray-900'
       }`}
-      style={isBlackTheme ? { backgroundColor: '#000000' } : undefined}
+      style={isSystemTheme ? { backgroundColor: outerBgColor } : undefined}
     >
       {/* Botón de retroceso arriba a la izquierda */}
       <header className="w-full max-w-xl mx-auto px-6 pt-6 sm:pt-8 flex items-center justify-start">
@@ -1007,8 +1031,8 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
           }}
           aria-label={hasPendingOnboardingDraft && onReturnToOnboarding ? 'Volver al registro' : 'Volver al inicio'}
           className={`p-2 -ml-2 rounded-full transition-colors cursor-pointer ${
-            isBlackTheme
-              ? 'text-white/80 hover:text-white hover:bg-white/10'
+            isSystemTheme
+              ? 'text-white/85 hover:text-white hover:bg-white/15'
               : 'text-gray-700 hover:text-gray-900 hover:bg-gray-100'
           }`}
         >
@@ -1019,12 +1043,12 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
       {/* Contenido Central */}
       <main
         className={`w-full max-w-md mx-auto flex-1 flex flex-col items-center justify-center text-center ${
-          isBlackTheme ? 'px-4 py-6' : 'px-6 py-6 sm:py-10'
+          isSystemTheme ? 'px-4 py-6' : 'px-6 py-6 sm:py-10'
         }`}
       >
         <div
           className={`w-full flex flex-col items-center justify-center text-center ${
-            isBlackTheme
+            isSystemTheme
               ? 'bg-white text-gray-900 rounded-3xl p-6 sm:p-8 shadow-2xl border border-white/10'
               : ''
           }`}
@@ -1107,22 +1131,32 @@ export const AccessDeniedView: React.FC<AccessDeniedViewProps> = ({
       </main>
 
       {/* Pie de pantalla con enlaces directos a WhatsApp y Gmail */}
-      <footer className="w-full max-w-md mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-6 text-xs text-gray-500 border-t border-gray-100">
+      <footer
+        className={`w-full max-w-md mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-6 text-xs border-t ${
+          isGreenTheme
+            ? 'text-white/90 border-white/20'
+            : 'text-gray-500 border-gray-100'
+        }`}
+      >
         <a
           href={waContactUrl}
           target="_blank"
           rel="noopener noreferrer"
-          className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#129D44] font-medium transition-colors cursor-pointer"
+          className={`inline-flex items-center gap-1.5 font-medium transition-colors cursor-pointer ${
+            isGreenTheme ? 'text-white hover:text-white/80' : 'text-gray-600 hover:text-[#129D44]'
+          }`}
         >
-          <MessageCircle className="w-4 h-4 text-[#129D44]" />
+          <MessageCircle className={`w-4 h-4 ${isGreenTheme ? 'text-white' : 'text-[#129D44]'}`} />
           <span>Contactar por WhatsApp</span>
         </a>
-        <span className="hidden sm:inline text-gray-300">•</span>
+        <span className={`hidden sm:inline ${isGreenTheme ? 'text-white/50' : 'text-gray-300'}`}>•</span>
         <a
           href={mailtoUrl}
-          className="inline-flex items-center gap-1.5 text-gray-600 hover:text-[#129D44] font-medium transition-colors cursor-pointer"
+          className={`inline-flex items-center gap-1.5 font-medium transition-colors cursor-pointer ${
+            isGreenTheme ? 'text-white hover:text-white/80' : 'text-gray-600 hover:text-[#129D44]'
+          }`}
         >
-          <Mail className="w-4 h-4 text-gray-400" />
+          <Mail className={`w-4 h-4 ${isGreenTheme ? 'text-white/80' : 'text-gray-400'}`} />
           <span>{officialEmail}</span>
         </a>
       </footer>

@@ -28,6 +28,13 @@
     margin: 0;
     min-height: 100%;
   }
+
+  html[data-jogo-env="production"],
+  html[data-jogo-env="production"] body {
+    background-color: #019F38;
+    margin: 0;
+    min-height: 100%;
+  }
 }
 
 @layer utilities {

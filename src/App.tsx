@@ -3682,8 +3682,9 @@ export default function App() {
     Boolean(isOnboardingRoute) ||
     (!loading && postAuthEntryDestination === 'onboarding');
 
-  const isStagingReload = useMemo(
-    () => APP_BRANDING.isStaging && isBrowserReloadNavigation(),
+  const entryTheme = APP_BRANDING.isStaging ? 'black' : 'green';
+  const isSystemReload = useMemo(
+    () => isBrowserReloadNavigation(),
     []
   );
 
@@ -3691,8 +3692,8 @@ export default function App() {
     isAuthenticated: Boolean(user),
     isLoadingData: loading,
     bypass: dailyEntryBypass,
-    coldStartEveryOpen: APP_BRANDING.isStaging,
-    isReload: isStagingReload,
+    coldStartEveryOpen: true,
+    isReload: isSystemReload,
   });
 
   useEffect(() => {
@@ -4446,9 +4447,9 @@ export default function App() {
         return (
           <div
             className={`fixed inset-0 z-[100] w-full h-[100dvh] flex items-center justify-center select-none ${
-              APP_BRANDING.isStaging ? 'bg-black' : 'bg-[#129D44]'
+              APP_BRANDING.isStaging ? 'bg-black' : 'bg-[#019F38]'
             }`}
-            style={APP_BRANDING.isStaging ? { backgroundColor: '#000000' } : undefined}
+            style={{ backgroundColor: APP_BRANDING.isStaging ? '#000000' : '#019F38' }}
           >
             <div className="w-8 h-8 border-3 border-white/25 border-t-white rounded-full animate-spin" />
           </div>
@@ -4474,7 +4475,7 @@ export default function App() {
     return (
       <AccessDeniedView
         isDarkMode={isDarkMode}
-        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
+        theme={entryTheme}
         hasPendingOnboardingDraft={hasPendingOnboardingAuthSubmission()}
         pendingInviteToken={effectivePendingInviteToken}
         preferPendingInvite={preferPendingInvite}
@@ -4516,7 +4517,7 @@ export default function App() {
       <InviteView
         token={inviteToken}
         isDarkMode={isDarkMode}
-        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
+        theme={entryTheme}
         onNavigateHome={() => {
           clearInviteDraft();
           window.history.pushState({}, '', '/');
@@ -4600,7 +4601,7 @@ export default function App() {
         timeZone={resolvedTimeZone}
         isDashboardReady={isDashboardReady}
         showGiftSlide={!isMemberWelcome}
-        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
+        theme={entryTheme}
         welcomeBodyLines={
           isMemberWelcome
             ? [
@@ -4626,9 +4627,9 @@ export default function App() {
         fallback={
           <div
             className={`fixed inset-0 z-[100] w-full h-[100dvh] flex items-center justify-center select-none ${
-              APP_BRANDING.isStaging ? 'bg-black' : 'bg-[#129D44]'
+              APP_BRANDING.isStaging ? 'bg-black' : 'bg-[#019F38]'
             }`}
-            style={APP_BRANDING.isStaging ? { backgroundColor: '#000000' } : undefined}
+            style={{ backgroundColor: APP_BRANDING.isStaging ? '#000000' : '#019F38' }}
           >
             <div className="w-8 h-8 border-3 border-white/25 border-t-white rounded-full animate-spin" />
           </div>
@@ -4645,7 +4646,7 @@ export default function App() {
           collaboratorData={collaboratorData}
           expiredTrialComplex={expiredTrialComplex ? { id: expiredTrialComplex.complexId } : null}
           hasExistingAccess={Boolean(hasAccess && activeComplexId)}
-          theme={APP_BRANDING.isStaging ? 'black' : 'white'}
+          theme={entryTheme}
           onAuthenticateWithGoogle={() => signInWithGoogle('onboarding')}
           onRefreshAuthUser={refreshCurrentUser}
           onLogout={logout}
@@ -4721,7 +4722,7 @@ export default function App() {
     return (
       <AccessDeniedView
         isDarkMode={isDarkMode}
-        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
+        theme={entryTheme}
         hasPendingOnboardingDraft={hasPendingOnboardingAuthSubmission()}
         pendingInviteToken={effectivePendingInviteToken}
         preferPendingInvite={preferPendingInvite}
@@ -5435,7 +5436,7 @@ export default function App() {
         isDashboardReady={dailyEntry.isDashboardReady}
         mode={dailyEntry.mode}
         isReloadFlow={dailyEntry.isReloadFlow}
-        theme={APP_BRANDING.isStaging ? 'black' : 'white'}
+        theme={entryTheme}
         onLogoSequenceComplete={dailyEntry.onLogoSequenceComplete}
         onSequenceComplete={dailyEntry.onSequenceComplete}
         onPhaseChange={dailyEntry.onTransitionPhaseChange}

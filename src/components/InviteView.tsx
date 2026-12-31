@@ -22,7 +22,7 @@ export type { InviteFirebaseOverride, InviteSuccessMeta };
 
 interface InviteViewProps extends UseInviteOnboardingParams {
   isDarkMode?: boolean;
-  theme?: 'white' | 'black';
+  theme?: 'white' | 'black' | 'green';
 }
 
 /**
@@ -82,6 +82,10 @@ export const InviteView: React.FC<InviteViewProps> = ({
 
   const showProgressChrome = !c.loadingValidation && !c.isInvalidToken && !isClaimingOrSuccess;
   const isBlackTheme = theme === 'black';
+  const isGreenTheme = theme === 'green';
+  const isSystemTheme = isBlackTheme || isGreenTheme;
+  const outerBgClass = isBlackTheme ? 'bg-black' : isGreenTheme ? 'bg-[#019F38]' : 'bg-white';
+  const outerBgColor = isBlackTheme ? '#000000' : isGreenTheme ? '#019F38' : '#FFFFFF';
 
   return (
     <div
@@ -89,13 +93,13 @@ export const InviteView: React.FC<InviteViewProps> = ({
       data-invite-onboarding="true"
       data-invite-theme={theme}
       className={`notranslate min-h-[100dvh] w-full text-[#545454] flex flex-col font-['Source_Sans_3',system-ui,sans-serif] overflow-x-hidden ${
-        isBlackTheme ? 'bg-black sm:py-6 sm:px-4' : 'bg-white'
+        isSystemTheme ? `${outerBgClass} sm:py-6 sm:px-4` : 'bg-white'
       }`}
-      style={{ backgroundColor: isBlackTheme ? '#000000' : '#FFFFFF' }}
+      style={{ backgroundColor: outerBgColor }}
     >
       <div
         className={`w-full max-w-[430px] mx-auto flex-1 flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)] ${
-          isBlackTheme ? 'bg-white sm:rounded-3xl sm:shadow-2xl' : ''
+          isSystemTheme ? 'bg-white sm:rounded-3xl sm:shadow-2xl' : ''
         }`}
       >
         <OnboardingHeader

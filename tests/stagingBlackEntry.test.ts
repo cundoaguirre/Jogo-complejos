@@ -281,14 +281,14 @@ test('Staging splash assets, shared timings & Production isolation remain intact
   assert.equal(png.readUInt32BE(16), 512);
   assert.equal(png.readUInt32BE(20), 512);
 
-  // Confirmar Producción intacta
+  // Confirmar Producción con identidad verde institucional aislada de Staging
   const prodManifest = JSON.parse(
     fs.readFileSync(path.join(ROOT_DIR, 'public', 'manifest.json'), 'utf8')
   ) as { background_color?: string; theme_color?: string };
-  assert.equal(prodManifest.background_color, '#129D44');
-  assert.equal(prodManifest.theme_color, '#129D44');
+  assert.equal(prodManifest.background_color, '#019F38');
+  assert.equal(prodManifest.theme_color, '#019F38');
   const prodHtml = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
-  assert.equal(prodHtml.includes('/Logo-jogo-verde.jpg'), true);
+  assert.equal(prodHtml.includes('/jogo-prod-192.png'), true);
   assert.equal(prodHtml.includes('data-staging-pre-react-splash'), false);
 });
 
@@ -656,13 +656,18 @@ test('Fallback de error de imagen en tema negro usa texto claro legible sobre #0
 
 test('Pantalla inicial de acceso (LandingAuthView) conserva fondo blanco mientras el resto de Staging permanece en tema negro', () => {
   const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'App.tsx'), 'utf8');
+  assert.equal(
+    appSrc.includes("const entryTheme = APP_BRANDING.isStaging ? 'black' : 'green';"),
+    true,
+    'App.tsx debe definir entryTheme en negro para Staging y verde para Producción'
+  );
   const landingIdx = appSrc.indexOf('<LandingAuthView');
   assert.ok(landingIdx > 0, 'App.tsx debe renderizar LandingAuthView');
   const landingBlock = appSrc.slice(landingIdx, landingIdx + 600);
   assert.match(landingBlock, /theme="white"/);
-  assert.equal(landingBlock.includes("theme={APP_BRANDING.isStaging ? 'black' : 'white'}"), false);
+  assert.equal(landingBlock.includes('theme={entryTheme}'), false);
 
-  // El resto de los recorridos de entrada en Staging conservan tema negro
+  // El resto de los recorridos de entrada usan entryTheme (negro en Staging, verde en Producción)
   for (const tag of [
     '<DailyEntryOverlay',
     '<OnboardingWelcomeExperience',
@@ -674,9 +679,9 @@ test('Pantalla inicial de acceso (LandingAuthView) conserva fondo blanco mientra
     assert.ok(idx > 0, `App.tsx debe renderizar ${tag}`);
     const block = appSrc.slice(idx, idx + 800);
     assert.equal(
-      block.includes("theme={APP_BRANDING.isStaging ? 'black' : 'white'}"),
+      block.includes('theme={entryTheme}'),
       true,
-      `${tag} debe conservar tema negro en Staging`
+      `${tag} debe usar theme={entryTheme}`
     );
   }
 });

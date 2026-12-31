@@ -49,8 +49,8 @@ export function resolveAppBranding(
     sidebarLogoFallbacks: ['/logo-white.png'],
     headerIconSrc: '/assets/jogo-logo-white.png',
     headerIconFallbacks: ['/logo-white.png'],
-    squareLogoSrc: '/Logo-jogo-verde.jpg',
-    squareLogoFallbacks: ['/assets/jogo-logo-white.png'],
+    squareLogoSrc: '/assets/aistudio/1798672253604_c12a3399.jpg',
+    squareLogoFallbacks: ['/jogo-prod-512.png', '/assets/jogo-logo-white.png'],
   };
 }
 
