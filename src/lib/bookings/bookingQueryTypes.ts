@@ -248,6 +248,7 @@ export interface FetchAgendaSectionPageParams {
   useCache?: boolean;
   forceRefresh?: boolean;
   freshnessTtlMs?: number;
+  prefetchedRecentWindow?: AgendaRecentWindowPrefetchResult;
   signal?: AbortSignal;
   adapter?: BookingQueryAdapter;
 }

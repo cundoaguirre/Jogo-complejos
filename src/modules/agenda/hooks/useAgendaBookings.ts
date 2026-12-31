@@ -9,6 +9,7 @@ import {
   prefetchAgendaRecentWindow,
   subscribeToBookingsCacheInvalidation,
   subscribeToBookingsInDateRange,
+  type AgendaRecentWindowPrefetchResult,
   type AgendaSectionCursor,
   type AgendaSectionKey,
   type BookingPageCursor,
@@ -201,6 +202,7 @@ export interface ExecuteAgendaSectionStepParams {
   pageSize?: number;
   users?: User[];
   adapter?: BookingQueryAdapter;
+  prefetchedRecentWindow?: AgendaRecentWindowPrefetchResult;
   isStale?: () => boolean;
 }
 
@@ -220,6 +222,7 @@ export async function executeAgendaSectionStep({
   pageSize = AGENDA_LIST_PAGE_SIZE,
   users,
   adapter,
+  prefetchedRecentWindow,
   isStale,
 }: ExecuteAgendaSectionStepParams): Promise<AgendaSectionSliceState | null> {
   const cleanComplexId = String(complexId || '').trim();
@@ -250,6 +253,7 @@ export async function executeAgendaSectionStep({
       cursor: reset ? null : prevState.cursor,
       useCache: reset && !forceRefresh,
       forceRefresh,
+      prefetchedRecentWindow,
       users,
       adapter,
     });
@@ -605,7 +609,12 @@ export function useAgendaBookings({
   ]);
 
   const loadSingleSectionFromFirestore = useCallback(
-    async (section: AgendaSectionKey, seq: number, forceRefresh: boolean) => {
+    async (
+      section: AgendaSectionKey,
+      seq: number,
+      forceRefresh: boolean,
+      prefetchedRecentWindow?: AgendaRecentWindowPrefetchResult
+    ) => {
       const currentSchedule = latestScheduleRef.current;
       const nextSlice = await executeAgendaSectionStep({
         complexId: cleanComplexId,
@@ -618,6 +627,7 @@ export function useAgendaBookings({
         pageSize: listPageSize,
         users: latestUsersRef.current,
         adapter,
+        prefetchedRecentWindow,
         isStale: () => !isMountedRef.current || sectionSeqRef.current[section] !== seq,
       });
 
@@ -705,22 +715,42 @@ export function useAgendaBookings({
       if (activeDateSections.length > 0) {
         tasks.push(
           (async () => {
+            let prefetchedRecentWindow: AgendaRecentWindowPrefetchResult | undefined;
             if (activeDateSections.length > 1 || activeDateSections.includes('en_juego')) {
               try {
-                await prefetchAgendaRecentWindow({
+                const prefetchRes = await prefetchAgendaRecentWindow({
                   complexId: cleanComplexId,
                   todayYmd,
                   schedule: currentSchedule,
                   forceRefresh,
                   adapter,
                 });
+                prefetchedRecentWindow = {
+                  complexId: cleanComplexId,
+                  todayYmd,
+                  covered: prefetchRes.covered,
+                  rawDocs: prefetchRes.rawDocs,
+                  fromCache: prefetchRes.fromCache,
+                  docsRead: prefetchRes.docsRead,
+                };
               } catch {
                 // Los errores individuales de consulta se capturan limpiamente en cada sección
+                prefetchedRecentWindow = undefined;
               }
             }
+            const activeStillCurrent = activeDateSections.filter(
+              (s) => isMountedRef.current && sectionSeqRef.current[s] === seqBySection.get(s)
+            );
+            if (activeStillCurrent.length === 0) return;
+
             await Promise.all(
-              activeDateSections.map((s) =>
-                loadSingleSectionFromFirestore(s, seqBySection.get(s)!, forceRefresh)
+              activeStillCurrent.map((s) =>
+                loadSingleSectionFromFirestore(
+                  s,
+                  seqBySection.get(s)!,
+                  forceRefresh,
+                  prefetchedRecentWindow
+                )
               )
             );
           })()
