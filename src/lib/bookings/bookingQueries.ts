@@ -1645,20 +1645,6 @@ export async function fetchAgendaSectionPage(
                 adapter,
               }));
 
-            totalRawDocCount += recentWin.docsRead;
-            if (recentWin.covered) {
-              const matchedRecent: BookingRawRecord[] = [];
-              for (const raw of recentWin.rawDocs) {
-                const id = String(raw?.id ?? '').trim();
-                if (!id || seenIds.has(id)) continue;
-                const { section: classified } = classifyRawBookingToAgendaSection(
-                  raw,
-                  schedule,
-                  forceRefresh: params?.forceRefresh,
-                  freshnessTtlMs: params?.freshnessTtlMs,
-                  signal: ctx.signal,
-                  adapter,
-                });
             if (!scopedPrefetch) {
               totalRawDocCount += recentWin.docsRead;
             }
