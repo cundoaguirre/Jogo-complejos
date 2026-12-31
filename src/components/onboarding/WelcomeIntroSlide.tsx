@@ -3,6 +3,10 @@ import {
   extractWelcomeFirstName,
   ONBOARDING_WELCOME_ASSETS,
 } from '../../lib/onboardingWelcome';
+import {
+  resolveEntryBackdropColor,
+  type EntryVisualTheme,
+} from '../../lib/onboardingTransition';
 
 interface WelcomeIntroSlideProps {
   ownerName?: string | null;
@@ -10,6 +14,7 @@ interface WelcomeIntroSlideProps {
   ariaLabel?: string;
   singleSlide?: boolean;
   bodyLines?: string[];
+  theme?: EntryVisualTheme;
 }
 
 const DEFAULT_WELCOME_BODY_LINES = [
@@ -24,7 +29,12 @@ export const WelcomeIntroSlide: React.FC<WelcomeIntroSlideProps> = ({
   ariaLabel = 'Bienvenida 1 de 2',
   singleSlide = false,
   bodyLines = DEFAULT_WELCOME_BODY_LINES,
+  theme = 'white',
 }) => {
+  const isBlackTheme = theme === 'black';
+  const isGreenTheme = theme === 'green';
+  const isSystemTheme = isBlackTheme || isGreenTheme;
+  const slideBgColor = resolveEntryBackdropColor({ theme });
   const [illustrationFailed, setIllustrationFailed] = useState(false);
   const firstName = extractWelcomeFirstName(ownerName);
   const headingText = firstName
@@ -38,8 +48,10 @@ export const WelcomeIntroSlide: React.FC<WelcomeIntroSlideProps> = ({
       data-welcome-slide="0"
       className={`${
         singleSlide ? 'w-full' : 'w-1/2'
-      } shrink-0 h-full flex flex-col justify-between bg-white px-[9.2%] pt-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] pb-[calc(env(safe-area-inset-bottom)+74px)]`}
-      style={{ backgroundColor: '#FFFFFF' }}
+      } shrink-0 h-full flex flex-col justify-between ${
+        isBlackTheme ? 'bg-black' : isGreenTheme ? 'bg-[#019F38]' : 'bg-white'
+      } px-[9.2%] pt-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] pb-[calc(env(safe-area-inset-bottom)+74px)]`}
+      style={{ backgroundColor: slideBgColor }}
     >
       {/* Espacio reservado para el logo verde estático ubicado fuera de la pista deslizable */}
       <div className="shrink-0 h-[45px] sm:h-[48px]" aria-hidden="true" />
@@ -67,7 +79,7 @@ export const WelcomeIntroSlide: React.FC<WelcomeIntroSlideProps> = ({
       <div className="shrink-0 text-left mt-[clamp(8px,1.8dvh,18px)] mb-[clamp(20px,3.8dvh,36px)]">
         <p
           className="m-0 text-[12px] font-bold leading-[1.3]"
-          style={{ color: '#019f3a' }}
+          style={{ color: isGreenTheme ? 'rgba(255,255,255,0.92)' : '#019f3a' }}
         >
           REGISTRO COMPLETADO
         </p>
@@ -75,14 +87,20 @@ export const WelcomeIntroSlide: React.FC<WelcomeIntroSlideProps> = ({
         <h1
           data-welcome-title="intro"
           className="mt-[clamp(10px,1.8dvh,16px)] mb-0 text-[20px] font-bold leading-[1.25]"
-          style={{ color: '#545454' }}
+          style={{ color: isSystemTheme ? '#FFFFFF' : '#545454' }}
         >
           {headingText}
         </h1>
 
         <p
           className="mt-[clamp(8px,1.4dvh,12px)] mb-0 text-[12px] font-normal leading-[1.4]"
-          style={{ color: '#999494' }}
+          style={{
+            color: isGreenTheme
+              ? 'rgba(255,255,255,0.88)'
+              : isBlackTheme
+                ? 'rgba(255,255,255,0.72)'
+                : '#999494',
+          }}
         >
           {bodyLines.map((line, index) => (
             <React.Fragment key={index}>

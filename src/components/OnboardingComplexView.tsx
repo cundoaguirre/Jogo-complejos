@@ -103,6 +103,7 @@ interface OnboardingComplexViewProps {
   collaboratorData?: CollaboratorProfile | null;
   expiredTrialComplex?: { id: string } | { complexId: string } | null;
   hasExistingAccess?: boolean;
+  theme?: 'white' | 'black' | 'green';
   onAuthenticateWithGoogle: () => Promise<FirebaseUser | null>;
   onRefreshAuthUser?: () => Promise<FirebaseUser | null>;
   onLogout: (options?: { preserveOnboardingDraft?: boolean }) => Promise<void>;
@@ -171,6 +172,7 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   collaboratorData,
   expiredTrialComplex = null,
   hasExistingAccess = false,
+  theme = 'white',
   onAuthenticateWithGoogle,
   onRefreshAuthUser,
   onLogout,
@@ -182,6 +184,12 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   registerWithEmailFn,
   locationDepsOverride,
 }) => {
+  const isBlackTheme = theme === 'black';
+  const isGreenTheme = theme === 'green';
+  const isSystemTheme = isBlackTheme || isGreenTheme;
+  const outerBgClass = isBlackTheme ? 'bg-black' : isGreenTheme ? 'bg-[#019F38]' : 'bg-white';
+  const outerBgColor = isBlackTheme ? '#000000' : isGreenTheme ? '#019F38' : '#FFFFFF';
+  const themeAttr = isBlackTheme ? 'black' : isGreenTheme ? 'green' : 'white';
   const initialDraft = useMemo(() => loadOnboardingDraft(), []);
   const [onboardingOperationId] = useState<string>(
     () => initialDraft?.onboardingOperationId || createOnboardingOperationId()
@@ -1260,7 +1268,15 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     !existingAccountEmail
   ) {
     return (
-      <div className="min-h-[100dvh] w-full bg-[#F6F8F7] dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+      <div
+        data-onboarding-complex-theme={themeAttr}
+        className={`min-h-[100dvh] w-full flex flex-col ${
+          isSystemTheme
+            ? `${outerBgClass} text-white`
+            : 'bg-[#F6F8F7] dark:bg-slate-950 text-slate-900 dark:text-slate-100'
+        }`}
+        style={isSystemTheme ? { backgroundColor: outerBgColor } : undefined}
+      >
         <header className="w-full max-w-2xl mx-auto px-4 sm:px-6 pt-5 pb-3 flex items-center justify-between">
           <button
             type="button"
@@ -1268,7 +1284,11 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
               clearOnboardingDraft();
               onCancel();
             }}
-            className="min-h-[44px] px-3 -ml-2 inline-flex items-center gap-2 rounded-full text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+            className={`min-h-[44px] px-3 -ml-2 inline-flex items-center gap-2 rounded-full text-sm font-semibold transition-colors cursor-pointer ${
+              isSystemTheme
+                ? 'text-white/85 hover:bg-white/15'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+            }`}
           >
             <ArrowLeft className="w-5 h-5" />
             <span>Volver</span>
@@ -1320,10 +1340,19 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     return (
       <div
         translate="no"
-        className="notranslate min-h-[100dvh] w-full bg-white overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif]"
-        style={{ backgroundColor: '#FFFFFF' }}
+        data-onboarding-complex-theme={themeAttr}
+        className={`notranslate min-h-[100dvh] w-full overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif] ${
+          isSystemTheme ? `${outerBgClass} sm:py-6 sm:px-4` : 'bg-white'
+        }`}
+        style={{ backgroundColor: outerBgColor }}
       >
-        <div className="w-full max-w-[430px] mx-auto min-h-[100dvh] flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)]">
+        <div
+          className={`w-full max-w-[430px] mx-auto flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)] ${
+            isSystemTheme
+              ? 'min-h-[100dvh] sm:min-h-0 bg-white sm:rounded-3xl sm:shadow-2xl'
+              : 'min-h-[100dvh]'
+          }`}
+        >
           <OnboardingHeader
             currentStep={1}
             totalSteps={3}
@@ -1387,10 +1416,19 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
     return (
       <div
         translate="no"
-        className="notranslate min-h-[100dvh] w-full bg-white overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif]"
-        style={{ backgroundColor: '#FFFFFF' }}
+        data-onboarding-complex-theme={themeAttr}
+        className={`notranslate min-h-[100dvh] w-full overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif] ${
+          isSystemTheme ? `${outerBgClass} sm:py-6 sm:px-4` : 'bg-white'
+        }`}
+        style={{ backgroundColor: outerBgColor }}
       >
-        <div className="w-full max-w-[430px] mx-auto min-h-[100dvh] flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)]">
+        <div
+          className={`w-full max-w-[430px] mx-auto flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)] ${
+            isSystemTheme
+              ? 'min-h-[100dvh] sm:min-h-0 bg-white sm:rounded-3xl sm:shadow-2xl'
+              : 'min-h-[100dvh]'
+          }`}
+        >
           <OnboardingHeader
             currentStep={2}
             totalSteps={3}
@@ -1470,10 +1508,19 @@ export const OnboardingComplexView: React.FC<OnboardingComplexViewProps> = ({
   return (
     <div
       translate="no"
-      className="notranslate min-h-[100dvh] w-full bg-white text-slate-900 overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif] selection:bg-[#019F3A] selection:text-white"
-      style={{ backgroundColor: '#FFFFFF' }}
+      data-onboarding-complex-theme={themeAttr}
+      className={`notranslate min-h-[100dvh] w-full text-slate-900 overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif] selection:bg-[#019F3A] selection:text-white ${
+        isSystemTheme ? `${outerBgClass} sm:py-6 sm:px-4` : 'bg-white'
+      }`}
+      style={{ backgroundColor: outerBgColor }}
     >
-      <div className="w-full max-w-[430px] mx-auto min-h-[100dvh] flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)]">
+      <div
+        className={`w-full max-w-[430px] mx-auto flex flex-col px-[9.2%] pb-[calc(env(safe-area-inset-bottom)+24px)] ${
+          isSystemTheme
+            ? 'min-h-[100dvh] sm:min-h-0 bg-white sm:rounded-3xl sm:shadow-2xl'
+            : 'min-h-[100dvh]'
+        }`}
+      >
         <OnboardingHeader
           currentStep={3}
           totalSteps={3}

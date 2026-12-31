@@ -4,12 +4,17 @@ import {
   formatTrialEndDateLabel,
   ONBOARDING_WELCOME_ASSETS,
 } from '../../lib/onboardingWelcome';
+import {
+  resolveEntryBackdropColor,
+  type EntryVisualTheme,
+} from '../../lib/onboardingTransition';
 
 interface WelcomeGiftSlideProps {
   trialEndsAtMs?: number | null;
   timeZone?: string | null;
   isActive: boolean;
   onContinue: () => void;
+  theme?: EntryVisualTheme;
 }
 
 export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
@@ -17,7 +22,12 @@ export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
   timeZone,
   isActive,
   onContinue,
+  theme = 'white',
 }) => {
+  const isBlackTheme = theme === 'black';
+  const isGreenTheme = theme === 'green';
+  const isSystemTheme = isBlackTheme || isGreenTheme;
+  const slideBgColor = resolveEntryBackdropColor({ theme });
   const [illustrationFailed, setIllustrationFailed] = useState(false);
   const formattedEndDate = formatTrialEndDateLabel(trialEndsAtMs, timeZone);
 
@@ -26,8 +36,10 @@ export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
       aria-label="Regalo de bienvenida 2 de 2"
       aria-hidden={!isActive}
       data-welcome-slide="1"
-      className="w-1/2 shrink-0 h-full flex flex-col justify-between bg-white px-[9.2%] pt-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] pb-[calc(env(safe-area-inset-bottom)+74px)]"
-      style={{ backgroundColor: '#FFFFFF' }}
+      className={`w-1/2 shrink-0 h-full flex flex-col justify-between ${
+        isBlackTheme ? 'bg-black' : isGreenTheme ? 'bg-[#019F38]' : 'bg-white'
+      } px-[9.2%] pt-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] pb-[calc(env(safe-area-inset-bottom)+74px)]`}
+      style={{ backgroundColor: slideBgColor }}
     >
       {/* Espacio reservado para el logo verde estático ubicado fuera de la pista deslizable */}
       <div className="shrink-0 h-[45px] sm:h-[48px]" aria-hidden="true" />
@@ -59,21 +71,27 @@ export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
         <h2
           data-welcome-title="gift"
           className="m-0 text-[20px] font-bold leading-[1.25] text-center"
-          style={{ color: '#545454' }}
+          style={{ color: isSystemTheme ? '#FFFFFF' : '#545454' }}
         >
-          Un <span style={{ color: '#019f3a' }}>regalito</span> para comenzar
+          Un <span style={{ color: isGreenTheme ? '#FFFFFF' : '#019f3a' }}>regalito</span> para comenzar
         </h2>
 
         <p
           className="mt-[clamp(10px,1.8dvh,14px)] mb-0 text-[12px] font-bold leading-[1.3] text-center"
-          style={{ color: '#019f3a' }}
+          style={{ color: isGreenTheme ? 'rgba(255,255,255,0.95)' : '#019f3a' }}
         >
           7 días de acceso gratuito
         </p>
 
         <p
           className="mt-[clamp(10px,1.8dvh,14px)] mb-0 text-[12px] font-normal leading-[1.4] text-center"
-          style={{ color: '#999494' }}
+          style={{
+            color: isGreenTheme
+              ? 'rgba(255,255,255,0.88)'
+              : isBlackTheme
+                ? 'rgba(255,255,255,0.72)'
+                : '#999494',
+          }}
         >
           Disfrutá de todas las funcionalidades Premium de Jogo
           <br />
@@ -85,8 +103,16 @@ export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
           data-welcome-action="continue"
           tabIndex={isActive ? 0 : -1}
           onClick={onContinue}
-          style={{ backgroundColor: '#019f3a' }}
-          className="mt-[clamp(22px,4dvh,36px)] w-full h-[clamp(50px,7.2dvh,56px)] rounded-[10px] bg-[#019f3a] hover:bg-[#018a33] active:scale-[0.99] text-white font-bold text-[18px] leading-none flex items-center justify-center gap-2.5 transition-[background-color,transform] cursor-pointer whitespace-nowrap"
+          style={
+            isGreenTheme
+              ? { backgroundColor: '#FFFFFF', color: '#019F38' }
+              : { backgroundColor: '#019f3a' }
+          }
+          className={`mt-[clamp(22px,4dvh,36px)] w-full h-[clamp(50px,7.2dvh,56px)] rounded-[10px] active:scale-[0.99] font-bold text-[18px] leading-none flex items-center justify-center gap-2.5 transition-[background-color,transform] cursor-pointer whitespace-nowrap ${
+            isGreenTheme
+              ? 'bg-white hover:bg-white/95 text-[#019F38]'
+              : 'bg-[#019f3a] hover:bg-[#018a33] text-white'
+          }`}
         >
           <Gift className="w-[20px] h-[20px] shrink-0" strokeWidth={2} aria-hidden="true" />
           <span>Recibir regalo</span>
@@ -95,7 +121,13 @@ export const WelcomeGiftSlide: React.FC<WelcomeGiftSlideProps> = ({
         <p
           data-welcome-trial-end="true"
           className="mt-[clamp(8px,1.4dvh,12px)] mb-0 text-[9.5px] font-normal leading-[1.4] text-center"
-          style={{ color: '#999494' }}
+          style={{
+            color: isGreenTheme
+              ? 'rgba(255,255,255,0.78)'
+              : isBlackTheme
+                ? 'rgba(255,255,255,0.62)'
+                : '#999494',
+          }}
         >
           Tu periodo de prueba ya comenzó.
           {formattedEndDate && (

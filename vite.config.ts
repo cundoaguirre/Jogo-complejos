@@ -27,12 +27,14 @@ const STAGING_ASSETS_DIR = path.resolve(CONFIG_ROOT_DIR, 'staging-assets');
 const STAGING_ICON_FILES = [
   'jogo-staging-192.png',
   'jogo-staging-512.png',
+  'jogo-staging-splash-512-v1.png',
   'jogo-staging-maskable-512.png',
   'jogo-staging-apple-touch-icon.png',
 ] as const;
 
-const STAGING_THEME_COLOR = '#FFFFFF';
-const STAGING_BACKGROUND_COLOR = '#FFFFFF';
+const STAGING_THEME_COLOR = '#000000';
+const STAGING_BACKGROUND_COLOR = '#000000';
+const STAGING_ENTRY_LOGO_SRC = '/assets/aistudio/1798604196591_5fde1a77.jpg';
 const STAGING_APP_TITLE = 'Jogo Test';
 const STAGING_APP_SHORT_NAME = 'Jogo Test';
 const STAGING_APP_DESCRIPTION =
@@ -56,7 +58,7 @@ const STAGING_MANIFEST = {
       purpose: 'any',
     },
     {
-      src: '/jogo-staging-512.png',
+      src: '/jogo-staging-splash-512-v1.png',
       sizes: '512x512',
       type: 'image/png',
       purpose: 'any',
@@ -71,8 +73,25 @@ const STAGING_MANIFEST = {
 };
 
 function transformStagingHtml(html: string): string {
+  const preReactSplashHtml = [
+    '<div id="root">',
+    '      <div data-staging-pre-react-splash="true" style="position:fixed;inset:0;z-index:9999;background-color:#000000;display:flex;align-items:center;justify-content:center;margin:0;padding:0;pointer-events:none;">',
+    `        <img src="${STAGING_ENTRY_LOGO_SRC}" alt="Jogo" width="192" height="192" decoding="sync" fetchpriority="high" draggable="false" style="width:192px;height:192px;max-width:60vw;max-height:60vw;object-fit:contain;display:block;user-select:none;" />`,
+    '      </div>',
+    '    </div>',
+  ].join('\n');
+
   const transformed = html
+    .replace(/<html(\s+[^>]*)?>/i, (match) =>
+      match.includes('data-jogo-env=')
+        ? match
+        : match.replace('<html', '<html data-jogo-env="staging"')
+    )
     .replace(/<title>[\s\S]*?<\/title>/i, `<title>${STAGING_APP_TITLE}</title>`)
+    .replace(
+      /<meta\s+name="viewport"\s+content="[^"]*"\s*\/?>/i,
+      '<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />'
+    )
     .replace(
       /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
       `<meta name="description" content="${STAGING_APP_DESCRIPTION}" />`
@@ -99,10 +118,13 @@ function transformStagingHtml(html: string): string {
         `<meta name="theme-color" content="${STAGING_THEME_COLOR}" />`,
         `    <meta name="application-name" content="${STAGING_APP_TITLE}" />`,
         '    <meta name="apple-mobile-web-app-capable" content="yes" />',
-        '    <meta name="apple-mobile-web-app-status-bar-style" content="default" />',
+        '    <meta name="apple-mobile-web-app-status-bar-style" content="black" />',
         `    <meta name="apple-mobile-web-app-title" content="${STAGING_APP_SHORT_NAME}" />`,
+        `    <link rel="preload" as="image" href="${STAGING_ENTRY_LOGO_SRC}" fetchpriority="high" />`,
+        '    <style>@layer base{html[data-jogo-env="staging"],html[data-jogo-env="staging"] body{background-color:#000000;margin:0;min-height:100%;}}</style>',
       ].join('\n')
-    );
+    )
+    .replace(/<div\s+id="root"><\/div>/i, preReactSplashHtml);
 
   if (
     !transformed.includes(`<title>${STAGING_APP_TITLE}</title>`) ||
@@ -110,6 +132,8 @@ function transformStagingHtml(html: string): string {
     !transformed.includes('/jogo-staging-192.png') ||
     !transformed.includes('/jogo-staging-apple-touch-icon.png') ||
     !transformed.includes(`content="${STAGING_THEME_COLOR}"`) ||
+    !transformed.includes(STAGING_ENTRY_LOGO_SRC) ||
+    !transformed.includes('data-staging-pre-react-splash="true"') ||
     transformed.includes('/Logo-jogo-verde.jpg')
   ) {
     throw new Error(
@@ -118,6 +142,37 @@ function transformStagingHtml(html: string): string {
   }
 
   return transformed;
+}
+
+const PROD_THEME_COLOR = '#019F38';
+const PROD_ENTRY_LOGO_SRC = '/assets/aistudio/1798672253604_c12a3399.jpg';
+
+function transformProductionHtml(html: string): string {
+  const preReactSplashHtml = [
+    '<div id="root">',
+    `      <div data-prod-pre-react-splash="true" style="position:fixed;inset:0;z-index:9999;background-color:${PROD_THEME_COLOR};display:flex;align-items:center;justify-content:center;margin:0;padding:0;pointer-events:none;">`,
+    `        <img src="${PROD_ENTRY_LOGO_SRC}" alt="Jogo" width="192" height="192" decoding="sync" fetchpriority="high" draggable="false" style="width:192px;height:192px;max-width:60vw;max-height:60vw;object-fit:contain;display:block;user-select:none;" />`,
+    '      </div>',
+    '    </div>',
+  ].join('\n');
+
+  return html
+    .replace(/<html(\s+[^>]*)?>/i, (match) =>
+      match.includes('data-jogo-env=')
+        ? match
+        : match.replace('<html', '<html data-jogo-env="production"')
+    )
+    .replace(
+      /<meta\s+name="theme-color"\s+content="[^"]*"\s*\/?>/i,
+      [
+        `<meta name="theme-color" content="${PROD_THEME_COLOR}" />`,
+        '    <meta name="apple-mobile-web-app-capable" content="yes" />',
+        '    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />',
+        `    <link rel="preload" as="image" href="${PROD_ENTRY_LOGO_SRC}" fetchpriority="high" />`,
+        `    <style>@layer base{html[data-jogo-env="production"],html[data-jogo-env="production"] body{background-color:${PROD_THEME_COLOR};margin:0;min-height:100%;}}</style>`,
+      ].join('\n')
+    )
+    .replace(/<div\s+id="root"><\/div>/i, preReactSplashHtml);
 }
 
 function collectCodeFiles(dir: string): string[] {
@@ -219,7 +274,7 @@ function createFirebaseEnvironmentIsolationPlugin(
       return null;
     },
     transformIndexHtml(html) {
-      if (!isStaging) return html;
+      if (!isStaging) return transformProductionHtml(html);
       return transformStagingHtml(html);
     },
     configureServer(server) {
@@ -289,7 +344,7 @@ function createFirebaseEnvironmentIsolationPlugin(
 
         if (
           !emittedIndexHtml.includes('<title>Jogo -') ||
-          !emittedIndexHtml.includes('/Logo-jogo-verde.jpg') ||
+          !emittedIndexHtml.includes('/jogo-prod-192.png') ||
           emittedManifest.name !== 'Jogo' ||
           emittedManifest.short_name !== 'Jogo' ||
           !emittedSw.includes(PRODUCTION_FIREBASE_PROJECT_ID) ||
@@ -457,14 +512,22 @@ function createFirebaseEnvironmentIsolationPlugin(
       const emittedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
         name?: string;
         short_name?: string;
+        background_color?: string;
         theme_color?: string;
-        icons?: Array<{src: string}>;
+        icons?: Array<{src: string; sizes?: string; purpose?: string}>;
       };
       if (
         emittedManifest.name !== STAGING_APP_TITLE ||
         emittedManifest.short_name !== STAGING_APP_SHORT_NAME ||
+        emittedManifest.background_color !== STAGING_BACKGROUND_COLOR ||
         emittedManifest.theme_color !== STAGING_THEME_COLOR ||
         !Array.isArray(emittedManifest.icons) ||
+        !emittedManifest.icons.some(
+          (icon) =>
+            icon.src === '/jogo-staging-splash-512-v1.png' &&
+            icon.sizes === '512x512' &&
+            icon.purpose === 'any'
+        ) ||
         emittedManifest.icons.some((icon) => !fs.existsSync(path.join(outDirAbsolute, icon.src.replace(/^\//, ''))))
       ) {
         throw new Error(
@@ -484,6 +547,27 @@ function createFirebaseEnvironmentIsolationPlugin(
 export default defineConfig(({mode, command}) => {
   const effectiveEnvMode = command === 'serve' && mode !== 'production' ? 'staging' : mode;
   const env = loadEnv(effectiveEnvMode, CONFIG_ROOT_DIR, '');
+  const hydratedStagingDefines: Record<string, string> = {};
+  if (effectiveEnvMode === 'staging') {
+    const stagingEnvPath = path.resolve(CONFIG_ROOT_DIR, '.env.staging');
+    if (fs.existsSync(stagingEnvPath)) {
+      const placeholderRe = /^(?:<.*>|)$|reemplazar|replace[_-]?me|placeholder|^tu_|^your[-_]|^xxx+$|changeme/i;
+      for (const rawLine of fs.readFileSync(stagingEnvPath, 'utf8').split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eqIdx = line.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const key = line.slice(0, eqIdx).trim();
+        const val = line.slice(eqIdx + 1).trim();
+        if (!key.startsWith('VITE_') || !val || placeholderRe.test(val)) continue;
+        const existing = (env[key] || '').trim();
+        if (!existing || placeholderRe.test(existing)) {
+          env[key] = val;
+          hydratedStagingDefines[`import.meta.env.${key}`] = JSON.stringify(val);
+        }
+      }
+    }
+  }
   const prodConfigPath = path.resolve(CONFIG_ROOT_DIR, 'firebase-applet-config.json');
   const productionConfig = fs.existsSync(prodConfigPath)
     ? (JSON.parse(fs.readFileSync(prodConfigPath, 'utf8')) as ProductionAppletConfig)
@@ -530,6 +614,7 @@ export default defineConfig(({mode, command}) => {
     define: {
       'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
       __JOGO_FIREBASE_BUILD_ENV__: JSON.stringify(resolvedFirebase.environment),
+      ...hydratedStagingDefines,
     },
     resolve: {
       alias: {

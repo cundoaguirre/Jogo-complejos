@@ -349,9 +349,31 @@ test('server.ts (Express + SQLite + Vite mode="staging" + HMR) sirve exclusivame
     // 2. Manifest aislado de Staging
     const manifestRes = await fetch(`${baseUrl}/manifest.json`);
     assert.equal(manifestRes.status, 200);
-    const manifest = (await manifestRes.json()) as { name?: string; short_name?: string };
+    const manifest = (await manifestRes.json()) as {
+      name?: string;
+      short_name?: string;
+      background_color?: string;
+      theme_color?: string;
+      icons?: Array<{ src: string; sizes?: string; purpose?: string }>;
+    };
     assert.equal(manifest.name, 'Jogo Test');
     assert.equal(manifest.short_name, 'Jogo Test');
+    assert.equal(manifest.background_color, '#000000');
+    assert.equal(manifest.theme_color, '#000000');
+    assert.equal(
+      manifest.icons?.some(
+        (i) => i.src === '/jogo-staging-splash-512-v1.png' && i.sizes === '512x512' && i.purpose === 'any'
+      ),
+      true
+    );
+    assert.equal(
+      manifest.icons?.some(
+        (i) => i.src === '/jogo-staging-maskable-512.png' && i.sizes === '512x512' && i.purpose === 'maskable'
+      ),
+      true
+    );
+    const splashAssetRes = await fetch(`${baseUrl}/jogo-staging-splash-512-v1.png`);
+    assert.equal(splashAssetRes.status, 200);
 
     // 3. Service Worker FCM con proyecto Staging y cero Producción
     const swRes = await fetch(`${baseUrl}/firebase-messaging-sw.js`);
@@ -426,9 +448,37 @@ test('npm run build:staging emite artefactos aislados para jogo-complejos-stagin
     assert.equal(fs.existsSync(path.join(distStagingDir, 'index.html')), true);
     assert.equal(fs.existsSync(path.join(distStagingDir, 'firebase-messaging-sw.js')), true);
     assert.equal(fs.existsSync(path.join(distStagingDir, 'manifest.json')), true);
+    assert.equal(fs.existsSync(path.join(distStagingDir, 'jogo-staging-splash-512-v1.png')), true);
+    assert.equal(fs.existsSync(path.join(distStagingDir, 'jogo-staging-maskable-512.png')), true);
+    assert.equal(fs.existsSync(path.join(distStagingDir, 'jogo-staging-192.png')), true);
+
+    const emittedManifest = JSON.parse(
+      fs.readFileSync(path.join(distStagingDir, 'manifest.json'), 'utf8')
+    ) as {
+      background_color?: string;
+      theme_color?: string;
+      icons?: Array<{ src: string; sizes?: string; purpose?: string }>;
+    };
+    assert.equal(emittedManifest.background_color, '#000000');
+    assert.equal(emittedManifest.theme_color, '#000000');
+    assert.equal(
+      emittedManifest.icons?.some(
+        (i) => i.src === '/jogo-staging-splash-512-v1.png' && i.sizes === '512x512' && i.purpose === 'any'
+      ),
+      true
+    );
+    assert.equal(
+      emittedManifest.icons?.some(
+        (i) => i.src === '/jogo-staging-maskable-512.png' && i.sizes === '512x512' && i.purpose === 'maskable'
+      ),
+      true
+    );
 
     const html = fs.readFileSync(path.join(distStagingDir, 'index.html'), 'utf8');
     assert.equal(html.includes('<title>Jogo Test</title>'), true);
+    assert.equal(html.includes('content="#000000"'), true);
+    assert.equal(html.includes('/assets/aistudio/1798604196591_5fde1a77.jpg'), true);
+    assert.equal(html.includes('data-staging-pre-react-splash="true"'), true);
     assert.equal(html.includes(PRODUCTION_FIREBASE_PROJECT_ID), false);
 
     const sw = fs.readFileSync(path.join(distStagingDir, 'firebase-messaging-sw.js'), 'utf8');

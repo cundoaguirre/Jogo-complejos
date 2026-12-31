@@ -3,13 +3,29 @@ import {
   ONBOARDING_LOADING_IMAGE_SRC,
   ONBOARDING_LOGO_WHITE_FALLBACK_SRC,
   ONBOARDING_LOGO_WHITE_SRC,
+  resolveEntryBackdropColor,
+  type EntryVisualTheme,
 } from '../../lib/onboardingTransition';
+import { APP_BRANDING } from '../../lib/appBranding';
 import { LoadingEllipsisText } from './LoadingEllipsisText';
 
 interface TransitionLoadingImageOverlayProps {
   imageRef?: React.RefObject<HTMLImageElement | null>;
   isVisible: boolean;
   showChrome: boolean;
+  backgroundColor?: string;
+  /** Tema visual contextual para resolver el fallback de fondo sin caer en colores de otro entorno. */
+  theme?: EntryVisualTheme;
+  /** Entorno explícito opcional para resolver el fallback cuando no se provee theme ni backgroundColor. */
+  environment?: 'staging' | 'production';
+  /**
+   * Cuando es `true`, toda la composición (imagen, degradados, logo blanco,
+   * texto «Cargando...» y puntos) comparte una única transición de opacidad sobre el fondo del tema.
+   */
+  unifiedFade?: boolean;
+  compositionOpacity?: number;
+  fadeDurationMs?: number;
+  onCompositionTransitionEnd?: (e: React.TransitionEvent<HTMLDivElement>) => void;
   onImageLoad: () => void;
   onImageError: () => void;
 }
@@ -25,23 +41,24 @@ export const TransitionLoadingImageOverlay: React.FC<TransitionLoadingImageOverl
   imageRef,
   isVisible,
   showChrome,
+  backgroundColor,
+  theme,
+  environment,
+  unifiedFade = false,
+  compositionOpacity,
+  fadeDurationMs = 0,
+  onCompositionTransitionEnd,
   onImageLoad,
   onImageError,
 }) => {
   const [logoFailed, setLogoFailed] = useState(false);
 
-  return (
-    <div
-      data-transition-image-layer="true"
-      aria-hidden={!isVisible}
-      className={`fixed inset-0 overflow-hidden bg-white ${
-        isVisible ? 'pointer-events-auto z-[120]' : 'pointer-events-none z-[-1]'
-      }`}
-      style={{
-        opacity: isVisible ? 1 : 0,
-        backgroundColor: '#FFFFFF',
-      }}
-    >
+  const effectiveCompositionOpacity = unifiedFade
+    ? compositionOpacity ?? (isVisible ? 1 : 0)
+    : 1;
+
+  const mediaContent = (
+    <>
       {/* Imagen de fondo original precargada y completamente estática */}
       <img
         ref={imageRef}
@@ -51,10 +68,10 @@ export const TransitionLoadingImageOverlay: React.FC<TransitionLoadingImageOverl
         data-transition-loading-image="true"
         draggable={false}
         loading="eager"
-        decoding="async"
+        decoding={unifiedFade ? 'sync' : 'async'}
         onLoad={onImageLoad}
         onError={onImageError}
-        className="absolute inset-0 w-full h-full object-cover object-center select-none pointer-events-none"
+        className="block absolute inset-0 w-full h-full object-cover object-center select-none pointer-events-none"
       />
 
       {showChrome && (
@@ -102,6 +119,7 @@ export const TransitionLoadingImageOverlay: React.FC<TransitionLoadingImageOverl
                   }
                 }}
                 alt="Jogo"
+                decoding={unifiedFade ? 'sync' : 'async'}
                 draggable={false}
                 referrerPolicy="no-referrer"
                 data-transition-loading-logo="white"
@@ -111,10 +129,55 @@ export const TransitionLoadingImageOverlay: React.FC<TransitionLoadingImageOverl
           </div>
 
           {/* Indicador «Cargando...» posicionado por encima del degradado inferior */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center pb-[calc(env(safe-area-inset-bottom)+clamp(52px,8.2dvh,76px))]">
+          <div
+            className={`pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center ${
+              unifiedFade
+                ? 'pb-[calc(env(safe-area-inset-bottom)+clamp(52px,8.2dvh,76px)+2px)]'
+                : 'pb-[calc(env(safe-area-inset-bottom)+clamp(52px,8.2dvh,76px))]'
+            }`}
+          >
             <LoadingEllipsisText tone="light" />
           </div>
         </>
+      )}
+    </>
+  );
+
+  const resolvedBgColor = resolveEntryBackdropColor({
+    backgroundColor,
+    theme,
+    environment:
+      environment ??
+      (unifiedFade ? (APP_BRANDING.isStaging ? 'staging' : 'production') : undefined),
+  });
+
+  return (
+    <div
+      data-transition-image-layer="true"
+      aria-hidden={!isVisible}
+      className={`fixed ${unifiedFade ? '-inset-[2px]' : 'inset-0'} overflow-hidden ${
+        isVisible ? 'pointer-events-auto z-[120]' : 'pointer-events-none z-[-1]'
+      }`}
+      style={{
+        opacity: isVisible ? 1 : 0,
+        backgroundColor: resolvedBgColor,
+      }}
+    >
+      {unifiedFade ? (
+        <div
+          data-transition-loading-composition="true"
+          onTransitionEnd={onCompositionTransitionEnd}
+          className="absolute inset-0 overflow-hidden will-change-[opacity]"
+          style={{
+            backgroundColor: resolvedBgColor,
+            opacity: effectiveCompositionOpacity,
+            transition: fadeDurationMs > 0 ? `opacity ${fadeDurationMs}ms ease-in-out` : undefined,
+          }}
+        >
+          {mediaContent}
+        </div>
+      ) : (
+        mediaContent
       )}
     </div>
   );

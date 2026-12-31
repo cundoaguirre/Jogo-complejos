@@ -1,15 +1,83 @@
+import fs from 'fs';
 import http from 'http';
 import express from 'express';
+import dotenv from 'dotenv';
 import { createServer as createViteServer, loadEnv } from 'vite';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import Database from 'better-sqlite3';
 import {
   REQUIRED_STAGING_FIREBASE_ENV_KEYS,
   resolveFirebaseEnvironment,
 } from './src/lib/firebaseEnvironment';
 
-const db = new Database('jogo_venue.db');
+// MOCKED — in-memory stub replacing native better-sqlite3; data lost on container sleep.
+let mockVenueProfile: Record<string, any> = {
+  id: 1,
+  name: 'Mi Complejo Deportivo',
+  description: 'Complejo deportivo y gestión de reservas.',
+  phone: '',
+  instagram: '',
+  address: '',
+  services: JSON.stringify({
+    showers: true,
+    parking: true,
+    buffet: false,
+    bar: false,
+    rentals: false,
+    grill: false,
+    wifi: true,
+  }),
+  hours: JSON.stringify([
+    { day: 'Lunes', open: true, start: '17:00', end: '23:00' },
+    { day: 'Martes', open: true, start: '17:00', end: '23:00' },
+    { day: 'Miércoles', open: true, start: '17:00', end: '23:00' },
+    { day: 'Jueves', open: true, start: '17:00', end: '23:00' },
+    { day: 'Viernes', open: true, start: '17:00', end: '00:00' },
+    { day: 'Sábado', open: true, start: '10:00', end: '00:00' },
+    { day: 'Domingo', open: true, start: '10:00', end: '22:00' },
+  ]),
+};
+
+const db = {
+  exec: (_sql: string) => {},
+  close: () => {},
+  transaction: <T extends (...args: any[]) => any>(fn: T) => (...args: Parameters<T>): ReturnType<T> => fn(...args),
+  prepare: (sql: string) => {
+    const normalized = sql.toLowerCase();
+    return {
+      get: (..._params: any[]): any => {
+        if (normalized.includes('from venue_profile') && !normalized.includes('count(')) {
+          return { ...mockVenueProfile };
+        }
+        if (normalized.includes('count(')) {
+          return { count: 0 };
+        }
+        if (normalized.includes('sum(')) {
+          return { total: 0, pending: 0 };
+        }
+        return null;
+      },
+      all: (..._params: any[]): any[] => [],
+      run: (...params: any[]) => {
+        if (normalized.includes('update venue_profile') && params.length >= 7) {
+          const [name, description, phone, instagram, address, services, hours] = params;
+          mockVenueProfile = {
+            ...mockVenueProfile,
+            name,
+            description,
+            phone,
+            instagram,
+            address,
+            services,
+            hours,
+          };
+          return { changes: 1, lastInsertRowid: 1 };
+        }
+        return { changes: 0, lastInsertRowid: 0 };
+      },
+    };
+  },
+};
 
 // Initialize Database Schema
 db.exec(`
@@ -221,6 +289,19 @@ async function startServer() {
 
   let resolvedPreviewEnv: ReturnType<typeof resolveFirebaseEnvironment> | null = null;
   if (process.env.NODE_ENV !== 'production') {
+    const stagingEnvPath = path.resolve(process.cwd(), '.env.staging');
+    if (fs.existsSync(stagingEnvPath)) {
+      const placeholderRe = /^(?:<.*>|)$|reemplazar|replace[_-]?me|placeholder|^tu_|^your[-_]|^xxx+$|changeme/i;
+      const parsed = dotenv.parse(fs.readFileSync(stagingEnvPath, 'utf8'));
+      for (const [key, rawVal] of Object.entries(parsed)) {
+        const val = rawVal.trim();
+        if (!key.startsWith('VITE_') || !val || placeholderRe.test(val)) continue;
+        const existing = (process.env[key] || '').trim();
+        if (!existing || placeholderRe.test(existing)) {
+          process.env[key] = val;
+        }
+      }
+    }
     const stagingEnv = loadEnv('staging', process.cwd(), '');
     try {
       resolvedPreviewEnv = resolveFirebaseEnvironment({

@@ -3,6 +3,13 @@ import { WelcomeIntroSlide } from './WelcomeIntroSlide';
 import { WelcomeGiftSlide } from './WelcomeGiftSlide';
 import { OnboardingTransitionOverlay } from './OnboardingTransitionOverlay';
 import { ONBOARDING_WELCOME_ASSETS } from '../../lib/onboardingWelcome';
+import {
+  PROD_ENTRY_TIMINGS_MS,
+  resolveEntryBackdropColor,
+  STAGING_ENTRY_TIMINGS_MS,
+  type EntryVisualTheme,
+} from '../../lib/onboardingTransition';
+import { APP_BRANDING } from '../../lib/appBranding';
 
 export interface OnboardingWelcomeExperienceProps {
   ownerName?: string | null;
@@ -15,13 +22,14 @@ export interface OnboardingWelcomeExperienceProps {
   showGiftSlide?: boolean;
   welcomeAriaLabel?: string;
   welcomeBodyLines?: string[];
+  theme?: EntryVisualTheme;
 }
 
 const SWIPE_LOCK_PX = 8;
 const SWIPE_VELOCITY_THRESHOLD = 0.35;
 const EDGE_RESISTANCE_FACTOR = 0.18;
 
-const NavigationArrowIcon: React.FC = () => (
+const NavigationArrowIcon: React.FC<{ strokeColor?: string }> = ({ strokeColor = '#999494' }) => (
   <svg
     width="34"
     height="18"
@@ -32,7 +40,7 @@ const NavigationArrowIcon: React.FC = () => (
   >
     <path
       d="M1 9H32M32 9L24.5 1.5M32 9L24.5 16.5"
-      stroke="#999494"
+      stroke={strokeColor}
       strokeWidth="1.9"
       strokeLinecap="round"
       strokeLinejoin="round"
@@ -50,7 +58,14 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
   showGiftSlide = true,
   welcomeAriaLabel,
   welcomeBodyLines,
+  theme,
 }) => {
+  const effectiveTheme = theme ?? (APP_BRANDING.isStaging ? 'black' : 'green');
+  const isBlackTheme = effectiveTheme === 'black';
+  const isGreenTheme = effectiveTheme === 'green';
+  const isSystemTheme = isBlackTheme || isGreenTheme;
+  const welcomeBgColor = resolveEntryBackdropColor({ theme: effectiveTheme });
+  const systemTimings = isGreenTheme ? PROD_ENTRY_TIMINGS_MS : STAGING_ENTRY_TIMINGS_MS;
   const slideCount = showGiftSlide ? 2 : 1;
   const resolvedInitialSlide: 0 | 1 = showGiftSlide ? initialSlide : 0;
   const [activeSlide, setActiveSlide] = useState<0 | 1>(resolvedInitialSlide);
@@ -229,8 +244,11 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
     <div
       translate="no"
       data-onboarding-welcome="true"
-      className="notranslate fixed inset-0 z-[110] w-full h-[100dvh] bg-white overflow-hidden select-none font-['Source_Sans_3',system-ui,sans-serif]"
-      style={{ backgroundColor: '#FFFFFF' }}
+      data-welcome-theme={effectiveTheme}
+      className={`notranslate fixed inset-0 z-[110] w-full h-[100dvh] overflow-hidden select-none font-['Source_Sans_3',system-ui,sans-serif] ${
+        isBlackTheme ? 'bg-black' : isGreenTheme ? 'bg-[#019F38]' : 'bg-white'
+      }`}
+      style={{ backgroundColor: welcomeBgColor }}
     >
       <div
         ref={stageRef}
@@ -239,10 +257,12 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerRelease}
         onPointerCancel={handlePointerRelease}
-        className="relative w-full max-w-[430px] mx-auto h-full bg-white overflow-hidden touch-pan-y"
-        style={{ backgroundColor: '#FFFFFF', touchAction: 'pan-y' }}
+        className={`relative w-full max-w-[430px] mx-auto h-full overflow-hidden touch-pan-y ${
+          isBlackTheme ? 'bg-black' : isGreenTheme ? 'bg-[#019F38]' : 'bg-white'
+        }`}
+        style={{ backgroundColor: welcomeBgColor, touchAction: 'pan-y' }}
       >
-        {/* Logo verde oficial de Jogo estático durante todo el desplazamiento */}
+        {/* Logo oficial de Jogo estático durante todo el desplazamiento */}
         <div
           data-welcome-logo="static"
           className="pointer-events-none select-none absolute inset-x-0 top-[calc(env(safe-area-inset-top)+clamp(44px,7.2dvh,64px))] z-20 flex justify-center"
@@ -250,15 +270,23 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
           {logoFailed ? (
             <span
               className="text-[28px] font-bold tracking-tight leading-none select-none"
-              style={{ color: '#019f3a' }}
+              style={{ color: isSystemTheme ? '#FFFFFF' : '#019f3a' }}
             >
               Jogo
             </span>
           ) : (
             <img
-              src={ONBOARDING_WELCOME_ASSETS.jogoLogoGreenSrc}
+              src={isSystemTheme ? '/assets/jogo-logo-white.png' : ONBOARDING_WELCOME_ASSETS.jogoLogoGreenSrc}
               onError={(e) => {
                 const target = e.currentTarget;
+                if (isSystemTheme) {
+                  if (!target.src.includes('logo-white.png')) {
+                    target.src = '/logo-white.png';
+                  } else {
+                    setLogoFailed(true);
+                  }
+                  return;
+                }
                 if (!target.src.includes('Logo-jogo-blanco.jpg')) {
                   target.src = ONBOARDING_WELCOME_ASSETS.jogoLogoGreenFallbackSrc;
                 } else {
@@ -287,6 +315,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
             singleSlide={!showGiftSlide}
             ariaLabel={welcomeAriaLabel ?? (showGiftSlide ? 'Bienvenida 1 de 2' : 'Bienvenida 1 de 1')}
             bodyLines={welcomeBodyLines}
+            theme={effectiveTheme}
           />
           {showGiftSlide && (
             <WelcomeGiftSlide
@@ -294,6 +323,7 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
               timeZone={timeZone}
               isActive={activeSlide === 1}
               onContinue={handleContinue}
+              theme={effectiveTheme}
             />
           )}
         </div>
@@ -319,7 +349,15 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
                 >
                   <span
                     className="block w-[9px] h-[9px] rounded-full transition-colors duration-200"
-                    style={{ backgroundColor: isFilled ? '#019f3a' : '#999494' }}
+                    style={{
+                      backgroundColor: isGreenTheme
+                        ? isFilled
+                          ? '#FFFFFF'
+                          : 'rgba(255,255,255,0.42)'
+                        : isFilled
+                          ? '#019f3a'
+                          : '#999494',
+                    }}
                   />
                 </button>
               );
@@ -332,20 +370,34 @@ export const OnboardingWelcomeExperience: React.FC<OnboardingWelcomeExperiencePr
               data-welcome-action="arrow"
               onClick={handleArrowClick}
               aria-label={showGiftSlide ? 'Siguiente diapositiva' : 'Ingresar a la aplicación'}
-              style={{ color: '#999494' }}
-              className="pointer-events-auto absolute right-[7.5%] flex items-center justify-center min-w-[44px] min-h-[44px] p-1 rounded-full bg-transparent text-[#999494] hover:bg-black/[0.04] active:scale-95 transition-[background-color,transform] cursor-pointer"
+              style={{ color: isGreenTheme ? '#FFFFFF' : '#999494' }}
+              className={`pointer-events-auto absolute right-[7.5%] flex items-center justify-center min-w-[44px] min-h-[44px] p-1 rounded-full bg-transparent active:scale-95 transition-[background-color,transform] cursor-pointer ${
+                isGreenTheme
+                  ? 'text-white hover:bg-white/[0.12]'
+                  : 'text-[#999494] hover:bg-black/[0.04]'
+              }`}
             >
-              <NavigationArrowIcon />
+              <NavigationArrowIcon strokeColor={isGreenTheme ? '#FFFFFF' : '#999494'} />
             </button>
           )}
         </div>
       </div>
 
-      {/* Transición final modular: precarga el video desde el montaje y se ejecuta una sola vez */}
+      {/* Transición final modular: en Staging/Producción (Recorrido C) no repite logo inicial y ejecuta 250ms pausa -> 300ms fade-in -> 5000ms mín -> 300ms fade-out */}
       <OnboardingTransitionOverlay
         active={isTransitionActive}
         isDashboardReady={isDashboardReady}
         onComplete={onContinue}
+        theme={effectiveTheme}
+        skipWelcomeSequence={isSystemTheme}
+        initialCurtainFadeIn={isSystemTheme}
+        blackPauseMs={isSystemTheme ? systemTimings.blackPause : undefined}
+        screenFadeInMs={isSystemTheme ? systemTimings.screenFadeIn : undefined}
+        minLoadingPresentationMs={
+          isSystemTheme ? systemTimings.minLoadingVisible : undefined
+        }
+        minLoadingCountFrom={isSystemTheme ? 'fully_visible' : 'reveal_start'}
+        exitFadeMs={isSystemTheme ? systemTimings.screenFadeOut : undefined}
       />
     </div>
   );

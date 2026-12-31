@@ -1,3 +1,4 @@
+
 import {
   readTelemetry,
   sharedEntityStore,
@@ -114,6 +115,7 @@ export function extractPlayerFinanceQueryKeys(
     player.historicalId,
     ...(Array.isArray(player.historicalIds) ? player.historicalIds : []),
   ];
+
   for (const rId of rawIds) {
     if (isDerivedOrEmptyId(rId)) continue;
     idSet.add(String(rId).trim());
@@ -127,9 +129,11 @@ export function extractPlayerFinanceQueryKeys(
       ? extraPhones.map((raw) => ({ raw, isExtra: true }))
       : []),
   ];
+
   for (const entry of rawPhones) {
     const info = buildPhoneQueryVariants(entry.raw, { countryCode });
     const hasNormalized = Boolean(info.normalized && info.normalized.length >= 6);
+
     if (entry.isExtra && hasNormalized && normPhoneSet.has(info.normalized)) {
       if (info.trimmed && !phoneSet.has(info.trimmed)) {
         phoneSet.add(info.trimmed);
@@ -137,18 +141,22 @@ export function extractPlayerFinanceQueryKeys(
       if (phoneSet.size >= 8) break;
       continue;
     }
+
     if (hasNormalized) {
       normPhoneSet.add(info.normalized);
     }
+
     for (const variant of info.variants) {
       phoneSet.add(variant);
     }
+
     if (phoneSet.size >= 8) break;
   }
 
   const candidateIds = Array.from(idSet).sort();
   const candidatePhones = Array.from(phoneSet).slice(0, 8).sort();
   const candidateNames: string[] = [];
+
   const scopeKey = [
     `ids:${candidateIds.join(',')}`,
     `phones:${candidatePhones.join(',')}`,
@@ -166,10 +174,13 @@ function collectScopedDocs(
   for (const d of docs) {
     const docId = String(d?.id || '').trim();
     if (!docId || targetMap.has(docId)) continue;
+
     const raw = typeof d.data === 'function' ? d.data() : undefined;
     if (!raw || typeof raw !== 'object') continue;
+
     const docComplexId = String(raw.complexId ?? '').trim();
     if (docComplexId !== complexId) continue;
+
     targetMap.set(docId, { id: docId, ...raw });
   }
 }
@@ -191,10 +202,18 @@ function recordMatchesPlayerEntity(
   );
   const rawPhones = new Set(keys.candidatePhones);
 
-  const recIds = [rec.userId, rec.clientId, rec.host_id, rec.canonicalId, rec.historicalId]
+  const recIds = [
+    rec.userId,
+    rec.clientId,
+    rec.host_id,
+    rec.canonicalId,
+    rec.historicalId,
+  ]
     .filter((v) => v !== undefined && v !== null)
     .map((v) => String(v).trim());
+
   if (recIds.some((id) => idSet.has(id))) return true;
+
   if (
     Array.isArray(rec.historicalIds) &&
     rec.historicalIds.some((h: any) => idSet.has(String(h).trim()))
@@ -205,7 +224,9 @@ function recordMatchesPlayerEntity(
   for (const rawPhone of [rec.userPhone, rec.clientPhone, rec.phone, rec.host_phone]) {
     const trimmed = typeof rawPhone === 'string' ? rawPhone.trim() : '';
     if (!trimmed) continue;
+
     if (rawPhones.has(trimmed)) return true;
+
     const norm = normalizePhoneNumber(trimmed, { countryCode });
     if (norm && normPhones.has(norm)) return true;
   }
@@ -249,6 +270,7 @@ export function getCachedPlayerCommercialFinanceData(params: {
 
   const cachedOpsEntry = sharedQueryPageStore.findQuery(opsDescriptor);
   const cachedTxEntry = sharedQueryPageStore.findQuery(txDescriptor);
+
   if (
     !cachedOpsEntry ||
     !cachedTxEntry ||
@@ -264,10 +286,12 @@ export function getCachedPlayerCommercialFinanceData(params: {
     cachedOpsEntry.queryKey,
     { allowStale: false, minFidelity: 'raw' }
   );
+
   const txStrict = sharedQueryPageStore.resolveEntriesStrict<FinanceRawRecord>(
     cachedTxEntry.queryKey,
     { allowStale: false, minFidelity: 'raw' }
   );
+
   if (!opsStrict.isIntact || !txStrict.isIntact) {
     return null;
   }
@@ -301,12 +325,14 @@ export function storeCompletePlayerCommercialFinanceData(params: {
   expectedTxEpoch: number;
 }): boolean {
   const cleanComplexId = assertValidFinanceComplexId(params.complexId, 'fetch_window');
+
   if (getFinanceCacheEpoch(cleanComplexId) !== params.expectedWriteEpoch) {
     return false;
   }
 
   const opsDescriptor = buildUserDetailOpsDescriptor(cleanComplexId, params.scopeKey);
   const txDescriptor = buildUserDetailTxDescriptor(cleanComplexId, params.scopeKey);
+
   const extraMeta = {
     playerScopeKey: params.scopeKey,
     playerCandidateIds: params.candidateIds,
@@ -351,11 +377,15 @@ function chunkUniqueStrings(
   const uniqueSorted = Array.from(
     new Set(values.map((v) => String(v ?? '').trim()).filter(Boolean))
   ).sort();
+
   if (uniqueSorted.length === 0) return [];
+
   const chunks: string[][] = [];
+
   for (let i = 0; i < uniqueSorted.length; i += chunkSize) {
     chunks.push(uniqueSorted.slice(i, i + chunkSize));
   }
+
   return chunks;
 }
 
@@ -378,6 +408,7 @@ async function executePlayerFinanceFieldQueries(params: {
   txMap: Map<string, FinanceRawRecord>;
 }): Promise<{ docsRead: number; queriesExecuted: number }> {
   const { adapter, cleanComplexId, candidateIds, candidatePhones, opsMap, txMap } = params;
+
   const opsCol = adapter.collection(adapter.db, OPERATIONS_COLLECTION_NAME);
   const txCol = adapter.collection(adapter.db, TRANSACTIONS_COLLECTION_NAME);
 
@@ -397,6 +428,7 @@ async function executePlayerFinanceFieldQueries(params: {
         buildFieldConstraint(adapter, 'clientId', idChunk)
       )
     );
+
     txQueries.push(
       adapter.query(
         txCol,
@@ -419,6 +451,7 @@ async function executePlayerFinanceFieldQueries(params: {
         buildFieldConstraint(adapter, 'clientPhone', phoneChunk)
       )
     );
+
     txQueries.push(
       adapter.query(
         txCol,
@@ -438,10 +471,12 @@ async function executePlayerFinanceFieldQueries(params: {
   ]);
 
   let docsRead = 0;
+
   for (const snap of opsSnaps) {
     docsRead += snap.docs.length;
     collectScopedDocs(snap.docs, cleanComplexId, opsMap);
   }
+
   for (const snap of txSnaps) {
     docsRead += snap.docs.length;
     collectScopedDocs(snap.docs, cleanComplexId, txMap);
@@ -464,7 +499,7 @@ export interface FetchPlayerFinanceKeyDeltaParams {
 /**
  * Consulta incremental para claves (IDs o variantes de teléfono) incorporadas después
  * de la carga inicial del jugador, evitando repetir búsquedas ya ejecutadas y sin
- * re-ejecutar `fetchFinancePendingDebts`. No escribe entradas parciales en `QueryPageStore`.
+ * re-ejecutar fetchFinancePendingDebts. No escribe entradas parciales en QueryPageStore.
  */
 export async function fetchPlayerFinanceKeyDelta(
   params: FetchPlayerFinanceKeyDeltaParams
@@ -473,8 +508,13 @@ export async function fetchPlayerFinanceKeyDelta(
   throwIfAborted(params?.signal);
 
   const deltaIds = Array.from(
-    new Set(params.candidateIds.map((id) => String(id || '').trim()).filter((id) => !isDerivedOrEmptyId(id)))
+    new Set(
+      params.candidateIds
+        .map((id) => String(id || '').trim())
+        .filter((id) => !isDerivedOrEmptyId(id))
+    )
   ).sort();
+
   const deltaPhones = Array.from(
     new Set(params.candidatePhones.map((p) => String(p || '').trim()).filter(Boolean))
   ).sort();
@@ -500,6 +540,7 @@ export async function fetchPlayerFinanceKeyDelta(
       task: async () => {
         const opsMap = new Map<string, FinanceRawRecord>();
         const txMap = new Map<string, FinanceRawRecord>();
+
         const { docsRead, queriesExecuted } = await executePlayerFinanceFieldQueries({
           adapter,
           cleanComplexId,
@@ -508,6 +549,7 @@ export async function fetchPlayerFinanceKeyDelta(
           opsMap,
           txMap,
         });
+
         return {
           operations: Array.from(opsMap.values()) as OperationDocument[],
           legacyTransactions: Array.from(txMap.values()),
@@ -521,6 +563,7 @@ export async function fetchPlayerFinanceKeyDelta(
     return payload;
   } catch (err) {
     if ((err as any)?.name === 'AbortError') throw err;
+
     throw toFinanceQueryError(err, {
       operation: 'fetch_window',
       complexId: cleanComplexId,
@@ -529,11 +572,11 @@ export async function fetchPlayerFinanceKeyDelta(
 }
 
 /**
- * Consulta financiera bajo demanda y acotada al jugador para `UserDetailModal`:
- * - Nunca abre listeners globales sobre `/operations`, `/financial_movements` o `/transactions`.
- * - Reutiliza `EntityStore` + `QueryPageStore` (incluyendo caché de Finanzas o consultas previas del mismo jugador)
- *   y deduplica solicitudes concurrentes mediante `InFlightCoordinator`.
- * - Ejecuta únicamente consultas de igualdad acotadas por `(complexId, userId|clientId|userPhone|clientPhone)`
+ * Consulta financiera bajo demanda y acotada al jugador para UserDetailModal:
+ * - Nunca abre listeners globales sobre /operations, /financial_movements o /transactions.
+ * - Reutiliza EntityStore + QueryPageStore (incluyendo caché de Finanzas o consultas previas del mismo jugador)
+ *   y deduplica solicitudes concurrentes mediante InFlightCoordinator.
+ * - Ejecuta únicamente consultas de igualdad acotadas por (complexId, userId|clientId|userPhone|clientPhone)
  *   más deuda pendiente compartida si aún no estaba en caché.
  */
 export async function fetchPlayerCommercialFinanceData(
@@ -544,12 +587,16 @@ export async function fetchPlayerCommercialFinanceData(
 
   const resolvedCountryCode =
     resolveComplexPhoneCountryCode(
-      params?.countryCode ?? params?.complexDoc ?? getCachedComplejoDocSnapshot(cleanComplexId)?.data
+      params?.countryCode ??
+        params?.complexDoc ??
+        getCachedComplejoDocSnapshot(cleanComplexId)?.data
     ) ?? null;
+
   const keys = extractPlayerFinanceQueryKeys(params?.player, params?.extraPhones, {
     countryCode: resolvedCountryCode,
     complexDoc: params?.complexDoc,
   });
+
   if (keys.candidateIds.length === 0 && keys.candidatePhones.length === 0) {
     return {
       operations: [],
@@ -570,6 +617,7 @@ export async function fetchPlayerCommercialFinanceData(
       freshnessTtlMs: ttlMs,
       recordTelemetry: true,
     });
+
     if (cached) {
       return {
         operations: cached.operations,
@@ -595,10 +643,12 @@ export async function fetchPlayerCommercialFinanceData(
       task: async () => {
         const requestStartedAtMs = Date.now();
         const startWriteEpoch = getFinanceCacheEpoch(cleanComplexId);
+
         const startOpsEpoch = sharedEntityStore.getCollectionEpoch(
           cleanComplexId,
           OPERATIONS_COLLECTION_NAME
         );
+
         const startTxEpoch = sharedEntityStore.getCollectionEpoch(
           cleanComplexId,
           TRANSACTIONS_COLLECTION_NAME
@@ -609,7 +659,7 @@ export async function fetchPlayerCommercialFinanceData(
         let docsRead = 0;
         let queriesExecuted = 0;
 
-        // 1. Sembrar desde entidades frescas ya presentes en EntityStore para el complejo
+        // 1. Sembrar desde entidades frescas ya presentes en EntityStore para el complejo.
         for (const rec of sharedEntityStore.listEntities<FinanceRawRecord>(
           cleanComplexId,
           OPERATIONS_COLLECTION_NAME,
@@ -618,6 +668,7 @@ export async function fetchPlayerCommercialFinanceData(
         )) {
           opsMap.set(String(rec.id), rec);
         }
+
         for (const rec of sharedEntityStore.listEntities<FinanceRawRecord>(
           cleanComplexId,
           TRANSACTIONS_COLLECTION_NAME,
@@ -627,7 +678,7 @@ export async function fetchPlayerCommercialFinanceData(
           txMap.set(String(rec.id), rec);
         }
 
-        // 2. Asegurar deudas pendientes acotadas desde caché compartida (o consulta acotada si falta)
+        // 2. Asegurar deudas pendientes acotadas desde caché compartida (o consulta acotada si falta).
         if (params?.includePendingDebts !== false) {
           const cachedPending = !params?.forceRefresh
             ? getCachedPendingDebts({
@@ -644,6 +695,7 @@ export async function fetchPlayerCommercialFinanceData(
                 opsMap.set(String(op.id), op);
               }
             }
+
             for (const tx of cachedPending.legacyTransactions) {
               if (recordMatchesPlayerEntity(tx, keys, resolvedCountryCode)) {
                 txMap.set(String(tx.id), tx);
@@ -657,11 +709,13 @@ export async function fetchPlayerCommercialFinanceData(
               forceRefresh: params?.forceRefresh,
               freshnessTtlMs: ttlMs,
             });
+
             for (const op of pendingRes.operations) {
               if (recordMatchesPlayerEntity(op, keys, resolvedCountryCode)) {
                 opsMap.set(String(op.id), op);
               }
             }
+
             for (const tx of pendingRes.legacyTransactions) {
               if (recordMatchesPlayerEntity(tx, keys, resolvedCountryCode)) {
                 txMap.set(String(tx.id), tx);
@@ -670,15 +724,18 @@ export async function fetchPlayerCommercialFinanceData(
           }
         }
 
-        const { docsRead: fieldDocsRead, queriesExecuted: fieldQueriesExecuted } =
-          await executePlayerFinanceFieldQueries({
-            adapter,
-            cleanComplexId,
-            candidateIds: keys.candidateIds,
-            candidatePhones: keys.candidatePhones,
-            opsMap,
-            txMap,
-          });
+        const {
+          docsRead: fieldDocsRead,
+          queriesExecuted: fieldQueriesExecuted,
+        } = await executePlayerFinanceFieldQueries({
+          adapter,
+          cleanComplexId,
+          candidateIds: keys.candidateIds,
+          candidatePhones: keys.candidatePhones,
+          opsMap,
+          txMap,
+        });
+
         docsRead += fieldDocsRead;
         queriesExecuted += fieldQueriesExecuted;
 
@@ -708,6 +765,7 @@ export async function fetchPlayerCommercialFinanceData(
     });
 
     throwIfAborted(params?.signal);
+
     return {
       ...payload,
       fromCache: false,
@@ -715,6 +773,7 @@ export async function fetchPlayerCommercialFinanceData(
     };
   } catch (err) {
     if ((err as any)?.name === 'AbortError') throw err;
+
     throw toFinanceQueryError(err, {
       operation: 'fetch_window',
       complexId: cleanComplexId,
@@ -724,7 +783,7 @@ export async function fetchPlayerCommercialFinanceData(
 
 /**
  * Carga puntual de movimientos reales asociados a una operación específica al abrir TicketModal
- * o OperationTicketCardModal desde `UserDetailModal`, evitando listeners globales sobre `/financial_movements`.
+ * o OperationTicketCardModal desde UserDetailModal, evitando listeners globales sobre /financial_movements.
  */
 export async function fetchMovementsForPlayerOperation(
   complexId: string,
@@ -748,13 +807,19 @@ export async function fetchMovementsForPlayerOperation(
       FINANCIAL_MOVEMENTS_COLLECTION_NAME,
       (m) => {
         if (opId && m.operationId === opId) return true;
-        if (bookingId && (m.bookingId === bookingId || m.operationId === `${bookingId}-booking`)) {
+
+        if (
+          bookingId &&
+          (m.bookingId === bookingId || m.operationId === `${bookingId}-booking`)
+        ) {
           return true;
         }
+
         if (opId.endsWith('-booking')) {
           const cleanBId = opId.replace(/-booking$/, '');
           if (m.bookingId === cleanBId || m.operationId === opId) return true;
         }
+
         return false;
       },
       { allowStale: false, minFidelity: 'raw', touchAccess: false }
@@ -766,6 +831,7 @@ export async function fetchMovementsForPlayerOperation(
   collectExistingFromStore();
 
   const queryOpIds = new Set<string>();
+
   if (opId) queryOpIds.add(opId);
   if (bookingId) queryOpIds.add(`${bookingId}-booking`);
 
@@ -792,8 +858,17 @@ export async function fetchMovementsForPlayerOperation(
 }
 
 export function resetUserDetailFinanceCacheForTests(): void {
-  sharedQueryPageStore.clearScope(undefined, OPERATIONS_COLLECTION_NAME, USER_DETAIL_FINANCE_NAMESPACE);
-  sharedQueryPageStore.clearScope(undefined, TRANSACTIONS_COLLECTION_NAME, USER_DETAIL_FINANCE_NAMESPACE);
+  sharedQueryPageStore.clearScope(
+    undefined,
+    OPERATIONS_COLLECTION_NAME,
+    USER_DETAIL_FINANCE_NAMESPACE
+  );
+
+  sharedQueryPageStore.clearScope(
+    undefined,
+    TRANSACTIONS_COLLECTION_NAME,
+    USER_DETAIL_FINANCE_NAMESPACE
+  );
 }
 
 export { FINANCE_QUERY_NAMESPACES };

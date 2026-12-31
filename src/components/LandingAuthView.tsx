@@ -14,6 +14,7 @@ interface LandingAuthViewProps {
   initialEmail?: string;
   isDarkMode?: boolean;
   onToggleDarkMode?: () => void;
+  theme?: 'white' | 'black';
 }
 
 export type LandingEntryMode = 'options' | 'email_login' | 'password_reset';
@@ -49,7 +50,9 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
   onBeforeEmailLogin,
   initialEntryMode = 'options',
   initialEmail = '',
+  theme = 'white',
 }) => {
+  const isBlackTheme = theme === 'black';
   const { authError, clearAuthError } = useFirebase();
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [entryMode, setEntryMode] = useState<LandingEntryMode>(initialEntryMode);
@@ -105,8 +108,11 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
   return (
     <div
       translate="no"
-      className="notranslate relative w-full min-h-[100dvh] bg-white overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif]"
-      style={{ backgroundColor: '#FFFFFF' }}
+      data-landing-theme={theme}
+      className={`notranslate relative w-full min-h-[100dvh] ${
+        isBlackTheme ? 'bg-black' : 'bg-white'
+      } overflow-x-hidden overflow-y-auto font-['Source_Sans_3',system-ui,sans-serif]`}
+      style={isBlackTheme ? { backgroundColor: '#000000' } : { backgroundColor: '#FFFFFF' }}
     >
       <div className="relative w-full max-w-[430px] mx-auto min-h-[100dvh] flex flex-col px-[9.2%] pt-[calc(env(safe-area-inset-top)+12px)] pb-[calc(env(safe-area-inset-bottom)+28px)] sm:justify-center sm:py-10">
         {/* Flecha de retroceso minimalista en esquina superior izquierda */}
@@ -116,18 +122,26 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
           aria-label="Volver a la presentación"
           disabled={isLoggingIn}
           onClick={handleBackToPresentation}
-          className="absolute top-[calc(env(safe-area-inset-top)+12px)] left-[12px] z-20 w-11 h-11 flex items-center justify-center rounded-full bg-transparent text-[#999494] hover:bg-black/[0.04] active:scale-95 transition-[background-color,transform] cursor-pointer disabled:opacity-50"
+          className={`absolute top-[calc(env(safe-area-inset-top)+12px)] left-[12px] z-20 w-11 h-11 flex items-center justify-center rounded-full bg-transparent text-[#999494] ${
+            isBlackTheme ? 'hover:bg-white/[0.08]' : 'hover:bg-black/[0.04]'
+          } active:scale-95 transition-[background-color,transform] cursor-pointer disabled:opacity-50`}
           style={{ color: '#999494' }}
         >
           <ChevronLeft className="w-[22px] h-[22px]" strokeWidth={1.6} />
         </button>
 
-        {/* Logo oficial de Jogo en verde #019F3A */}
+        {/* Logo oficial de Jogo */}
         <div className="mt-[clamp(38px,7.5dvh,58px)] sm:mt-0 flex justify-center">
           <img
-            src={JOGO_LOGO_GREEN_SRC}
+            src={isBlackTheme ? '/assets/jogo-logo-white.png' : JOGO_LOGO_GREEN_SRC}
             onError={(e) => {
               const target = e.currentTarget;
+              if (isBlackTheme) {
+                if (!target.src.includes('logo-white.png')) {
+                  target.src = '/logo-white.png';
+                }
+                return;
+              }
               if (!target.src.includes('Logo-jogo-blanco.jpg')) {
                 target.src = JOGO_LOGO_GREEN_FALLBACK_SRC;
               }
@@ -139,7 +153,11 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
         </div>
 
         {entryMode === 'password_reset' ? (
-          <div className="mt-[clamp(30px,5.5dvh,44px)] w-full">
+          <div
+            className={`mt-[clamp(30px,5.5dvh,44px)] w-full ${
+              isBlackTheme ? 'bg-white text-[#111827] rounded-2xl p-5 shadow-2xl' : ''
+            }`}
+          >
             <PasswordResetForm
               initialEmail={recoveryEmail}
               onBackToLogin={(typedEmail) => {
@@ -152,10 +170,18 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
           <>
             {/* Encabezado */}
             <header className="mt-[clamp(36px,7dvh,56px)] text-center">
-              <h1 className="m-0 text-[20px] font-bold leading-[1.25] text-[#535353]">
+              <h1
+                className={`m-0 text-[20px] font-bold leading-[1.25] ${
+                  isBlackTheme ? 'text-white' : 'text-[#535353]'
+                }`}
+              >
                 Qué bueno que estés por acá!
               </h1>
-              <p className="mt-[4px] mb-0 text-[12px] font-normal leading-[1.35] text-[#535353]">
+              <p
+                className={`mt-[4px] mb-0 text-[12px] font-normal leading-[1.35] ${
+                  isBlackTheme ? 'text-white/70' : 'text-[#535353]'
+                }`}
+              >
                 Ingresa a tu cuenta o crea una nueva para comenzar.
               </p>
             </header>
@@ -188,6 +214,7 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
             <div className="mt-[clamp(28px,5.8dvh,44px)] w-full">
               <EmailPasswordLoginForm
                 variant="loginScreen"
+                theme={theme}
                 initialEmail={recoveryEmail}
                 onClearGlobalError={clearAuthError}
                 onBack={handleBackToPresentation}
@@ -217,20 +244,41 @@ export const LandingAuthView: React.FC<LandingAuthViewProps> = ({
               data-entry-action="login"
               disabled={isLoggingIn}
               onClick={() => void handleLoginWithGoogle()}
-              style={{ backgroundColor: '#FFFFFF' }}
-              className="w-full h-[clamp(48px,7dvh,54px)] rounded-[7px] bg-white border border-[#C8C8C8] hover:bg-[#F8F9FA] active:scale-[0.99] px-4 flex items-center justify-center gap-3 transition-[background-color,transform] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              style={
+                isBlackTheme
+                  ? { backgroundColor: '#141414' }
+                  : { backgroundColor: '#FFFFFF' }
+              }
+              className={`w-full h-[clamp(48px,7dvh,54px)] rounded-[7px] border ${
+                isBlackTheme
+                  ? 'bg-[#141414] border-[#2E2E2E] hover:bg-[#1F1F1F]'
+                  : 'bg-white border-[#C8C8C8] hover:bg-[#F8F9FA]'
+              } active:scale-[0.99] px-4 flex items-center justify-center gap-3 transition-[background-color,transform] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed`}
             >
               {isLoggingIn ? (
                 <>
-                  <Loader2 size={18} className="animate-spin text-[#535353] shrink-0" />
-                  <span className="text-[15px] font-normal text-[#535353] whitespace-nowrap">
+                  <Loader2
+                    size={18}
+                    className={`animate-spin shrink-0 ${
+                      isBlackTheme ? 'text-white/80' : 'text-[#535353]'
+                    }`}
+                  />
+                  <span
+                    className={`text-[15px] font-normal whitespace-nowrap ${
+                      isBlackTheme ? 'text-white/80' : 'text-[#535353]'
+                    }`}
+                  >
                     Iniciando sesión...
                   </span>
                 </>
               ) : (
                 <>
                   <GoogleIcon />
-                  <span className="text-[15px] text-[#111111] whitespace-nowrap">
+                  <span
+                    className={`text-[15px] whitespace-nowrap ${
+                      isBlackTheme ? 'text-white' : 'text-[#111111]'
+                    }`}
+                  >
                     <span className="font-normal">Inicia sesión con </span>
                     <span className="font-bold">Google</span>
                   </span>

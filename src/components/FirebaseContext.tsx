@@ -64,6 +64,7 @@ export interface ExpiredTrialComplexInfo {
 interface FirebaseContextType {
   user: FirebaseUser | null;
   loading: boolean;
+  isGoogleAuthPending: boolean;
   isAdmin: boolean;
   environmentAccessStatus: EnvironmentAccessStatus;
   environmentAccessDeniedReason: EnvironmentAccessDeniedReason;
@@ -94,6 +95,7 @@ interface FirebaseContextType {
 const FirebaseContext = createContext<FirebaseContextType>({
   user: null,
   loading: true,
+  isGoogleAuthPending: false,
   isAdmin: false,
   environmentAccessStatus: 'idle',
   environmentAccessDeniedReason: null,
@@ -259,6 +261,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [authError, setAuthError] = useState<string | null>(null);
   const [authErrorCode, setAuthErrorCode] = useState<string | null>(null);
   const [lastGoogleSignInIsNewUser, setLastGoogleSignInIsNewUser] = useState<boolean | null>(null);
+  const [isGoogleAuthPending, setIsGoogleAuthPending] = useState(false);
   const [authRefreshVersion, setAuthRefreshVersion] = useState(0);
   const [activeRole, setActiveRole] = useState<ComplexUserRole | null>(null);
   const expirationTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -1076,13 +1079,14 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const signInWithGoogle = useCallback(async (
     source: GoogleAuthEntrySource = 'landing'
   ): Promise<FirebaseUser | null> => {
+    setIsGoogleAuthPending(true);
     try {
-      setLoading(true);
       setAuthError(null);
       setAuthErrorCode(null);
       setLastGoogleSignInIsNewUser(null);
       const outcome = await signInWithGoogleWithFallback(source);
       if (outcome.status === 'signed_in') {
+        setLoading(true);
         setLastGoogleSignInIsNewUser(
           typeof outcome.isNewUser === 'boolean' ? outcome.isNewUser : null
         );
@@ -1105,6 +1109,8 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setAuthErrorCode(typeof error?.code === 'string' ? error.code : null);
       setLoading(false);
       return null;
+    } finally {
+      setIsGoogleAuthPending(false);
     }
   }, []);
 
@@ -1261,6 +1267,7 @@ export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       value={{ 
         user, 
         loading, 
+        isGoogleAuthPending,
         isAdmin,
         environmentAccessStatus,
         environmentAccessDeniedReason,

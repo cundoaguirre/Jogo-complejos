@@ -2322,67 +2322,224 @@ export async function saveProductInFirestore(
   );
 }
 
+export const DEFAULT_PRODUCT_MOVEMENTS_PAGE_SIZE = 20;
+
+export interface ProductMovementsSubscriptionMeta {
+  hasMore: boolean;
+  lastCursor: any | null;
+  docsRead: number;
+}
+
+export interface SubscribeProductMovementsOptions {
+  pageSize?: number;
+  onMeta?: (meta: ProductMovementsSubscriptionMeta) => void;
+  onError?: (error: unknown) => void;
+}
+
+export interface FetchProductMovementsPageParams {
+  complexId: string;
+  productId: string;
+  cursor: any;
+  pageSize?: number;
+}
+
+export interface FetchProductMovementsPageResult {
+  movements: InventoryMovement[];
+  lastCursor: any | null;
+  hasMore: boolean;
+  docsRead: number;
+}
+
+function normalizeProductMovementsPageSize(pageSize?: number): number {
+  if (typeof pageSize !== 'number' || !Number.isFinite(pageSize) || pageSize <= 0) {
+    return DEFAULT_PRODUCT_MOVEMENTS_PAGE_SIZE;
+  }
+  return Math.min(Math.floor(pageSize), DEFAULT_PRODUCT_MOVEMENTS_PAGE_SIZE);
+}
+
+function extractSnapshotDocs(snap: any): any[] {
+  if (Array.isArray(snap?.docs)) return snap.docs;
+  const collected: any[] = [];
+  if (typeof snap?.forEach === 'function') {
+    snap.forEach((d: any) => collected.push(d));
+  }
+  return collected;
+}
+
+function mapInventoryMovementDoc(
+  docSnap: any,
+  cleanComplexId: string,
+  cleanProductId: string
+): InventoryMovement | null {
+  if (!docSnap || typeof docSnap.data !== 'function') return null;
+  const data = docSnap.data();
+  if (!data || typeof data !== 'object') return null;
+  const docComplexId = String(data.complexId ?? '').trim();
+  const docProductId = String(data.productId ?? '').trim();
+  if (docComplexId && docComplexId !== cleanComplexId) return null;
+  if (docProductId && docProductId !== cleanProductId) return null;
+  return {
+    id: docSnap.id,
+    productId: docProductId || cleanProductId,
+    complexId: docComplexId || cleanComplexId,
+    type: data.type || 'adjustment',
+    typeLabel: data.typeLabel || 'Ajuste manual',
+    quantity: Number(data.quantity || 0),
+    resultingStock: Number(data.resultingStock || 0),
+    date: data.date || '',
+    time: data.time || '',
+    actorName: data.actorName || 'Administrador',
+    notes: data.notes || '',
+    operationId: data.operationId,
+    // No se inventan fechas para documentos legacy sin createdAt
+    createdAt: data.createdAt,
+  };
+}
+
+function getMovementSortTimestampMs(mov: InventoryMovement, complexTz: string): number {
+  const source = mov.createdAt || (mov.date ? `${mov.date} ${mov.time || '00:00'}` : null);
+  return parseTemporalValue(source, complexTz).utcMs ?? 0;
+}
+
+export function sortProductMovementsDesc(
+  movements: InventoryMovement[],
+  complexId: string
+): InventoryMovement[] {
+  const complexTz = resolveComplexTimeZoneForSync(String(complexId || '').trim());
+  return [...movements].sort((a, b) => {
+    const diff = getMovementSortTimestampMs(b, complexTz) - getMovementSortTimestampMs(a, complexTz);
+    if (diff !== 0) return diff;
+    return String(b.id || '').localeCompare(String(a.id || ''));
+  });
+}
+
 /**
- * Escucha el historial de movimientos de inventario de un producto dentro de un complejo
+ * Combina los movimientos del listener en tiempo real con las páginas anteriores
+ * cargadas bajo demanda:
+ * - Aísla estrictamente por complexId y productId.
+ * - Deduplica por id dando prioridad al snapshot en tiempo real (liveMovements).
+ * - Conserva el orden cronológico descendente sin inventar fechas legacy.
+ */
+export function mergeProductMovements(params: {
+  complexId: string;
+  productId: string;
+  liveMovements: InventoryMovement[];
+  olderMovements: InventoryMovement[];
+}): InventoryMovement[] {
+  const cleanComplexId = String(params?.complexId || '').trim();
+  const cleanProductId = String(params?.productId || '').trim();
+  if (!cleanComplexId || !cleanProductId) return [];
+
+  const byId = new Map<string, InventoryMovement>();
+
+  const ingest = (list: InventoryMovement[]) => {
+    for (const mov of list || []) {
+      if (!mov || !mov.id) continue;
+      if (String(mov.complexId || '').trim() !== cleanComplexId) continue;
+      if (String(mov.productId || '').trim() !== cleanProductId) continue;
+      byId.set(String(mov.id), mov);
+    }
+  };
+
+  // Primero páginas anteriores, luego liveMovements para que el dato más reciente prevalezca.
+  ingest(params.olderMovements);
+  ingest(params.liveMovements);
+
+  return sortProductMovementsDesc(Array.from(byId.values()), cleanComplexId);
+}
+
+/**
+ * Detecta documentos que salieron de la ventana viva de `windowSize` porque entraron
+ * movimientos más nuevos (empujándolos por debajo del límite inferior de la ventana),
+ * sin retener documentos eliminados dentro de la ventana vigente.
+ */
+export function collectEvictedLiveTail(params: {
+  complexId: string;
+  previousLive: InventoryMovement[];
+  nextLive: InventoryMovement[];
+  windowSize?: number;
+}): InventoryMovement[] {
+  const windowSize = normalizeProductMovementsPageSize(params?.windowSize);
+  const previousLive = params?.previousLive || [];
+  const nextLive = params?.nextLive || [];
+  if (!previousLive.length || nextLive.length < windowSize) return [];
+
+  const cleanComplexId = String(params?.complexId || '').trim();
+  const complexTz = resolveComplexTimeZoneForSync(cleanComplexId);
+  const nextIds = new Set(nextLive.map((m) => String(m?.id || '')));
+  const nextSorted = sortProductMovementsDesc(nextLive, cleanComplexId);
+  const oldestNext = nextSorted[nextSorted.length - 1];
+  if (!oldestNext) return [];
+
+  const oldestNextMs = getMovementSortTimestampMs(oldestNext, complexTz);
+  const oldestNextId = String(oldestNext.id || '');
+
+  return previousLive.filter((item) => {
+    const id = String(item?.id || '');
+    if (!id || nextIds.has(id)) return false;
+    const itemMs = getMovementSortTimestampMs(item, complexTz);
+    if (itemMs < oldestNextMs) return true;
+    if (itemMs === oldestNextMs && id.localeCompare(oldestNextId) < 0) return true;
+    return false;
+  });
+}
+
+/**
+ * Escucha los movimientos más recientes de un producto dentro de un complejo
+ * (orderBy createdAt desc + limit(20)), conservando actualizaciones en tiempo real.
+ *
+ * NOTA LEGACY: Firestore excluye documentos sin el campo `createdAt` al ordenar
+ * por `createdAt`. Los 7 escritores actuales siempre escriben `createdAt: serverTimestamp()`,
+ * pero eventuales documentos históricos previos sin ese campo requieren backfill o un
+ * índice/consulta secundaria explícita sobre `date` (sin inventar fechas).
  */
 export function subscribeToProductMovements(
   complexId: string,
   productId: string,
-  cb: (movements: InventoryMovement[]) => void
+  cb: (movements: InventoryMovement[]) => void,
+  options?: SubscribeProductMovementsOptions
 ): () => void {
   const cleanComplexId = String(complexId || '').trim();
   const cleanProductId = String(productId || '').trim();
   if (!cleanComplexId || !cleanProductId) {
     cb([]);
+    options?.onMeta?.({ hasMore: false, lastCursor: null, docsRead: 0 });
     return () => {};
   }
+
+  const pageSize = normalizeProductMovementsPageSize(options?.pageSize);
   const colRef = collection(db, INVENTORY_MOVEMENTS_COLLECTION);
   const q = query(
     colRef,
     where('complexId', '==', cleanComplexId),
-    where('productId', '==', cleanProductId)
+    where('productId', '==', cleanProductId),
+    orderBy('createdAt', 'desc'),
+    limit(pageSize)
   );
 
   return instrumentedOnSnapshot(
     q,
     (snap) => {
+      const rawDocs = extractSnapshotDocs(snap);
       const list: InventoryMovement[] = [];
-      snap.forEach((d) => {
-        const data = d.data();
-        if (data.complexId && data.complexId !== cleanComplexId) return;
-        list.push({
-          id: d.id,
-          productId: data.productId,
-          complexId: data.complexId || cleanComplexId,
-          type: data.type || 'adjustment',
-          typeLabel: data.typeLabel || 'Ajuste manual',
-          quantity: Number(data.quantity || 0),
-          resultingStock: Number(data.resultingStock || 0),
-          date: data.date || '',
-          time: data.time || '',
-          actorName: data.actorName || 'Administrador',
-          notes: data.notes || '',
-          operationId: data.operationId,
-          createdAt: data.createdAt,
-        });
-      });
+      for (const d of rawDocs) {
+        const mapped = mapInventoryMovementDoc(d, cleanComplexId, cleanProductId);
+        if (mapped) list.push(mapped);
+      }
 
-      const complexTz = resolveComplexTimeZoneForSync(cleanComplexId);
-      list.sort((a, b) => {
-        const tA =
-          parseTemporalValue(a.createdAt || (a.date ? `${a.date} ${a.time || '00:00'}` : null), complexTz).utcMs ??
-          0;
-        const tB =
-          parseTemporalValue(b.createdAt || (b.date ? `${b.date} ${b.time || '00:00'}` : null), complexTz).utcMs ??
-          0;
-        return tB - tA;
+      const sorted = sortProductMovementsDesc(list, cleanComplexId);
+      cb(sorted);
+      options?.onMeta?.({
+        hasMore: rawDocs.length >= pageSize,
+        lastCursor: rawDocs.length > 0 ? rawDocs[rawDocs.length - 1] : null,
+        docsRead: rawDocs.length,
       });
-
-      cb(list);
     },
     (err) => {
       console.warn('[Firestore] Error escuchando movimientos:', err);
       cb([]);
+      options?.onMeta?.({ hasMore: false, lastCursor: null, docsRead: 0 });
+      options?.onError?.(err);
     },
     {
       module: 'catalogs',
@@ -2392,6 +2549,59 @@ export function subscribeToProductMovements(
       onSnapshotImpl: onSnapshot,
     }
   );
+}
+
+/**
+ * Carga bajo demanda una página anterior de movimientos de inventario de un producto
+ * usando `startAfter(cursor)` + `orderBy('createdAt', 'desc')` + `limit(20)`.
+ * Nunca ejecuta lecturas sin cursor ni sin alcance estricto de complejo y producto.
+ */
+export async function fetchProductMovementsPage(
+  params: FetchProductMovementsPageParams
+): Promise<FetchProductMovementsPageResult> {
+  const cleanComplexId = String(params?.complexId || '').trim();
+  const cleanProductId = String(params?.productId || '').trim();
+  if (!cleanComplexId || !cleanProductId || !params?.cursor) {
+    return {
+      movements: [],
+      lastCursor: null,
+      hasMore: false,
+      docsRead: 0,
+    };
+  }
+
+  const pageSize = normalizeProductMovementsPageSize(params?.pageSize);
+  const colRef = collection(db, INVENTORY_MOVEMENTS_COLLECTION);
+  const q = query(
+    colRef,
+    where('complexId', '==', cleanComplexId),
+    where('productId', '==', cleanProductId),
+    orderBy('createdAt', 'desc'),
+    startAfter(params.cursor),
+    limit(pageSize)
+  );
+
+  const snap = await instrumentedGetDocs(q, {
+    module: 'catalogs',
+    operation: 'fetch_product_movements_page',
+    collection: INVENTORY_MOVEMENTS_COLLECTION,
+    complexId: cleanComplexId,
+    getDocsImpl: getDocs,
+  });
+
+  const rawDocs = extractSnapshotDocs(snap);
+  const list: InventoryMovement[] = [];
+  for (const d of rawDocs) {
+    const mapped = mapInventoryMovementDoc(d, cleanComplexId, cleanProductId);
+    if (mapped) list.push(mapped);
+  }
+
+  return {
+    movements: sortProductMovementsDesc(list, cleanComplexId),
+    lastCursor: rawDocs.length > 0 ? rawDocs[rawDocs.length - 1] : null,
+    hasMore: rawDocs.length >= pageSize,
+    docsRead: rawDocs.length,
+  };
 }
 
 export async function adjustProductStockInFirestore(params: {

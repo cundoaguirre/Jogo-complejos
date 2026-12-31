@@ -525,7 +525,7 @@ test('12. Identidad PWA de Staging diferenciada (título, íconos y SW) sin alte
   const configFn = viteConfigModule.default as (env: { mode: string; command: string }) => any;
   const prodHtml = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
 
-  // Producción mantiene título e íconos originales intactos (solo permitido en build explícito)
+  // Producción usa identidad verde institucional oficial con íconos y splash propios
   const prodViteCfg = configFn({ mode: 'production', command: 'build' });
   const prodPlugin = prodViteCfg.plugins.find(
     (p: any) => p && p.name === 'jogo-firebase-environment-isolation'
@@ -536,8 +536,12 @@ test('12. Identidad PWA de Staging diferenciada (título, íconos y SW) sin alte
     prodTransformed.includes('<title>Jogo - Plataforma de gestión de canchas y matchmaking deportivo</title>'),
     true
   );
-  assert.equal(prodTransformed.includes('/Logo-jogo-verde.jpg'), true);
+  assert.equal(prodTransformed.includes('/jogo-prod-192.png'), true);
+  assert.equal(prodTransformed.includes('/assets/aistudio/1798672253604_c12a3399.jpg'), true);
+  assert.equal(prodTransformed.includes('data-prod-pre-react-splash="true"'), true);
+  assert.equal(prodTransformed.includes('#019F38'), true);
   assert.equal(prodTransformed.includes('Jogo Staging'), false);
+  assert.equal(prodTransformed.includes('data-staging-pre-react-splash'), false);
 
   const prodSw = buildFirebaseMessagingSwScript(
     resolveFirebaseEnvironment({
@@ -548,6 +552,7 @@ test('12. Identidad PWA de Staging diferenciada (título, íconos y SW) sin alte
   );
   assert.equal(prodSw.includes('|| "Jogo"'), true);
   assert.equal(prodSw.includes('"/Logo-jogo-verde.jpg"'), true);
+  assert.equal(prodSw.includes('/jogo-prod-192.png'), false);
 
   // Staging transforma index.html y SW hacia identidad "Jogo Staging" / "Jogo Test"
   const stagingEnv = makeSyntheticValidStagingEnv();
@@ -565,7 +570,7 @@ test('12. Identidad PWA de Staging diferenciada (título, íconos y SW) sin alte
     const stagingTransformed = stagingPlugin.transformIndexHtml(prodHtml);
     assert.equal(stagingTransformed.includes('<title>Jogo Test</title>'), true);
     assert.equal(stagingTransformed.includes('content="Jogo Test"'), true);
-    assert.equal(stagingTransformed.includes('content="#FFFFFF"'), true);
+    assert.equal(stagingTransformed.includes('content="#000000"'), true);
     assert.equal(stagingTransformed.includes('/jogo-staging-192.png'), true);
     assert.equal(stagingTransformed.includes('/jogo-staging-apple-touch-icon.png'), true);
     assert.equal(stagingTransformed.includes('/Logo-jogo-verde.jpg'), false);
