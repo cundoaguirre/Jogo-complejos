@@ -570,7 +570,7 @@ test('12. Identidad PWA de Staging diferenciada (título, íconos y SW) sin alte
     const stagingTransformed = stagingPlugin.transformIndexHtml(prodHtml);
     assert.equal(stagingTransformed.includes('<title>Jogo Test</title>'), true);
     assert.equal(stagingTransformed.includes('content="Jogo Test"'), true);
-    assert.equal(stagingTransformed.includes('content="#FFFFFF"'), true);
+    assert.equal(stagingTransformed.includes('content="#000000"'), true);
     assert.equal(stagingTransformed.includes('/jogo-staging-192.png'), true);
     assert.equal(stagingTransformed.includes('/jogo-staging-apple-touch-icon.png'), true);
     assert.equal(stagingTransformed.includes('/Logo-jogo-verde.jpg'), false);
